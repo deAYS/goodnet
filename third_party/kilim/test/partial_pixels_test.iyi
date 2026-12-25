@@ -1,0 +1,211 @@
+# A partial repaint on Direct2D itself leaves the pixels a repaint of the whole window has, at the scales where a unit is
+# no whole number of pixels: bars and boxes with less than a pixel between them, and text, around the one that changes;
+# and of a text whose glyphs reach out of its line (Burmese, marks piled on a letter) nothing stays when it goes.
+# Windows only; elsewhere it only checks that it builds.
+
+@[Unsafe("reads the test window's pixels through the Win32 API")]
+module test/partial_pixels_test
+
+import kilim/testing::*
+
+{% if flag?(:win32) && !flag?(:sdl) %}
+  import kilim/win32::*
+  import kilim/win_window::{WinWindow, WindowOptions}
+  import kilim/geom::{Rect, Size}
+  import kilim/canvas::{Canvas, Color, Shape}
+  import kilim/widget::*
+
+  @[Link("user32")]
+  lib LibPartialTest
+    fun PrintWindow(hwnd : Void*, dc : Void*, flags : UInt32) : Int32
+  end
+
+  BARS = 120
+
+  class Bars < Widget
+    # What changes: this one of the upright bars, the level bars or the round boxes.
+    property kind : Int32 = 0
+    property lit : Int32 = 0
+    property level : UInt8 = 0_u8
+
+    pub def preferred(c : Canvas) : Size
+      Size.new(10_f32, 10_f32)
+    end
+
+    pub def draw(c : Canvas) : Nil
+      c.fill_rect(bounds, Color.new(24_u8, 24_u8, 28_u8))
+      BARS.times do |i|
+        c.fill_rect(Rect.new(10_f32 + 1.03_f32 * i, 10_f32, 0.95_f32, 30_f32), colour(0, i))
+        c.fill_rect(Rect.new(10_f32, 60_f32 + 1.03_f32 * i, 30_f32, 0.95_f32), colour(1, i))
+      end
+      12.times { |i| c.fill_round_rect(Rect.new(60_f32 + 10.3_f32 * i, 60_f32, 10_f32, 20_f32), 4_f32, colour(2, i)) }
+      c.text(60_f32, 90_f32, "The quick brown fox", Color.new(230_u8, 230_u8, 230_u8))
+    end
+
+    def colour(kind : Int32, i : Int32) : Color
+      kind == @kind && i == @lit ? Color.new(255_u8, @level, 0_u8) : Color.new((i * 2).to_u8, 120_u8, (255 - i * 2).to_u8)
+    end
+  end
+
+  def pixels(win : WinWindow) : Array(UInt32)
+    r = LibWin::RectI.new
+    LibWin.GetClientRect(win.handle, pointerof(r))
+    screen = LibWin.GetDC(null)
+    mem = LibWin.CreateCompatibleDC(screen)
+    LibWin.ReleaseDC(null, screen)
+    bmi = LibWin::BitmapInfoHeader.new
+    bmi.size = 40_u32
+    bmi.width = r.right
+    bmi.height = -r.bottom
+    bmi.planes = 1_u16
+    bmi.bit_count = 32_u16
+    bits = null
+    dib = LibWin.CreateDIBSection(mem, pointerof(bmi), 0_u32, pointerof(bits), null, 0_u32)
+    old = LibWin.SelectObject(mem, dib)
+    WinWindow.wait_shown
+    expect LibPartialTest.PrintWindow(win.handle, mem, 3_u32) != 0, "PrintWindow"
+    p = bits.as(UInt32*)
+    a = Array(UInt32).new(r.right * r.bottom) { |i| p[i] & 0xFFFFFF_u32 }
+    LibWin.SelectObject(mem, old)
+    LibWin.DeleteObject(dib)
+    LibWin.DeleteDC(mem)
+    a
+  end
+
+  def client_w(win : WinWindow) : Int32
+    r = LibWin::RectI.new
+    LibWin.GetClientRect(win.handle, pointerof(r))
+    r.right
+  end
+
+  def scale(win : WinWindow, percent : Int32) : Nil
+    dpi = (96 * percent // 100).to_u64
+    r = LibWin::RectI.new
+    r.left = -32000
+    r.top = -32000
+    r.right = r.left + 3 * percent
+    r.bottom = r.top + 3 * percent
+    LibWin.SendMessageW(win.handle, WM_DPICHANGED, dpi | (dpi << 16), pointerof(r).address.unsafe_to_i64)
+  end
+
+  def check(translucent : Bool) : Nil
+    face = Bars.new
+    win = WinWindow.new("partial", 300, 300, face, WindowOptions.new(translucent: translucent))
+    # PrintWindow sends a WM_PAINT, whose whole repaint would hide what a partial one left out.
+    win.on_message do |m, _wp, _lp|
+      next nil unless m == WM_PAINT
+      LibWin.ValidateRect(win.handle, Pointer(LibWin::RectI).new(0_u64))
+      0_i64
+    end
+    [100, 125, 150, 175].each do |percent|
+      scale(win, percent)
+      win.step
+      24.times do |k|
+        face.kind = k % 3
+        face.lit = 3 + k // 3
+        face.level = 0_u8
+        win.ui.repaint_all
+        win.step
+        face.level = 200_u8
+        face.invalidate
+        face.invalidate
+        win.step
+        partial = pixels(win)
+        win.ui.repaint_all
+        win.step
+        full = pixels(win)
+        w = client_w(win)
+        off = [] of String
+        full.each_with_index { |p, i| off << "#{i % w},#{i // w} is #{partial[i].to_s(16)}, not #{p.to_s(16)}" unless partial[i] == p }
+        expect off.empty?, "#{percent}%#{translucent ? " see-through" : ""}, #{["upright bar", "level bar", "round box"][k % 3]} #{face.lit}: #{off.size} pixels differ from a whole repaint: #{off[0, 3]}"
+      end
+    end
+    win.close
+  end
+
+  # One text, then another in its place.
+  class Words < Widget
+    property text : String = ""
+    property bold : Bool = false
+
+    pub def preferred(c : Canvas) : Size
+      Size.new(10_f32, 10_f32)
+    end
+
+    pub def draw(c : Canvas) : Nil
+      c.fill_rect(bounds, Color.new(24_u8, 24_u8, 28_u8))
+      c.text(60_f32, 100_f32, @text, Color.new(230_u8, 230_u8, 230_u8), @bold)
+    end
+  end
+
+  # Letters of other scripts and marks piled on a letter reach out of the font's line; no part of them stays behind.
+  SCRIPTS = {
+    "Latin"      => "ÅÉfjÇ_gQ",
+    "Vietnamese" => "Ễ Ẫ ặ ỵ",
+    "Arabic"     => "اللّٰهُ أَكْبَرُ",
+    "Urdu"       => "ٹھیک ہے پاکستان",
+    "Hindi"      => "श्रृंखला र्‍क्षृ",
+    "Thai"       => "ที่ปรึกษา ญู ฏู",
+    "Burmese"    => "မြန်မာဘာသာ က္ကြွ",
+    "Khmer"      => "ភាសាខ្មែរ ស្ត្រី",
+    "Tibetan"    => "བོད་སྐད་ རྒྱུ་ བསྒྲུབས",
+    "Tamil"      => "தமிழ் ஸ்ரீ",
+    "Chinese"    => "漢字かな交じり文",
+    "emoji"      => "👨‍👩‍👧🇹🇷❤️👍🏽",
+    "piled up"   => "Z͑ͫ̓ͪ̂ͫ̽͏̴̙̤̞͉͚̯̞̠͍A̲ͩ͗̌̕",
+  }
+
+  def texts : Nil
+    face = Words.new
+    win = WinWindow.new("texts", 300, 300, face)
+    win.on_message do |m, _wp, _lp|
+      next nil unless m == WM_PAINT
+      LibWin.ValidateRect(win.handle, Pointer(LibWin::RectI).new(0_u64))
+      0_i64
+    end
+    bad = [] of String
+    [100, 150].each do |percent|
+      scale(win, percent)
+      SCRIPTS.each do |name, s|
+        [false, true].each do |bold|
+          face.bold = bold
+          face.text = s
+          win.ui.repaint_all
+          win.step
+          face.text = "."
+          face.invalidate
+          win.step
+          partial = pixels(win)
+          win.ui.repaint_all
+          win.step
+          full = pixels(win)
+          w = client_w(win)
+          n = 0
+          top = 9999
+          low = 0
+          full.each_with_index do |p, i|
+            next if partial[i] == p
+            n += 1
+            top = i // w if i // w < top
+            low = i // w if i // w > low
+          end
+          bad << "#{percent}% #{name}#{bold ? " bold" : ""}: #{n} pixels stay, rows #{top}..#{low}" if n > 0
+        end
+      end
+    end
+    expect bad.empty?, "text left behind (it starts at row 100, a line is #{win.canvas.line_height} high): #{bad.join("; ")}"
+    win.close
+  end
+{% end %}
+
+def main : Int32
+  {% if flag?(:win32) && !flag?(:sdl) %}
+    check(false)
+    check(true)
+    texts
+  {% end %}
+  puts "partial pixels ok"
+  0
+end
+
+exit main

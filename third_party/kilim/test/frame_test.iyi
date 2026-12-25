@@ -1,0 +1,253 @@
+# A window that draws its own title bar (custom_frame): the client area starts at the
+# window's top and keeps the side and bottom borders; WM_NCHITTEST asks on_hit_test
+# below the top resize edge and maps its answer to the system's codes; the caption
+# buttons' hover and press reach on_caption_button (the pointer on the frame leaves
+# nothing in the client area hovered), and a release over the pressed one sends the
+# minimize, maximize, restore or close command; a maximized window's client area is
+# the monitor's work area. A window that is not resizable has no top resize edge. A
+# window without custom_frame keeps the system's caption.
+# Windows only; elsewhere it only checks that it builds.
+
+@[Unsafe("sends window messages and reads window geometry through the Win32 API")]
+module test/frame_test
+
+import kilim/testing::*
+
+{% if flag?(:win32) && !flag?(:sdl) %}
+  import kilim/win32::*
+  import kilim/win_window::{WinWindow, WindowOptions, HitArea, quiet_mode?, QUIET_ORIGIN}
+  import kilim/label::{Label}
+  import kilim/event::*
+
+  @[Link("user32")]
+  lib LibFrameTest
+    fun GetWindowRect(hwnd : Void*, r : LibWin::RectI*) : Int32
+  end
+
+  # Not in kilim/win32: the system answers it.
+  HT_LEFT_T     = 10_i64
+  GWL_STYLE_T   = -16
+  WS_MAXIMIZE_T = 0x01000000_i64
+
+  W = 400
+  H = 200
+
+  class Seen
+    property calls : Array(Tuple(Float32, Float32)) = [] of Tuple(Float32, Float32)
+    property buttons : Array(Tuple(HitArea, Bool)) = [] of Tuple(HitArea, Bool)
+    property commands : Array(UInt64) = [] of UInt64
+  end
+
+  # A title bar 40 units tall: a "tab" at the left, then caption, then minimize,
+  # maximize and close, 60 units each, at the right.
+  def area(x : Float32, y : Float32) : HitArea
+    return HitArea::Client if y >= 40
+    return HitArea::Close if x >= 340
+    return HitArea::Maximize if x >= 280
+    return HitArea::Minimize if x >= 220
+    return HitArea::Client if x < 100
+    HitArea::Caption
+  end
+
+  def lparam(x : Int32, y : Int32) : Int64
+    (x & 0xFFFF).to_i64 | ((y & 0xFFFF).to_i64 << 16)
+  end
+
+  def window_rect(win : WinWindow) : LibWin::RectI
+    r = LibWin::RectI.new
+    LibFrameTest.GetWindowRect(win.handle, pointerof(r))
+    r
+  end
+
+  # The client area in screen pixels.
+  def client_rect(win : WinWindow) : LibWin::RectI
+    r = LibWin::RectI.new
+    LibWin.GetClientRect(win.handle, pointerof(r))
+    p = LibWin::Point.new
+    LibWin.ClientToScreen(win.handle, pointerof(p))
+    r.left += p.x
+    r.right += p.x
+    r.top += p.y
+    r.bottom += p.y
+    r
+  end
+
+  # WM_NCHITTEST at a client point given in pixels.
+  def hit_px(win : WinWindow, x : Int32, y : Int32) : Int64
+    p = LibWin::Point.new
+    p.x = x
+    p.y = y
+    LibWin.ClientToScreen(win.handle, pointerof(p))
+    LibWin.SendMessageW(win.handle, WM_NCHITTEST, 0_u64, lparam(p.x, p.y))
+  end
+
+  # The same at a client point in logical units.
+  def hit(win : WinWindow, x : Float32, y : Float32) : Int64
+    d = win.density
+    hit_px(win, (x * d).round.to_i, (y * d).round.to_i)
+  end
+
+  def nc(win : WinWindow, msg : UInt32, code : UInt64) : Nil
+    LibWin.SendMessageW(win.handle, msg, code, 0_i64)
+  end
+
+  def check_frame : Nil
+    seen = Seen.new
+    win = WinWindow.new("frame", W, H, Label.new("frame"), WindowOptions.new(visible: false, custom_frame: true, activate: false))
+    win.on_hit_test do |x, y|
+      seen.calls << {x, y}
+      area(x, y)
+    end
+    win.on_caption_button { |a, pressed| seen.buttons << {a, pressed}; nil }
+    win.show(activate: false)
+    d = win.density
+
+    c = client_rect(win)
+    wr = window_rect(win)
+    expect_eq c.right - c.left, (W * d).round.to_i, "the client area is as wide as asked"
+    expect_eq c.bottom - c.top, (H * d).round.to_i, "the client area is as tall as asked, with no caption added"
+    expect_eq c.top, wr.top, "the client area starts at the window's top"
+    expect c.left > wr.left && c.right < wr.right && c.bottom < wr.bottom, "the side and bottom borders stay"
+
+    expect_eq hit(win, 300_f32, 25_f32), HTMAXBUTTON, "maximize area is HTMAXBUTTON"
+    expect_eq hit(win, 240_f32, 25_f32), HTMINBUTTON, "minimize area is HTMINBUTTON"
+    expect_eq hit(win, 370_f32, 25_f32), HTCLOSE, "close area is HTCLOSE"
+    expect_eq hit(win, 160_f32, 25_f32), HTCAPTION, "caption area is HTCAPTION"
+    expect_eq hit(win, 50_f32, 25_f32), HTCLIENT, "client area in the title bar is HTCLIENT"
+    expect_eq hit(win, 160_f32, 120_f32), HTCLIENT, "below the title bar is HTCLIENT"
+    last = seen.calls.last
+    expect (last[0] - 160_f32).abs < 1 && (last[1] - 120_f32).abs < 1, "on_hit_test gets logical client coordinates"
+    expect_eq hit_px(win, (160 * d).round.to_i, 2), HTTOP, "the top pixels resize"
+    expect_eq hit_px(win, 1, 2), HTTOPLEFT, "the top-left corner resizes both ways"
+    expect_eq hit_px(win, (W * d).round.to_i - 2, 2), HTTOPRIGHT, "the top-right corner resizes both ways"
+    expect_eq hit_px(win, -2, (100 * d).round.to_i), HT_LEFT_T, "the left border is the system's"
+
+    win.inject MouseMove.new(50_f32, 100_f32)
+    expect !win.ui.hovered.nil?, "a widget under the pointer is hovered"
+    nc(win, WM_NCMOUSEMOVE, HTCAPTION.to_u64)
+    expect win.ui.hovered.nil?, "the pointer on the frame leaves nothing hovered"
+    expect_eq seen.buttons.last, {HitArea::Caption, false}, "the caption under the pointer is reported"
+
+    win.inject MouseMove.new(50_f32, 100_f32)
+    expect !win.ui.hovered.nil?, "a widget under the pointer is hovered again"
+    LibWin.SendMessageW(win.handle, WM_MOUSELEAVE, 0_u64, 0_i64)
+    expect win.ui.hovered.nil?, "the pointer leaving the window leaves nothing hovered"
+
+    # Hover and press come from the non-client messages; nothing happens until release.
+    # The commands a click sends are kept here, not carried out: a real maximize or
+    # minimize would change the foreground window under the tests running alongside.
+    win.on_message do |m, w, _l|
+      if m == WM_SYSCOMMAND && w & 0xFFF0_u64 != SC_CLOSE
+        seen.commands << (w & 0xFFF0_u64)
+        0_i64
+      end
+    end
+    nc(win, WM_NCMOUSEMOVE, HTMAXBUTTON.to_u64)
+    expect_eq seen.buttons.last, {HitArea::Maximize, false}, "hover over maximize is reported"
+    count = seen.buttons.size
+    nc(win, WM_NCMOUSEMOVE, HTMAXBUTTON.to_u64)
+    expect_eq seen.buttons.size, count, "the same hover is reported once"
+    nc(win, WM_NCLBUTTONDOWN, HTMAXBUTTON.to_u64)
+    expect_eq seen.buttons.last, {HitArea::Maximize, true}, "press on maximize is reported"
+    expect seen.commands.empty?, "a press alone does nothing"
+    nc(win, WM_NCLBUTTONUP, HTMAXBUTTON.to_u64)
+    expect_eq seen.commands, [SC_MAXIMIZE], "a release over maximize maximizes"
+    expect_eq seen.buttons.last, {HitArea::Maximize, false}, "the release is reported"
+
+    # Maximized as Windows places it: the work area grown by the frame on every side.
+    # The client area is the work area again.
+    mi = LibWin::MonitorInfo.new
+    mi.size = sizeof(LibWin::MonitorInfo).to_u32
+    LibWin.GetMonitorInfoW(LibWin.MonitorFromWindow(win.handle, MONITOR_DEFAULTTONEAREST), pointerof(mi))
+    if quiet_mode?
+      # Kept off the screen: a work area of the monitor's size where the windows are.
+      mi.work_right = QUIET_ORIGIN + (mi.work_right - mi.work_left)
+      mi.work_bottom = QUIET_ORIGIN + (mi.work_bottom - mi.work_top)
+      mi.work_left = QUIET_ORIGIN
+      mi.work_top = QUIET_ORIGIN
+    end
+    dpi =LibWin.GetDpiForWindow(win.handle)
+    pad = LibWin.GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi)
+    fx = LibWin.GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + pad
+    fy = LibWin.GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + pad
+    style = LibWin.GetWindowLongPtrW(win.handle, GWL_STYLE_T)
+    LibWin.SetWindowLongPtrW(win.handle, GWL_STYLE_T, style | WS_MAXIMIZE_T)
+    LibWin.SetWindowPos(win.handle, null, mi.work_left - fx, mi.work_top - fy, mi.work_right - mi.work_left + 2 * fx,
+      mi.work_bottom - mi.work_top + 2 * fy, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED)
+    expect win.maximized?, "maximized? follows the window"
+    c = client_rect(win)
+    expect_eq c.top, mi.work_top, "a maximized window's client top is the work area's top"
+    expect_eq c.left, mi.work_left, "a maximized window's client left is the work area's left"
+    expect_eq c.right, mi.work_right, "a maximized window's client right is the work area's right"
+    expect (c.bottom - mi.work_bottom).abs <= 2, "a maximized window's client bottom is the work area's bottom (#{c.bottom} vs #{mi.work_bottom})"
+    expect_eq hit_px(win, (160 * d).round.to_i, 2), HTCAPTION, "maximized, the top pixels are caption, not a resize edge"
+    nc(win, WM_NCLBUTTONDOWN, HTMAXBUTTON.to_u64)
+    nc(win, WM_NCLBUTTONUP, HTMAXBUTTON.to_u64)
+    expect_eq seen.commands.last, SC_RESTORE, "a click on the button of a maximized window restores"
+    LibWin.SetWindowLongPtrW(win.handle, GWL_STYLE_T, style)
+    LibWin.SetWindowPos(win.handle, null, wr.left, wr.top, wr.right - wr.left, wr.bottom - wr.top, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED)
+    expect !win.maximized?, "restored"
+
+    # Pressed on one button and released on another: no action.
+    nc(win, WM_NCLBUTTONDOWN, HTMINBUTTON.to_u64)
+    nc(win, WM_NCLBUTTONUP, HTMAXBUTTON.to_u64)
+    expect_eq seen.commands.size, 2, "a release over another button does nothing"
+    nc(win, WM_NCMOUSELEAVE, 0_u64)
+    expect_eq seen.buttons.last, {HitArea::Client, false}, "leaving the frame is reported as Client"
+
+    nc(win, WM_NCLBUTTONDOWN, HTMINBUTTON.to_u64)
+    nc(win, WM_NCLBUTTONUP, HTMINBUTTON.to_u64)
+    expect_eq seen.commands.last, SC_MINIMIZE, "a click on minimize minimizes"
+
+    # A press that leaves the frame and comes back is still a press: only the hover goes.
+    nc(win, WM_NCLBUTTONDOWN, HTMINBUTTON.to_u64)
+    nc(win, WM_NCMOUSELEAVE, 0_u64)
+    expect_eq seen.buttons.last, {HitArea::Client, false}, "leaving the frame clears the hover"
+    expect_eq seen.commands.size, 3, "leaving the frame does not click"
+    nc(win, WM_NCMOUSEMOVE, HTMINBUTTON.to_u64)
+    expect_eq seen.buttons.last, {HitArea::Minimize, true}, "coming back shows the button still held"
+    nc(win, WM_NCLBUTTONUP, HTMINBUTTON.to_u64)
+    expect_eq seen.commands.size, 4, "a release after a leave and return clicks"
+    # A release without a press since the leave is not a click.
+    nc(win, WM_NCLBUTTONDOWN, HTMAXBUTTON.to_u64)
+    nc(win, WM_NCMOUSELEAVE, 0_u64)
+    nc(win, WM_NCLBUTTONUP, HTMINBUTTON.to_u64)
+    expect_eq seen.commands.size, 4, "a press kept across a leave and released on another button does nothing"
+
+    nc(win, WM_NCLBUTTONDOWN, HTCLOSE.to_u64)
+    expect !win.closed?, "a press on close does not close"
+    nc(win, WM_NCLBUTTONUP, HTCLOSE.to_u64)
+    expect win.closed?, "a click on close closes"
+
+    # Not resizable: the top pixels are what on_hit_test says, not a resize edge.
+    fixed = WinWindow.new("fixed", W, H, Label.new("fixed"), WindowOptions.new(visible: false, custom_frame: true, activate: false, resizable: false))
+    fixed.on_hit_test { |x, y| area(x, y) }
+    fd = fixed.density
+    expect_eq hit_px(fixed, (160 * fd).round.to_i, 2), HTCAPTION, "a fixed window's top pixels are caption"
+    expect_eq hit_px(fixed, 1, 2), HTCLIENT, "a fixed window's top-left corner is what on_hit_test says"
+    fixed.close
+
+    # Without custom_frame the system's caption stays and the hook is not asked.
+    plain = WinWindow.new("plain", W, H, Label.new("plain"), WindowOptions.new(activate: false))
+    asked = 0
+    plain.on_hit_test { |_x, _y| asked += 1; HitArea::Client }
+    pr = window_rect(plain)
+    pc = client_rect(plain)
+    expect pc.top > pr.top, "a plain window keeps its caption"
+    p = LibWin.SendMessageW(plain.handle, WM_NCHITTEST, 0_u64, lparam((pr.left + pr.right) // 2, (pr.top + pc.top) // 2))
+    expect_eq p, HTCAPTION, "a plain window's caption is the system's"
+    hit(plain, 100_f32, 100_f32)
+    expect_eq asked, 0, "on_hit_test is only asked with custom_frame"
+    plain.close
+  end
+{% end %}
+
+def main : Int32
+  {% if flag?(:win32) && !flag?(:sdl) %}
+    check_frame
+  {% end %}
+  puts "frame ok"
+  0
+end
+
+exit main

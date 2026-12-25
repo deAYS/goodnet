@@ -1,0 +1,353 @@
+# The bookmarks model: where a new bookmark goes, ids, tags, aliases and their undo, folders,
+# Recently deleted with its 30 days, and the change calls. Prints `bookmarks ok` and exits 0,
+# or the reason and 1.
+
+module tests/store/bookmarks_test
+
+import src/store/aliases::{AliasProblem}
+import src/store/bookmarks::{Bookmarks, BookmarkNode, ROOT_ID, ROOT_TITLE, DELETED_DAYS, MAX_TAGS, TAG_MAX, MAX_DEPTH, MAX_NODES}
+
+def fail(why : String) : NoReturn
+  puts "bookmarks FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+# A bookmark or folder the model must take; the test fails when it is refused.
+def put(b : Bookmarks, url : String, title : String, folder : String? = nil) : BookmarkNode
+  b.add(url, title, folder) || fail("a bookmark was refused: #{url}")
+end
+
+def put_folder(b : Bookmarks, title : String, parent : String) : BookmarkNode
+  b.add_folder(title, parent) || fail("a folder was refused: #{title}")
+end
+
+DAY = 86_400_000_i64
+
+def title_of(n : BookmarkNode?) : String
+  n ? n.title : "<none>"
+end
+
+def id_of(n : BookmarkNode?) : String
+  n ? n.id : "<none>"
+end
+
+def url_of(n : BookmarkNode?) : String
+  (n ? n.url : nil) || "<none>"
+end
+
+def alias_of(n : BookmarkNode?) : String
+  (n ? n.alias : nil) || ""
+end
+
+def tags_of(n : BookmarkNode?) : Array(String)
+  n ? n.tags : ["<none>"]
+end
+
+def parent_of(n : BookmarkNode?) : String
+  n ? n.parent_id : "<none>"
+end
+
+def titles(list : Array(BookmarkNode)) : Array(String)
+  list.map { |n| n.title }
+end
+
+def check_add : Nil
+  b = Bookmarks.new
+  expect(title_of(b.get(ROOT_ID)) == ROOT_TITLE, "root")
+  a = put(b, "https://a.test/", "A")
+  expect(a.parent_id == ROOT_ID && a.index == 0, "the first bookmark is not first in Bookmarks")
+  f = put_folder(b, "Reading", ROOT_ID)
+  c = put(b, "https://c.test/", "C", f.id)
+  expect(c.parent_id == f.id, "an explicit folder was ignored")
+  d = put(b, "https://d.test/", "D")
+  expect(d.parent_id == f.id, "the next bookmark did not go to the folder used last")
+  expect(b.last_folder == f.id, "last_folder")
+  e = put(b, "https://a.test/", "A again")
+  expect(b.by_url("https://a.test/").size == 2 && b.by_url("https://a.test/")[0].id == a.id, "by_url did not find both copies")
+  expect(b.by_url("https://none.test/").empty?, "by_url found a stranger")
+  ids = [a.id, f.id, c.id, d.id, e.id]
+  expect(ids.uniq.size == 5, "ids repeat: #{ids}")
+  b.remove(e.id, 0_i64)
+  g = put(b, "https://g.test/", "G")
+  expect(!ids.includes?(g.id), "an id was used again after a delete: #{g.id}")
+  expect(titles(b.children(f.id)) == ["C", "D", "G"], "children are #{titles(b.children(f.id))}")
+  puts "add, by_url, ids"
+end
+
+def check_update : Nil
+  b = Bookmarks.new
+  n = put(b, "https://a.test/", "A")
+  long = "x" * (TAG_MAX + 1)
+  expect(b.update(n.id, "A", "https://a.test/", ROOT_ID, ["Read", "read", long], nil).nil?, "update refused")
+  expect(tags_of(b.get(n.id)) == ["read"], "tags are #{tags_of(b.get(n.id))}")
+  many = [] of String
+  (MAX_TAGS + 1).times { |i| many << "t#{i}" }
+  b.update(n.id, "A", "https://a.test/", ROOT_ID, many, nil)
+  expect(tags_of(b.get(n.id)).size == MAX_TAGS, "#{tags_of(b.get(n.id)).size} tags kept")
+  expect(b.used_tags.includes?("t3") && !b.used_tags.includes?("t#{MAX_TAGS}"), "used_tags")
+  b.update(n.id, "A", "javascript:alert(1)", ROOT_ID, [] of String, nil)
+  expect(url_of(b.get(n.id)) == "https://a.test/", "an address that cannot be opened replaced the old one")
+
+  # Aliases: taken by a bookmark, by an engine, and put back by undo.
+  m = put(b, "https://hn.test/", "Hacker News")
+  expect(b.update(m.id, "Hacker News", "https://hn.test/", ROOT_ID, [] of String, "hn").nil?, "hn refused")
+  expect(id_of(b.by_alias("hn")) == m.id, "by_alias")
+  p = b.update(n.id, "A", "https://a.test/", ROOT_ID, [] of String, "hn")
+  expect(p == AliasProblem::Taken && alias_of(b.get(n.id)).empty?, "a second hn: #{p.inspect}")
+  expect(b.update(n.id, "A", "https://a.test/", ROOT_ID, [] of String, "g") == AliasProblem::Taken, "g is Google's")
+  expect(b.update(n.id, "A", "https://a.test/", ROOT_ID, [] of String, "goodnet") == AliasProblem::Reserved, "goodnet")
+  expect(b.update(m.id, "Hacker News", "https://hn.test/", ROOT_ID, [] of String, "hn").nil?, "a bookmark's own alias counts against itself")
+  expect(b.update(m.id, "Hacker News", "https://hn.test/", ROOT_ID, [] of String, "hnfeed").nil?, "change to hnfeed")
+  expect(b.by_alias("hn").nil? && id_of(b.by_alias("hnfeed")) == m.id, "the old alias was not freed")
+  expect(b.undo_alias && id_of(b.by_alias("hn")) == m.id && b.by_alias("hnfeed").nil?, "undo_alias did not put hn back")
+  expect(!b.undo_alias, "undo_alias worked twice")
+  b.update(m.id, "Hacker News", "https://hn.test/", ROOT_ID, [] of String, nil)
+  expect(alias_of(b.get(m.id)).empty? && b.by_alias("hn").nil?, "an alias was not cleared")
+  puts "tags, addresses, aliases and undo"
+end
+
+def check_folders : Nil
+  b = Bookmarks.new
+  f = put_folder(b, "Many", ROOT_ID)
+  sub = put_folder(b, "Inner", f.id)
+  order = [] of String
+  50.times do |i|
+    parent = i % 5 == 0 ? sub.id : f.id
+    order << put(b, "https://x.test/#{i}", "Item #{i}", parent).id
+  end
+  before = b.all_nodes.map { |n| "#{n.id}:#{n.parent_id}:#{n.index}:#{n.title}" }
+  expect(before.size == 52, "#{before.size} nodes before the delete")
+  b.remove(f.id, 1000_i64)
+  expect(b.all_nodes.empty? && b.get(f.id).nil?, "the folder is still there after a delete")
+  expect(b.deleted.size == 1 && b.deleted[0].children.size == 51 && b.deleted[0].former_parent == ROOT_ID, "Recently deleted holds #{b.deleted.size}")
+  r = b.restore(f.id)
+  expect(!r.nil?, "restore gave nothing")
+  after = b.all_nodes.map { |n| "#{n.id}:#{n.parent_id}:#{n.index}:#{n.title}" }
+  expect(after == before, "the folder did not come back the same:\n#{before.first(4)}\n#{after.first(4)}")
+  expect(b.deleted.empty?, "restored but still listed")
+
+  # A folder that is gone: into the root.
+  x = put_folder(b, "Gone", ROOT_ID)
+  y = put(b, "https://y.test/", "Y", x.id)
+  b.remove(y.id, 5_i64)
+  b.remove(x.id, 6_i64)
+  back = b.restore(y.id)
+  expect(!back.nil? && parent_of(back) == ROOT_ID, "a bookmark whose folder is gone did not go to the root")
+  puts "folders, deleting and restoring"
+end
+
+def check_purge : Nil
+  b = Bookmarks.new
+  n = put(b, "https://p.test/", "P")
+  b.remove(n.id, 1000_i64)
+  limit = DELETED_DAYS.to_i64 * DAY
+  expect(b.purge(1000_i64 + limit) == 0 && b.deleted.size == 1, "purge at 30 days removed it")
+  expect(b.purge(1000_i64 + limit + 1_i64) == 1 && b.deleted.empty?, "purge at 30 days and 1 ms kept it")
+  puts "purge keeps 30 days"
+end
+
+def check_recent_and_changes : Nil
+  b = Bookmarks.new
+  calls = [0]
+  b.on_change { calls[0] += 1; nil }
+  folders = [] of String
+  7.times do |i|
+    f = put_folder(b, "F#{i}", ROOT_ID)
+    folders << f.id
+    put(b, "https://r.test/#{i}", "R#{i}", f.id)
+  end
+  recent = b.recent_folders.map { |f| f.id }
+  expect(recent == [folders[6], folders[5], folders[4], folders[3], folders[2]], "recent_folders: #{recent}")
+  expect(b.recent_folders(2).size == 2, "recent_folders(2)")
+  before = calls[0]
+  expect(before == 14, "#{before} calls for 14 changes")
+  n = put(b, "https://c.test/", "C")
+  expect(calls[0] == before + 1, "add called #{calls[0] - before} times")
+  b.update(n.id, "C2", "https://c.test/", ROOT_ID, ["a"], nil)
+  expect(calls[0] == before + 2, "update called #{calls[0] - before - 1} times")
+  b.remove(n.id, 1_i64)
+  expect(calls[0] == before + 3, "remove")
+  b.restore(n.id)
+  expect(calls[0] == before + 4, "restore")
+  puts "recent folders and one call per change"
+end
+
+# What add and update refuse is what a load would drop, so nothing saved is lost at the next
+# start: an address that opens no page, a folder deeper than MAX_DEPTH, more than MAX_NODES.
+def check_limits : Nil
+  b = Bookmarks.new
+  ["javascript:alert(1)", "data:text/html,hi", "", "just words", "https://a.test/" + ("x" * 9000), "ftp://a.test/", "https://a.test/"].each do |u|
+    expect(b.add(u, "bad").nil?, "an address was taken: #{u[0, 30].inspect}")
+  end
+  expect(b.count == 0 && b.next_id == 2_i64, "a refused address left something: #{b.count}, next #{b.next_id}")
+  a = put(b, "https://a.test/", "A")
+  b.update(a.id, "A2", "javascript:alert(1)", ROOT_ID, [] of String, nil)
+  expect(url_of(b.get(a.id)) == "https://a.test/" && title_of(b.get(a.id)) == "A2", "update took a javascript: address")
+  b.update(a.id, "A3", "https://a.test/" + ("x" * 9000), ROOT_ID, [] of String, nil)
+  expect(url_of(b.get(a.id)) == "https://a.test/", "update took a long address")
+
+  # Depth: MAX_DEPTH folders one inside the other, and nothing goes below the last.
+  deepest = ROOT_ID
+  first = ""
+  MAX_DEPTH.times do |i|
+    f = put_folder(b, "level #{i}", deepest)
+    first = f.id if i == 0
+    deepest = f.id
+  end
+  expect(b.add_folder("too deep", deepest).nil?, "a folder went below depth #{MAX_DEPTH}")
+  expect(b.add("https://deep.test/", "too deep", deepest).nil?, "a bookmark went below depth #{MAX_DEPTH}")
+  expect(!b.add("https://ok.test/", "fits", parent_of(b.get(deepest))).nil?, "a bookmark at depth #{MAX_DEPTH} was refused")
+  # A folder with things in it is not moved so deep that they would go below the limit.
+  g = put_folder(b, "g", ROOT_ID)
+  put(b, "https://in-g.test/", "in g", g.id)
+  b.update(g.id, "g", "", deepest, [] of String, nil)
+  expect(parent_of(b.get(g.id)) == ROOT_ID, "a folder moved below depth #{MAX_DEPTH}")
+  # A folder is not moved into itself or what lies in it.
+  b.update(first, "level 0", "", deepest, [] of String, nil)
+  expect(parent_of(b.get(first)) == ROOT_ID, "a folder moved into what lies inside it")
+  b.update(first, "level 0", "", first, [] of String, nil)
+  expect(parent_of(b.get(first)) == ROOT_ID, "a folder moved into itself")
+  # What the model holds always loads back whole.
+  d = Bookmarks.new
+  d.load(b.all_nodes, b.deleted, b.next_id, b.last_folder, b.recent_ids)
+  expect(d.count == b.count, "a load kept #{d.count} of #{b.count}")
+  puts "limits: javascript: addresses, depth and cycles are refused"
+end
+
+# A deleted bookmark whose folder was deleted too comes back in Bookmarks; the folder that is
+# still deleted is not made up again.
+def check_restore_into_deleted_folder : Nil
+  b = Bookmarks.new
+  f = put_folder(b, "Reading", ROOT_ID)
+  x = put(b, "https://x.test/", "X", f.id)
+  y = put(b, "https://y.test/", "Y", f.id)
+  b.remove(x.id, 1_i64)
+  b.remove(f.id, 2_i64)
+  back = b.restore(x.id)
+  expect(!back.nil? && parent_of(back) == ROOT_ID, "restored into #{parent_of(back)}")
+  expect(b.get(f.id).nil? && b.deleted.size == 1 && b.deleted[0].node.id == f.id, "the deleted folder was made up")
+  expect(b.children(ROOT_ID).size == 1 && b.children(ROOT_ID)[0].id == x.id, "the bookmark is not in Bookmarks")
+  # The folder, restored later, brings back what was still in it.
+  b.restore(f.id)
+  expect(b.get(y.id).nil? == false && parent_of(b.get(y.id)) == f.id, "what was in the folder did not come back with it")
+  puts "restoring into a deleted folder goes to Bookmarks"
+end
+
+# Taking back a restore puts the entry of Recently deleted back exactly: when it was deleted,
+# its place in the list, its alias (even one a bookmark took meanwhile) and what was inside a
+# folder; the tree loses the item. It works once, and not for what was not restored.
+def check_undo_restore : Nil
+  b = Bookmarks.new
+  a = put(b, "https://a.test/", "A")
+  m = put(b, "https://m.test/", "M")
+  c = put(b, "https://c.test/", "C")
+  b.update(m.id, "M", "https://m.test/", ROOT_ID, ["tag"], "my-m")
+  b.remove(m.id, 100_i64)
+  b.remove(c.id, 200_i64)
+  b.remove(a.id, 300_i64)
+  expect(!b.undo_restore(m.id), "undo_restore of what was never restored")
+  b.restore(m.id)
+  expect(b.deleted.size == 2 && !b.get(m.id).nil?, "the restore did not work")
+  expect(b.undo_restore(m.id), "undo_restore refused")
+  expect(b.get(m.id).nil? && b.by_alias("my-m").nil? && !titles(b.children(ROOT_ID)).includes?("M"), "the item is still in the tree")
+  ids = b.deleted.map { |d| d.node.id }
+  expect(ids == [m.id, c.id, a.id], "the list is #{ids}, not as it was")
+  back = b.deleted[0]
+  expect(back.deleted_at == 100_i64 && back.former_parent == ROOT_ID && alias_of(back.node) == "my-m" && tags_of(back.node) == ["tag"], "the entry changed: #{back.deleted_at}, #{alias_of(back.node)}")
+  expect(!b.undo_restore(m.id), "undo_restore worked twice")
+
+  # An alias another bookmark took meanwhile is stripped by the restore but kept in the entry.
+  other = put(b, "https://o.test/", "O")
+  b.update(other.id, "O", "https://o.test/", ROOT_ID, [] of String, "my-m")
+  r = b.restore(m.id)
+  expect(!r.nil? && alias_of(r).empty? && id_of(b.by_alias("my-m")) == other.id, "the restore took the alias of another")
+  expect(b.undo_restore(m.id), "undo_restore refused with the alias gone")
+  expect(alias_of(b.deleted[0].node) == "my-m" && b.deleted[0].deleted_at == 100_i64 && id_of(b.by_alias("my-m")) == other.id, "the entry lost its alias or the other lost it")
+
+  # A folder goes back with all that is in it.
+  f = put_folder(b, "F", ROOT_ID)
+  x = put(b, "https://x.test/", "X", f.id)
+  y = put(b, "https://y.test/", "Y", f.id)
+  b.remove(f.id, 400_i64)
+  size = b.deleted.size
+  b.restore(f.id)
+  expect(b.get(x.id).nil? == false && b.children(f.id).size == 2, "the folder did not come back")
+  expect(b.undo_restore(f.id), "undo_restore of a folder refused")
+  expect(b.get(f.id).nil? && b.get(x.id).nil? && b.get(y.id).nil?, "the folder or its items are still in the tree")
+  expect(b.deleted.size == size && b.deleted[b.deleted.size - 1].children.size == 2 && b.deleted[b.deleted.size - 1].deleted_at == 400_i64, "the folder's entry is not whole")
+
+  # What is added, edited or moved inside a restored folder during the undo's window is kept: the
+  # undo takes the folder out with all of it, and a restore again brings it all back.
+  h = put_folder(b, "H", ROOT_ID)
+  k = put(b, "https://k.test/", "K", h.id)
+  b.remove(h.id, 500_i64)
+  b.restore(h.id)
+  added = put(b, "https://added.test/", "Added", h.id)
+  b.update(k.id, "K2", "https://k.test/", h.id, [] of String, nil)
+  expect(b.undo_restore(h.id), "undo_restore of a folder with an addition refused")
+  expect(b.get(added.id).nil? && b.get(k.id).nil?, "the addition or the edited item is still in the tree")
+  expect(!b.restore(h.id).nil?, "the folder did not come back")
+  expect(!b.get(added.id).nil? && titles(b.children(h.id)).sorted == ["Added", "K2"], "the restore again lost what was added: #{titles(b.children(h.id))}")
+  puts "undo of a restore keeps what was added inside it"
+
+  # A folder cannot go into itself or into what is in it: the move is refused and nothing changes.
+  sub = put_folder(b, "Sub", h.id)
+  expect(b.into_itself?(h.id, sub.id) && b.into_itself?(h.id, h.id), "a folder into its own folder was allowed")
+  expect(!b.into_itself?(sub.id, h.id), "a folder was refused a move to its parent")
+  b.update(h.id, "Renamed", "", sub.id, [] of String, nil)
+  expect(title_of(b.get(h.id)) == "H" && b.children(ROOT_ID).any? { |c| c.id == h.id } && b.children(h.id).size == 3, "the refused move changed the folder")
+  puts "a folder cannot be moved into itself: nothing changes"
+end
+
+# Changes made while the file is read are made again on what it held, once, and nothing is lost.
+def check_changes_before_load : Nil
+  b = Bookmarks.new
+  b.hold
+  heard = [0]
+  b.on_change { heard[0] += 1; nil }
+  a = put(b, "https://a.test/", "A")
+  f = put_folder(b, "F", ROOT_ID)
+  c = put(b, "https://c.test/", "C", f.id)
+  b.update(c.id, "C2", "https://c.test/", f.id, ["x"], "my-c")
+  r = put(b, "https://r.test/", "R")
+  b.remove(r.id, 1000_i64)
+  expect(b.holding? && b.count == 3, "the model while held: #{b.count}")
+  # What the file held uses the same ids.
+  file = Bookmarks.new
+  put(file, "https://f1.test/", "F1")
+  put(file, "https://f2.test/", "F2")
+  heard[0] = 0
+  b.adopt(file)
+  expect(!b.holding? && heard[0] == 1, "adopt told #{heard[0]} times")
+  expect(titles(b.children(ROOT_ID)) == ["F1", "F2", "A", "F"], "root: #{titles(b.children(ROOT_ID))}")
+  fid = b.children(ROOT_ID)[3].id
+  expect(titles(b.children(fid)) == ["C2"] && alias_of(b.children(fid)[0]) == "my-c" && tags_of(b.children(fid)[0]) == ["x"], "the folder: #{titles(b.children(fid))}")
+  expect(b.deleted.size == 1 && b.deleted[0].node.title == "R", "the deleted one was lost")
+  ids = b.all_nodes.map { |n| n.id }
+  expect(ids.uniq.size == ids.size && b.next_id > 6_i64, "ids: #{ids}, next #{b.next_id}")
+  expect(id_of(b.by_alias("my-c")) == b.children(fid)[0].id, "the alias points elsewhere")
+  # Another change after it is a plain one.
+  put(b, "https://late.test/", "Late")
+  expect(heard[0] == 2, "a change after the adopt told #{heard[0]}")
+  puts "changes before the load are made again on what the file held"
+end
+
+def main : Int32
+  check_add
+  check_update
+  check_folders
+  check_purge
+  check_recent_and_changes
+  check_limits
+  check_restore_into_deleted_folder
+  check_undo_restore
+  check_changes_before_load
+  puts "bookmarks ok"
+  0
+end
+
+exit main

@@ -1,0 +1,205 @@
+# The extension list (src/extensions/index.iyi): written owner-only through a swap with the old
+# file kept as .bak; a damaged file is set aside as .bad and the backup used when it is valid; a
+# file cut at any byte starts empty with one line; 200 extensions stay under 1 MB. Prints
+# `index ok` and exits 0, or the reason and 1.
+
+module tests/extensions/index_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/random::{Random}
+import src/extensions/files::{ExtFiles}
+import src/extensions/index::{ExtensionIndex, ExtRecord, DAMAGED_LINE, RECOVERED_LINE, UNREADABLE_LINE, DROPPED_LINE}
+import src/extensions/update_policy::{due_at, due?, start_check?}
+import src/settings/owner_only::{owner_only?}
+import tests/support/file_lock::{lock_file}
+
+def fail(why : String) : NoReturn
+  puts "index FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def read_of(path : String) : String
+  text = File.read?(path)
+  text.is_a?(String) ? text.as(String) : ""
+end
+
+def present?(path : String) : Bool
+  !File.info?(path).nil?
+end
+
+# A 32-letter ID made from n: letters a to p, so it is a valid ID, and distinct for each n below
+# 65536 (four letters hold n in base 16; the rest are a).
+def id_for(n : Int32) : String
+  letters = Array(UInt8).new(32, 97_u8)
+  k = 0
+  while k < 4
+    letters[k] = 97_u8 + ((n >> (4 * k)) & 15).to_u8
+    k += 1
+  end
+  String.new(letters)
+end
+
+def sample(n : Int32, name : String) : ExtRecord
+  rec = ExtRecord.new(id_for(n), name, "1.#{n}")
+  rec.permissions = ["storage", "tabs", "https://example.test/*"]
+  rec.files_hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  rec.installed_at = 1_800_000_000_000_i64 + n
+  rec
+end
+
+def main : Int32
+  dir = File.join(Dir.tempdir, "goodnet-test-index-#{Random.hex(6)}")
+  Dir.mkdir_p(dir)
+  path = dir + "\\index.json"
+
+  # Written owner-only; the second write keeps the first list as .bak, owner-only too.
+  idx = ExtensionIndex.new(path)
+  expect(idx.records.size == 0 && idx.lines.size == 0, "a new index is not empty")
+  one = sample(1, "One")
+  two = sample(2, "Two")
+  expect(idx.write([one]), "the first write failed")
+  expect(owner_only?(path), "index.json is not owner-only after a write")
+  expect(idx.write([one, two]), "the second write failed")
+  expect(present?(path + ".bak"), "no .bak after a second write")
+  expect(owner_only?(path) && owner_only?(path + ".bak"), "index.json or its .bak is not owner-only")
+  expect(ExtensionIndex.new(path).records.size == 2, "the list did not reload")
+
+  # A damaged index is set aside as .bad, and the backup (the first list) is used.
+  expect(File.write?(path, "{ not json").nil?, "the damaged file could not be written")
+  recovered = ExtensionIndex.new(path)
+  expect(recovered.records.size == 1 && recovered.records[0].name == "One", "the backup was not used")
+  expect(present?(path + ".bad"), "the damaged file was not set aside")
+  expect(recovered.lines.size == 1 && recovered.lines[0] == RECOVERED_LINE, "the recovery line is wrong")
+
+  # Cut at every byte, with no backup: each cut starts empty with one line and leaves .bad. The whole
+  # text, and the text without its last byte (a newline), load both records.
+  alone = dir + "\\alone"
+  Dir.mkdir_p(alone)
+  alone_path = alone + "\\index.json"
+  expect(ExtensionIndex.new(alone_path).write([one, two]), "the reference write failed")
+  text = read_of(alone_path)
+  expect(text.bytesize > 100, "the reference index is too short")
+  cut = 0
+  while cut < text.bytesize - 1
+    expect(File.write?(alone_path, text[0, cut]).nil?, "cut #{cut} could not be written")
+    cut_index = ExtensionIndex.new(alone_path)
+    expect(cut_index.records.size == 0, "cut #{cut} kept records")
+    expect(cut_index.lines.size == 1 && cut_index.lines[0] == DAMAGED_LINE, "cut #{cut} has no single line")
+    expect(present?(alone_path + ".bad"), "cut #{cut} was not set aside")
+    cut += 1
+  end
+  expect(File.write?(alone_path, text[0, text.bytesize - 1]).nil?, "the last cut could not be written")
+  whole = ExtensionIndex.new(alone_path)
+  expect(whole.records.size == 2 && whole.lines.size == 0, "the text without its newline does not load")
+  ExtFiles.remove_tree(alone)
+
+  # Two hundred extensions stay under 1 MB.
+  big = [] of ExtRecord
+  n = 0
+  while n < 200
+    big << sample(n, "A reasonably long display name for extension number #{n}")
+    n += 1
+  end
+  wide = dir + "\\wide"
+  Dir.mkdir_p(wide)
+  wide_index = ExtensionIndex.new(wide + "\\index.json")
+  expect(wide_index.write(big), "the 200-extension write failed")
+  size = File.size(wide + "\\index.json")
+  puts "index size for 200 extensions: #{size} bytes"
+  expect(size < 1048576_i64, "the index of 200 extensions is #{size} bytes")
+  expect(ExtensionIndex.new(wide + "\\index.json").records.size == 200, "200 records did not reload")
+
+  # The write leaves no .bak.new behind.
+  expect(!present?(path + ".bak.new") && !present?(path + ".new"), "a .new file was left behind")
+
+  # A version or a pending version that is not a version (here one that climbs out of the folder)
+  # drops its record; the others are kept, with one line.
+  climb = dir + "\\climb"
+  Dir.mkdir_p(climb)
+  climb_path = climb + "\\index.json"
+  bad_version = sample(3, "Escapes")
+  bad_version.version = "..\\..\\x"
+  bad_previous = sample(5, "Previous")
+  bad_previous.previous_version = "1..2"
+  expect(ExtensionIndex.new(climb_path).write([bad_version, sample(4, "Kept"), bad_previous]), "the list with bad versions could not be written")
+  climbed = ExtensionIndex.new(climb_path)
+  expect(climbed.records.size == 1 && climbed.records[0].name == "Kept", "a record with a bad version was kept")
+  expect(climbed.lines.size == 1 && climbed.lines[0] == DROPPED_LINE, "the dropped record has no line")
+
+  # Two records with one ID: the file is refused as damaged, and nothing is kept from it.
+  dup_dir = dir + "\\dup"
+  Dir.mkdir_p(dup_dir)
+  dup_path = dup_dir + "\\index.json"
+  item = "{\"id\":\"#{id_for(1)}\",\"name\":\"One\",\"version\":\"1.1\",\"permissions\":[]}"
+  both = "{\"schema\":1,\"extensions\":[#{item},#{item}]}"
+  expect(File.write?(dup_path, both).nil?, "the duplicate-ID file could not be written")
+  dup_index = ExtensionIndex.new(dup_path)
+  expect(dup_index.records.size == 0 && dup_index.lines.size == 1 && dup_index.lines[0] == DAMAGED_LINE, "a duplicate-ID index is kept")
+
+  # 500 entries load; 501 are refused as damaged.
+  items = [] of String
+  n = 0
+  while n < 501
+    items << "{\"id\":\"#{id_for(n)}\",\"name\":\"N\",\"version\":\"1.0\",\"permissions\":[]}"
+    n += 1
+  end
+  joined = items.join(",")
+  count_dir = dir + "\\count"
+  Dir.mkdir_p(count_dir)
+  count_path = count_dir + "\\index.json"
+  expect(File.write?(count_path, "{\"schema\":1,\"extensions\":[#{joined}]}").nil?, "the 501-entry file could not be written")
+  expect(ExtensionIndex.new(count_path).records.size == 0, "501 entries were kept")
+  expect(File.write?(count_path, "{\"schema\":1,\"extensions\":[" + items[0, 500].join(",") + "]}").nil?, "the 500-entry file could not be written")
+  expect(ExtensionIndex.new(count_path).records.size == 500, "500 entries were not kept")
+
+  # A file that is there and cannot be read is held as it is: no write is made, nothing is set
+  # aside, and the one line says so.
+  locked_dir = dir + "\\locked"
+  Dir.mkdir_p(locked_dir)
+  locked_path = locked_dir + "\\index.json"
+  expect(ExtensionIndex.new(locked_path).write([sample(1, "One")]), "the locked-test write failed")
+  held = lock_file(locked_path)
+  expect(held.held?, "the index could not be held for the test")
+  refusing = ExtensionIndex.new(locked_path)
+  expect(refusing.locked?, "an unreadable index is not held")
+  expect(refusing.records.size == 0 && refusing.lines.size == 1 && refusing.lines[0] == UNREADABLE_LINE, "an unreadable index has the wrong line")
+  expect(!refusing.write([sample(2, "Two")]), "an unreadable index was written")
+  held.release
+  expect(ExtensionIndex.new(locked_path).records.size == 1, "the unreadable index changed")
+  expect(!present?(locked_path + ".bad") && !present?(locked_path + ".bak"), "an unreadable index was set aside or backed up")
+
+  # A damaged file is set aside under a new name each time: .bad, then .bad1, owner-only.
+  bad_dir = dir + "\\bad"
+  Dir.mkdir_p(bad_dir)
+  bad_path = bad_dir + "\\index.json"
+  expect(File.write?(bad_path, "{ no").nil?, "the first damaged file could not be written")
+  expect(ExtensionIndex.new(bad_path).records.size == 0, "a damaged file kept records")
+  expect(File.write?(bad_path, "{ no").nil?, "the second damaged file could not be written")
+  expect(ExtensionIndex.new(bad_path).records.size == 0, "a second damaged file kept records")
+  expect(present?(bad_path + ".bad") && present?(bad_path + ".bad1"), "the second damaged file did not get its own name")
+  expect(owner_only?(bad_path + ".bad1"), "the set-aside file is not owner-only")
+
+  # Numbers no record has (a damaged file that is still JSON) count as 0: the next sum over them would
+  # otherwise end goodnet.
+  odd_dir = dir + "\\odd"
+  Dir.mkdir_p(odd_dir)
+  ["9223372036854775807", "-9223372036854775808", "-1"].each do |n|
+    File.write(odd_dir + "\\index.json", "{\"schema\":1,\"extensions\":[{\"id\":\"#{id_for(1)}\",\"name\":\"Odd\",\"version\":\"1.0\",\"pinned\":true,\"pin_seq\":#{n},\"failures\":#{n},\"installed_at\":#{n},\"last_check\":#{n}}]}")
+    odd = ExtensionIndex.new(odd_dir + "\\index.json").records
+    expect(odd.size == 1, "a record with odd numbers was dropped")
+    due_at(odd[0])
+    expect(due?(odd[0], 1_760_000_000_000_i64) && start_check?(odd[0], 1_760_000_000_000_i64), "a record with the numbers #{n} is never checked")
+    expect(odd[0].pin_seq == 0_i64 && odd[0].failures == 0_i64, "the numbers #{n} were kept: #{odd[0].pin_seq}, #{odd[0].failures}")
+  end
+
+  ExtFiles.remove_tree(dir)
+  puts "index ok"
+  0
+end
+
+exit main

@@ -1,0 +1,358 @@
+# What the files of goodnet hold after a normal tab, a private window and an agent have each
+# visited a page whose address carries a marker word, and a half-typed address sits in a normal
+# and in a private window's box (real pages served from a temporary folder as https://gn.test/,
+# no network, no real input). Every file under the data folder, the session file and its backup,
+# the settings file, the state file and the test's temporary and agent folders is read after the
+# store was closed and the agents and private windows ended: the normal marker is in the history
+# log and the session file; the private marker, the agent's marker, the typed word and the
+# agent's name are in none of them. The scan must be able to fail: the settings file carries a
+# marker of its own, and a copy of the session file as its backup (.bak) and of the history log
+# as its unfinished copy (.new) are put in place after the run; the scan has to find the normal
+# marker in each of them and the settings marker in the settings file, or the test fails. The
+# page engine's own profile folder (what the engine keeps of the normal tabs it shows, which is
+# not goodnet's file) is not scanned; the private profile lives in the test's temporary folder,
+# which is. In the private window the popup is used too: a word typed there leaves no trace, and
+# Shift+Del on a row of history takes that address out of every file, as it does in a normal window.
+# The goodnet:// pages are opened in the private window too: its settings page saves a theme change
+# and holds a typed search, which no file keeps. An agent's tab that tries a goodnet:// address by a
+# link, window.open, a script navigation or its open tool gets no such page, and a goodnet:// tab is
+# never offered for sharing.
+# A clear of all time then leaves no marker of the private visit, the agent's visit or the typed
+# words in any file or backup, takes the normal address out of the data folder, and the normal
+# page is visited again so the checks after the run still see it. A normal, a private and an agent
+# download (files in temporary folders) follow: the log holds the normal file's name (as UTF-16, the
+# way it keeps text), and the private and agent files' names are in no file of the scanned folders,
+# as UTF-16 or as plain text, with the log read back too. The downloads popup and the downloads page
+# list the private row in the private window and the agent row in the normal one, and write nothing.
+# The extensions folder is read as well: its index, the index's backup and the packages' names hold a live test
+# extension's record and a removed one's, and no private, agent or typed word.
+# Prints `store privacy ok` and exits 0, or the reason and 1.
+
+@[Unsafe("sends window messages to the test window")]
+module tests/store/store_privacy_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import github.com/tuntii/kilim/kilim/event::*
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import github.com/tuntii/kilim/kilim/win32
+import src/agent/mcp::{Session, Grant}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/frame/choice_card::{ChoiceCard}
+import src/frame/suggest_popup::{SuggestPopup}
+import src/store/clearing::{Range, ClearChoice}
+import src/downloads/download_list::{DlState}
+import src/settings/settings_file::{SettingsFile}
+import src/frame/download_popup::{DownloadPopup, DownloadView}
+import src/content/downloads_page::{DownloadsPage}
+import src/store/history_store::{Transition}
+import src/suggest/ranker::{Row, RowKind}
+import src/tabs/tab::{Tab}
+import src/extensions/store::{ExtensionStore}
+import src/extensions/index::{ExtRecord}
+import tests/support/extension_rig::{package_for, developer_id}
+import tests/support/private_rig::{Rig}
+import tests/support/record_rig::{HOST, Folders, make_app, arrived, written, files_holding}
+import tests/support/store_rig::{read_bytes, contains?}
+
+NORMAL = "normal-m1"
+PRIVATE = "private-m2"
+AGENT = "agent-m3"
+AGENT_NAME = "agent-name-m4"
+TYPED = "typed-m5"
+SETTINGS_MARK = "settings-m6"
+REMOVED = "removed-m7"
+POPUP_TYPED = "typed-m8"
+BOOKMARKED = "bookmarked-m9"
+PRIVATE_FILE = "private-file-m10"
+AGENT_FILE = "agent-file-m11"
+NORMAL_FILE = "normal-file-m12"
+SEARCH_TYPED = "search-m13"
+AGENT_OPEN = "agent-open-m14"
+# The names of the test extensions the extensions folder holds: one live, one removed.
+EXT_NAME = "normal-ext-m20"
+REMOVED_EXT = "removed-ext-m21"
+
+def expect(ok : Bool, what : String) : Nil
+  Rig.expect(ok, what)
+end
+
+def press(bw : BrowserWindow, vk : Int32, shift : Bool = false) : Nil
+  HeldKeys.fake = shift ? [0x10] : [] of Int32
+  LibWin.SendMessageW(bw.window.handle, 0x0100_u32, vk.to_u64, 1_i64)
+  HeldKeys.fake = [] of Int32
+end
+
+def type_into(bw : BrowserWindow, text : String) : Nil
+  bw.window.ui.focus(bw.address_box)
+  bw.address_box.select_all
+  bw.window.inject TextInput.new(text)
+  expect(bw.address_text == text, "the box shows #{bw.address_text.inspect} after typing #{text.inspect}")
+end
+
+# Folders whose files are read: all the test made except the pages, and the default profile of
+# the page engine (which is the normal tabs' own and keeps their addresses).
+def scanned(f : Folders) : Array(String)
+  [f.store, File.dirname(f.session), f.temp, f.agents, File.join(f.root, "extensions")]
+end
+
+def absent(f : Folders, word : String) : Nil
+  scanned(f).each do |d|
+    found = files_holding(d, word)
+    expect(found.empty?, "#{word} is in #{found}")
+  end
+end
+
+# A word as the log keeps text: UTF-16.
+def wide_word(word : String) : String
+  text = ""
+  word.each_char { |c| text += c.to_s + "\0" }
+  text
+end
+
+def holding_wide(dir : String, word : String) : Array(String)
+  files_holding(dir, wide_word(word))
+end
+
+def absent_wide(f : Folders, word : String) : Nil
+  scanned(f).each do |d|
+    found = holding_wide(d, word)
+    expect(found.empty?, "#{word} (UTF-16) is in #{found}")
+  end
+end
+
+def downloaded(bw : BrowserWindow, app : GoodnetApp, name : String, what : String) : Nil
+  Rig.pump(bw, what, 40000) { app.downloads.rows.any? { |d| d.filename == name && !d.running? } }
+  expect(app.downloads.rows.any? { |d| d.filename == name && d.state == DlState::Complete }, "#{what} did not complete")
+end
+
+def main : Int32
+  Rig.name = "store_privacy"
+  f = Folders.new("privacy")
+  [NORMAL, PRIVATE, AGENT].each { |m| f.page("#{m}.html", "<!doctype html><title>#{m == NORMAL ? "n" : m == PRIVATE ? "p" : "a"}</title>") }
+  f.page("start.html", "<!doctype html><title>start</title>")
+  f.page("agent-link.html", "<!doctype html><title>link</title><a id=\"l\" href=\"goodnet://history?k=#{AGENT_OPEN}\">go</a>")
+  f.page("#{BOOKMARKED}.html", "<!doctype html><title>kept</title>")
+  File.write(f.settings, "{\"keep_history\":\"90d\",\"note\":\"#{SETTINGS_MARK}\"}")
+  clock = [1_000_000_i64]
+  ChoiceCard.clock = -> { clock[0] }
+  [PRIVATE_FILE, AGENT_FILE, NORMAL_FILE].each { |m| f.page("#{m}.bin", "payload #{m}") }
+  app = make_app(f)
+  bw = app.open(HOST + "start.html")
+  t = bw.active_tab
+  Rig.pump(bw, "the first page") { !t.page.nil? && !t.loading && t.last_nav_ok == true && app.store.open? }
+
+  bw.submit("gn.test/#{NORMAL}.html?k=#{NORMAL}")
+  arrived(bw, t, HOST + "#{NORMAL}.html?k=#{NORMAL}", "the normal page")
+
+  priv = app.open_private(HOST + "start.html")
+  expect(!priv.nil?, "no private window")
+  pw = priv.as(BrowserWindow)
+  Rig.pump(pw, "the private window", 30000) { pw.active_tab.title == "start" && !pw.active_tab.loading && pw.window.visible? }
+  pw.submit("gn.test/#{PRIVATE}.html?k=#{PRIVATE}")
+  arrived(pw, pw.active_tab, HOST + "#{PRIVATE}.html?k=#{PRIVATE}", "the private page")
+
+  # A bookmark made in the private window is kept; its visit is not.
+  pw.submit("gn.test/#{BOOKMARKED}.html")
+  arrived(pw, pw.active_tab, HOST + "#{BOOKMARKED}.html", "the page to bookmark")
+  HeldKeys.fake = [0x11]
+  pw.message(0x0100_u32, 0x44_u64, 1_i64)
+  HeldKeys.fake = [] of Int32
+  expect(!app.bookmarks.by_url(HOST + "#{BOOKMARKED}.html").empty?, "Ctrl+D in the private window saved nothing")
+
+  s = Session.new(7)
+  s.client_name = AGENT_NAME
+  s.grant = Grant::Allowed
+  app.mcp.sessions[7] = s
+  agent = app.agent_session(s)
+  at = agent.open_tab(HOST + "#{AGENT}.html?k=#{AGENT}")
+  expect(!at.nil?, "no agent tab")
+  agent_tab = at.as(Tab)
+  Rig.pump(bw, "the agent's page", 30000) { agent_tab.title == "a" && !agent_tab.loading }
+
+  # A half-typed address in a normal window's box (kept as the tab's draft) and in a private one's.
+  other = bw.new_tab(HOST + "start.html", true)
+  Rig.pump(bw, "the other tab") { other.title == "start" && !other.loading }
+  type_into(bw, TYPED)
+  bw.activate(t.id)
+  expect(other.draft == TYPED, "the draft is #{other.draft.inspect}")
+  type_into(pw, TYPED)
+  Rig.settle(bw, 300)
+
+  # The popup of the private window: a word typed there, then Shift+Del on a history row.
+  app.store.visit(HOST + "#{REMOVED}.html", "Removed page", 1_760_000_000_000_i64, Transition::Link)
+  Rig.pump(bw, "the address to reach the store", 10000) { app.store.stats.urls >= 3 }
+  type_into(pw, POPUP_TYPED)
+  Rig.settle(bw, 200)
+  type_into(pw, REMOVED)
+  ppop = pw.suggest_popup
+  expect(!ppop.nil?, "no popup in the private window")
+  pop = ppop.as(SuggestPopup)
+  Rig.pump(pw, "the history row", 5000) { pop.rows.any? { |r| r.kind == RowKind::History && r.url.includes?(REMOVED) } }
+  at = -1
+  pop.rows.each_with_index { |r, i| at = i if r.kind == RowKind::History && r.url.includes?(REMOVED) }
+  at.times { press(pw, 0x28) }
+  expect(pop.current.as(Row).url.includes?(REMOVED), "the highlight is not on the history row")
+  press(pw, 0x2E, true)
+  expect(pop.rows.none? { |r| r.kind == RowKind::History && r.url.includes?(REMOVED) }, "the row stayed in the private window's popup")
+  Rig.settle(bw, 500)
+
+  # The goodnet:// pages in the private window: each opens; the settings page changes the theme and
+  # holds a typed search. The theme is saved (it is not a private row); the search is never saved.
+  # The app opens its own pages with new_tab (the address box searches for a goodnet:// address).
+  pst = pw.new_tab("goodnet://settings", true)
+  Rig.pump(pw, "the private settings page", 30000) { pst.title == "Settings" && !pst.loading }
+  sent = Rig.ask(pw, pst, "(() => { document.querySelector('[data-key=theme] [data-value=dark]').click(); return 'sent'; })()", "the theme change in the private settings page")
+  expect(sent == "\"sent\"", "the private settings page's theme row could not be changed")
+  Rig.pump(pw, "the theme change reaches settings.json", 10000) { SettingsFile.new(f.settings).value_of("theme").as_s? == "dark" }
+  typed = Rig.ask(pw, pst, "(() => { const q = document.getElementById('q'); q.value = '#{SEARCH_TYPED}'; q.dispatchEvent(new Event('input')); return 'typed'; })()", "the search in the private settings page")
+  expect(typed == "\"typed\"", "the private settings page's search did not take the text")
+  ["history", "downloads", "bookmarks"].each do |page|
+    opened = pw.new_tab("goodnet://#{page}", true)
+    Rig.pump(pw, "the private #{page} page", 30000) { opened.title == page.capitalize && !opened.loading }
+  end
+  Rig.settle(pw, 300)
+
+  # An agent's tab cannot open a goodnet:// page: not by a link, not by window.open or a script
+  # navigation, and not by the agent's own open tool.
+  link = agent.open_tab(HOST + "agent-link.html")
+  expect(!link.nil?, "no agent tab for the link page")
+  link_tab = link.as(Tab)
+  Rig.pump(bw, "the agent's link page", 30000) { link_tab.title == "link" && !link_tab.loading }
+  Rig.ask(bw, link_tab, "(() => { document.getElementById('l').click(); return 'clicked'; })()", "the agent's link click")
+  Rig.ask(bw, link_tab, "(() => { window.open('goodnet://bookmarks?k=#{AGENT_OPEN}'); location.href = 'goodnet://downloads?k=#{AGENT_OPEN}'; return 'sent'; })()", "the agent's script navigation")
+  expect(agent.open_tab("goodnet://settings?k=#{AGENT_OPEN}").nil?, "the agent's open made a goodnet:// tab")
+  Rig.settle(bw, 800)
+  expect(link_tab.url.includes?("agent-link.html"), "the agent's tab left its page: #{link_tab.url}")
+  app.live.each { |w| w.tabs.tabs.each { |x| expect(!x.url.includes?(AGENT_OPEN), "a tab opened the agent's goodnet:// address: #{x.url}") } }
+
+  # A goodnet:// tab is never offered for sharing with the agent; a normal tab is.
+  internal = bw.new_tab("goodnet://settings", true)
+  Rig.pump(bw, "the internal tab", 30000) { internal.title == "Settings" && !internal.loading }
+  expect(!bw.sharing_agent.nil?, "no agent is named for sharing")
+  expect(!bw.shareable?(internal), "a goodnet:// tab is offered for sharing")
+  bw.activate(t.id)
+  expect(bw.shareable?(t), "a normal tab is not offered for sharing")
+
+  written(bw, app, 3, "the visits")
+  # While everything is open, the files of the store and the session already hold no private word. The store keeps
+  # history.log to itself until it closes: the count of visits above stands for it here, and the scan at the end reads it.
+  [PRIVATE, AGENT, AGENT_NAME, TYPED, POPUP_TYPED].each { |w| [f.store, File.dirname(f.session)].each { |d| expect(files_holding(d, w).empty?, "#{w} is in #{files_holding(d, w)} while the windows are open") } }
+  puts "while open: no private marker, agent marker or typed word in the data or session folder (history.log is read at the end)"
+
+  # A clear of all time: nothing of the private or agent visits shows up in any file or backup it
+  # leaves, and the normal address is gone from the data folder.
+  cleared = app.clears_done
+  app.clear_data(bw, ClearChoice.standard(Range::All))
+  Rig.pump(bw, "the clear of all time", 30000) { app.clears_done > cleared }
+  [PRIVATE, AGENT, AGENT_NAME, TYPED, POPUP_TYPED, REMOVED, SEARCH_TYPED, AGENT_OPEN].each { |w| absent(f, w) }
+  expect(files_holding(f.store, NORMAL).empty?, "#{NORMAL} is in #{files_holding(f.store, NORMAL)} after the clear")
+  expect(!File.exists?(File.join(f.store, "history.log.bak")) && !File.exists?(File.join(f.store, "history.log.bad")), "a backup of the log is left: #{Dir.children(f.store)}")
+  bw.submit("gn.test/#{NORMAL}.html?k=#{NORMAL}&again=1")
+  arrived(bw, t, HOST + "#{NORMAL}.html?k=#{NORMAL}&again=1", "the normal page again")
+  Rig.settle(bw, 300)
+  puts "after a clear of all time: no private marker, agent marker or typed word in any file; #{NORMAL} gone from the data folder"
+
+  bw.submit("gn.test/#{NORMAL_FILE}.bin")
+  downloaded(bw, app, "#{NORMAL_FILE}.bin", "the normal download")
+  pw.submit("gn.test/#{PRIVATE_FILE}.bin")
+  downloaded(pw, app, "#{PRIVATE_FILE}.bin", "the private download")
+  agent.open_tab(HOST + "#{AGENT_FILE}.bin")
+  downloaded(bw, app, "#{AGENT_FILE}.bin", "the agent's download")
+  expect(app.downloads.rows.count { |d| d.private? } == 1 && app.downloads.rows.count { |d| d.agent? } == 1, "the list does not hold one private and one agent row")
+  # The popup lists the private row in the private window and not the normal one; the downloads page
+  # lists the agent's row in the normal window and only the private row in the private window. Showing
+  # them writes nothing.
+  Rig.pump(pw, "the private window's popup") do
+    pw.toggle_downloads if DownloadPopup.shown.nil?
+    !DownloadPopup.shown.nil?
+  end
+  pv = DownloadPopup.shown.as(DownloadView)
+  Rig.settle(pw, 200)
+  expect(pv.window == pw && pv.rows.any? { |r| r.download.filename == "#{PRIVATE_FILE}.bin" } && pv.rows.none? { |r| r.download.filename == "#{NORMAL_FILE}.bin" }, "the private popup lists #{pv.rows.map { |r| r.download.filename }}")
+  pv.close
+  Rig.pump(bw, "the normal window's popup") do
+    bw.toggle_downloads if DownloadPopup.shown.nil?
+    !DownloadPopup.shown.nil?
+  end
+  nv = DownloadPopup.shown.as(DownloadView)
+  Rig.settle(bw, 200)
+  expect(nv.window == bw && nv.rows.none? { |r| r.download.filename == "#{PRIVATE_FILE}.bin" }, "the normal popup lists a private row")
+  nv.close
+  Rig.settle(bw, 300)
+  now = bw.download_actions.now.call
+  normal_page = DownloadsPage.snapshot(false, "", now).to_json
+  private_page = DownloadsPage.snapshot(true, "", now).to_json
+  expect(normal_page.includes?("#{AGENT_FILE}.bin") && !normal_page.includes?("#{PRIVATE_FILE}.bin"), "the normal downloads page lists the wrong rows")
+  expect(private_page.includes?("#{PRIVATE_FILE}.bin") && !private_page.includes?("#{AGENT_FILE}.bin"), "the private downloads page lists the wrong rows")
+  [PRIVATE_FILE, AGENT_FILE].each { |w| absent(f, w); absent_wide(f, w) }
+
+  # Everything ends: the agent's tabs close, the private window closes, the normal tab stays for the session file.
+  app.mcp.stop
+  Rig.pump(bw, "the question about the agent's tabs") { !ChoiceCard.shown.nil? }
+  clock[0] += 500_i64
+  card = ChoiceCard.shown.as(ChoiceCard)
+  card.buttons[0].choose
+  Rig.pump(bw, "the agent's folder to go", 40000) { Dir.children(f.agents).none? { |n| n.starts_with?("goodnet-agent") } }
+  pw.close_window
+  Rig.settle(bw, 500)
+  bw.window.after(20000) { Rig.fail("the window did not close"); nil }
+  app.live.dup.each { |w| w.close_window }
+  app.run
+  expect(!app.store.started?, "the store was open after the run")
+
+  log = read_bytes(File.join(f.store, "history.log"))
+  expect(contains?(log, NORMAL), "the normal marker is not in history.log")
+  expect(contains?(read_bytes(f.session), NORMAL), "the normal marker is not in the session file")
+  # What the scan has to see: a settings file with its marker, and the backup and unfinished
+  # copies of the two files that hold the normal marker.
+  session_text = File.read?(f.session)
+  log_text = File.read?(File.join(f.store, "history.log"))
+  expect(session_text.is_a?(String) && log_text.is_a?(String), "the session file or the log could not be read")
+  File.write(f.session + ".bak", session_text.as(String))
+  File.write(File.join(f.store, "history.log.new"), log_text.as(String))
+  in_keep = files_holding(File.dirname(f.session), NORMAL)
+  expect(in_keep.includes?(f.session) && in_keep.includes?(f.session + ".bak"), "the scan did not see the session file and its backup: #{in_keep}")
+  in_data = files_holding(f.store, NORMAL)
+  expect(in_data.includes?(File.join(f.store, "history.log")) && in_data.includes?(File.join(f.store, "history.log.new")), "the scan did not see the log and its unfinished copy: #{in_data}")
+  settings_found = files_holding(File.dirname(f.session), SETTINGS_MARK)
+  expect(settings_found.includes?(f.settings) && settings_found.all? { |p| p == f.settings || p == f.settings + ".bak" }, "the scan did not see the settings file: #{settings_found}")
+  expect(contains?(log, wide_word(NORMAL_FILE)), "the normal download is not in history.log")
+  in_wide = holding_wide(f.store, NORMAL_FILE)
+  expect(in_wide.includes?(File.join(f.store, "history.log")) && in_wide.includes?(File.join(f.store, "history.log.new")), "the scan did not see the download in the log and its unfinished copy: #{in_wide}")
+  # The extensions folder: the index with its backup, and the packages' names. A test extension is installed and a second one
+  # removed, so the index and its backup hold a live record and a removed one; the backup is a copy of the index, so the scan
+  # has both to read. The scan must find the live record's name in the index and in the backup, or the test fails.
+  ext_root = File.join(f.root, "extensions")
+  ext_store = ExtensionStore.new(ext_root)
+  expect(ext_store.install_bytes(package_for(0, EXT_NAME, "1.0.0"), developer_id(0)).is_a?(ExtRecord), "the test extension is refused")
+  expect(ext_store.install_bytes(package_for(1, REMOVED_EXT, "1.0.0"), developer_id(1)).is_a?(ExtRecord), "the removed test extension is refused")
+  # The backup is the index as it was before the removal, so it holds the removed record too.
+  index_text = File.read?(File.join(ext_root, "index.json"))
+  expect(index_text.is_a?(String), "the extensions index could not be read")
+  File.write(File.join(ext_root, "index.json.bak"), index_text.as(String))
+  expect(ext_store.remove(developer_id(1)), "the removed test extension was not removed")
+  live = files_holding(ext_root, EXT_NAME)
+  expect(live.includes?(File.join(ext_root, "index.json")) && live.includes?(File.join(ext_root, "index.json.bak")), "the scan does not see the live record in the index and its backup: #{live}")
+  expect(files_holding(ext_root, REMOVED_EXT).includes?(File.join(ext_root, "index.json.bak")), "the scan does not see the removed record in the backup")
+  expect(Dir.children(File.join(ext_root, "packages")).any? { |n| n.includes?(developer_id(0)) }, "the packages folder does not name the live extension")
+  Dir.children(File.join(ext_root, "packages")).each do |n|
+    [PRIVATE, AGENT, AGENT_NAME, TYPED, POPUP_TYPED, SEARCH_TYPED, PRIVATE_FILE, AGENT_FILE, AGENT_OPEN].each do |w|
+      expect(!n.includes?(w), "#{w} is in the name of a package: #{n}")
+    end
+  end
+
+  [PRIVATE_FILE, AGENT_FILE].each { |w| absent(f, w); absent_wide(f, w) }
+  [PRIVATE, AGENT, AGENT_NAME, TYPED, POPUP_TYPED, REMOVED, SEARCH_TYPED, AGENT_OPEN].each { |w| absent(f, w) }
+  kept = files_holding(f.store, BOOKMARKED)
+  expect(kept.includes?(File.join(f.store, "bookmarks.json")) && kept.all? { |p| File.basename(p).starts_with?("bookmarks") }, "the bookmark made in the private window is in #{kept}")
+  expect(!contains?(read_bytes(File.join(f.store, "history.log")), BOOKMARKED), "the bookmarked private page is in history.log")
+  [File.dirname(f.session), f.temp, f.agents].each { |d| expect(files_holding(d, BOOKMARKED).empty?, "#{BOOKMARKED} is in #{files_holding(d, BOOKMARKED)}") }
+  puts "after the end: #{NORMAL} is in history.log and the session file; #{PRIVATE}, #{AGENT}, #{AGENT_NAME} and #{TYPED} are in no file of the data, session, settings, state, temporary and agent folders"
+  Rig.remove(f.root)
+  puts "store privacy ok"
+  0
+end
+
+exit main

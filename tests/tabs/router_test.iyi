@@ -1,0 +1,238 @@
+# The new-window router without a page engine: a clicked request without a size opens a
+# tab in front, one asking for the background a tab behind, one with a size or window
+# features a popup, a link clicked with Shift a look at it over the page, or a browser
+# window where the setting says so; one without a click is blocked unless the opener's committed site is
+# allowed; no opener, nor the window's openers together, gets more than three let through
+# in a second. Origins are "scheme://host[:port]", "" when opaque. A tab opened by a page
+# goes right of its opener after its earlier children, and a tab keeps at most 20 blocked
+# windows, with their URLs cut and why they were blocked, told in one update.
+# Prints `router ok` and exits 0, or the reason and 1.
+
+module tests/tabs/router_test
+
+import src/nav/url_parts::{origin_of, host_of}
+import src/tabs/new_window_router::{NewWindowRouter, PopupPermissions, Route, SPAM_LIMIT, SPAM_WINDOW_MS}
+import src/tabs/shift_click::{ShiftClick}
+import src/tabs/tab::{Tab, BLOCKED_CAP, URL_CAP, BlockReason}
+import src/tabs/tab_events::{TabField}
+import src/tabs/tab_list::{TabList}
+import src/web/web_view::{NewWindowRequest, WebView}
+
+def fail(why : String) : NoReturn
+  puts "router FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def request(user : Bool = true, sized : Bool = false, background : Bool = false, popup : Bool = false) : NewWindowRequest
+  w = sized ? 500 : 0
+  h = sized ? 600 : 0
+  NewWindowRequest.new("https://b.example/", user, sized, nil, nil, w, h, background, popup: popup)
+end
+
+# A fresh opener on a committed page, with nothing opened yet.
+def opener(url : String = "https://a.example/x") : Tab
+  t = Tab.new(1, url)
+  t.committed = url
+  t
+end
+
+# The route of a request from a fresh opener in a window of its own.
+def route_alone(req : NewWindowRequest) : Route
+  NewWindowRouter.new.route(req, opener, 0_i64)
+end
+
+def check_routes : Nil
+  PopupPermissions.clear
+  expect(route_alone(request) == Route::ForegroundTab, "a clicked request did not open a tab in front")
+  expect(route_alone(request(background: true)) == Route::BackgroundTab, "a background click did not open a tab behind")
+  expect(route_alone(request(sized: true)) == Route::Popup, "a sized request did not open a popup")
+  expect(route_alone(request(popup: true)) == Route::Popup, "window features without a size did not open a popup")
+  expect(route_alone(request(sized: true, background: true)) == Route::Popup, "a sized background request did not open a popup")
+  router = NewWindowRouter.new
+  t = opener
+  expect(router.route(request(user: false), t, 0_i64) == Route::Blocked, "a request without a click was let through")
+  expect(router.reason == BlockReason::NoClick, "a request without a click was blocked for #{router.reason}")
+  expect(t.opened_at.empty?, "a blocked request counted towards the limit")
+  puts "routes: tab in front, tab behind, popup; no click is blocked"
+end
+
+# A link clicked with Shift.
+def shift(url : String = "https://b.example/", user : Bool = true, sized : Bool = false, background : Bool = false, popup : Bool = false) : NewWindowRequest
+  NewWindowRequest.new(url, user, sized, nil, nil, sized ? 500 : 0, sized ? 600 : 0, background, popup: popup, shift: true)
+end
+
+def check_shift : Nil
+  PopupPermissions.clear
+  expect(route_alone(shift) == Route::Peek, "a click with Shift went to #{route_alone(shift)}")
+  expect(route_alone(shift(user: false)) == Route::Blocked, "a click with Shift that nobody made was let through")
+  expect(route_alone(shift(background: true)) == Route::BackgroundTab, "Ctrl, Shift and a click went to #{route_alone(shift(background: true))}")
+  expect(route_alone(shift(sized: true)) == Route::Popup, "a sized window asked for with Shift down went to #{route_alone(shift(sized: true))}")
+  expect(route_alone(shift(popup: true)) == Route::Popup, "window features asked for with Shift down went to #{route_alone(shift(popup: true))}")
+  ["mailto:a@b.example", "goodnet://settings", "about:blank", "data:text/html,x", "file:///C:/x.html"].each do |url|
+    expect(route_alone(shift(url)) == Route::ForegroundTab, "#{url} clicked with Shift went to #{route_alone(shift(url))}")
+  end
+  ShiftClick.peek = false
+  expect(route_alone(shift) == Route::BrowserWindow, "with New window set a click with Shift went to #{route_alone(shift)}")
+  expect(route_alone(request) == Route::ForegroundTab, "with New window set a plain click went to #{route_alone(request)}")
+  ShiftClick.peek = true
+  puts "Shift: a peek, or a browser window as set; other requests as before"
+end
+
+def check_allowed : Nil
+  PopupPermissions.clear
+  router = NewWindowRouter.new
+  PopupPermissions.allow("https://a.example")
+  expect(router.route(request(user: false), opener, 0_i64) == Route::ForegroundTab, "an allowed site's unclicked request was blocked")
+  expect(router.route(request(user: false), opener("https://c.example/x"), 0_i64) == Route::Blocked, "another site's unclicked request was let through")
+  # The site is the committed page's, not an address only typed.
+  typed = opener("https://c.example/")
+  typed.url = "https://a.example/x"
+  expect(router.route(request(user: false), typed, 0_i64) == Route::Blocked, "a typed address stood for the opener's site")
+  data = opener("data:text/html,x")
+  PopupPermissions.allow(origin_of(data.committed))
+  expect(!PopupPermissions.allowed?(""), "an opaque origin was allowed")
+  expect(router.route(request(user: false), data, 0_i64) == Route::Blocked, "an opaque opener's unclicked request was let through")
+  PopupPermissions.clear
+  expect(router.route(request(user: false), opener, 0_i64) == Route::Blocked, "clear left the site allowed")
+  puts "allowed sites: their unclicked requests open; opaque origins are never allowed"
+end
+
+def check_spam : Nil
+  PopupPermissions.clear
+  router = NewWindowRouter.new
+  t = opener
+  [0_i64, 100_i64, 200_i64].each do |at|
+    expect(router.route(request, t, at) == Route::ForegroundTab, "request at #{at} ms was not let through")
+  end
+  expect(router.route(request, t, 300_i64) == Route::Blocked, "a 4th request within a second was let through")
+  expect(router.reason == BlockReason::TooMany, "a 4th request within a second was blocked for #{router.reason}")
+  expect(router.route(request, t, 1001_i64) == Route::ForegroundTab, "a request 1001 ms after the first was blocked")
+  expect(router.reason.nil?, "a request let through has the reason #{router.reason}")
+  expect(SPAM_LIMIT == 3 && SPAM_WINDOW_MS == 1000_i64, "the limit is #{SPAM_LIMIT} in #{SPAM_WINDOW_MS} ms")
+  # Allowed sites meet the limit too.
+  PopupPermissions.allow("https://a.example")
+  allowed = NewWindowRouter.new
+  u = opener
+  results = [0_i64, 10_i64, 20_i64, 30_i64].map { |at| allowed.route(request(user: false), u, at) }
+  expect(results.count { |r| r == Route::Blocked } == 1 && results[3] == Route::Blocked, "an allowed site's 4 in a second gave #{results}")
+  PopupPermissions.clear
+  puts "spam: 3 in a second pass, the 4th is blocked, one after the second passes"
+end
+
+# A chain of pages, each opening the next from its own tab, meets the window's limit.
+def check_window_spam : Nil
+  PopupPermissions.clear
+  router = NewWindowRouter.new
+  chain = [opener, opener, opener, opener]
+  results = [] of Route
+  chain.each_with_index { |t, i| results << router.route(request, t, (i * 100).to_i64) }
+  expect(results[0, 3].all? { |r| r == Route::ForegroundTab } && results[3] == Route::Blocked, "a chain of four in a second gave #{results}")
+  expect(router.reason == BlockReason::TooMany && chain[3].opened_at.empty?, "the chain's 4th was blocked for #{router.reason}")
+  expect(router.route(request, opener, 1001_i64) == Route::ForegroundTab, "the window's limit held past a second")
+  puts "spam: a window's pages together get 3 in a second"
+end
+
+def check_origins : Nil
+  cases = [
+    {"data:text/html,x", ""},
+    {"about:blank", ""},
+    {"javascript:alert(1)", ""},
+    {"file:///C:/x.html", ""},
+    {"blob:https://a.example/1", ""},
+    {"https://a.example:8443/p", "https://a.example:8443"},
+    {"https://A.Example/p?q#f", "https://a.example"},
+    {"https://a.example:443/", "https://a.example"},
+    {"http://a.example:80", "http://a.example"},
+    {"http://a.example:8080?x", "http://a.example:8080"},
+    {"https://user:pass@a.example:1/x", "https://a.example:1"},
+    {"https://[::1]:8080/", "https://[::1]:8080"},
+    {"https://a.example:x/", ""},
+    {"https:a.example", ""},
+  ]
+  cases.each do |c|
+    url = c[0]
+    want = c[1]
+    got = origin_of(url)
+    expect(got == want, "origin_of(#{url.inspect}) is #{got.inspect}, want #{want.inspect}")
+  end
+  puts "origins: scheme, host and port; opaque ones are empty"
+  hosts = [
+    {"https://gn.test/child.html", "gn.test"},
+    {"https://User@A.Example:8443/p", "a.example:8443"},
+    {"http://a.example:80/", "a.example"},
+    {"https://[::1]/", "[::1]"},
+    {"about:blank", ""},
+    {"data:text/html,x", ""},
+  ]
+  hosts.each do |c|
+    got = host_of(c[0])
+    expect(got == c[1], "host_of(#{c[0].inspect}) is #{got.inspect}, want #{c[1].inspect}")
+  end
+  puts "hosts: the origin's host and port"
+end
+
+def check_placing : Nil
+  list = TabList.new(30)
+  a = list.add(Tab.new(30, "https://a.example/"))
+  b = list.add(Tab.new(30, "https://b.example/"))
+  expect(list.child_index(a) == 1, "a first child goes to #{list.child_index(a)}")
+  c1 = list.add(Tab.new(30, "https://c.example/1", a.id), list.child_index(a))
+  c2 = list.add(Tab.new(30, "https://c.example/2", a.id), list.child_index(a))
+  expect(list.tabs.map(&.id) == [a.id, c1.id, c2.id, b.id], "children of A: #{list.tabs.map(&.id)}")
+  # A grandchild goes right of its own opener.
+  expect(list.child_index(c1) == 2, "C1's child goes to #{list.child_index(c1)}")
+  expect(list.child_index(Tab.new(30)) == list.size, "a tab not in the list has its children at #{list.child_index(Tab.new(30))}")
+  puts "placing: right of the opener, after its earlier children"
+end
+
+def check_blocked_cap : Nil
+  t = Tab.new(31)
+  told = 0
+  t.on_change = ->(_t : Tab, f : TabField) { told += 1 if f == TabField::Blocked; nil }
+  25.times { |i| t.add_blocked("https://b.example/#{i}", i == 0 ? BlockReason::TooMany : BlockReason::NoClick) }
+  expect(t.blocked.size == BLOCKED_CAP && t.blocked[0].url == "https://b.example/5", "kept #{t.blocked.size}, first #{t.blocked[0].url}")
+  expect(t.blocked[0].reason == BlockReason::NoClick, "the reason kept is #{t.blocked[0].reason}")
+  expect(told == 0, "#{told} Blocked updates before they were told")
+  t.tell_blocked
+  t.tell_blocked
+  expect(told == 1, "#{told} Blocked updates for 25 requests told twice")
+  long = "https://b.example/" + "x" * (URL_CAP + 100)
+  t.add_blocked(long, BlockReason::TooMany)
+  last = t.blocked[t.blocked.size - 1]
+  expect(last.url.size == URL_CAP && last.reason == BlockReason::TooMany, "a long URL kept #{last.url.size} characters, reason #{last.reason}")
+  puts "blocked: the latest #{BLOCKED_CAP} are kept with why, URLs cut, told in one update"
+end
+
+# A request is answered once: opening it after a block, or blocking it after it was
+# opened, does nothing.
+def check_answers : Nil
+  target = WebView.new(->(_v : WebView?) { nil })
+  r = request
+  expect(!r.answered? && !r.blocked?, "a new request is answered")
+  r.block
+  expect(r.answered? && r.blocked?, "a blocked request is not answered")
+  expect(!r.open_in(target), "a blocked request opened")
+  expect(r.blocked?, "opening a blocked request changed it")
+  o = request
+  o.open_in(target)
+  expect(o.answered? && !o.blocked?, "an opened request is not answered")
+  o.block
+  expect(!o.blocked?, "blocking an opened request blocked it")
+  expect(!o.held? && !r.held?, "a request made without a page is held")
+  puts "answers: a request is answered once"
+end
+
+check_answers
+check_routes
+check_shift
+check_allowed
+check_spam
+check_window_spam
+check_origins
+check_placing
+check_blocked_cap
+puts "router ok"

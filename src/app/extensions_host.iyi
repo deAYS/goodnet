@@ -1,0 +1,990 @@
+# The extensions of the normal profile. The start runs once per run, from the first paint, as posted
+# steps: the staging folder is swept, each enabled folder is checked and made again from its package
+# when it changed or went missing, the engine is asked what it holds, the others are added one at a
+# time, and the time to the last one is printed. set_enabled loads or removes one extension live. The
+# rules that need no engine are in src/extensions/startup. Nothing here touches a private or agent
+# environment: the host is given the normal one only.
+
+module src/app/extensions_host
+
+import src/app/native::{ui_locale, goodnet_log}
+import src/extensions/store::{ExtensionStore, OLDER}
+import src/extensions/index::{ExtRecord}
+import src/extensions/files::{ExtFiles}
+import src/extensions/startup::{load_order, reinstalled_line, not_verified_line, did_not_load_line, wrong_id_line, loaded_line, ours}
+import src/extensions/install_flow::{InstallFlow, NOT_READY_LINE, NOTHING_HELD_LINE}
+import src/extensions/manifest::{ManifestInfo, read_manifest, version_order}
+import src/extensions/install_note::{InstallNote}
+import src/extensions/memory_share::{ExtMemory, MemoryState, frameless_renderers, resolve}
+import src/extensions/ext_list::{safe_page?, note_line}
+import src/extensions/permission_lines::{permission_lines}
+import src/extensions/popup_page::{popup_page}
+import src/extensions/icon_pick::{pick_icon, icon_file_ok?, icon_side_ok?, ICON_FILE_MAX}
+import src/extensions/update_policy::{due?, start_check?}
+import src/extensions/check_answer::{CheckAnswer, CheckResult}
+import src/extensions/update_job::{UpdateJob, UpdateResult}
+import src/extensions/update_diff::{UpdateChange, change_of, new_lines}
+import src/extensions/unpack::{manifest_text, entry_text}
+import src/extensions/messages::{MESSAGES_MAX}
+import src/extensions/zip_reader::{read_entries, ArchiveEntry}
+import src/import/browser_icons::{png_url}
+import src/store/image_file::{read_image}
+import github.com/tuntii/kilim/kilim/canvas::{Image}
+import src/app/process_memory::{private_bytes}
+import src/web/web_view::{WebEnv, hresult}
+import src/web/shim::{ShimExtension, runtime_version}
+import src/web/extension_shim::{CrxPackage}
+import std/file::{File}
+import std/json::{Any}
+import std/random::{Random}
+
+# How long a remove may take before it counts as failed: a second remove of the same extension got no answer in 5 s.
+REMOVE_DEADLINE_MS = 5000
+# The pixels an extension's icon has at least on goodnet's own pages, which draw it at half of that.
+PAGE_ICON = 48
+# The HRESULT of a remove of an extension the engine does not have.
+ALREADY_GONE = 1
+# After the start-up loads: the first look at the checks due at start, then how often the schedule is looked at,
+# and how often a running check is looked at.
+CHECK_START_MS = 5000
+SCHEDULE_MS = 60000
+UPDATE_POLL_MS = 50
+
+# An update waiting for the user's yes: the extension's name, the version it would become, and the lines
+# the user has not yet seen.
+pub class WaitingUpdate
+  getter name : String
+  getter version : String
+  getter lines : Array(String)
+
+  def initialize(@name : String, @version : String, @lines : Array(String))
+  end
+end
+
+# Passes one answer on, and ignores the answers after it.
+class OnceAnswer
+  @done : Proc(Bool, Nil)
+  @answered : Bool = false
+
+  def initialize(@done : Proc(Bool, Nil))
+  end
+
+  def give(ok : Bool) : Nil
+    return nil if @answered
+    @answered = true
+    @done.call(ok)
+    nil
+  end
+end
+
+# A check of every extension: the answers so far, told once the last one is in.
+class CheckRound
+  @answers : Array(CheckAnswer) = [] of CheckAnswer
+
+  def initialize(@left : Int32, @report : Proc(Array(CheckAnswer), Nil))
+  end
+
+  # nil: that one was removed meanwhile.
+  def give(a : CheckAnswer?) : Nil
+    @answers << a.as(CheckAnswer) unless a.nil?
+    @left -= 1
+    @report.call(@answers) if @left == 0
+    nil
+  end
+end
+
+pub class ExtensionsHost
+  @env : WebEnv
+  @root : String
+  @later : Proc(Int32, Proc(Nil), Nil)
+  @clock : Proc(Int64)
+  @store : ExtensionStore? = nil
+  @lines : Array(String) = [] of String
+  @loaded : Array(String) = [] of String
+  # The extensions being turned on: the record says so once they are loaded.
+  @turning : Array(String) = [] of String
+  # The decoded icons by ID, version and size (see icon_for); a miss is kept as nil.
+  @icons : Hash(String, Image?) = {} of String => Image?
+  @addresses : Hash(String, String) = {} of String => String
+  @todo : Array(ExtRecord) = [] of ExtRecord
+  @present : Array(String) = [] of String
+  @stale : Array(ShimExtension) = [] of ShimExtension
+  @stale_next : Int32 = 0
+  @next : Int32 = 0
+  @started : Bool = false
+  @started_at : Int64 = 0_i64
+  @elapsed : Int64 = -1_i64
+  # A test's seam: the ID the check expects in place of the record's, so a test can see the
+  # wrong-ID path with the engine's real ID.
+  property test_expected_id : String? = nil
+  @flow : InstallFlow
+  # The renderer each extension's background part was last seen in (see src/extensions/memory_share).
+  @workers : Hash(String, Int32) = {} of String => Int32
+  @@memory_reads : Int32 = 0
+  @on_change : Proc(Nil)? = nil
+  # Who asked for a check, by the extension's ID (see check_for).
+  @asked : Hash(String, Array(Proc(CheckAnswer?, Nil))) = {} of String => Array(Proc(CheckAnswer?, Nil))
+  # The check that runs now and the ID it checks, and the IDs waiting for theirs: the ones asked for stand first.
+  @update : UpdateJob? = nil
+  @update_id : String = ""
+  @queue : Array(String) = [] of String
+
+  # Told whenever the list of installed extensions may have changed: the start finished, one was added,
+  # turned on or off, or removed.
+  pub def on_change(&fn : -> Nil) : Nil
+    @on_change = fn
+  end
+
+  def notify_change : Nil
+    if f = @on_change
+      f.call
+    end
+    nil
+  end
+
+  # How many times the memory of the extensions was read: a test checks that the menu is the only reader.
+  pub def self.memory_reads : Int32
+    @@memory_reads
+  end
+
+  # env is the normal environment; root is the extensions folder; later runs a step after ms
+  # milliseconds on the message loop; clock gives the time in milliseconds.
+  def initialize(@env : WebEnv, @root : String, @later : Proc(Int32, Proc(Nil), Nil), @clock : Proc(Int64))
+    @flow = InstallFlow.new(@later)
+  end
+
+  # Downloads and verifies the Store package of extension id for the install bar; report gets each
+  # step, and ask gets the verified package with its manifest for the permission card. nil when the
+  # download started, else the line to show instead.
+  pub def install(id : String, report : Proc(InstallNote, Nil), ask : Proc(CrxPackage, ManifestInfo, Nil)? = nil) : String?
+    s = @store
+    rt = runtime_version
+    return NOT_READY_LINE if s.nil? || rt.nil?
+    @flow.ask = ask
+    # The checks wait while a download runs, and go on after it.
+    @flow.start(s.as(ExtensionStore), id, rt.as(String), ->(n : InstallNote) { report.call(n); run_next; nil })
+  end
+
+  # Stops the download the bar started, if one runs.
+  pub def cancel_install : Nil
+    @flow.cancel
+  end
+
+  # Adds the verified package the card asked about: it is written to the store, then loaded in the
+  # normal profile. report gets the line for the bar and whether the extension is added. Nothing is
+  # replaced: an ID already in the list is refused.
+  pub def add_held(report : Proc(String, Bool, Nil)) : Nil
+    pkg = @flow.held
+    @flow.discard
+    if pkg.nil?
+      report.call(NOTHING_HELD_LINE, false)
+      return nil
+    end
+    p = pkg.as(CrxPackage)
+    have = st.find(p.id)
+    unless have.nil?
+      report.call("#{have.as(ExtRecord).name} is already added.", false)
+      return nil
+    end
+    made = st.install_verified(p)
+    if made.is_a?(String)
+      report.call(made.as(String), false)
+      return nil
+    end
+    rec = made.as(ExtRecord)
+    set_enabled(rec.id, true) do |ok|
+      if ok
+        report.call("#{rec.name} added", true)
+      else
+        report.call("#{rec.name} added, but it did not load.", true)
+      end
+      nil
+    end
+    nil
+  end
+
+  # Throws the held package away, as the card's Cancel does. Nothing was written for it.
+  pub def cancel_held : Nil
+    @flow.discard
+  end
+
+  # Whether an install is running.
+  pub def installing? : Bool
+    @flow.busy?
+  end
+
+  # The one line each thing said, in order: reinstalls, and extensions that did not load.
+  pub def lines : Array(String)
+    @lines
+  end
+
+  # The IDs of the extensions loaded now.
+  pub def loaded : Array(String)
+    @loaded
+  end
+
+  # Whether the start has finished, with all the loads.
+  pub def finished? : Bool
+    @elapsed >= 0
+  end
+
+  # The time from the first paint to the last load, in milliseconds; -1 before the start finishes.
+  pub def elapsed_ms : Int64
+    @elapsed
+  end
+
+  # Called from the first paint. Later calls do nothing.
+  pub def start : Nil
+    return nil if @started || @root.empty?
+    @started = true
+    @started_at = @clock.call
+    @later.call(0, -> { stage_sweep; nil })
+    nil
+  end
+
+  # Turns an installed extension on or off in the live profile. On loads its folder (checked and made
+  # again first); off removes it from the profile and the record is disabled first. The block gets
+  # whether it worked, once.
+  pub def set_enabled(id : String, on : Bool, &done : Bool -> Nil) : Nil
+    found = st.find(id)
+    if found.nil?
+      done.call(false)
+      return nil
+    end
+    r = found.as(ExtRecord)
+    if on
+      @turning << id unless @turning.includes?(id)
+      if ready(r)
+        add_record(st.find(id).as(ExtRecord), ->(ok : Bool) { turned_on(id, ok, done); nil })
+      else
+        @turning.delete(id)
+        done.call(false)
+      end
+    else
+      @turning.delete(id)
+      st.set_enabled(id, false)
+      @loaded.delete(id)
+      # Its button in the toolbar goes grey at once.
+      notify_change
+      remove_live(id, ->(ok : Bool) {
+        @lines << "#{r.name} could not be turned off." unless ok
+        done.call(ok)
+        nil
+      })
+    end
+    nil
+  end
+
+  # The engine answered a load the user asked for: only now is the extension recorded as on, and one that did not load
+  # as off, so the next start does not try it again unasked.
+  def turned_on(id : String, ok : Bool, done : Proc(Bool, Nil)) : Nil
+    @turning.delete(id)
+    found = st.find(id)
+    st.set_enabled(id, ok) if !found.nil? && found.as(ExtRecord).enabled != ok
+    notify_change
+    done.call(ok)
+    nil
+  end
+
+  def st : ExtensionStore
+    @store.as(ExtensionStore)
+  end
+
+  def stage_sweep : Nil
+    @store = ExtensionStore.new(@root, ui_locale)
+    st.sweep_staging
+    @later.call(0, -> { stage_check; nil })
+    nil
+  end
+
+  # Every enabled record is checked; the ones whose folder is ready are loaded.
+  def stage_check : Nil
+    @todo = [] of ExtRecord
+    load_order(st.list).each do |rec|
+      @todo << rec if ready(rec)
+    end
+    @later.call(0, -> { stage_list; nil })
+    nil
+  end
+
+  # What the engine holds, from the message loop. Its own built-ins are not ours and are left out.
+  def stage_list : Nil
+    @env.list_extensions do |items, hr|
+      mine = hr == 0 ? ours(items) : ours([] of ShimExtension)
+      @present = mine.map { |e| e.id }
+      wanted = @todo.map { |r| r.id }
+      @stale = mine.reject { |e| wanted.includes?(e.id) }
+      @stale_next = 0
+      @later.call(0, -> { drop_stale; nil })
+    end
+    nil
+  end
+
+  # Removes, one at a time, what the engine still holds for no enabled record.
+  def drop_stale : Nil
+    if @stale_next >= @stale.size
+      @later.call(0, -> { load_next; nil })
+      return nil
+    end
+    gone = @stale[@stale_next]
+    @stale_next += 1
+    remove_live(gone.id, ->(ok : Bool) {
+      @lines << "#{gone.name} could not be turned off." unless ok
+      @later.call(0, -> { drop_stale; nil })
+      nil
+    })
+    nil
+  end
+
+  # The next record is added, or counted when the engine has it already; the step after it is posted.
+  def load_next : Nil
+    if @next >= @todo.size
+      finish
+      return nil
+    end
+    rec = @todo[@next]
+    @next += 1
+    if @present.includes?(rec.id)
+      @loaded << rec.id
+      @later.call(0, -> { load_next; nil })
+    else
+      add_record(rec, ->(ok : Bool) { @later.call(0, -> { load_next; nil }); nil })
+    end
+    nil
+  end
+
+  # The time to the last load is printed once.
+  def finish : Nil
+    @elapsed = @clock.call - @started_at
+    STDERR.puts loaded_line(@loaded.size, @elapsed)
+    notify_change
+    @later.call(CHECK_START_MS, -> { check_at_start; nil })
+    @later.call(SCHEDULE_MS, -> { schedule_tick; nil })
+    nil
+  end
+
+  # The folder of an enabled record is the installed one: a folder that changed or went missing is
+  # made again from its package, with a line; a package that does not verify disables the record,
+  # with a line. True when the folder is ready to load.
+  def ready(rec : ExtRecord) : Bool
+    return true if st.intact?(rec.id)
+    folder = st.folder_of(rec.id)
+    missing = folder.nil? || !ExtFiles.here?(folder.as(String))
+    made = st.reinstall(rec.id)
+    if made.is_a?(ExtRecord)
+      @lines << reinstalled_line(rec.name, missing)
+      return true
+    end
+    st.set_enabled(rec.id, false)
+    @lines << not_verified_line(rec.name)
+    false
+  end
+
+  # Adds the record's folder to the normal profile. The ID the engine gives must be the record's, or the
+  # extension is removed and disabled. done gets whether it loaded.
+  def add_record(rec : ExtRecord, done : Proc(Bool, Nil)) : Nil
+    folder = st.folder_of(rec.id)
+    if folder.nil?
+      @lines << did_not_load_line(rec.name)
+      done.call(false)
+      return nil
+    end
+    # The renderers with no frame before the load: the one that appears with the extension is its worker.
+    asked = @env.process_infos do |flat, hr|
+      list : Array(Int32)? = nil
+      list = frameless_renderers(flat) if hr == 0
+      load_folder(rec, folder.as(String), list, done)
+      nil
+    end
+    load_folder(rec, folder.as(String), nil, done) unless asked
+    nil
+  end
+
+  def load_folder(rec : ExtRecord, folder : String, before : Array(Int32)?, done : Proc(Bool, Nil)) : Nil
+    unless wanted?(rec.id)
+      done.call(false)
+      return nil
+    end
+    @env.add_extension(folder) do |id, hr|
+      if hr != 0
+        goodnet_log("goodnet: the extension #{rec.id} could not be loaded (#{hresult(hr)})")
+        @lines << did_not_load_line(rec.name)
+        done.call(false)
+      elsif id != (@test_expected_id || rec.id)
+        turn_off_wrong(rec, id, done)
+      elsif !wanted?(rec.id)
+        remove_live(rec.id, ->(ok : Bool) { done.call(false); nil })
+      else
+        @loaded << rec.id
+        note_worker(rec.id, before)
+        done.call(true)
+      end
+      nil
+    end
+    nil
+  end
+
+  # Whether the extension is still installed and on: the user may have turned it off, or removed it,
+  # while the engine was loading it.
+  def wanted?(id : String) : Bool
+    r = st.find(id)
+    !r.nil? && (r.as(ExtRecord).enabled || @turning.includes?(id))
+  end
+
+  # A renderer with no frame that appeared with the extension, and only one did, is taken as its worker.
+  def note_worker(id : String, before : Array(Int32)?) : Nil
+    known = before
+    return nil if known.nil?
+    seen = known.as(Array(Int32))
+    @env.process_infos do |flat, hr|
+      if hr == 0
+        fresh = [] of Int32
+        frameless_renderers(flat).each { |p| fresh << p unless seen.includes?(p) }
+        @workers[id] = fresh[0] if fresh.size == 1
+      end
+      nil
+    end
+    nil
+  end
+
+  # The engine loaded the folder under another ID: that one is removed, and the record is disabled. An ID
+  # that a different installed record has is that record's, and is not removed.
+  def turn_off_wrong(rec : ExtRecord, reported : String, done : Proc(Bool, Nil)) : Nil
+    @lines << wrong_id_line(rec.name)
+    st.set_enabled(rec.id, false)
+    other = st.find(reported)
+    owned = !other.nil? && other.as(ExtRecord).id != rec.id
+    if reported.empty? || owned
+      done.call(false)
+    else
+      remove_live(reported, ->(ok : Bool) { done.call(false); nil })
+    end
+    nil
+  end
+
+  # Removes the extension with this ID from the profile, once. done gets true when it is gone (or was
+  # already gone), and false for a refusal, a failure, or no answer within REMOVE_DEADLINE_MS.
+  def remove_live(id : String, done : Proc(Bool, Nil)) : Nil
+    once = OnceAnswer.new(done)
+    @later.call(REMOVE_DEADLINE_MS, -> { once.give(false); nil })
+    @env.remove_extension(id) do |hr|
+      goodnet_log("goodnet: the extension #{id} could not be taken out of the page engine (#{hresult(hr)})") unless hr == 0 || hr == ALREADY_GONE
+      once.give(hr == 0 || hr == ALREADY_GONE)
+      nil
+    end
+    nil
+  end
+
+  # The normal environment the extensions run in, which their popups use too.
+  pub def env : WebEnv
+    @env
+  end
+
+  # The installed records, in the order the index keeps them; none before the store exists.
+  pub def records : Array(ExtRecord)
+    @store.nil? ? [] of ExtRecord : st.list
+  end
+
+  # Pins or unpins an installed extension; false when there is no such extension or it is not saved.
+  pub def set_pinned(id : String, on : Bool) : Bool
+    return false if @store.nil?
+    saved = st.set_pinned(id, on)
+    notify_change if saved
+    saved
+  end
+
+  # The pinned extensions, on or off, in the order they were pinned.
+  pub def pinned : Array(ExtRecord)
+    left = records.select { |r| r.pinned }
+    out = [] of ExtRecord
+    last = 0_i64
+    while out.size < left.size
+      nxt : ExtRecord? = nil
+      left.each do |r|
+        next unless r.pin_seq > last
+        if n = nxt
+          nxt = r if r.pin_seq < n.pin_seq
+        else
+          nxt = r
+        end
+      end
+      break if nxt.nil?
+      out << nxt.as(ExtRecord)
+      last = nxt.as(ExtRecord).pin_seq
+    end
+    out
+  end
+
+  # The address of the popup the manifest names, as the extension's own page; nil when it names none.
+  pub def popup_url(id : String) : String?
+    info = manifest_of(id)
+    return nil if info.nil?
+    page = popup_page(info.as(ManifestInfo).document)
+    return nil if page.nil?
+    "chrome-extension://#{id}/#{page.as(String)}"
+  end
+
+  # The icon of an installed extension drawn at want device pixels: the file pick_icon gives, read from its
+  # folder when it is within the caps. Cached per ID, version and size, misses too. nil when it has none
+  # or it does not decode.
+  pub def icon_for(id : String, want : Int32) : Image?
+    rec = @store.nil? ? nil : st.find(id)
+    return nil if rec.nil?
+    key = "#{id}\n#{rec.as(ExtRecord).version}\n#{want}"
+    return @icons[key] if @icons.has_key?(key)
+    img : Image? = nil
+    folder = st.folder_of(id)
+    info = manifest_of(id)
+    unless folder.nil? || info.nil?
+      file = pick_icon(info.as(ManifestInfo).document, want)
+      img = installed_icon(folder.as(String) + "\\" + file.as(String).split('/').join("\\")) unless file.nil?
+    end
+    @icons[key] = img
+    img
+  end
+
+  # The icon of an installed extension for a page of goodnet's, as a data address; nil when it has none. Cached like
+  # icon_for.
+  pub def icon_address(id : String) : String?
+    img = icon_for(id, PAGE_ICON)
+    return nil if img.nil?
+    key = "#{id}\n#{st.find(id).as(ExtRecord).version}"
+    return @addresses[key] if @addresses.has_key?(key)
+    @addresses[key] = png_url(halved(img, PAGE_ICON))
+  end
+
+  # The picture made half as large as often as it stays at least least wide: a manifest's icon may have 256 pixels a side.
+  def halved(img : Image, least : Int32) : Image
+    while img.width >= 2 * least && img.height >= 2 * least
+      w = img.width // 2
+      from = img
+      img = Image.new(w, from.height // 2, Array(UInt32).new(w * (from.height // 2)) { |i|
+        x = i % w * 2
+        y = i // w * 2
+        four = [from.pixels[y * from.width + x], from.pixels[y * from.width + x + 1], from.pixels[(y + 1) * from.width + x], from.pixels[(y + 1) * from.width + x + 1]]
+        [0, 8, 16, 24].sum { |s| (four.sum { |p| (p >> s) & 255_u32 } + 2_u32) // 4_u32 << s }
+      })
+    end
+    img
+  end
+
+  # The icon of a verified package, drawn at want device pixels: the file pick_icon gives, read from the
+  # package's archive in memory and decoded through a file in the staging folder that is removed again. Only
+  # a package whose signature was checked is read. Cached like icon_for.
+  pub def icon_from_package(pkg : CrxPackage, info : ManifestInfo, want : Int32) : Image?
+    key = "#{pkg.id}\n#{info.version}\n#{want}"
+    return @icons[key] if @icons.has_key?(key)
+    img : Image? = nil
+    s = @store
+    file = pick_icon(info.document, want)
+    unless s.nil? || file.nil?
+      root = s.as(ExtensionStore).root
+      entries = read_entries(pkg.bytes, root + "\\staging", pkg.archive_offset)
+      unless entries.nil?
+        data = entry_text(pkg.bytes, entries.as(Array(ArchiveEntry)), file.as(String), ICON_FILE_MAX)
+        img = decoded_icon(data, root) unless data.nil?
+      end
+    end
+    @icons[key] = img
+    img
+  end
+
+  # The picture in an installed icon file: nil when the file is over ICON_FILE_MAX or does not decode to
+  # within ICON_SIDE_MAX.
+  def installed_icon(path : String) : Image?
+    info = File.info?(path)
+    return nil if info.nil? || !icon_file_ok?(info.size.to_i64)
+    checked_icon(read_image(path))
+  end
+
+  # The picture of bytes, decoded through a file in root's staging folder, which is removed after.
+  def decoded_icon(bytes : String, root : String) : Image?
+    path = root + "\\staging\\icon-" + Random.hex(8) + ".png"
+    return nil unless File.write?(path, bytes).nil?
+    img = read_image(path)
+    File.delete(path) if File.exists?(path)
+    checked_icon(img)
+  end
+
+  def checked_icon(img : Image?) : Image?
+    return nil if img.nil?
+    picture = img.as(Image)
+    icon_side_ok?(picture.width, picture.height) ? picture : nil
+  end
+
+  # Removes an installed extension: it is switched off, unloaded from the engine (RemoveAsync, once, with
+  # the deadline), then its files are deleted. done gets whether it is gone.
+  pub def remove_extension(id : String, done : Proc(Bool, Nil)) : Nil
+    found = @store.nil? ? nil : st.find(id)
+    if found.nil?
+      done.call(false)
+      return nil
+    end
+    name = found.as(ExtRecord).name
+    @turning.delete(id)
+    st.set_enabled(id, false)
+    @loaded.delete(id)
+    @workers.delete(id)
+    remove_live(id, ->(ok : Bool) {
+      gone = ok && st.remove(id)
+      if !ok
+        @lines << "#{name} could not be removed."
+      elsif !gone
+        @lines << "#{name} was unloaded, but its files could not be deleted."
+      end
+      # Told once the list is without it: the install bar offers it again.
+      notify_change
+      done.call(gone)
+      nil
+    })
+    nil
+  end
+
+  # The checks due at start: the extensions whose last check is over a day old, or never was.
+  def check_at_start : Nil
+    now = @clock.call
+    st.list.each { |r| queue(r.id) if start_check?(r, now) }
+    run_next
+    nil
+  end
+
+  # Every SCHEDULE_MS: the checks that have come due, then the next one to run.
+  def schedule_tick : Nil
+    now = @clock.call
+    st.list.each { |r| queue(r.id) if due?(r, now) }
+    run_next
+    @later.call(SCHEDULE_MS, -> { schedule_tick; nil })
+    nil
+  end
+
+  def queue(id : String) : Nil
+    @queue << id unless @queue.includes?(id)
+    nil
+  end
+
+  # Starts the next queued check when none runs and no install is under way.
+  def run_next : Nil
+    while @update.nil? && !@queue.empty? && !@store.nil? && !installing?
+      id = @queue[0]
+      @queue = @queue.reject { |x| x == id }
+      answer(asked_of(id), nil) unless start_update(id)
+    end
+    nil
+  end
+
+  # A check for updates runs.
+  pub def checking? : Bool
+    !@update.nil?
+  end
+
+  # Checks an installed extension for the user. While another check or an install runs, this one waits its turn, before
+  # the ones that are only due; a check of the same extension that runs already is the answer. report gets the
+  # answer once it is over, an update in place included, or nil when the extension was removed meanwhile. False
+  # when it cannot be checked at all.
+  pub def check_for(id : String, report : Proc(CheckAnswer?, Nil)) : Bool
+    return false if @store.nil? || runtime_version.nil? || st.find(id).nil?
+    first = !@asked.has_key?(id)
+    list = @asked[id]? || [] of Proc(CheckAnswer?, Nil)
+    list << report
+    @asked[id] = list
+    return true if !first || (@update && @update_id == id)
+    others = @queue.reject { |x| x == id }
+    before = others.select { |x| @asked.has_key?(x) }
+    @queue = before + [id] + others.reject { |x| @asked.has_key?(x) }
+    run_next
+    true
+  end
+
+  # Checks every installed extension, one after another (the settings page's Check for updates). report gets all the
+  # answers at the end. False when there is none to check.
+  pub def check_all(report : Proc(Array(CheckAnswer), Nil)) : Bool
+    return false if @store.nil? || runtime_version.nil? || st.list.empty?
+    ids = st.list.map { |r| r.id }
+    round = CheckRound.new(ids.size, report)
+    ids.each do |id|
+      round.give(nil) unless check_for(id, ->(a : CheckAnswer?) { round.give(a); nil })
+    end
+    true
+  end
+
+  # Those who asked for a check of this extension; they are told once, by the caller.
+  def asked_of(id : String) : Array(Proc(CheckAnswer?, Nil))
+    list = @asked[id]? || [] of Proc(CheckAnswer?, Nil)
+    @asked.delete(id)
+    list
+  end
+
+  def answer(asked : Array(Proc(CheckAnswer?, Nil)), a : CheckAnswer?) : Nil
+    asked.each { |f| f.call(a) }
+    nil
+  end
+
+  # Starts the check of one installed extension on a thread. False when it cannot start.
+  def start_update(id : String) : Bool
+    return false if @update || installing? || @store.nil?
+    rt = runtime_version
+    rec = st.find(id)
+    return false if rt.nil? || rec.nil?
+    file = st.root + "\\staging\\" + id + "-" + Random.hex(8) + ".crx"
+    job = UpdateJob.new(id, rec.as(ExtRecord).version, rt.as(String), file)
+    @update = job
+    @update_id = id
+    job.start
+    @later.call(UPDATE_POLL_MS, -> { poll_update; nil })
+    true
+  end
+
+  def poll_update : Nil
+    j = @update
+    return nil if j.nil?
+    job = j.as(UpdateJob)
+    unless job.done?
+      @later.call(UPDATE_POLL_MS, -> { poll_update; nil })
+      return nil
+    end
+    job.join
+    @update = nil
+    apply_check(job)
+    run_next
+    nil
+  end
+
+  # Applies what a check gave, on the message loop: its time is noted, and a package is applied. Those who asked are
+  # told when that is over.
+  def apply_check(job : UpdateJob) : Nil
+    asked = asked_of(@update_id)
+    rec = st.find(@update_id)
+    if rec.nil?
+      # Removed meanwhile: the bar that asked has its offer again.
+      answer(asked, nil)
+      return nil
+    end
+    r = rec.as(ExtRecord)
+    now = @clock.call
+    case job.result
+    when UpdateResult::NoUpdate
+      st.record_check(r.id, now, true)
+      notify_change
+      answer(asked, CheckAnswer.new(CheckResult::Current, r.name))
+    when UpdateResult::Failed
+      st.record_check(r.id, now, false)
+      offered = job.failure == OLDER ? "" : job.version
+      @lines << (job.failure == OLDER ? OLDER : "Update to #{offered} failed; still on #{r.version}.") unless job.version.empty?
+      notify_change
+      answer(asked, CheckAnswer.new(offered.empty? ? CheckResult::Unchecked : CheckResult::Failed, r.name, offered, job.failure))
+    when UpdateResult::Package
+      st.record_check(r.id, now, true)
+      id = r.id
+      name = r.name
+      version = job.version
+      if pkg = job.package
+        apply_package(r, pkg, version, -> { answer(asked, applied(id, name, version)); nil })
+      end
+    end
+    nil
+  end
+
+  # What became of the version the Store offered, once it was applied; nil when the extension is gone.
+  def applied(id : String, name : String, version : String) : CheckAnswer?
+    found = st.find(id)
+    return nil if found.nil?
+    r = found.as(ExtRecord)
+    result = CheckResult::Failed
+    if r.version == version
+      result = CheckResult::Updated
+    elsif r.pending == version
+      result = CheckResult::Waiting
+    elsif (no = r.declined) && version_order(version, no) <= 0
+      result = CheckResult::Skipped
+    end
+    CheckAnswer.new(result, name, version)
+  end
+
+  # A verified package of an installed extension. A version that is not newer, or that the user turned down, is
+  # left alone. One that grows the permissions or hosts waits for the user's yes; any other installs. done runs once
+  # that is over.
+  def apply_package(rec : ExtRecord, pkg : CrxPackage, offered : String, done : Proc(Nil)) : Nil
+    old = rec.copy
+    made = store_package(rec, pkg, offered)
+    if made.nil?
+      notify_change
+      done.call
+      return nil
+    end
+    switch_to(made.as(ExtRecord), old, done)
+    nil
+  end
+
+  # Writes the package. The record to load now, or nil when there is none: it is refused, left alone, or waits.
+  def store_package(rec : ExtRecord, pkg : CrxPackage, offered : String) : ExtRecord?
+    info = package_info(pkg)
+    if info.nil? || info.as(ManifestInfo).version != offered
+      @lines << "Update to #{offered} failed; still on #{rec.version}."
+      return nil
+    end
+    fresh = info.as(ManifestInfo)
+    new_v = fresh.version
+    return nil if version_order(new_v, rec.version) <= 0
+    declined = rec.declined
+    return nil if !declined.nil? && version_order(new_v, declined.as(String)) <= 0
+    return nil if rec.pending == new_v
+    old_info = st.version_manifest(rec.id, rec.version)
+    grown = old_info.nil? || change_of(old_info.as(ManifestInfo), fresh) == UpdateChange::Grown
+    made = st.write_update(pkg, grown)
+    if made.is_a?(String)
+      @lines << "Update to #{new_v} failed; still on #{rec.version}."
+      return nil
+    end
+    grown ? nil : made.as(ExtRecord)
+  end
+
+  # Makes new_rec the loaded version in place of old. Its folder is loaded and the old one goes once that has
+  # loaded; a failed load puts the old record back, and the old folder stays. A disabled one is not loaded. done runs
+  # once that is over.
+  def switch_to(new_rec : ExtRecord, old : ExtRecord, done : Proc(Nil)) : Nil
+    unless new_rec.enabled
+      st.finish_update(new_rec.id)
+      notify_change
+      done.call
+      return nil
+    end
+    add_record(new_rec, ->(ok : Bool) {
+      if ok
+        st.finish_update(new_rec.id)
+        @lines << "Updated #{new_rec.name} to #{new_rec.version}."
+      else
+        st.restore(old, new_rec.version)
+        @lines << "Update to #{new_rec.version} failed; still on #{old.version}."
+      end
+      notify_change
+      done.call
+      nil
+    })
+    nil
+  end
+
+  # The owner's yes to a waiting update: it is made the current version and loaded as above. False when nothing waits.
+  pub def allow_update(id : String) : Bool
+    return false if @store.nil? || installing?
+    found = st.find(id)
+    return false if found.nil? || found.as(ExtRecord).pending.nil?
+    old = found.as(ExtRecord).copy
+    made = st.activate(id)
+    if made.nil?
+      @lines << "Update to #{old.pending} failed; still on #{old.version}."
+      notify_change
+      return false
+    end
+    switch_to(made.as(ExtRecord), old, -> { nil })
+    true
+  end
+
+  # The owner's no to a waiting update: it is put aside and not offered again. True when it is put aside.
+  pub def keep_update(id : String) : Bool
+    return false if @store.nil?
+    saved = st.decline(id)
+    notify_change
+    saved
+  end
+
+  # The update waiting for id, with the lines the user has not yet seen; nil when none waits.
+  pub def waiting_update(id : String) : WaitingUpdate?
+    return nil if @store.nil?
+    found = st.find(id)
+    return nil if found.nil?
+    r = found.as(ExtRecord)
+    waiting = r.pending
+    return nil if waiting.nil?
+    fresh = st.version_manifest(id, waiting.as(String))
+    return nil if fresh.nil?
+    old = st.version_manifest(id, r.version)
+    lines = old.nil? ? permission_lines(fresh.as(ManifestInfo)) : new_lines(old.as(ManifestInfo), fresh.as(ManifestInfo))
+    WaitingUpdate.new(r.name, waiting.as(String), lines)
+  end
+
+  # Whether any extension has an update waiting for the user: the puzzle button's dot.
+  pub def any_waiting? : Bool
+    return false if @store.nil?
+    st.list.any? { |r| !r.pending.nil? }
+  end
+
+  # The manifest of a verified package, read in memory; nil when it has none to read.
+  def package_info(pkg : CrxPackage) : ManifestInfo?
+    entries = read_entries(pkg.bytes, st.root + "\\staging", pkg.archive_offset)
+    return nil if entries.nil?
+    list = entries.as(Array(ArchiveEntry))
+    text = manifest_text(pkg.bytes, list)
+    return nil if text.nil?
+    info = read_manifest(text.as(String))
+    return nil if info.nil?
+    bytes = pkg.bytes
+    st.localize_with(pkg.id, info.as(ManifestInfo), ->(loc : String) : String? { entry_text(bytes, list, "_locales/" + loc + "/messages.json", MESSAGES_MAX.to_i64) })
+  end
+
+  # The manifest of an installed extension, read from its folder; nil when it cannot be read.
+  pub def manifest_of(id : String) : ManifestInfo?
+    folder = @store.nil? ? nil : st.folder_of(id)
+    return nil if folder.nil?
+    text = File.read?(folder.as(String) + "\\manifest.json")
+    return nil unless text.is_a?(String)
+    info = read_manifest(text.as(String))
+    return nil if info.nil?
+    st.localize_manifest(id, folder.as(String), info.as(ManifestInfo))
+  end
+
+  # The line that says what goodnet does not support in an extension, or nil for none.
+  pub def note_of(id : String) : String?
+    info = manifest_of(id)
+    return nil if info.nil?
+    note_line(permission_lines(info.as(ManifestInfo)))
+  end
+
+  # The address of the extension's options page, or nil when its manifest names none goodnet can open.
+  pub def options_url(id : String) : String?
+    info = manifest_of(id)
+    return nil if info.nil?
+    doc = info.as(ManifestInfo).document
+    page = doc["options_page"]?
+    if page.nil?
+      ui = doc["options_ui"]?
+      inner = ui.nil? ? nil : ui.as(Any).as_h?
+      page = inner.nil? ? nil : inner.as(Hash(String, Any))["page"]?
+    end
+    return nil if page.nil?
+    name = page.as(Any).as_s?
+    return nil if name.nil? || !safe_page?(name.as(String))
+    "chrome-extension://#{id}/#{name}"
+  end
+
+  # Reads the private memory of the extensions that are loaded, from the engine's process list. The
+  # workers are found as in src/extensions/memory_share. done gets the figures by ID, once; it gets none
+  # when the engine does not answer.
+  pub def read_memory(&done : Hash(String, ExtMemory) -> Nil) : Nil
+    @@memory_reads += 1
+    ids = [] of String
+    @loaded.each do |id|
+      r = @store.nil? ? nil : st.find(id)
+      ids << id unless r.nil? || !r.as(ExtRecord).enabled
+    end
+    asked = @env.process_infos do |flat, hr|
+      mem = {} of String => ExtMemory
+      if hr == 0
+        mem = resolve(ids, @workers, frameless_renderers(flat))
+        mem.each_value do |m|
+          if m.state == MemoryState::Figures
+            bytes = private_bytes(m.pid.to_u32)
+            if bytes.nil?
+              m.state = MemoryState::Unknown
+            else
+              m.bytes = bytes.as(UInt64)
+            end
+          end
+        end
+      end
+      done.call(mem)
+      nil
+    end
+    done.call({} of String => ExtMemory) unless asked
+    nil
+  end
+end

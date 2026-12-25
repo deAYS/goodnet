@@ -1,0 +1,352 @@
+# The new tab's options (new_tab.background, new_tab.shortcuts, new_tab.shortcut_rows and the picture
+# behind them) in browser windows without a page engine:
+# - the default look is the globe, shortcuts shown in two rows: the globe is drawn, and eight slots
+#   lay out in two rows of four;
+# - each background draws what it names: plain draws no globe, the gradient draws discs in the accent
+#   none of whose colours is lighter than the light surface, and a picture is drawn cover-fit under a
+#   scrim of the surface colour;
+# - hidden shortcuts draw no tile and take no slot, one row lays out four tiles in one row;
+# - a file that is not a png or jpg, is over 20 MB or cannot be read is refused and changes nothing, and
+#   a png is copied into the picture folder and becomes the background;
+# - a background change reaches every open window at once and cross-fades: at Full it runs past 100 ms
+#   and is done by 400 ms, at Reduced it is done by 150 ms, at Off it is at once; the frame loop idles
+#   after each change at all three levels;
+# - one of the user's pictures chosen after another cross-fades from the one that showed to the one chosen, with no other
+#   in between, also when it ends the daily change;
+# - unknown values are refused and change nothing.
+# Prints `new_tab_options ok` and exits 0, or the reason and 1.
+
+module tests/frame/new_tab_options_test
+
+import std/file::{File}
+import github.com/tuntii/kilim/kilim/canvas::{Color, Image, Shape}
+import github.com/tuntii/kilim/kilim/geom::{Rect}
+import github.com/tuntii/kilim/kilim/testing::{RecordCanvas}
+import github.com/tuntii/kilim/kilim/clock::{Clock}
+import github.com/tuntii/kilim/kilim/event::*
+import github.com/tuntii/kilim/kilim/animation::{Motion, MotionLevel}
+import std/json::{Any}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/app/new_tab_picture::{picture_ok?, kept_pictures, PICTURE_MAX_BYTES}
+import src/app/walls::{wall_of, day_of, OWN}
+import src/frame/new_tab::{tile_rect, TILE_H, TILE_GAP}
+import src/frame/new_tab_look::{NewTabBackground, NewTabLook, GRADIENT_STEPS}
+import src/store/image_file::{write_image, PNG_FORMAT}
+import src/suggest/shortcuts::{Tile}
+import tests/support/record_rig::{Folders, make_app}
+
+PERIOD = 10.0
+START = 100000.0
+# The window is 760 wide and 600 high, so the page has room for two rows of four tiles.
+WIDE = 804_f32
+HIGH = 600_f32
+# A tile or an Add tile is drawn as a rounded rectangle of the tile's size.
+TILE_CALL_SUFFIX = ",150.0,92.0,10.0"
+
+def fail(why : String) : NoReturn
+  puts "new_tab_options FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+# A canvas that also keeps the colour of each filled shape and rectangle, and of each picture drawn.
+class Painted < RecordCanvas
+  getter colours : Array(Color) = [] of Color
+  getter rects : Array(Tuple(Rect, Color)) = [] of Tuple(Rect, Color)
+  getter pictures : Array(Rect) = [] of Rect
+  # The width in pixels of each picture drawn, which tells one from another.
+  getter widths : Array(Int32) = [] of Int32
+
+  pub def fill_shape(s : Shape, c : Color) : Nil
+    super
+    @colours << c
+  end
+
+  pub def fill_rect(r : Rect, c : Color) : Nil
+    super
+    @rects << {r, c}
+  end
+
+  pub def draw_image(img : Image, r : Rect, opacity : Float32) : Nil
+    super
+    @pictures << r
+    @widths << img.width
+  end
+
+  # How many calls start with the prefix.
+  def drawn(prefix : String) : Int32
+    calls.select { |s| s.starts_with?(prefix) }.size
+  end
+
+  # How many tiles (or Add tiles) are drawn.
+  def tiles : Int32
+    calls.select { |s| s.starts_with?("fill_round") && s.ends_with?(TILE_CALL_SUFFIX) }.size
+  end
+end
+
+def luminance(c : Color) : Float32
+  0.299_f32 * c.r.to_f32 + 0.587_f32 * c.g.to_f32 + 0.114_f32 * c.b.to_f32
+end
+
+# Steps every window one fake frame at a time for ms.
+def frames(wins : Array(BrowserWindow), ms : Float64) : Nil
+  t = Clock.now_ms
+  stop = t + ms
+  while t < stop - 0.001
+    t += PERIOD
+    Clock.fake = t
+    wins.each { |bw| bw.window.step }
+  end
+end
+
+# No window animates and none owes a frame.
+def idle?(wins : Array(BrowserWindow)) : Bool
+  wins.all? { |bw| !bw.window.animating? && !bw.window.ui.needs_frame? }
+end
+
+# What the new tab draws now, with its page laid out.
+def paint(bw : BrowserWindow) : Painted
+  bw.window.step
+  c = Painted.new
+  bw.new_tab_page.draw(c)
+  c
+end
+
+# Eight tiles with an address each.
+def full_slots : Array(Tile?)
+  list = [] of Tile?
+  i = 0
+  while i < 8
+    list << Tile.new("Site #{i}", "https://site#{i}.test/")
+    i += 1
+  end
+  list
+end
+
+def check_default(bw : BrowserWindow) : Nil
+  expect(bw.new_tab_page.look.same?(NewTabLook.standard), "the default look is not the standard one")
+  expect(bw.new_tab_page.look.background == NewTabBackground::Globe, "the default background is not the globe")
+  c = paint(bw)
+  expect(c.drawn("stroke_shape ") > 0, "the default background draws no globe")
+  bw.new_tab_page.set_slots(full_slots)
+  bw.window.step
+  expect(bw.new_tab_page.capacity == 8, "two rows hold #{bw.new_tab_page.capacity} slots, want 8")
+  expect(bw.new_tab_page.rect_of(4).y - bw.new_tab_page.rect_of(0).y == TILE_H + TILE_GAP, "the second row is not one row under the first")
+  expect(bw.new_tab_page.rect_of(0).x == tile_rect(bw.new_tab_page.bounds, 0, 8).x, "the first tile is not where the grid puts it")
+  puts "the default look draws the globe with eight slots in two rows"
+  bw.new_tab_page.set_slots([] of Tile?)
+end
+
+def check_backgrounds(bw : BrowserWindow) : Nil
+  surface = bw.title_bar.palette.surface
+  bw.new_tab_look = NewTabLook.new(NewTabBackground::Plain, true, 2)
+  plain = paint(bw)
+  bw.new_tab_look = NewTabLook.new(NewTabBackground::Globe, true, 2)
+  globe = paint(bw)
+  # The search box's glyph is two strokes of its own; the globe adds its own (one stroke per depth, the
+  # back, the ring and the smile). A background is drawn in faint ink, which the search box never is.
+  expect(globe.drawn("stroke_shape ") - plain.drawn("stroke_shape ") >= 3, "plain draws the globe")
+  expect(plain.colours.none? { |c| c.a < 255_u8 }, "plain draws a background in faint ink")
+
+  bw.new_tab_look = NewTabLook.new(NewTabBackground::Gradient, true, 2)
+  g = paint(bw)
+  discs = g.colours.select { |c| c.a < 255_u8 }
+  expect(discs.size == GRADIENT_STEPS, "the gradient draws #{discs.size} discs, want #{GRADIENT_STEPS}")
+  discs.each do |c|
+    expect(luminance(c) <= luminance(surface), "a gradient colour is lighter than the light surface")
+  end
+  puts "plain has no globe, the gradient never reaches a pixel lighter than the light surface"
+
+  pixels = Array(UInt32).new(40 * 20, 0xff3366aa_u32)
+  bw.new_tab_picture = Image.new(40, 20, pixels)
+  bw.new_tab_look = NewTabLook.new(NewTabBackground::Picture, true, 2)
+  p = paint(bw)
+  page = bw.new_tab_page.bounds
+  expect(p.pictures.size == 1, "the picture is drawn #{p.pictures.size} times")
+  d = p.pictures[0]
+  expect(d.w >= page.w - 0.5_f32 && d.h >= page.h - 0.5_f32, "the picture does not cover the page")
+  expect((d.w - page.w).abs < 0.5_f32 || (d.h - page.h).abs < 0.5_f32, "the picture is not cover-fit to one side")
+  expect(p.rects.any? { |r| r[0].w == page.w && r[0].h == page.h && r[1].a == 76_u8 }, "no 30 % scrim of the surface over the picture")
+  bw.new_tab_picture = nil
+  bw.new_tab_look = NewTabLook.standard
+  puts "each background draws: the picture cover-fit under a 30 % scrim"
+end
+
+def check_shortcuts(bw : BrowserWindow) : Nil
+  page = bw.new_tab_page
+  page.set_slots(full_slots)
+  bw.window.step
+  one = NewTabLook.new(NewTabBackground::Globe, true, 1)
+  bw.new_tab_look = one
+  bw.window.step
+  expect(page.capacity == 4, "one row holds #{page.capacity} slots, want 4")
+  expect(page.rect_of(3).y == page.rect_of(0).y, "one row is not one row")
+  expect(page.slot_at(page.rect_of(5).x + 2_f32, page.rect_of(5).y + 2_f32) == -1, "a slot past the first row is hit")
+  hidden = NewTabLook.new(NewTabBackground::Globe, false, 2)
+  bw.new_tab_look = hidden
+  c = paint(bw)
+  expect(page.capacity == 0, "hidden shortcuts hold #{page.capacity} slots")
+  expect(c.tiles == 0, "hidden shortcuts draw a tile or the add tile")
+  expect(page.add_slot.nil?, "hidden shortcuts keep an add slot")
+  bw.new_tab_look = NewTabLook.standard
+  bw.window.step
+  expect(page.capacity == 8, "shown shortcuts hold #{page.capacity} slots")
+  page.set_slots([] of Tile?)
+  puts "hidden shortcuts draw none, one row lays out one row, two rows lay out two"
+end
+
+# The picture file rules: png and jpg up to 20 MB, nothing else.
+def check_picture_rules : Nil
+  expect(picture_ok?("C:/pics/a.png", 1000_i64), "a png is refused")
+  expect(picture_ok?("C:/pics/a.JPG", 1000_i64), "a jpg is refused")
+  expect(picture_ok?("C:/pics/a.jpeg", 1000_i64), "a jpeg is refused")
+  expect(!picture_ok?("C:/pics/a.gif", 1000_i64), "a gif is taken")
+  expect(!picture_ok?("C:/pics/a.bmp", 1000_i64), "a bmp is taken")
+  expect(picture_ok?("C:/pics/a.png", PICTURE_MAX_BYTES), "a 20 MB picture is refused")
+  expect(!picture_ok?("C:/pics/a.png", PICTURE_MAX_BYTES + 1_i64), "a picture over 20 MB is taken")
+  expect(!picture_ok?("C:/pics/a.png", 0_i64), "an empty picture is taken")
+  puts "pictures: png and jpg up to 20 MB only"
+end
+
+def check_settings(app : GoodnetApp, f : Folders, wins : Array(BrowserWindow)) : Nil
+  refused = [["new_tab.background", "wavy"], ["new_tab.shortcut_rows", "3"], ["new_tab.shortcuts", "maybe"], ["new_tab.picture", "x"]]
+  refused.each do |pair|
+    expect(!app.choose_setting(pair[0], Any.new(pair[1])), "#{pair[0]}: #{pair[1]} was accepted")
+  end
+  expect(wins.all? { |bw| bw.new_tab_page.look.same?(NewTabLook.standard) }, "a refused value changed a window")
+  puts "unknown new tab values are refused"
+
+  app.new_tab_dir = File.join(f.root, "newtab")
+  gif = File.join(f.root, "pick.gif")
+  File.write(gif, "GIF89a")
+  Motion.level = MotionLevel::Off
+  app.new_tab_picture_picked(gif)
+  expect(wins.all? { |bw| bw.new_tab_page.look.background == NewTabBackground::Globe }, "a refused gif changed the background")
+  expect(!File.exists?(File.join(app.new_tab_dir, "picture.png")), "a refused gif was copied")
+  bad = File.join(f.root, "bad.png")
+  File.write(bad, "not a picture")
+  app.new_tab_picture_picked(bad)
+  expect(wins.all? { |bw| bw.new_tab_page.look.background == NewTabBackground::Globe }, "an unreadable png changed the background")
+  expect(!File.exists?(File.join(app.new_tab_dir, "picture.png")), "an unreadable png was copied")
+  puts "a file that is not a picture is refused and changes nothing"
+
+  png = File.join(f.root, "pick.png")
+  write_image(png, Image.new(4, 2, Array(UInt32).new(8, 0xff66aa33_u32)), PNG_FORMAT)
+  app.new_tab_picture_picked(png)
+  expect(wins.all? { |bw| bw.new_tab_page.look.background == NewTabBackground::Picture }, "the picture did not reach every window")
+  expect(File.exists?(File.join(app.new_tab_dir, "picture.png")), "the picture was not copied")
+  expect(wins.all? { |bw| paint(bw).pictures.size == 1 }, "a window does not draw the picture")
+  puts "a png is copied and becomes the background in every window"
+end
+
+# Each level: the change reaches both windows at once, cross-fades for its time, and the loop idles.
+def check_motion(app : GoodnetApp, wins : Array(BrowserWindow), level : MotionLevel) : Nil
+  Motion.level = level
+  app.choose_setting("new_tab.background", Any.new("plain"))
+  expect(wins.all? { |bw| bw.new_tab_page.look.background == NewTabBackground::Plain }, "#{level}: the background did not reach both windows")
+  case level
+  when MotionLevel::Full
+    expect(wins.all? { |bw| bw.new_tab_fading? }, "#{level}: no cross-fade runs")
+    frames(wins, 100.0)
+    expect(wins.all? { |bw| bw.new_tab_fading? }, "#{level}: the cross-fade ends before 100 ms")
+    frames(wins, 300.0)
+  when MotionLevel::Reduced
+    frames(wins, 150.0)
+  else
+    expect(wins.all? { |bw| !bw.new_tab_fading? }, "#{level}: the cross-fade is not at once")
+    frames(wins, 50.0)
+  end
+  expect(wins.all? { |bw| !bw.new_tab_fading? }, "#{level}: the cross-fade does not end")
+  expect(idle?(wins), "#{level}: the frame loop does not idle after the change")
+  expect(app.choose_setting("new_tab.shortcut_rows", Any.new("1")), "#{level}: the rows were not saved")
+  expect(wins.all? { |bw| bw.new_tab_page.look.rows == 1 }, "#{level}: the rows did not reach both windows")
+  frames(wins, 400.0)
+  expect(idle?(wins), "#{level}: the frame loop does not idle after the rows change")
+  app.choose_setting("new_tab.shortcut_rows", Any.new("2"))
+  app.choose_setting("new_tab.background", Any.new("globe"))
+  frames(wins, 400.0)
+  puts "#{level}: both windows took the change, the cross-fade ended, the loop idle after"
+end
+
+# Every window fades from the picture of one width to the one of another, and ends on it.
+def fades(wins : Array(BrowserWindow), from : Int32, to : Int32, what : String) : Nil
+  frames(wins, 100.0)
+  wins.each do |bw|
+    seen = paint(bw).widths
+    expect(bw.new_tab_fading? && seen == [from, to], "#{what}: in the cross-fade the pictures #{seen} are drawn, want #{[from, to]}")
+  end
+  frames(wins, 300.0)
+  wins.each do |bw|
+    seen = paint(bw).widths
+    expect(!bw.new_tab_fading? && seen == [to], "#{what}: after the cross-fade the pictures #{seen} are drawn, want #{to}")
+  end
+  expect(idle?(wins), "#{what}: the frame loop does not idle after the cross-fade")
+end
+
+# The user's pictures one after another at Full: the first is 4 pixels wide, the others 40 and 10.
+def check_own_pictures(app : GoodnetApp, f : Folders, wins : Array(BrowserWindow)) : Nil
+  Motion.level = MotionLevel::Off
+  [40, 10].each do |w|
+    path = File.join(f.root, "own-#{w}.png")
+    write_image(path, Image.new(w, 5, Array(UInt32).new(w * 5, 0xff2244cc_u32)), PNG_FORMAT)
+    app.new_tab_picture_picked(path)
+  end
+  own = kept_pictures(app.new_tab_dir)
+  expect(own.size == 3, "the pictures are #{own}")
+  sizes = {own[0] => 4, own[1] => 40, own[2] => 10}
+  app.choose_wall(OWN + own[0])
+  Motion.level = MotionLevel::Full
+  app.choose_wall(OWN + own[1])
+  fades(wins, 4, 40, "a picture after another")
+
+  # A day on which the picture that shows is not the one chosen before the daily change.
+  days = ["2026-12-10", "2026-12-11"]
+  day = days.find { |d| wall_of("picture", "", own, true, day_of(d)) != OWN + own[1] }.as(String)
+  app.today = -> { day }
+  app.choose_setting("new_tab.daily", Any.new(true))
+  frames(wins, 400.0)
+  shown = own.find { |n| OWN + n == wins[0].new_tab_page.look.wall }.as(String)
+  expect(shown != own[1], "the picture of the day is the one chosen before")
+  last = own.find { |n| n != own[1] && n != shown }.as(String)
+  app.choose_wall(OWN + last)
+  fades(wins, sizes[shown], sizes[last], "a picture that ends the daily change")
+  app.choose_setting("new_tab.background", Any.new("globe"))
+  frames(wins, 400.0)
+  puts "one picture after another cross-fades from the one that showed to the one chosen"
+end
+
+def main : Int32
+  Clock.fake_period = PERIOD
+  Clock.fake = START
+  Motion.level = MotionLevel::Off
+  f = Folders.new("new-tab-options")
+  app = make_app(f)
+  bw1 = app.open
+  bw2 = app.open
+  wins = [bw1, bw2]
+  # A new tab in each window, so its page is the one laid out and drawn.
+  wins.each do |bw|
+    bw.window.inject Resize.new(WIDE, HIGH)
+    bw.new_tab(nil)
+  end
+  frames(wins, 40.0)
+  check_default(bw1)
+  check_backgrounds(bw1)
+  check_shortcuts(bw1)
+  check_picture_rules
+  check_settings(app, f, wins)
+  check_motion(app, wins, MotionLevel::Full)
+  check_motion(app, wins, MotionLevel::Reduced)
+  check_motion(app, wins, MotionLevel::Off)
+  check_own_pictures(app, f, wins)
+  bw3 = app.open
+  expect(bw3.new_tab_page.look.background == NewTabBackground::Globe, "a window opened later has the wrong background")
+  puts "new_tab_options ok"
+  0
+end
+
+exit main

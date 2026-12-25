@@ -1,0 +1,192 @@
+# Saving with Ctrl+D in a real window (pages from https://gn.test/, no real input: window
+# messages and the card's own seams only): the first Ctrl+D saves the page into "Bookmarks",
+# fills the star before the key handler returns and opens the card, headed "Bookmark added",
+# which never takes the keyboard; a second Ctrl+D closes the card and a third opens it again
+# headed "Edit bookmark"; saving another page after choosing the folder "Work" puts it in
+# "Work"; Remove deletes the bookmark, the star empties, the Undo note shows and a click on
+# it restores the bookmark at its place; an alias change then Undo puts the old alias back;
+# a minimise closes the card keeping the bookmark; Ctrl+D in a private window saves a bookmark
+# that is in bookmarks.json once written.
+# Prints `bookmark save ok` and exits 0, or the reason and 1.
+
+@[Unsafe("reads the keyboard focus")]
+module tests/app/bookmark_save_test
+
+import std/file::{File}
+import std/time::{Time}
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import github.com/tuntii/kilim/kilim/popup::{Popup}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/frame/bookmark_card::{BookmarkCard, HEADING_ADDED, HEADING_EDIT}
+import src/frame/restore_note::{RestoreNote}
+import src/store/bookmarks::{BookmarkNode, ROOT_ID}
+import tests/support/private_rig::{Rig}
+import tests/support/record_rig::{HOST, Folders, make_app, arrived}
+import tests/support/store_rig::{read_bytes, contains?}
+
+@[Link("user32")]
+lib LibBookmarkSave
+  fun GetFocus : Void*
+end
+
+NOW = [1_000_000_i64]
+VK_TAB = 0x09
+VK_RETURN = 0x0D
+
+def expect(ok : Bool, what : String) : Nil
+  Rig.expect(ok, what)
+end
+
+def ctrl_d(bw : BrowserWindow) : Nil
+  HeldKeys.fake = [0x11]
+  bw.message(0x0100_u32, 0x44_u64, 1_i64)
+  HeldKeys.fake = [] of Int32
+end
+
+def card_of : BookmarkCard
+  c = BookmarkCard.shown
+  Rig.fail("no card is up") if c.nil?
+  c.as(BookmarkCard)
+end
+
+def saved(bw : BrowserWindow, app : GoodnetApp, url : String) : BookmarkNode
+  found = app.bookmarks.by_url(url)
+  Rig.fail("#{url} is not bookmarked") if found.empty?
+  found[0]
+end
+
+def note_of : RestoreNote
+  n = RestoreNote.shown
+  Rig.fail("no note is up") if n.nil?
+  n.as(RestoreNote)
+end
+
+def main : Int32
+  Rig.name = "bookmark_save"
+  HeldKeys.fake = [] of Int32
+  f = Folders.new("bookmark-save")
+  f.page("a.html", "<!doctype html><title>Alpha page</title>")
+  f.page("b.html", "<!doctype html><title>Bee page</title>")
+  f.page("c.html", "<!doctype html><title>Gee page</title>")
+  BookmarkCard.clock = -> { NOW[0] }
+  RestoreNote.clock = -> { NOW[0] }
+  app = make_app(f)
+  bw = app.open(HOST + "a.html")
+  t = bw.active_tab
+  Rig.pump(bw, "the first page") { !t.page.nil? && !t.loading && t.last_nav_ok == true && app.store.open? && bw.toolbar.star.shown? }
+  star = bw.toolbar.star
+  expect(!star.filled, "the star is filled before any save")
+
+  # Ctrl+D saves at once, into Bookmarks, and fills the star before the handler returns.
+  started = Time.monotonic
+  ctrl_d(bw)
+  expect(star.filled && !BookmarkCard.shown.nil?, "after Ctrl+D the star is #{star.filled} and a card is #{!BookmarkCard.shown.nil?}")
+  bw.window.step
+  puts "Ctrl+D to the next paint: #{((Time.monotonic - started).total_seconds * 1000.0).round(1)} ms"
+  a = saved(bw, app, HOST + "a.html")
+  expect(a.parent_id == ROOT_ID && a.title == "Alpha page", "the bookmark is in #{a.parent_id} as #{a.title.inspect}")
+  puts "Ctrl+D saves into Bookmarks and the star is filled before the handler returns"
+
+  # The same Ctrl+D opened the card, headed "Bookmark added"; it never takes the keyboard.
+  card = card_of
+  expect(card.heading == HEADING_ADDED && card.id == a.id, "the card is headed #{card.heading.inspect}")
+  p = card.popup.as(Popup)
+  expect(LibBookmarkSave.GetFocus != p.window.handle, "the card took the keyboard")
+  expect(!bw.address_box.focused && card.name.selected_text == "Alpha page", "the name is not selected")
+  puts "the first Ctrl+D opens the card headed Bookmark added; it never takes the keyboard"
+
+  # A second Ctrl+D closes it; a third, on the saved page, opens it headed Edit bookmark.
+  ctrl_d(bw)
+  expect(BookmarkCard.shown.nil? && star.filled, "the second Ctrl+D left a card up or the star empty")
+  ctrl_d(bw)
+  card = card_of
+  expect(card.heading == HEADING_EDIT, "the card is headed #{card.heading.inspect}")
+  puts "a second Ctrl+D closes the card; a page already saved opens it headed Edit bookmark"
+
+  # The folder "Work", chosen in the card, takes the page and the next one.
+  card.start_new_folder
+  card.text("Work")
+  card.key(VK_RETURN, false, false, false)
+  NOW[0] += 1000_i64
+  expect(card.done, "Done did nothing")
+  work = app.bookmarks.children(ROOT_ID).find { |n| n.folder? && n.title == "Work" }
+  expect(!work.nil? && saved(bw, app, HOST + "a.html").parent_id == work.as(BookmarkNode).id, "the page is not in Work")
+  work_id = work.as(BookmarkNode).id
+  bw.submit("gn.test/b.html")
+  arrived(bw, t, HOST + "b.html", "the second page")
+  expect(!star.filled, "the star is filled on an unsaved page")
+  ctrl_d(bw)
+  b = saved(bw, app, HOST + "b.html")
+  expect(star.filled && b.parent_id == work_id, "the second page is in #{b.parent_id}, want Work #{work_id}")
+  expect(card_of.heading == HEADING_ADDED, "the card of the second page is headed #{card_of.heading.inspect}")
+  card_of.escape
+  puts "saving another page after choosing Work puts it in Work"
+
+  # Remove, the Undo note, Undo.
+  siblings = app.bookmarks.children(work_id).map { |n| n.id }
+  ctrl_d(bw)
+  NOW[0] += 1000_i64
+  card_of.remove
+  expect(BookmarkCard.shown.nil? && !star.filled && app.bookmarks.by_url(HOST + "b.html").empty?, "Remove left the star #{star.filled}")
+  note = note_of
+  expect(note.text == "Bookmark deleted", "the note says #{note.text}")
+  NOW[0] += 1000_i64
+  note.button.choose
+  expect(star.filled && app.bookmarks.children(work_id).map { |n| n.id } == siblings, "Undo did not restore the bookmark at its place")
+  puts "Remove empties the star, Undo restores the bookmark at its place"
+
+  # An alias change, then Undo puts the old one back.
+  ctrl_d(bw)
+  NOW[0] += 1000_i64
+  c = card_of
+  4.times { c.key(VK_TAB, false, false, false) }
+  c.text("bee")
+  expect(c.done, "Done refused the alias")
+  expect(saved(bw, app, HOST + "b.html").alias == "bee", "the alias is #{saved(bw, app, HOST + "b.html").alias.inspect}")
+  ctrl_d(bw)
+  NOW[0] += 1000_i64
+  c = card_of
+  4.times { c.key(VK_TAB, false, false, false) }
+  c.text("bumble")
+  expect(c.done && saved(bw, app, HOST + "b.html").alias == "bumble", "the alias is not bumble")
+  NOW[0] += 1000_i64
+  note_of.button.choose
+  expect(saved(bw, app, HOST + "b.html").alias == "bee", "Undo left the alias #{saved(bw, app, HOST + "b.html").alias.inspect}")
+  puts "an alias change then Undo puts the old alias back"
+
+  # A minimise closes the card and keeps the bookmark.
+  ctrl_d(bw)
+  card_of.text("Renamed bee")
+  bw.message(0x0005_u32, 1_u64, 0_i64)
+  expect(BookmarkCard.shown.nil?, "the card stayed after a minimise")
+  b = saved(bw, app, HOST + "b.html")
+  expect(b.title == "Renamed bee", "the minimise lost the edit: #{b.title}")
+  bw.message(0x0005_u32, 0_u64, 0_i64)
+  puts "a minimise closes the card keeping the bookmark and its edits"
+
+  # A private window keeps its bookmarks.
+  priv = app.open_private(HOST + "c.html")
+  expect(!priv.nil?, "no private window")
+  pw = priv.as(BrowserWindow)
+  Rig.pump(pw, "the private page", 30000) { pw.active_tab.title == "Gee page" && !pw.active_tab.loading && pw.window.visible? && pw.toolbar.star.shown? }
+  ctrl_d(pw)
+  expect(pw.toolbar.star.filled && !app.bookmarks.by_url(HOST + "c.html").empty?, "Ctrl+D in the private window saved nothing")
+  expect(card_of.heading == HEADING_ADDED, "the private window's card is headed #{card_of.heading.inspect}")
+  card_of.escape
+  expect(app.bookmark_keeper.flush, "the bookmarks were not written")
+  file = File.join(f.store, "bookmarks.json")
+  expect(File.exists?(file) && contains?(read_bytes(file), "c.html"), "bookmarks.json lacks the private window's bookmark")
+  puts "Ctrl+D in a private window saves a bookmark that is in bookmarks.json"
+
+  pw.close_window
+  Rig.pump(bw, "the private window to go", 10000) { app.live.size == 1 }
+  app.quit
+  bw.window.after(10000) { Rig.fail("the window did not close"); nil }
+  app.run
+  Rig.remove(f.root)
+  puts "bookmark save ok"
+  0
+end
+
+exit main

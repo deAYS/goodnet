@@ -1,0 +1,278 @@
+# A Rewind keeper with the shim's own worker and a file in a folder of the test's, on clocks of the test's: the time of day, the
+# time since the PC started and the part of it the PC was awake. Timers run as the clock is moved (wait), and every call that
+# writes waits until the worker has done it.
+@[Unsafe("binds a test build's seams of the shim: writes that fail as on a full disk, a file that is not swapped in")]
+module tests/support/rewind_rig
+
+import std/file::{File}
+import github.com/tuntii/kilim/kilim/win_window::{WinApp}
+import src/app/native::{tick_ms}
+import src/rewind/rewind_days::{keep_from}
+import src/rewind/rewind_keeper::{RewindKeeper, TabNow}
+import src/rewind/rewind_log::{RewindLog, RewindWeek}
+import tests/support/store_rig::{read_bytes, write_bytes}
+
+@[Link("wvshim")]
+lib LibRewindSeams
+  fun wv_rewind_test_fail(disk : Int32, swap : Int32) : Nil
+end
+
+pub MIN = 60_000_i64
+pub HOUR = 3_600_000_i64
+pub DAY = 86_400_000_i64
+# 10 December 2025, 12:00 UTC.
+pub T0 = 1_765_368_000_000_i64
+
+pub def bytes_of(path : String) : Array(UInt8)
+  read_bytes(path)
+end
+
+# Whether the bytes hold the text.
+pub def holds?(b : Array(UInt8), text : String) : Bool
+  n = text.bytesize
+  return false if n == 0 || b.size < n
+  p = b.to_unsafe
+  first = text.byte_at(0)
+  i = 0
+  stop = b.size - n
+  while i <= stop
+    if p[i] == first
+      k = 1
+      while k < n && p[i + k] == text.byte_at(k)
+        k += 1
+      end
+      return true if k == n
+    end
+    i += 1
+  end
+  false
+end
+
+pub class RewindRig
+  getter dir : String
+  getter path : String
+  getter keeper : RewindKeeper
+  property tabs : Array(TabNow) = [] of TabNow
+  # The time of day now.
+  property now : Int64 = T0
+  @tick : Int64 = 1_000_000_i64
+  @awake : Int64 = 900_000_i64
+  @timers : Array(Tuple(Int64, Int32, Proc(Nil))) = [] of Tuple(Int64, Int32, Proc(Nil))
+  @serial : Int32 = 0
+  # What the keeper said in the log.
+  getter said : Array(String) = [] of String
+
+  def initialize(@dir : String)
+    @path = File.join(@dir, "rewind.log")
+    @keeper = RewindKeeper.new(->(_ms : Int32, _f : Proc(Nil)) { nil })
+  end
+
+  pub def tab(id : Int32, url : String, title : String, pinned : Bool = false, window : Int32 = 1) : TabNow
+    TabNow.new(id, window, pinned, url, title)
+  end
+
+  # A run of goodnet begins, with the tabs as they are.
+  pub def start : Nil
+    @timers.clear
+    k = RewindKeeper.new(->(ms : Int32, f : Proc(Nil)) { @serial += 1; @timers << {@tick + ms.to_i64, @serial, f}; nil })
+    k.tabs = -> { @tabs }
+    k.clock = -> { @now }
+    k.ticks = -> { @tick }
+    k.awake = -> { @awake }
+    k.logger = ->(text : String) { @said << text; nil }
+    k.keep_from = ->(now : Int64) { keep_from(now) }
+    @keeper = k
+    k.path = @path
+    k.start
+    step_until("the file to open") { k.run != 0_i64 || k.shut_out }
+    settle
+  end
+
+  pub def step_until(what : String, &cond : -> Bool) : Nil
+    start = tick_ms
+    until cond.call
+      if tick_ms - start > 15_000_i64
+        puts "rewind rig FAIL: waited for #{what}"
+        exit 1
+      end
+      WinApp.step
+      sleep(1)
+    end
+  end
+
+  # Waits until the worker has done all it was given.
+  pub def settle : Nil
+    return unless @keeper.log.started
+    done = false
+    @keeper.log.read(@now) { |_w| done = true; nil }
+    step_until("the worker") { done }
+  end
+
+  # Moves the clocks on, with the timers that are due on the way.
+  pub def wait(ms : Int64) : Nil
+    goal = @tick + ms
+    while true
+      due = @timers.select { |t| t[0] <= goal }
+      break if due.empty?
+      first = due[0]
+      due.each { |t| first = t if t[0] < first[0] || (t[0] == first[0] && t[1] < first[1]) }
+      @timers = @timers.reject { |t| t[1] == first[1] }
+      pass(first[0] - @tick) if first[0] > @tick
+      first[2].call
+    end
+    pass(goal - @tick)
+    settle
+  end
+
+  # The clocks alone.
+  pub def pass(ms : Int64) : Nil
+    @now += ms
+    @tick += ms if ms > 0_i64
+    @awake += ms if ms > 0_i64
+  end
+
+  pub def sleep_for(ms : Int64) : Nil
+    @now += ms
+    @tick += ms
+  end
+
+  pub def set_clock(by : Int64) : Nil
+    @now += by
+  end
+
+  # The tabs are others now: written once the wait is over.
+  pub def changed(ms : Int64 = 3000_i64, light : Bool = false) : Nil
+    @keeper.changed(light)
+    wait(ms)
+  end
+
+  pub def finish : Nil
+    @keeper.finish(5000)
+  end
+
+  # goodnet is gone without a word.
+  pub def crash : Nil
+    @keeper.log.close(5000)
+    @timers.clear
+  end
+
+  pub def week : RewindWeek
+    got = nil.as(RewindWeek?)
+    @keeper.week { |w| got = w; nil }
+    step_until("the week") { !got.nil? }
+    got.as(RewindWeek)
+  end
+
+  pub def clear(from : Int64, till : Int64) : Bool
+    got = nil.as(Bool?)
+    @keeper.clear(from, till) { |ok| got = ok; nil }
+    step_until("the clear") { !got.nil? }
+    settle
+    got == true
+  end
+
+  # The file's size, the blocks written, how often it was written anew, how long the last read took in us.
+  pub def stats : Tuple(Int64, Int32, Int32, Int32)
+    settle
+    @keeper.log.stats
+  end
+
+  pub def put(b : Array(UInt8)) : Nil
+    write_bytes(@path, b)
+  end
+
+  pub def disk_full(on : Bool) : Nil
+    settle
+    LibRewindSeams.wv_rewind_test_fail(on ? 1 : 0, 0)
+  end
+
+  pub def no_swap(on : Bool) : Nil
+    settle
+    LibRewindSeams.wv_rewind_test_fail(0, on ? 1 : 0)
+  end
+end
+
+# The hosts and titles of a made-up day, in the order their tabs were opened.
+pub PAGES = [
+  {"mail.test", "Mail"}, {"github.test", "GitHub"}, {"bread.test", "Sourdough: a starter from nothing"}, {"video.test", "Oven spring, explained"},
+  {"news.test", "Flour prices reach a new high"}, {"shop.test", "Baking stone, 38 cm"}, {"music.test", "Rainy day piano"}, {"maps.test", "Mill Lane 4"},
+  {"wiki.test", "Hydration (dough)"}, {"docs.test", "Shopping list"}, {"forum.test", "My crust is too dark. What now?"}, {"weather.test", "Weather"},
+]
+
+pub def page_tab(rig : RewindRig, i : Int32, window : Int32 = 1) : TabNow
+  p = PAGES[i % PAGES.size]
+  path = i < PAGES.size ? "" : i.to_s
+  rig.tab(i + 1, "https://#{p[0]}/#{path}", i < PAGES.size ? p[1] : "#{p[1]}, page #{i}", pinned: i == 0, window: window)
+end
+
+# A day that ends at till, in the file of the folder: tabs come and go from nine o'clock on, with a sleep at noon, a second
+# window in the afternoon and an evening of two tabs, on the day before as well when two is asked for.
+pub def made_day(dir : String, till : Int64, days : Int32 = 1) : Nil
+  rig = RewindRig.new(dir)
+  start = keep_from(till) + 6_i64 * DAY
+  days.times do |i|
+    back = days - 1 - i
+    rig.now = start - back.to_i64 * DAY + 9_i64 * HOUR - back.to_i64 * 17_i64 * MIN
+    rig.tabs = [page_tab(rig, 0), page_tab(rig, 1)]
+    rig.start
+    stop = back == 0 ? till : rig.now + 12_i64 * HOUR + back.to_i64 * 11_i64 * MIN
+    plan = [
+      {35, [0, 1, 2]}, {50, [0, 1, 2, 3]}, {62, [0, 1, 2, 3, 4]}, {95, [0, 1, 2, 3, 8]}, {120, [0, 1, 2, 3, 8, 9]}, {141, [0, 1, 2, 3, 4, 5, 8, 9]},
+      {160, [0, 1, 2, 3, 4, 5, 6, 8, 9]}, {185, [0, 1, 9, 6]}, {-45, [0, 1, 9, 6]}, {250, [0, 1, 2, 9, 6]}, {285, [0, 1, 2, 3, 4, 5]},
+      {330, [0, 1, 2, 3, 4, 5, 10, 11]}, {372, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]}, {401, [0, 1, 2, 3, 11]}, {440, [0, 1, 7, 11]}, {470, [0, 1]},
+    ]
+    begun = rig.now
+    plan.each do |e|
+      if e[0] < 0
+        rig.sleep_for(-e[0].to_i64 * MIN)
+        next
+      end
+      at = begun + (e[0] + back * 13).to_i64 * MIN
+      break if at >= stop
+      rig.wait(at - rig.now) if at > rig.now
+      n = 0
+      rig.tabs = e[1].map { |i| n += 1; page_tab(rig, i + (back > 0 && i > 4 ? 20 * back : 0), i == 12 || i == 13 ? 2 : 1) }
+      rig.changed
+    end
+    rig.wait(stop - rig.now) if stop > rig.now
+    rig.finish
+  end
+end
+
+# A full week in the file of the folder: every day a run of ten hours with this many tabs, one of which goes to another page
+# every 36 seconds, and a second window in the afternoon.
+pub def made_week(dir : String, till : Int64, tabs : Int32) : Nil
+  log = RewindLog.new
+  ready = false
+  log.on_opened = ->(_ok : Bool) { ready = true; nil }
+  log.start(File.join(dir, "rewind.log"), 64_i64 * 1_048_576_i64)
+  rig = RewindRig.new(dir)
+  rig.step_until("the file to open") { ready }
+  first = keep_from(till)
+  page = 0
+  7.times do |d|
+    at = first + d.to_i64 * DAY + 8_i64 * HOUR
+    stop = at + 10_i64 * HOUR
+    stop = till - MIN if stop > till - MIN
+    next if at >= stop
+    log.begin_block(at, at)
+    tabs.times do |i|
+      page += 1
+      log.tab(i + 1, i % 9 == 8 ? 2 : 1, i < 4, i.to_f64, "https://site-#{i}.test/a/longer/path/to/page-#{page}?q=what+was+looked+for", "The title of page #{page}, as long as titles are")
+    end
+    log.write
+    i = 0
+    while at < stop
+      at += 36_000_i64
+      i = (i + 7) % tabs
+      page += 1
+      log.begin_block(at)
+      log.tab(i + 1, i % 9 == 8 ? 2 : 1, i < 4, i.to_f64, "https://site-#{i}.test/a/longer/path/to/page-#{page}?q=what+was+looked+for", "The title of page #{page}, as long as titles are")
+      log.write
+    end
+    log.begin_block(at)
+    log.stop
+    log.write
+  end
+  log.close(20_000)
+end

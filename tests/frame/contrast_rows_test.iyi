@@ -1,0 +1,240 @@
+# High Contrast: every text, glyph and line on a chosen row, button or tab can be read, in the
+# colours of the four contrast themes of Windows 11. A theme's text colour goes with its window
+# colour only (white on Aquatic's light blue highlight cannot be read), so what stands on the
+# highlight takes the highlight's own text colour. The usual themes keep their inks.
+# Prints `contrast_rows ok` and exits 0, or the reason and 1.
+
+module tests/frame/contrast_rows_test
+
+import github.com/tuntii/kilim/kilim/animation::{Motion, MotionLevel}
+import github.com/tuntii/kilim/kilim/canvas::{Color, Shape}
+import github.com/tuntii/kilim/kilim/event::*
+import github.com/tuntii/kilim/kilim/geom::{Rect}
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import github.com/tuntii/kilim/kilim/testing::{RecordCanvas}
+import github.com/tuntii/kilim/kilim/theme::{Theme}
+import github.com/tuntii/kilim/kilim/widget::{Widget}
+import src/app/browser_window::{BrowserWindow}
+import src/app/commands::{BarMode}
+import src/frame/app_menu::{AppMenuRow}
+import src/frame/bookmarks_menu::{MarkRow, MarkGlyph}
+import src/frame/command_bar::{CommandBar}
+import src/frame/dialog_card::{CardButton}
+import src/frame/download_popup::{RowButton}
+import src/frame/extensions_menu::{ExtRow}
+import src/frame/find_card::{FindCard}
+import src/frame/folder_tree::{FolderPanel, PanelItem, PanelKind}
+import src/frame/icons::{AppGlyph, CardGlyph, ChoiceGlyph, DownloadGlyph}
+import src/frame/keys_card::{KeysCard}
+import src/frame/main_menu::{MenuRow, MenuMotion, ChoiceRow}
+import src/frame/page_menu::{PageMenuRow}
+import src/frame/palette::{Palette, contrast_palette}
+import src/frame/suggest_popup::{SuggestPopup}
+import src/frame/themes::{ThemeFamily, AccentChoice, palette_for, contrast}
+import src/suggest/ranker::{Row, RowKind}
+import src/tabs/find_tabs::{FoundTab, Unsearched}
+
+def rgb(v : UInt32) : Color
+  Color.new(((v >> 16) & 0xff).to_u8, ((v >> 8) & 0xff).to_u8, (v & 0xff).to_u8)
+end
+
+def fail(why : String) : NoReturn
+  puts "contrast_rows FAIL: #{why}"
+  exit 1
+end
+
+# Knows what lies under each text and stroke, and keeps those that cannot be read there.
+class Seen < RecordCanvas
+  getter under : Array(Tuple(Rect, Color)) = [] of Tuple(Rect, Color)
+  getter bad : Array(String) = [] of String
+  # How many things were drawn on a fill of this colour.
+  getter on_lit : Int32 = 0
+
+  def initialize(@ground : Color, @lit : Color)
+  end
+
+  def below(x : Float32, y : Float32) : Color
+    found = @ground
+    @under.each { |u| found = u[1] if u[0].contains?(x, y) }
+    found
+  end
+
+  def lay(r : Rect, c : Color) : Nil
+    return if c.a == 0_u8
+    b = below(r.x + r.w / 2, r.y + r.h / 2)
+    @under << {r, Theme.mix(b, Color.new(c.r, c.g, c.b, 255_u8), c.a.to_f32 / 255_f32)}
+  end
+
+  def check(x : Float32, y : Float32, ink : Color, want : Float32, what : String) : Nil
+    b = below(x, y)
+    @on_lit += 1 if b == @lit
+    r = contrast(ink, b)
+    @bad << "#{what} has #{r.round(1)}:1" if r < want
+  end
+
+  pub def fill_rect(r : Rect, c : Color) : Nil
+    lay(r, c)
+  end
+
+  pub def fill_round_rect(r : Rect, radius : Float32, c : Color) : Nil
+    lay(r, c)
+  end
+
+  pub def text(x : Float32, y : Float32, s : String, c : Color) : Nil
+    check(x + measure(s).w / 2, y + 8_f32, c, 4.5_f32, "'#{s}'")
+  end
+
+  pub def text(x : Float32, y : Float32, s : String, c : Color, bold : Bool) : Nil
+    text(x, y, s, c)
+  end
+
+  pub def stroke_shape(s : Shape, c : Color, width : Float32) : Nil
+    b = s.bounds
+    check(b.x + b.w / 2, b.y + b.h / 2, c, 3_f32, "a glyph")
+  end
+
+  pub def fill_shape(s : Shape, c : Color) : Nil
+    b = s.bounds
+    check(b.x + b.w / 2, b.y + b.h / 2, c, 3_f32, "a filled glyph")
+  end
+end
+
+# A contrast theme as Theme.high_contrast makes it from the system's colours.
+def contrast_theme(window : UInt32, text : UInt32, highlight : UInt32, on_highlight : UInt32, gray : UInt32, hot : UInt32) : Theme
+  w = rgb(window)
+  t = rgb(text)
+  h = rgb(highlight)
+  g = rgb(gray)
+  Theme.new(bg: w, fg: t, muted: g, border: t, accent: rgb(hot), button_bg: w, button_hover: w, button_pressed: w, focus_ring: rgb(hot),
+    scrollbar: g, popup_bg: w, row_selected: h, selection: h, selection_text: rgb(on_highlight), scrim: Color.new(0_u8, 0_u8, 0_u8, 140_u8))
+end
+
+# Each row by its name, chosen by a press, the way that needs no window.
+def rows(p : Palette, t : Theme) : Array(Tuple(String, Widget))
+  m = MenuMotion.new
+  pal = -> { p }
+  th = -> { t }
+  none = -> { nil }
+  head = ExtRow.new("a", "Reader", true, true, nil, pal, m, none, ->(_k : Bool) { nil }, none, none)
+  off = ExtRow.new("b", "Reader", false, false, nil, pal, m, none, ->(_k : Bool) { nil }, none, none)
+  panel = FolderPanel.new([PanelItem.new(PanelKind::Folder, "Work", "12", 0, "w", CardGlyph::Folder, true), PanelItem.new(PanelKind::Folder, "Home", "3", 0, "h", CardGlyph::Folder)], pal, 260_f32, 400_f32, ->(_i : PanelItem) { nil })
+  panel.select_id("w")
+  [
+    {"a menu row", MenuRow.new("Dark", true, none, "Ctrl+D", m, th).as(Widget)},
+    {"a row of the goodnet menu", AppMenuRow.new("Bookmarks", AppGlyph::Folder, "Ctrl+B", none, m, th, false, "", true).as(Widget)},
+    {"a bookmark's row", MarkRow.new("Docs", MarkGlyph::Folder, "12", false, "d", m, th, ->(_b : Bool) { nil }, none, none).as(Widget)},
+    {"a page menu row", PageMenuRow.new("Copy", true, none, m, th, "Ctrl+C").as(Widget)},
+    {"an extension's row", head.as(Widget)},
+    {"the row of an extension that is off", off.as(Widget)},
+    {"a card's button", CardButton.new("Cancel", false, pal, none).as(Widget)},
+    {"a download's button", RowButton.new("Folder", DownloadGlyph::Folder, false, pal, none).as(Widget)},
+    {"a download's worded button", RowButton.new("Open", nil, false, pal, none).as(Widget)},
+    {"a folder in the folder list", panel.as(Widget)},
+  ]
+end
+
+def suggestions : Array(Row)
+  m = [{0, 3}]
+  [
+    Row.new(RowKind::SwitchTab, "News of the day", "https://news.test/a", nil, 0, 0.0, m),
+    Row.new(RowKind::Bookmark, "News", "https://news.test/", "n", 0, 0.0, m),
+    Row.new(RowKind::History, "News", "https://news.test/b", nil, 0, 0.0, m),
+    Row.new(RowKind::Search, "news", "", nil, 0, 0.0, m),
+    Row.new(RowKind::GoTo, "news.test", "https://news.test/", nil, 0, 0.0, m),
+  ]
+end
+
+def tell(c : Seen, theme : String, what : String) : Nil
+  fail("#{theme}, #{what}: #{c.bad.join(", ")}") unless c.bad.empty?
+  fail("#{theme}, #{what}: nothing was drawn on the highlight, so nothing was checked") if c.on_lit == 0
+end
+
+def check_theme(name : String, t : Theme, bw : BrowserWindow) : Nil
+  p = contrast_palette(t, t.bg.g < 128_u8)
+  fail("#{name}: the palette's theme lost the highlight's text colour") unless p.theme.selection_text == t.selection_text
+  rows(p, t).each do |r|
+    c = Seen.new(p.menu, p.menu_selection)
+    w = r[1]
+    size = w.preferred(c)
+    w.place(Rect.new(20_f32, 20_f32, size.w > 300_f32 ? size.w : 300_f32, size.h), c)
+    w.pressed = true
+    w.draw(c)
+    tell(c, name, r[0])
+  end
+  painter = SuggestPopup.new(600_f32, -> { p }, false, nil)
+  suggestions.each do |r|
+    c = Seen.new(p.menu, p.menu_selection)
+    painter.paint_row(c, p, r, Rect.new(10_f32, 10_f32, 600_f32, 36_f32), true)
+    tell(c, name, "the suggestion #{r.kind}")
+  end
+  # The chosen segment of the Theme row, in the system's theme and in the palette's own.
+  [t, p.theme].each do |th|
+    c = Seen.new(p.menu, p.menu_selection)
+    seg = ChoiceRow.new("Theme", ["System", "Light", "Dark"], [ChoiceGlyph::Auto, ChoiceGlyph::Sun, ChoiceGlyph::Moon], -> { 1 }, ->(_i : Int32) { nil }, -> { true }, MenuMotion.new, -> { th })
+    seg.place(Rect.new(10_f32, 10_f32, 300_f32, 40_f32), c)
+    seg.draw(c)
+    fail("#{name}, the Theme row: #{c.bad.join(", ")}") if c.bad.any? { |b| b.starts_with?("a ") }
+  end
+  bw.dress(p, 0xFF000000_u32, 0)
+  ["new", "12*3"].each do |typed|
+    bar = CommandBar.open(bw, BarMode::All)
+    bar.text(typed)
+    c = Seen.new(p.menu, p.menu_selection)
+    size = bar.preferred(c)
+    bar.layout(Rect.new(0_f32, 0_f32, size.w, size.h), c)
+    bar.draw(c)
+    # Muted words off the highlight are the system's own gray on its window colour.
+    tell(c, name, "the command bar with '#{typed}'")
+    bar.close
+    bw.window.step
+  end
+  # The rows of the cards with a search field: a tab with the text, one that was not searched, the caps of the keys.
+  find = FindCard.open(bw)
+  tab = bw.active_tab
+  tab.title = "Garden notes"
+  find.text_value = "lantern"
+  find.find.found << FoundTab.new(tab, "keep the lantern lit", 2)
+  find.find.unsearched << FoundTab.new(tab, why: Unsearched::Asleep)
+  find.show_now
+  2.times do |i|
+    c = Seen.new(p.menu, p.menu_selection)
+    size = find.preferred(c)
+    find.layout(Rect.new(0_f32, 0_f32, size.w, size.h), c)
+    find.draw(c)
+    tell(c, name, "row #{i} of Find in all tabs")
+    find.move(true)
+  end
+  find.close
+  bw.window.step
+  keys = KeysCard.open(bw)
+  c = Seen.new(p.menu, p.menu_selection)
+  size = keys.preferred(c)
+  keys.layout(Rect.new(0_f32, 0_f32, size.w, size.h), c)
+  keys.draw(c)
+  fail("#{name}, the card of shortcuts: #{c.bad.join(", ")}") unless c.bad.empty?
+  keys.close
+  bw.window.step
+end
+
+def main : Int32
+  HeldKeys.fake = [] of Int32
+  Motion.level = MotionLevel::Off
+  bw = BrowserWindow.new(nil)
+  bw.show(false)
+  bw.window.inject Resize.new(1100_f32, 700_f32)
+  bw.window.step
+  check_theme("Aquatic", contrast_theme(0x202020_u32, 0xFFFFFF_u32, 0x8EE3F0_u32, 0x263B50_u32, 0xA6A6A6_u32, 0x75E9FC_u32), bw)
+  check_theme("Desert", contrast_theme(0xFFFAEF_u32, 0x3D3D3D_u32, 0x903909_u32, 0xFFF5E3_u32, 0x676767_u32, 0x1C5E75_u32), bw)
+  check_theme("Dusk", contrast_theme(0x2D3236_u32, 0xFFFFFF_u32, 0xA1BFDE_u32, 0x212D3B_u32, 0xA6A6A6_u32, 0x70EBDE_u32), bw)
+  check_theme("Night sky", contrast_theme(0x000000_u32, 0xFFFFFF_u32, 0xD6B4FD_u32, 0x2B2B2B_u32, 0xA6A6A6_u32, 0x8080FF_u32), bw)
+
+  # The usual themes draw as before.
+  [true, false].each do |dark|
+    p = palette_for(ThemeFamily::Graphite, dark, AccentChoice::Goodnet)
+    fail("a usual palette has other colours for a chosen row") unless p.chosen == p
+  end
+  puts "contrast_rows ok"
+  0
+end
+
+exit main

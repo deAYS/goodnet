@@ -1,0 +1,397 @@
+# Selectable list: header rows, one- or two-line rows, keyboard navigation. One widget for all rows,
+# so it keeps row tops in a prefix-sum array and draws and hit-tests only the rows it needs.
+
+module kilim/list_view
+
+import std/float
+import std/math::{Math}
+import kilim/geom::{Rect, Size}
+import kilim/canvas::{Canvas}
+import kilim/event::*
+import kilim/graphemes::{last_fit, chars_between}
+import kilim/widget::*
+import kilim/scroll::{Scroll}
+import kilim/theme::*
+import kilim/css::{HOVER, FOCUS, SELECTED}
+import kilim/style::{Insets}
+
+pub struct ListRow
+  getter title : String
+  getter detail : String
+  getter header : Bool
+  # An app id; `rows=` keeps the selection on the row with the same key.
+  getter key : String
+
+  def initialize(@title : String, @detail : String = "", @header : Bool = false, @key : String = "")
+  end
+end
+
+# s cut with a trailing "…" so that it fits width; unchanged if it already fits.
+pub def ellipsize(c : Canvas, s : String, width : Float32) : String
+  return s if c.measure(s).w <= width
+  chars = [] of Char
+  s.each_char { |ch| chars << ch }
+  n = last_fit(chars, 0, chars.size) { |i| c.measure(chars_between(chars, 0, i) + "…").w <= width }
+  chars_between(chars, 0, n) + "…"
+end
+
+# The states a row is drawn in.
+@[SafeReach("set before the first parallel task starts, then only read")]
+ROW_STATES = [0_u8, HOVER, SELECTED, SELECTED | HOVER, SELECTED | FOCUS, SELECTED | FOCUS | HOVER]
+
+pub class ListView < Widget
+  getter rows : Array(ListRow) = [] of ListRow
+  getter selected : Int32? = nil
+  @hover_row : Int32? = nil
+  property on_select : (Int32 -> Nil)?
+  # Rows can be dragged when set: the payload is DragData.new(drag_kind, [row.key], row.title).
+  property drag_kind : String? = nil
+  # Takes drags of this kind. on_drop gets the data and the insertion index, 0..rows.size,
+  # counted in the rows as they are now (before the app moves anything). The app moves
+  # its data and sets rows again; dropping a row back where it was is the app's no-op.
+  property drop_kind : String? = nil
+  property on_drop : (DragData, Int32 -> Nil)? = nil
+
+  def initialize(@on_select : (Int32 -> Nil)? = nil)
+    self.sizing = Sizing.fill
+  end
+
+  pub def focusable? : Bool
+    true
+  end
+
+  pub def rows=(rows : Array(ListRow)) : Nil
+    key = ""
+    if i = @selected
+      key = @rows[i].key
+    end
+    @rows = rows
+    # Found again by the next frame (Ui#prepare calls pointer_move).
+    @hover_row = nil
+    # A drag over the list may point past the new end until the pointer moves again.
+    if (a = @drop_at) && a > rows.size
+      @drop_at = rows.size
+    end
+    @selected = nil
+    unless key.empty?
+      j = rows.index { |r| !r.header && r.key == key }
+      @selected = j
+    end
+    @dirty = true
+    invalidate
+  end
+
+  # Programmatic selection; does not call on_select. Out-of-range indexes and headers are ignored.
+  pub def selected=(i : Int32?) : Nil
+    if j = i
+      return if j < 0 || j >= @rows.size || @rows[j].header
+    end
+    @selected = i
+    invalidate
+  end
+
+  pub def style_type : String
+    "list-view"
+  end
+
+  pub def part_type : String
+    "list-view"
+  end
+
+  pub def style_parts : Array(String)
+    type_parts
+  end
+
+  # Each row is drawn in its own state: hover, selected, focus.
+  pub def part_state_sets(part : String) : Array(UInt8)
+    part == "row" ? ROW_STATES : super
+  end
+
+  # A row's (or header's) padding: its part's, or the list's own as before parts.
+  def part_padding(part : String) : Insets
+    part_padding_or(part_style(part).padding, style.padding)
+  end
+
+  pub def preferred(c : Canvas) : Size
+    measure_rows(c)
+    Size.new(TEXTBOX_MIN_W, @tops.last)
+  end
+
+  pub def layout(r : Rect, c : Canvas) : Nil
+    @bounds = r
+    @canvas = c
+    measure_rows(c)
+  end
+
+  def measure_rows(c : Canvas) : Nil
+    rp = part_padding("row")
+    hp = part_padding("header")
+    # A row or header is at least its part's height.
+    key = {rp.t + rp.b, hp.t + hp.b, part_style("row").height, part_style("header").height}
+    return unless @dirty || c.line_height != @lh || key != @row_key
+    @lh = c.line_height
+    @row_key = key
+    @tops = [0_f32]
+    y = 0_f32
+    @rows.each do |r|
+      h = if r.header
+            Math.max(@lh + key[1], key[3])
+          else
+            Math.max((r.detail.empty? ? @lh : 2 * @lh) + key[0], key[2])
+          end
+      y += h
+      @tops << y
+    end
+    @dirty = false
+  end
+
+  # The row under the pointer while it is over the list (headers are not
+  # marked): drawn with the palette's row_hover unless it is the selected one.
+  pub def hover_row : Int32?
+    hovered ? @hover_row : nil
+  end
+
+  pub def pointer_move(x : Float32, y : Float32) : Bool
+    i = row_under(y)
+    i = nil if i && @rows[i].header
+    return false if i == @hover_row
+    @hover_row = i
+    true
+  end
+
+  # The row at y of the window. nil: none, or the rows were replaced since the last layout.
+  pub def row_under(y : Float32) : Int32?
+    @dirty ? nil : row_at(y - @bounds.y)
+  end
+
+  # Where row i is, nil as for `row_under`.
+  pub def row_bounds(i : Int32) : Rect?
+    @dirty || i >= @rows.size ? nil : row_rect(i)
+  end
+
+  # The row containing content-y y (0 = top of the list), or nil outside.
+  def row_at(y : Float32) : Int32?
+    return nil if @rows.empty? || y < 0 || y >= @tops.last
+    lo = 0
+    hi = @rows.size - 1
+    while lo < hi
+      mid = (lo + hi + 1) // 2
+      if @tops[mid] <= y
+        lo = mid
+      else
+        hi = mid - 1
+      end
+    end
+    lo
+  end
+
+  def row_rect(i : Int32) : Rect
+    Rect.new(@bounds.x, @bounds.y + @tops[i], @bounds.w, @tops[i + 1] - @tops[i])
+  end
+
+  # The viewport that shows this list: the nearest Scroll's bounds, else our own.
+  def viewport : Rect
+    p = @parent
+    while p
+      if p.is_a?(Scroll)
+        return p.bounds
+      end
+      p = p.parent
+    end
+    @bounds
+  end
+
+  # Tab into the list shows the selected row; revealing the whole list would scroll it to its top.
+  pub def reveal : Nil
+    # Rows replaced since the last layout: the row tops are stale.
+    return if @dirty
+    if i = @selected
+      reveal(row_rect(i))
+    end
+  end
+
+  pub def draw(c : Canvas) : Nil
+    # With no selected row to carry the ring, the visible part of the list shows the focus.
+    s = style
+    c.stroke_rect(@bounds.intersect(viewport), s.border_color) if focused && @selected.nil? && s.border_color.a > 0
+    draw_drop_mark(c)
+    return if @rows.empty?
+    measure_rows(c)
+    vp = viewport
+    first = row_at(vp.y - @bounds.y) || (vp.y < @bounds.y ? 0 : @rows.size - 1)
+    last = row_at(vp.y + vp.h - @bounds.y) || (@rows.size - 1)
+    i = first
+    while i <= last
+      rr = row_rect(i)
+      draw_row(c, i, rr) if c.visible?(rr)
+      i += 1
+    end
+  end
+
+  # A 2 px line where a drop would land, kept inside the list.
+  def draw_drop_mark(c : Canvas) : Nil
+    return unless at = @drop_at
+    return if @dirty
+    y = @bounds.y + @tops[at] - 1
+    y = @bounds.y if y < @bounds.y
+    y = @bounds.y + @bounds.h - 2 if y + 2 > @bounds.y + @bounds.h && @bounds.h >= 2
+    c.fill_rect(Rect.new(@bounds.x, y, @bounds.w, 2_f32), style.accent)
+  end
+
+  # Where a drop at screen-y y goes: before the row whose top half it is in.
+  def drop_index(y : Float32) : Int32
+    return @rows.size if @dirty
+    cy = y - @bounds.y
+    i = row_at(cy)
+    return (cy < 0 ? 0 : @rows.size) unless i
+    at = cy < (@tops[i] + @tops[i + 1]) / 2 ? i : i + 1
+    # Above a leading group header there is no group to land in.
+    at = 1 if at == 0 && @rows[0].header
+    at
+  end
+
+  pub def drag_start(x : Float32, y : Float32) : DragData?
+    return nil unless k = @drag_kind
+    return nil if @dirty
+    return nil unless i = row_at(y - @bounds.y)
+    r = @rows[i]
+    return nil if r.header
+    DragData.new(k, [r.key], r.title)
+  end
+
+  pub def accepts_drop?(d : DragData) : Bool
+    !@on_drop.nil? && @drop_kind == d.kind
+  end
+
+  # Ui repaints on every drag move, so the mark needs no invalidate.
+  pub def drag_over(d : DragData, x : Float32, y : Float32) : Nil
+    @drop_at = drop_index(y)
+  end
+
+  pub def drag_leave : Nil
+    @drop_at = nil
+  end
+
+  pub def drop(d : DragData, x : Float32, y : Float32) : Bool
+    return false unless f = @on_drop
+    f.call(d, drop_index(y))
+    true
+  end
+
+  def draw_row(c : Canvas, i : Int32, rr : Rect) : Nil
+    r = @rows[i]
+    if r.header
+      p = part_padding("header")
+      hs = part_style("header")
+      hs.faded(c) { c.text(rr.x + p.l, rr.y + p.t, ellipsize(c, r.title, rr.w - p.l - p.r), hs.color) }
+      return
+    end
+    p = part_padding("row")
+    w = rr.w - p.l - p.r
+    on = @selected == i
+    st = 0_u8
+    st |= SELECTED if on
+    st |= HOVER if hover_row == i
+    st |= FOCUS if on && focused
+    rs = part_style("row", st)
+    rs.faded(c) do
+      if rs.background.a > 0
+        if rs.radius < 0
+          c.fill_rect(rr, rs.background)
+        else
+          rs.paint_background(c, rr, rs.radius)
+        end
+      end
+      c.stroke_rect(rr, rs.border_color) if on && focused && rs.border_color.a > 0
+      c.text(rr.x + p.l, rr.y + p.t, ellipsize(c, r.title, w), rs.color)
+      c.text(rr.x + p.l, rr.y + p.t + c.line_height, ellipsize(c, r.detail, w), rs.muted) unless r.detail.empty?
+    end
+  end
+
+  # The menu is for the selected row, so a right click selects the one under it. A header
+  # and the space below the rows have none.
+  pub def menu_press(x : Float32, y : Float32) : Bool
+    i = row_at(y - @bounds.y)
+    return false if i.nil? || @rows[i].header
+    choose(i) unless i == @selected
+    true
+  end
+
+  pub def menu_anchor : Rect?
+    i = @dirty ? nil : @selected
+    i ? row_rect(i) : nil
+  end
+
+  pub def handle(e : Event, ui : Context) : Bool
+    case e
+    when MouseDown
+      return false unless e.button.left?
+      if i = row_at(e.y - @bounds.y)
+        choose(i) unless @rows[i].header
+      end
+      true
+    when KeyDown
+      return false if @rows.empty?
+      case e.key
+      when .down?
+        step(1)
+      when .up?
+        step(-1)
+      when .page_down?
+        page(1)
+      when .page_up?
+        page(-1)
+      else
+        return false
+      end
+      true
+    else
+      false
+    end
+  end
+
+  # First non-header row from i going in dir, or nil.
+  def selectable(i : Int32, dir : Int32) : Int32?
+    while i >= 0 && i < @rows.size
+      return i unless @rows[i].header
+      i += dir
+    end
+    nil
+  end
+
+  def step(dir : Int32) : Nil
+    cur = @selected || (dir > 0 ? -1 : @rows.size)
+    if j = selectable(cur + dir, dir)
+      choose(j)
+    end
+  end
+
+  # Moves about one viewport; lands on the nearest selectable row, never backwards.
+  def page(dir : Int32) : Nil
+    cur = @selected || (dir > 0 ? -1 : @rows.size)
+    base = @selected ? @tops[cur] : (dir > 0 ? 0_f32 : @tops.last)
+    t = row_at(base + dir * viewport.h) || (dir > 0 ? @rows.size - 1 : 0)
+    j = selectable(t, dir) || selectable(t, -dir)
+    return unless j
+    choose(j) if dir > 0 ? j > cur : j < cur
+  end
+
+  # Selects row i, shows it and tells the app.
+  pub def choose(i : Int32) : Nil
+    @selected = i
+    invalidate
+    reveal(row_rect(i))
+    if f = @on_select
+      f.call(i)
+    end
+  end
+
+  @tops : Array(Float32) = [0_f32]
+  @lh : Float32 = 0_f32
+  # What row heights were measured with: row and header padding, row and header minimums.
+  @row_key : {Float32, Float32, Float32, Float32} = {-1_f32, -1_f32, -1_f32, -1_f32}
+  @dirty : Bool = true
+  # The insertion index the drag over this list points at.
+  @drop_at : Int32? = nil
+  @canvas : Canvas? = nil
+end

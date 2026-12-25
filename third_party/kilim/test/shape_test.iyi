@@ -1,0 +1,273 @@
+# Shapes, rounded rectangles and bold text: the bounds of a path; on Windows, the
+# pixels they draw (filled, with antialiased curved edges), a bold run being wider,
+# the display list's changed area for a shape, and a partial repaint after a shape
+# moved matching a full repaint.
+
+@[Unsafe("reads the window's pixels through the Win32 API")]
+module test/shape_test
+
+import kilim/geom::{Rect, Size}
+import kilim/canvas::{Canvas, Color, Shape}
+import kilim/testing::*
+
+# The Wave tab outline, 214 x 34, at (ox, oy).
+def wave(ox : Float32, oy : Float32) : Shape
+  Shape.new
+    .move_to(ox, oy + 34)
+    .cubic_to(ox + 14, oy + 34, ox + 16, oy + 4, ox + 30, oy + 2)
+    .quad_to(ox + 32, oy, ox + 36, oy)
+    .line_to(ox + 178, oy)
+    .quad_to(ox + 182, oy, ox + 184, oy + 2)
+    .cubic_to(ox + 198, oy + 4, ox + 200, oy + 34, ox + 214, oy + 34)
+    .close
+end
+
+def check_bounds : Nil
+  b = wave(0_f32, 0_f32).bounds
+  expect b.x == 0_f32 && b.y == 0_f32 && b.w == 214_f32 && b.h == 34_f32, "wave bounds are #{b.x},#{b.y},#{b.w},#{b.h}"
+  m = wave(10_f32, 20_f32).bounds
+  expect m.x == 10_f32 && m.y == 20_f32 && m.w == 214_f32 && m.h == 34_f32, "moved wave bounds are #{m.x},#{m.y},#{m.w},#{m.h}"
+  e = Shape.new.bounds
+  expect e.w == 0_f32 && e.h == 0_f32, "an empty shape has no bounds"
+  expect wave(0_f32, 0_f32) == wave(0_f32, 0_f32), "equal paths are equal"
+  expect wave(0_f32, 0_f32) != wave(1_f32, 0_f32), "moved paths differ"
+end
+
+{% if flag?(:win32) && !flag?(:sdl) %}
+  import std/float
+  import kilim/win32::*
+  import kilim/win_window::{WinWindow}
+  import kilim/widget::{Widget}
+  import kilim/display_list::{DisplayList}
+  import kilim/d2d_canvas::{D2dCanvas}
+  import kilim/theme::*
+
+  @[Link("user32")]
+  lib LibPrintT
+    fun PrintWindow(hwnd : Void*, dc : Void*, flags : UInt32) : Int32
+  end
+
+  @[Link("dwmapi")]
+  lib LibDwmT
+    fun DwmFlush : Int32
+  end
+
+  FILL_C = Color.new(200_u8, 30_u8, 30_u8)
+
+  # Draws the wave at (10 + shift, 10), a filled and a stroked rounded rectangle, and
+  # bold text.
+  class ShapeWidget < Widget
+    property shift : Float32 = 0_f32
+
+    pub def preferred(c : Canvas) : Size
+      Size.new(400_f32, 120_f32)
+    end
+
+    pub def draw(c : Canvas) : Nil
+      c.fill_shape(wave(10_f32 + @shift, 10_f32), FILL_C)
+      c.fill_round_rect(Rect.new(10_f32, 60_f32, 60_f32, 40_f32), 12_f32, FILL_C)
+      c.stroke_round_rect(Rect.new(90_f32, 60_f32, 60_f32, 40_f32), 12_f32, FILL_C)
+      c.text(170_f32, 60_f32, "Bold run", Theme.current.fg, true)
+    end
+  end
+
+  def px(p : Array(UInt32), w : Int32, d : Float32, x : Float32, y : Float32) : UInt32
+    p[(y * d).to_i * w + (x * d).to_i] & 0xFFFFFF_u32
+  end
+
+  def code(c : Color) : UInt32
+    (c.r.to_u32 << 16) | (c.g.to_u32 << 8) | c.b.to_u32
+  end
+
+  # Same colour, within 2 per channel.
+  def near?(p : UInt32, c : Color) : Bool
+    ch = ->(shift : Int32, v : UInt8) { (((p >> shift) & 0xFF_u32).to_i - v.to_i).abs <= 2 }
+    ch.call(16, c.r) && ch.call(8, c.g) && ch.call(0, c.b)
+  end
+
+  # Pixels strictly between the fill and the background inside r.
+  def mixed(p : Array(UInt32), w : Int32, d : Float32, r : Rect) : Int32
+    n = 0
+    y = r.y
+    while y < r.y + r.h
+      x = r.x
+      while x < r.x + r.w
+        v = px(p, w, d, x, y)
+        n += 1 unless near?(v, FILL_C) || near?(v, Theme.current.bg)
+        x += 1_f32 / d
+      end
+      y += 1_f32 / d
+    end
+    n
+  end
+
+  def window_pixels(win : WinWindow) : Array(UInt32)
+    r = LibWin::RectI.new
+    LibWin.GetClientRect(win.handle, pointerof(r))
+    screen = LibWin.GetDC(null)
+    mem = LibWin.CreateCompatibleDC(screen)
+    LibWin.ReleaseDC(null, screen)
+    bmi = LibWin::BitmapInfoHeader.new
+    bmi.size = 40_u32
+    bmi.width = r.right
+    bmi.height = -r.bottom
+    bmi.planes = 1_u16
+    bmi.bit_count = 32_u16
+    bits = Pointer(Void).new(0_u64)
+    dib = LibWin.CreateDIBSection(mem, pointerof(bmi), 0_u32, pointerof(bits), Pointer(Void).new(0_u64), 0_u32)
+    expect dib.address != 0, "CreateDIBSection"
+    old = LibWin.SelectObject(mem, dib)
+    # A flip-model present shows at the compositor's next frame.
+    LibDwmT.DwmFlush
+    expect LibPrintT.PrintWindow(win.handle, mem, 3_u32) != 0, "PrintWindow"
+    p = bits.as(UInt32*)
+    a = Array(UInt32).new(r.right * r.bottom) { |i| p[i] & 0xFFFFFF_u32 }
+    LibWin.SelectObject(mem, old)
+    LibWin.DeleteObject(dib)
+    LibWin.DeleteDC(mem)
+    a
+  end
+
+  def check_window : Nil
+    sw = ShapeWidget.new
+    win = WinWindow.new("shapes", 400, 120, sw)
+    win.step
+    c = win.canvas
+    expect c.measure("Bold run", true).w > c.measure("Bold run").w, "a bold run is wider than a regular one"
+    expect c.measure("Bold run", true).h == c.measure("Bold run").h, "a bold run is as high as a regular one"
+    puts "bold: #{c.measure("Bold run").w} -> #{c.measure("Bold run", true).w} wide"
+
+    d = win.density
+    shot = win.screenshot("shape_test.bmp")
+    w = (400 * d).round.to_i
+    expect_eq shot.size, w * (120 * d).round.to_i, "screenshot size"
+    inside = px(shot, w, d, 10_f32 + 107, 10_f32 + 17)
+    expect near?(inside, FILL_C), "the wave is filled inside (#{inside.to_s(16)})"
+    expect near?(px(shot, w, d, 10_f32 + 2, 10_f32 + 2), Theme.current.bg), "the wave leaves the background outside"
+    expect near?(px(shot, w, d, 10_f32 + 107, 10_f32 + 40), Theme.current.bg), "the wave leaves the background below"
+    n = mixed(shot, w, d, Rect.new(10_f32, 10_f32, 40_f32, 34_f32))
+    expect n > 0, "the wave's curved edge has antialiased pixels"
+    rr = px(shot, w, d, 40_f32, 80_f32)
+    expect near?(rr, FILL_C), "the rounded rectangle is filled (#{rr.to_s(16)})"
+    expect near?(px(shot, w, d, 10_f32, 60_f32), Theme.current.bg), "the rounded rectangle's corner is cut"
+    m2 = mixed(shot, w, d, Rect.new(10_f32, 60_f32, 14_f32, 14_f32))
+    expect m2 > 0, "the rounded rectangle's corner has antialiased pixels"
+    expect near?(px(shot, w, d, 120_f32, 80_f32), Theme.current.bg), "the stroked rounded rectangle is hollow"
+    expect near?(px(shot, w, d, 120_f32, 60_f32 + 0.5_f32), FILL_C), "the stroked rounded rectangle's top edge is inked"
+    puts "pixels: ok (wave edge #{n} mixed, corner #{m2} mixed)"
+
+    # The rects (aliased) still draw exact pixels next to the smooth shapes.
+    # Changed area of a shape: its bounds, grown by 1.
+    dl = DisplayList.new(c)
+    dl.begin(Rect.new(0_f32, 0_f32, 400_f32, 120_f32))
+    dl.fill_shape(wave(10_f32, 10_f32), FILL_C)
+    dl.damage
+    dl.begin(Rect.new(0_f32, 0_f32, 400_f32, 120_f32))
+    dl.fill_shape(wave(20_f32, 10_f32), FILL_C)
+    dmg = dl.damage
+    expect dmg != nil, "a moved shape is damage"
+    if r = dmg
+      expect r.x == 9_f32 && r.y == 9_f32 && r.w == 214_f32 + 10_f32 + 2_f32 && r.h == 36_f32, "damage of a moved wave is #{r.x},#{r.y},#{r.w},#{r.h}"
+    end
+
+    # A stroked shape: replayed with its width, damage when only the width changes,
+    # and its ink is the bounds grown by half the width and 1.
+    dl.begin(Rect.new(0_f32, 0_f32, 400_f32, 120_f32))
+    dl.stroke_shape(wave(10_f32, 10_f32), FILL_C, 4_f32)
+    dl.damage
+    rec = RecordCanvas.new
+    dl.replay(rec, Rect.new(0_f32, 0_f32, 400_f32, 120_f32), false)
+    expect rec.calls.size == 1 && rec.calls[0] == "stroke_shape 10.0,10.0,214.0,34.0,4.0", "a stroked shape replays with its width (#{rec.calls})"
+    dl.begin(Rect.new(0_f32, 0_f32, 400_f32, 120_f32))
+    dl.stroke_shape(wave(10_f32, 10_f32), FILL_C, 4_f32)
+    expect dl.damage == nil, "an unchanged stroked shape is no damage"
+    dl.begin(Rect.new(0_f32, 0_f32, 400_f32, 120_f32))
+    dl.stroke_shape(wave(10_f32, 10_f32), FILL_C, 8_f32)
+    sdmg = dl.damage
+    expect sdmg != nil, "a stroke that got wider is damage"
+    if r = sdmg
+      expect r.x == 5_f32 && r.y == 5_f32 && r.w == 224_f32 && r.h == 44_f32, "damage of a wider stroke is #{r.x},#{r.y},#{r.w},#{r.h}"
+    end
+    narrow = RecordCanvas.new
+    dl.replay(narrow, Rect.new(0_f32, 0_f32, 6_f32, 6_f32), false)
+    expect narrow.calls.size == 1, "a stroke's ink reaches half its width past the bounds"
+
+    # A partial repaint after a shape moved looks like a full one.
+    win.ui.focus(nil)
+    win.step
+    before = window_pixels(win)
+    sw.shift = 40_f32
+    sw.invalidate
+    win.step
+    sw.shift = 25_f32
+    sw.invalidate
+    win.step
+    partial = window_pixels(win)
+    win.ui.repaint_all
+    win.step
+    expect partial != before, "the moved shape did not reach the window"
+    expect partial == window_pixels(win), "a partial repaint left the window unlike a full one"
+    puts "partial repaint: ok"
+    win.close
+  end
+
+  # A 100 x 4 ramp from opaque black to transparent: opaque at the left, clear at the
+  # right, about half way in the middle; and the same pair twice in a frame draws.
+  def check_gradient : Nil
+    win = WinWindow.new("gradient", 100, 20, ShapeWidget.new)
+    win.step
+    c = win.canvas
+    black = Color.new(0_u8, 0_u8, 0_u8)
+    clear = Color.new(0_u8, 0_u8, 0_u8, 0_u8)
+    p = c.capture_alpha(100, 4) do
+      c.fill_gradient_rect(Rect.new(0_f32, 0_f32, 100_f32, 4_f32), black, clear)
+    end
+    a = ->(i : Int32) { (p[i] >> 24).to_i }
+    expect a.call(0) >= 250, "the ramp starts opaque (#{a.call(0)})"
+    expect a.call(99) <= 5, "the ramp ends clear (#{a.call(99)})"
+    expect a.call(50) >= 110 && a.call(50) <= 145, "the ramp is half way in the middle (#{a.call(50)})"
+    expect a.call(300 + 50) == a.call(50), "every row of the ramp is the same"
+    puts "gradient: #{a.call(0)} #{a.call(50)} #{a.call(99)}"
+
+    # The same pair twice in a frame, and another pair: each draws its own ramp.
+    q = c.capture_alpha(100, 12) do
+      c.fill_gradient_rect(Rect.new(0_f32, 0_f32, 100_f32, 4_f32), black, clear)
+      c.fill_gradient_rect(Rect.new(0_f32, 4_f32, 100_f32, 4_f32), black, clear)
+      c.fill_gradient_rect(Rect.new(0_f32, 8_f32, 100_f32, 4_f32), clear, black)
+    end
+    expect_eq q[450], q[50], "the same pair draws the same ramp again"
+    expect (q[800] >> 24) <= 5 && (q[899] >> 24) >= 250, "another pair draws its own ramp"
+
+    rec = RecordCanvas.new
+    dl = DisplayList.new(c)
+    full = Rect.new(0_f32, 0_f32, 100_f32, 20_f32)
+    dl.begin(full)
+    dl.fill_gradient_rect(Rect.new(0_f32, 0_f32, 100_f32, 4_f32), black, clear)
+    dl.damage
+    dl.replay(rec, full, false)
+    expect_eq rec.calls, ["gradient 0.0,0.0,100.0,4.0"], "the display list records the gradient"
+    dl.begin(full)
+    dl.fill_gradient_rect(Rect.new(0_f32, 0_f32, 100_f32, 4_f32), black, clear)
+    expect dl.damage == nil, "the same gradient is no damage"
+    dl.begin(full)
+    dl.fill_gradient_rect(Rect.new(0_f32, 0_f32, 100_f32, 4_f32), black, Color.new(255_u8, 0_u8, 0_u8, 0_u8))
+    expect dl.damage != nil, "a gradient whose end colour changed is damage"
+    dl.begin(full)
+    dl.fill_gradient_rect(Rect.new(0_f32, 0_f32, 100_f32, 4_f32), Color.new(1_u8, 0_u8, 0_u8), clear)
+    expect dl.damage != nil, "a gradient whose start colour changed is damage"
+
+    win.close
+  end
+{% end %}
+
+def main : Int32
+  check_bounds
+  {% if flag?(:win32) && !flag?(:sdl) %}
+    check_window
+    check_gradient
+  {% end %}
+  puts "shape ok"
+  0
+end
+
+exit main

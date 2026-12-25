@@ -1,0 +1,619 @@
+# Answers Windows when a screen reader (Narrator, NVDA, JAWS) asks what is in the window:
+# kilim/access through UI Automation. The window is the root; the widgets a reader is told
+# of are its children, whatever rows and columns they stand in, and a list's rows are the
+# list's. Nothing here runs before something asks.
+
+@[Unsafe("hands objects of its own to Windows through COM")]
+module kilim/win_access
+
+import std/box::{Box}
+import std/float
+import std/int
+import std/static_array
+import kilim/win32::*
+import kilim/geom::{Rect}
+import kilim/ui::{Ui}
+import kilim/list_view::{ListView}
+import kilim/access::*
+
+# Loaded at the first call, so that an app nobody asks does not pay for them.
+@[Link(ldflags: "/DELAYLOAD:uiautomationcore.dll /DELAYLOAD:oleaut32.dll uiautomationcore.lib oleaut32.lib delayimp.lib")]
+@[Link("ole32")]
+@[Link("user32")]
+lib ::LibUia
+  fun UiaHostProviderFromHwnd(window : Void*, to : Void**) : Int32
+  fun UiaReturnRawElementProvider(window : Void*, wp : UInt64, lp : Int64, provider : Void*) : Int64
+  fun UiaRaiseAutomationEvent(provider : Void*, event : Int32) : Int32
+  fun UiaRaiseAutomationPropertyChangedEvent(provider : Void*, property : Int32, old : Void*, now : Void*) : Int32
+  fun SysAllocString(s : UInt16*) : Void*
+  fun SysFreeString(s : Void*) : Void
+  fun SafeArrayCreateVector(type : UInt16, first : Int32, size : UInt32) : Void*
+  fun SafeArrayPutElement(array : Void*, index : Int32*, value : Void*) : Int32
+  fun CoInitializeEx(reserved : Void*, flags : UInt32) : Int32
+  fun ClientToScreen(window : Void*, p : LibWin::Point*) : Int32
+  fun GetFocus : Void*
+end
+
+# What an element answers to, two words each: IUnknown and IRawElementProviderSimple,
+# IRawElementProviderFragment, IRawElementProviderFragmentRoot, IInvokeProvider,
+# IToggleProvider, IValueProvider, ISelectionProvider, ISelectionItemProvider.
+IIDS = [0x4332_86FD_D6DD_68D1_u64, 0x4CD2_A2DE_BE9A_6686_u64, 0x439C_8359_F706_3DA8_u64, 0x877D_9A29_C5BB_9792_u64,
+        0x40A9_AB8F_620C_E2A5_u64, 0x589B_5975_3CDE_CB86_u64, 0x47A2_E18E_54FC_B24B_u64, 0xA299_75E7_CBEC_D3B4_u64,
+        0x433C_C4F4_56D0_0BD0_u64, 0x9208_7EA5_521A_36A8_u64, 0x4201_6FB3_C793_5180_u64, 0x4AF6_DB3A_F77D_74B1_u64,
+        0x48D4_3BDF_FB8B_03AF_u64, 0x68E1_3B79_651A_36BD_u64, 0x452D_B2D4_2ACA_D808_u64, 0xB267_D11A_FF91_07A4_u64]
+SIMPLE    = 0
+FRAGMENT  = 1
+ROOT      = 2
+INVOKE    = 3
+TOGGLE    = 4
+VALUE     = 5
+SELECTION = 6
+ITEM      = 7
+
+# UIA_E_ELEMENTNOTAVAILABLE, UIA_E_ELEMENTNOTENABLED, UIA_E_INVALIDOPERATION
+GONE    = -2147220991
+OFF     = -2147220992
+REFUSED = -2146233079
+
+FOCUS_CHANGED = 20005
+
+# A place in the window as Windows holds it: a COM object. It is kept in KEPT until
+# Windows lets go of it, as the collector does not see that Windows has it.
+class Element
+  getter access : WinAccess
+  # nil: the window itself.
+  getter spot : Spot?
+
+  def initialize(@access : WinAccess, @spot : Spot?)
+    @refs = Atomic(Int32).new(1)
+    # For each interface a pointer to its methods and one back to here.
+    @faces = Pointer(Void*).malloc(2_u64 * METHODS.size)
+    me = Box.box(self)
+    METHODS.each_with_index do |m, i|
+      @faces[2 * i] = m.as(Void*)
+      @faces[2 * i + 1] = me
+    end
+    KEPT.add(self)
+  end
+
+  def face(i : Int32) : Void*
+    (@faces + 2 * i).as(Void*)
+  end
+
+  # These three may run on a thread of the system's: no allocation in them.
+  def hold : Int32
+    @refs.add(1) + 1
+  end
+
+  def let_go : Int32
+    n = @refs.sub(1) - 1
+    KEPT.loosen if n == 0
+    n
+  end
+
+  def held? : Bool
+    @refs.get > 0
+  end
+
+  # Does it have interface i?
+  def face?(i : Int32) : Bool
+    return true if i <= FRAGMENT
+    s = @spot
+    return i == ROOT unless s
+    case s.role
+    when Role::Button              then i == INVOKE
+    when Role::CheckBox            then i == TOGGLE
+    when Role::Edit, Role::Spinner then i == VALUE
+    when Role::List                then i == SELECTION
+    when Role::Row                 then i == ITEM
+    else                                false
+    end
+  end
+
+  def there? : Bool
+    s = @spot
+    @access.open? && (s.nil? || s.there?(@access.ui))
+  end
+
+  # The value of a property (UIA_..PropertyId) as a VARIANT: its type and its value, in a
+  # word each. An empty one: Windows asks the window, or there is none.
+  def fill(id : Int32, to : UInt64*) : Nil
+    to[0] = 0_u64
+    s = @spot
+    return unless s
+    case id
+    when 30003 then number(to, control(s.role))
+    when 30005 then text(to, s.name)
+    when 30008 then bool(to, (at = focus(@access.ui)) ? at.same?(s) : false)
+    when 30009 then bool(to, s.enabled? && s.role != Role::Header)
+    when 30010 then bool(to, s.enabled?)
+    # In the views without decoration.
+    when 30016, 30017 then bool(to, true)
+    when 30103        then bool(to, !s.invalid?)
+    # The row's number, and of how many.
+    when 30152, 30153
+      if at = s.position
+        number(to, id == 30152 ? at[0] : at[1])
+      end
+    end
+  end
+
+  # The place in a direction: 0 up, 1 next, 2 previous, 3 the first in it, 4 the last in it.
+  def beside(way : Int32) : Element?
+    s = @spot
+    unless s
+      inside = spots(@access.ui)
+      return way < 3 ? nil : @access.element(inside[way == 3 ? 0 : inside.size - 1]?)
+    end
+    w = s.widget
+    if way >= 3
+      return nil unless w.is_a?(ListView) && s.row < 0 && !w.rows.empty?
+      return @access.element(Spot.new(w, way == 3 ? 0 : w.rows.size - 1))
+    end
+    if s.row >= 0
+      return @access.element(Spot.new(w)) if way == 0
+      i = s.row + (way == 1 ? 1 : -1)
+      return i >= 0 && w.is_a?(ListView) && i < w.rows.size ? @access.element(Spot.new(w, i)) : nil
+    end
+    return Element.new(@access, nil) if way == 0
+    all = spots(@access.ui)
+    return nil unless at = all.index { |o| o.same?(s) }
+    at += way == 1 ? 1 : -1
+    at < 0 ? nil : @access.element(all[at]?)
+  end
+end
+
+# The elements Windows holds.
+class Kept
+  @all = [] of Element
+  @loose = Atomic(Int32).new(0)
+
+  def add(e : Element) : Nil
+    @all << e
+  end
+
+  def loosen : Nil
+    @loose.set(1)
+  end
+
+  # Forgets those Windows let go of.
+  def sweep : Nil
+    @all = @all.select { |e| e.held? } if @loose.swap(0) == 1
+  end
+
+  def size : Int32
+    @all.size
+  end
+end
+
+KEPT = Kept.new
+
+# How many elements Windows holds now (for tests).
+pub def held : Int32
+  KEPT.size
+end
+
+# What Windows calls a method with. A type of its own, not Void*: iyi takes a call through a
+# function pointer for one of any method of the same type, and the file dialog makes such
+# calls on another thread.
+alias Face = UInt64*
+
+def element(me : Face) : Element
+  Box(Element).unbox(Pointer(Void).new(me[1]))
+end
+
+# Hands e over as its interface i; nil is an answer, too.
+def give(to : Void**, e : Element?, i : Int32) : Int32
+  to.value = e ? e.face(i) : null
+  0
+end
+
+def number(to : UInt64*, n : Int32) : Nil
+  to[0] = 3_u64
+  to[1] = n.to_u64
+end
+
+def bool(to : UInt64*, b : Bool) : Nil
+  to[0] = 11_u64
+  to[1] = b ? 0xFFFF_u64 : 0_u64
+end
+
+def text(to : UInt64*, s : String) : Nil
+  to[0] = 8_u64
+  to[1] = LibUia.SysAllocString(wide(s).to_unsafe).address
+end
+
+# UIA_..ControlTypeId
+def control(r : Role?) : Int32
+  case r
+  when Role::Button   then 50000
+  when Role::CheckBox then 50002
+  when Role::Edit     then 50004
+  when Role::Spinner  then 50016
+  when Role::List     then 50008
+  when Role::Row      then 50007
+  else                     50020
+  end
+end
+
+def code(f : P) : Void* forall P
+  pointerof(f).as(Void**).value
+end
+
+# The methods of an interface: IUnknown's, then its own.
+def methods(own : Array(Void*)) : Void**
+  m = Pointer(Void*).malloc((3 + own.size).to_u64)
+  # QueryInterface
+  m[0] = code(->(me : Face, id : UInt64*, to : Void**) do
+    e = element(me)
+    i = -1
+    # IUnknown
+    i = SIMPLE if id[0] == 0_u64 && id[1] == 0x4600_0000_0000_00C0_u64
+    8.times { |k| i = k if IIDS[2 * k] == id[0] && IIDS[2 * k + 1] == id[1] && e.face?(k) }
+    if i < 0
+      to.value = Pointer(Void).new(0_u64)
+      # E_NOINTERFACE
+      -2147467262
+    else
+      e.hold
+      to.value = e.face(i)
+      0
+    end
+  end)
+  # AddRef, Release
+  m[1] = code(->(me : Face) { element(me).hold })
+  m[2] = code(->(me : Face) { element(me).let_go })
+  own.each_with_index { |f, i| m[3 + i] = f }
+  m
+end
+
+def simple : Void**
+  methods([
+    # get_ProviderOptions: ServerSideProvider (2) | UseComThreading, so that all but these three
+    # are called on the window's thread. With ClientSideProvider (1) reading works too, but every
+    # event is dropped, and UiaRaiseAutomationEvent still answers 0.
+    code(->(me : Face, to : Int32*) { to.value = 0x22; 0 }),
+    # GetPatternProvider (UIA_..PatternId)
+    code(->(me : Face, id : Int32, to : Void**) do
+      e = element(me)
+      i = case id
+          when 10000 then INVOKE
+          when 10015 then TOGGLE
+          when 10002 then VALUE
+          when 10001 then SELECTION
+          when 10010 then ITEM
+          else            -1
+          end
+      to.value = null
+      if !e.there?
+        GONE
+      elsif i >= 0 && e.face?(i)
+        e.hold
+        give(to, e, i)
+      else
+        0
+      end
+    end),
+    # GetPropertyValue
+    code(->(me : Face, id : Int32, to : UInt64*) do
+      e = element(me)
+      to[0] = 0_u64
+      if e.there?
+        e.fill(id, to)
+        0
+      else
+        GONE
+      end
+    end),
+    # get_HostRawElementProvider: what Windows knows of the window itself, its title too.
+    code(->(me : Face, to : Void**) do
+      e = element(me)
+      to.value = null
+      e.spot || !e.there? ? 0 : LibUia.UiaHostProviderFromHwnd(e.access.window, to)
+    end),
+  ])
+end
+
+def fragment : Void**
+  methods([
+    # Navigate
+    code(->(me : Face, way : Int32, to : Void**) do
+      e = element(me)
+      to.value = null
+      e.there? ? give(to, e.beside(way), FRAGMENT) : GONE
+    end),
+    # GetRuntimeId: the same for all elements of one place. UiaAppendRuntimeId, then ours.
+    code(->(me : Face, to : Void**) do
+      to.value = null
+      if s = element(me).spot
+        id = s.widget.object_id
+        a = LibUia.SafeArrayCreateVector(3_u16, 0, 4_u32)
+        [3, (id & 0x7FFF_FFFF_u64).to_i32, (id >> 31 & 0x7FFF_FFFF_u64).to_i32, s.row].each_with_index do |n, i|
+          at = i
+          v = n
+          LibUia.SafeArrayPutElement(a, pointerof(at), pointerof(v).as(Void*))
+        end
+        to.value = a
+      end
+      0
+    end),
+    # get_BoundingRectangle, in pixels of the screen; the window's own is Windows' to say.
+    code(->(me : Face, to : Float64*) do
+      e = element(me)
+      4.times { |i| to[i] = 0.0 }
+      if !e.there?
+        GONE
+      else
+        if s = e.spot
+          r = s.rect
+          d = e.access.density
+          p = LibWin::Point.new
+          LibUia.ClientToScreen(e.access.window, pointerof(p))
+          to[0] = p.x + (r.x * d).to_f64
+          to[1] = p.y + (r.y * d).to_f64
+          to[2] = (r.w * d).to_f64
+          to[3] = (r.h * d).to_f64
+        end
+        0
+      end
+    end),
+    # GetEmbeddedFragmentRoots: none
+    code(->(me : Face, to : Void**) { to.value = Pointer(Void).new(0_u64); 0 }),
+    # SetFocus
+    code(->(me : Face) do
+      e = element(me)
+      if !e.there?
+        GONE
+      else
+        if s = e.spot
+          e.access.ui.focus(s.widget)
+        end
+        0
+      end
+    end),
+    # get_FragmentRoot
+    code(->(me : Face, to : Void**) { give(to, Element.new(element(me).access, nil), ROOT) }),
+  ])
+end
+
+def root : Void**
+  methods([
+    # ElementProviderFromPoint, a pixel of the screen
+    code(->(me : Face, x : Float64, y : Float64, to : Void**) do
+      e = element(me)
+      to.value = null
+      if !e.there?
+        GONE
+      else
+        a = e.access
+        p = LibWin::Point.new
+        LibUia.ClientToScreen(a.window, pointerof(p))
+        s = at(a.ui, ((x - p.x) / a.density).to_f32, ((y - p.y) / a.density).to_f32)
+        give(to, Element.new(a, s), FRAGMENT)
+      end
+    end),
+    # GetFocus
+    code(->(me : Face, to : Void**) do
+      e = element(me)
+      to.value = null
+      e.there? ? give(to, e.access.element(focus(e.access.ui)), FRAGMENT) : GONE
+    end),
+  ])
+end
+
+# The answer of what a reader does for its user.
+def done(e : Element, & : Spot, Ui -> Bool) : Int32
+  s = e.spot
+  return GONE unless s && e.there?
+  return OFF unless s.enabled?
+  yield(s, e.access.ui) ? 0 : REFUSED
+end
+
+def flag(to : Int32*, b : Bool) : Int32
+  to.value = b ? 1 : 0
+  0
+end
+
+def invoke : Void**
+  methods([
+    # Invoke: at the next pass of the loop, as what the app does then may take long.
+    code(->(me : Face) do
+      done(element(me)) do |s, ui|
+        ui.after(0) { s.press(ui); nil }
+        true
+      end
+    end),
+  ])
+end
+
+def toggle : Void**
+  methods([
+    # Toggle
+    code(->(me : Face) { done(element(me)) { |s, ui| s.press(ui) } }),
+    # get_ToggleState
+    code(->(me : Face, to : Int32*) do
+      s = element(me).spot
+      flag(to, s ? s.checked == true : false)
+    end),
+  ])
+end
+
+def value : Void**
+  methods([
+    # SetValue
+    code(->(me : Face, t : UInt16*) do
+      done(element(me)) { |s, ui| s.write(ui, from_wide(t)) }
+    end),
+    # get_Value
+    code(->(me : Face, to : Void**) do
+      s = element(me).spot
+      to.value = LibUia.SysAllocString(wide((s ? s.value : nil) || "").to_unsafe)
+      0
+    end),
+    # get_IsReadOnly
+    code(->(me : Face, to : Int32*) do
+      s = element(me).spot
+      flag(to, s ? !s.enabled? : true)
+    end),
+  ])
+end
+
+def selection : Void**
+  methods([
+    # GetSelection
+    code(->(me : Face, to : Void**) do
+      e = element(me)
+      to.value = null
+      s = e.spot
+      w = s ? s.widget : nil
+      if w.is_a?(ListView) && e.there?
+        i = w.selected
+        a = LibUia.SafeArrayCreateVector(13_u16, 0, i ? 1_u32 : 0_u32)
+        if i
+          row = Element.new(e.access, Spot.new(w, i))
+          first = 0
+          # It takes a hold of its own.
+          LibUia.SafeArrayPutElement(a, pointerof(first), row.face(SIMPLE))
+          row.let_go
+        end
+        to.value = a
+        0
+      else
+        GONE
+      end
+    end),
+    # get_CanSelectMultiple, get_IsSelectionRequired
+    code(->(me : Face, to : Int32*) { flag(to, false) }),
+    code(->(me : Face, to : Int32*) { flag(to, false) }),
+  ])
+end
+
+def item : Void**
+  methods([
+    # Select, AddToSelection, RemoveFromSelection: a list has one row chosen.
+    code(->(me : Face) { done(element(me)) { |s, ui| s.choose(ui) } }),
+    code(->(me : Face) { REFUSED }),
+    code(->(me : Face) { REFUSED }),
+    # get_IsSelected
+    code(->(me : Face, to : Int32*) do
+      e = element(me)
+      s = e.spot
+      flag(to, s && e.there? ? s.selected? : false)
+    end),
+    # get_SelectionContainer
+    code(->(me : Face, to : Void**) do
+      e = element(me)
+      s = e.spot
+      give(to, s ? Element.new(e.access, Spot.new(s.widget)) : nil, SIMPLE)
+    end),
+  ])
+end
+
+# In the order of IIDS.
+METHODS = [simple, fragment, root, invoke, toggle, value, selection, item]
+
+# What Windows was told last of the place the user is at.
+struct Told
+  getter spot : Spot
+  getter name : String
+  getter value : String?
+  getter checked : Bool?
+  getter invalid : Bool
+
+  def initialize(@spot : Spot)
+    @name = @spot.name
+    @value = @spot.value
+    @checked = @spot.checked
+    @invalid = @spot.invalid?
+  end
+end
+
+# A window's side of it.
+pub class WinAccess
+  getter ui : Ui
+  getter window : Void*
+  getter open : Bool = true
+  @asked : Bool = false
+  @told : Told? = nil
+
+  def initialize(@ui : Ui, @window : Void*)
+  end
+
+  pub def open? : Bool
+    @open
+  end
+
+  # Pixels per logical unit.
+  def density : Float32
+    LibWin.GetDpiForWindow(@window) / 96_f32
+  end
+
+  def element(s : Spot?) : Element?
+    s ? Element.new(self, s) : nil
+  end
+
+  # The answer to WM_GETOBJECT, nil if it asks for something else.
+  pub def answer(wp : UInt64, lp : Int64) : Int64?
+    # UiaRootObjectId, in the lower half
+    return nil unless @open && lp & 0xFFFF_FFFF_i64 == 0xFFFF_FFE7_i64
+    # Windows calls the elements on this thread, through its apartment. COINIT_APARTMENTTHREADED
+    LibUia.CoInitializeEx(null, 2_u32) unless @asked
+    @asked = true
+    e = Element.new(self, nil)
+    r = LibUia.UiaReturnRawElementProvider(@window, wp, lp, e.face(SIMPLE))
+    e.let_go
+    r
+  end
+
+  # After each pass of the window's loop: where the user is now, and what changed there.
+  pub def tell : Nil
+    return unless @asked
+    KEPT.sweep
+    s = LibUia.GetFocus.address == @window.address ? focus(@ui) : nil
+    unless s
+      @told = nil
+      return
+    end
+    now = Told.new(s)
+    was = @told
+    @told = now
+    # A row with another text is another row to the user.
+    if was && was.spot.same?(s) && (s.row < 0 || was.name == now.name)
+      tell_changes(s, was, now)
+    else
+      e = Element.new(self, s)
+      LibUia.UiaRaiseAutomationEvent(e.face(SIMPLE), FOCUS_CHANGED)
+      e.let_go
+    end
+  end
+
+  def tell_changes(s : Spot, was : Told, now : Told) : Nil
+    changed(s, 30005) { |to, old| text(to, old ? was.name : now.name) } if was.name != now.name
+    # A reader says each letter typed by itself; told of the value too, it reads the whole
+    # text again at every one.
+    if was.value != now.value && !(s.role == Role::Edit && (now.value || "").size > (was.value || "").size)
+      changed(s, 30045) { |to, old| text(to, (old ? was.value : now.value) || "") }
+    end
+    changed(s, 30086) { |to, old| number(to, (old ? was.checked : now.checked) ? 1 : 0) } if was.checked != now.checked
+    changed(s, 30103) { |to, old| bool(to, !(old ? was.invalid : now.invalid)) } if was.invalid != now.invalid
+  end
+
+  # Tells that a property changed; the block fills in its old and its new value.
+  def changed(s : Spot, id : Int32, & : UInt64*, Bool -> Nil) : Nil
+    e = Element.new(self, s)
+    a = StaticArray[0_u64, 0_u64, 0_u64]
+    b = StaticArray[0_u64, 0_u64, 0_u64]
+    yield pointerof(a).as(UInt64*), true
+    yield pointerof(b).as(UInt64*), false
+    LibUia.UiaRaiseAutomationPropertyChangedEvent(e.face(SIMPLE), id, pointerof(a).as(Void*), pointerof(b).as(Void*))
+    # VT_BSTR: ours to free.
+    [a, b].each { |v| LibUia.SysFreeString(Pointer(Void).new(v[1])) if v[0] == 8_u64 }
+    e.let_go
+  end
+
+  # The window goes: Windows lets go of what it holds.
+  pub def close : Nil
+    @open = false
+    LibUia.UiaReturnRawElementProvider(@window, 0_u64, 0_i64, null) if @asked
+  end
+end

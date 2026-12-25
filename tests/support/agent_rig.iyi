@@ -1,0 +1,132 @@
+# An MCP client for tests: tools/call lines into the host, answers read from what the host
+# sends back, and the window's loop stepped while waiting. `busy_ms` is the time the loop's
+# steps took (what the UI thread spent working, not the time it waited).
+module tests/support/agent_rig
+
+import std/json::{JSON, Any}
+import std/time::{Time}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/app/native::{tick_ms}
+
+META = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientInfo\":{\"name\":\"Helper\",\"version\":\"1\"},\"io.modelcontextprotocol/clientCapabilities\":{}}"
+
+pub class AgentRig
+  getter app : GoodnetApp
+  getter bw : BrowserWindow
+  getter lines : Hash(Int32, String) = {} of Int32 => String
+  # Milliseconds the window's steps took, and the longest one.
+  getter busy_ms : Float64 = 0.0
+  getter longest_ms : Float64 = 0.0
+  @next : Int32 = 100
+
+  def initialize(@app : GoodnetApp, @bw : BrowserWindow)
+    clock = [1_000_i64]
+    @app.mcp.clock = -> { clock[0] += 400_i64; clock[0] }
+    @app.mcp.sender = ->(c : Int32, l : String) do
+      id = AgentRig.id_of(l)
+      @lines[id] = l if id
+      true
+    end
+  end
+
+  # The id of an answer line, read from the front of the line without parsing it (a
+  # picture's answer is megabytes, and the test is not to charge the window for reading it).
+  def self.id_of(line : String) : Int32?
+    at = line.byte_index("\"id\":")
+    if at && at < 40
+      i = at + 5
+      n = 0
+      seen = false
+      while i < line.bytesize && line.byte_at(i) >= 48_u8 && line.byte_at(i) <= 57_u8
+        n = n * 10 + (line.byte_at(i) - 48_u8).to_i32
+        seen = true
+        i += 1
+      end
+      return n if seen
+    end
+    doc = JSON.parse?(line)
+    h = doc ? doc.as_h? : nil
+    idv = h ? h["id"]? : nil
+    idv ? idv.as_i? : nil
+  end
+
+  def reset_longest : Nil
+    @longest_ms = 0.0
+  end
+
+  def fail(why : String) : NoReturn
+    puts "agent_rig FAIL: #{why}"
+    exit 1
+  end
+
+  def step : Nil
+    t = Time.monotonic
+    @bw.window.step
+    took = (Time.monotonic - t).total_milliseconds
+    @busy_ms += took
+    @longest_ms = took if took > @longest_ms
+  end
+
+  def pump(what : String, ms : Int32 = 30000, &cond : -> Bool) : Nil
+    start = tick_ms
+    until cond.call
+      fail("still waiting for #{what} after #{ms // 1000} s") if tick_ms - start > ms
+      step
+      sleep(5)
+    end
+  end
+
+  def settle(ms : Int32) : Nil
+    start = tick_ms
+    while tick_ms - start < ms
+      step
+      sleep(10)
+    end
+  end
+
+  def call(name : String, args : String = "{}", wait_ms : Int32 = 45000) : Any
+    await(send(name, args), "#{name} #{args}", wait_ms)
+  end
+
+  def send(name : String, args : String = "{}") : Int32
+    @next += 1
+    id = @next
+    line = "{\"jsonrpc\":\"2.0\",\"id\":#{id},\"method\":\"tools/call\",\"params\":{\"name\":\"#{name}\",\"arguments\":#{args},#{META}}}"
+    @app.mcp.handle(7, line)
+    id
+  end
+
+  def await(id : Int32, what : String, wait_ms : Int32 = 45000) : Any
+    pump("the answer of #{what}", wait_ms) { @lines.has_key?(id) }
+    doc = JSON.parse?(@lines[id]) || fail("the answer to #{what} is not JSON")
+    h = doc.as_h
+    fail("#{what} gave a protocol error: #{@lines[id][0, 300]}") if h.has_key?("error")
+    h["result"]
+  end
+
+  def texts(res : Any) : Array(String)
+    res["content"].as_a.map do |b|
+      t = b["text"]?
+      (t ? t.as_s? : nil) || ""
+    end
+  end
+
+  def ok(res : Any, what : String) : Any
+    fail("#{what} failed: #{texts(res)[0][0, 300]}") if res["isError"].as_bool
+    res
+  end
+
+  def meta(res : Any) : Hash(String, Any)
+    (JSON.parse?(texts(res)[0]) || fail("the first block is not JSON: #{texts(res)[0][0, 200]}")).as_h
+  end
+
+  # Opens a page in a new agent tab and waits for its load; the tab's id. The wait is the
+  # longest the tool allows: heavy test pages load slowly on busy machines.
+  def open_loaded(url : String) : Int32
+    r = ok(call("tab_open", "{\"url\":\"#{url}\"}"), "tab_open #{url}")
+    id = meta(r)["tab"].as_i
+    ok(call("wait_for", "{\"tab\":#{id},\"load\":true,\"timeout_ms\":30000}"), "wait_for load of #{url}")
+    id
+  end
+end

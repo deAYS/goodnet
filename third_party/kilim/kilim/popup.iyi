@@ -1,0 +1,1335 @@
+# A popup window (a menu, a suggestion list) that never takes the focus or the
+# foreground: the owner keeps both while it is open. Windows only.
+#
+# It closes on Escape, on a mouse-down outside it, when the owner's app loses the
+# foreground or the owner is deactivated, when the owner is hidden or minimised, when
+# another window takes the mouse, when its owner closes, and on `close`. A mouse-down
+# outside is seen because the popup holds the mouse capture while open: such clicks
+# arrive in the popup's own coordinates, outside its client rect. The popup lets go of
+# the mouse, closes, and replays that button-down (left, right or middle) at the same
+# screen point with SendInput, so it reaches the window under the cursor; the physical
+# button-up then follows to that window, or, when the button is already up, the replay
+# releases it too. In quiet mode (tests) nothing is sent.
+#
+# A kept popup (`keep: true`) is for a list that sits next to a field the user keeps
+# typing in: it takes no capture and does not close on an outside press, the owner's
+# deactivation, WM_ACTIVATEAPP(0) or lost capture, and the owner's keys and wheel are not
+# its own; the owner hands it input with `key` and `text`. It closes with `close`, when the
+# owner is hidden, minimised or closed. Another popup opened for the same owner replaces it,
+# as it replaces any other.
+#
+# A kept popup opened `apart` stands beside the owner's one popup: opening either leaves the other, and `current` never
+# names it (`Popup.apart(owner)` does). It is for a small card that stays while menus come and go over it.
+#
+# Whether a popup follows the owner (`follows`, default: as kept) is a separate choice. A
+# follower stays open and moves with the owner: it shifts on WM_MOVE, sits again beside its
+# anchor on WM_SIZE, and is kept on screen. A popup that does not follow
+# closes at once when the owner starts a move or resize (WM_ENTERSIZEMOVE), moves, is resized,
+# is minimised or changes DPI. A menu, a tooltip and the suggestion
+# list do not follow; the cards and notes of a kept popup do.
+#
+# An owner has at most one popup: opening another closes the previous one. The owner
+# gets one message hook however many popups it opens. `Popup.current(owner)` is the
+# owner's open popup, or nil once it has closed; this is how a caller that does not
+# hold the Popup (goodnet's page, whose keys the owner's own hook never sees) hands
+# it keys: `if p = Popup.current(owner)` then `p.key(e)`, true when the popup took
+# the key. The owner's own WM_KEYDOWN goes to the popup first without that. Keys and
+# the pointer move a highlight over the popup's rows (`highlighted`): it is the focus
+# of the popup's own Ui, never the system's.
+#
+# Opening, the popup fades in while it slides POPUP_SLIDE units away from the anchor;
+# closing, it fades out. Motion.level applies: Reduced keeps the fade only, Off opens
+# and destroys it at once. The fade is the window's layered alpha; where Windows
+# refuses a layered window, the popup opens and closes at once. From the moment
+# `close` returns the popup is no longer current, has let go of the mouse and lets
+# clicks through to what is below; its window is destroyed when the fade ends, or at
+# once when the owner opens another popup. A popup can ask for its own slide and opening
+# time (`slide`, `open_ms` of `open`); `refit` sizes an open popup again to its content.
+#
+# A popup may open a child popup beside one of its rows (`open_child`), as a submenu (opened
+# by a click or Right on the row, not on hover): the child has the same owner and the mouse capture, the parent stays open, and the pair is a chain. A
+# press inside any popup of the chain is not outside: one in a parent closes the popups
+# below it and goes on to the parent; one outside all of them closes the chain. Keys go to
+# the innermost popup: Escape and Left close it, Right goes to the highlighted row (which
+# may open its own child), and the wheel scrolls the innermost one that can scroll. Closing a
+# popup closes its children.
+
+@[Unsafe("places and watches popup windows through the Win32 API")]
+module kilim/popup
+
+import std/float
+import kilim/win32::*
+import kilim/held_keys::{HeldKeys}
+import kilim/win_window::{WinWindow, WindowOptions, quiet_mode?, QUIET_ORIGIN}
+import kilim/geom::{Rect, Size}
+import kilim/canvas::{Canvas, Color}
+import kilim/event::*
+import kilim/widget::{Widget, Context}
+import kilim/theme::*
+import kilim/trace::{Trace}
+import kilim/animation::{Tween, Motion, MotionLevel}
+
+pub POPUP_OPEN_MS = 140_f32
+pub POPUP_CLOSE_MS = 90_f32
+# How far the popup slides as it opens, in logical units.
+pub POPUP_SLIDE = 6_f32
+# Quiet mode's work area for placing popups, in the owner's logical units.
+pub QUIET_WORK_W = 1920_f32
+pub QUIET_WORK_H = 1200_f32
+
+# The popup's root: the content on the popup background inside a 1 px border.
+# Taller than its window (a menu with no room for all of it), it clips the content
+# and scrolls it. Where Windows rounds the window and draws its edge, the frame draws
+# no border of its own, so there is one edge, not a square one inside a round one.
+class PopupFrame < Widget
+  @scroll : Float32 = 0_f32
+  @content_h : Float32 = 0_f32
+  @canvas : Canvas? = nil
+  # Hands Windows the edge colour while it draws the edge; nil when the frame draws it.
+  property edge : (Color -> Nil)? = nil
+
+  def initialize(@child : Widget, @theme : Theme? = nil)
+    @child.parent = self
+  end
+
+  # The colours the frame draws with: the popup's own, else the current theme.
+  def theme : Theme
+    @theme || Theme.current
+  end
+
+  # More than a pixel of rounding taller than the window.
+  pub def scrolls? : Bool
+    @content_h - (@bounds.h - 2) > 1_f32
+  end
+
+  # The height of the window's content area.
+  pub def visible_h : Float32
+    @bounds.h - 2
+  end
+
+  def clamp : Nil
+    max = scrolls? ? @content_h - visible_h : 0_f32
+    @scroll = max if @scroll > max
+    @scroll = 0_f32 if @scroll < 0_f32
+  end
+
+  def place_child(c : Canvas) : Nil
+    r = @bounds.inset(1_f32)
+    if scrolls?
+      @child.place(Rect.new(r.x, r.y - @scroll, r.w, @content_h), c)
+    else
+      @child.place(r, c)
+    end
+  end
+
+  # Moves the content d units; false if it did not move.
+  pub def scroll_by(d : Float32) : Bool
+    old = @scroll
+    @scroll += d
+    clamp
+    return false if @scroll == old
+    invalidate
+    if c = @canvas
+      place_child(c)
+    end
+    true
+  end
+
+  # Scrolls the least that shows r (window coordinates); the top wins if r is taller.
+  pub def reveal(r : Rect) : Nil
+    return unless scrolls?
+    top = @bounds.y + 1_f32
+    bottom = @bounds.y + @bounds.h - 1_f32
+    d = 0_f32
+    d = r.y + r.h - bottom if r.y + r.h > bottom
+    d = r.y - top if r.y - d < top
+    scroll_by(d)
+  end
+
+  pub def handle(e : Event, ui : Context) : Bool
+    return false unless e.is_a?(Wheel) && scrolls? && e.dy != 0_f32
+    scroll_by(-e.dy * WHEEL_STEP)
+    true
+  end
+
+  pub def children : Array(Widget)
+    [@child] of Widget
+  end
+
+  pub def preferred(c : Canvas) : Size
+    s = @child.cached_preferred(c)
+    Size.new(s.w + 2, s.h + 2)
+  end
+
+  pub def layout(r : Rect, c : Canvas) : Nil
+    @bounds = r
+    @canvas = c
+    @content_h = @child.cached_preferred(c).h
+    clamp
+    place_child(c)
+  end
+
+  pub def draw(c : Canvas) : Nil
+    t = theme
+    c.fill_rect(bounds, t.popup_bg)
+    if scrolls?
+      inner = bounds.inset(1_f32)
+      c.push_clip(inner)
+      @child.draw(c)
+      c.pop_clip
+      # A line where the content is cut says there is more.
+      line = t.border
+      c.fill_rect(Rect.new(inner.x, inner.y, inner.w, 1_f32), line) if @scroll > 0_f32
+      c.fill_rect(Rect.new(inner.x, inner.y + inner.h - 1_f32, inner.w, 1_f32), line) if @scroll < @content_h - visible_h
+    else
+      @child.draw(c)
+    end
+    if e = @edge
+      e.call(t.border)
+    else
+      c.stroke_rect(bounds, t.border)
+    end
+  end
+end
+
+# What one owner window has: its hook (installed once), its open popup and the ones still
+# fading out (a popup and its child close together, so there can be several).
+class OwnerSlot
+  property popup : Popup? = nil
+  getter apart : Array(Popup) = [] of Popup
+  getter closing : Array(Popup) = [] of Popup
+  getter owner : WinWindow
+
+  def initialize(@owner : WinWindow)
+  end
+end
+
+pub class Popup
+  @@slots = [] of OwnerSlot
+  @@injector : (Int32, Int32, UInt32 -> Nil)? = nil
+  @@button_state : Tuple(Bool, Bool)? = nil
+  @@on_shown : (Popup -> Nil)? = nil
+  @@work_area : Tuple(Int32, Int32, Int32, Int32)? = nil
+
+  # The theme the popup is drawn with: the one it was opened with, else the current one.
+  pub def theme : Theme
+    @frame.theme
+  end
+
+  # The popup's own window; its Ui is where focus goes (`window.ui.focus(w)`) for the
+  # keys `key` hands over.
+  getter window : WinWindow
+
+  # The owner hands its keys to it now, for one that stands apart: the owner says so.
+  property keyed : Bool = false
+
+  # Whether the row under the pointer takes the highlight (the popup's focus) as the
+  # pointer moves; a popup of fields keeps its focus where the keys put it.
+  property pointer_highlights : Bool = true
+
+  # Whether the popup follows the owner when the owner moves, resizes or changes DPI (see
+  # the header); false, it closes at once on those. Set by `open`, from `follows`.
+  property follows : Bool = false
+
+  # Where the anchor is now (a rect in the owner's client area, as `open`'s anchor), asked again
+  # each time the owner is resized, so a follower sits beside the anchor the owner's layout gave
+  # it then; nil, the popup closes. Set by `open` (anchor_now:); nil, the anchor given stays.
+  property anchor_now : (-> Rect?)? = nil
+
+  # Opens a popup showing root, next to anchor (a rect in the owner's client area, in
+  # logical units): below it, or above if below is false or there is no room below,
+  # and moved onto the owner's monitor. With room for it on neither side a menu opened at a
+  # point stands beside the point; any other takes the
+  # side with more room, never covers the anchor, and is cut to that room: its content
+  # scrolls with the mouse wheel and the keys. The popup has the owner's pixel density. It
+  # does not take the foreground or the focus. The owner's previous popup is closed,
+  # and destroyed at once rather than fading out. A kept popup is described above. The
+  # popup's fill and border come from theme when one is given, else from `Theme.current`.
+  # follows says whether it moves with the owner; nil, as keep: a kept popup does.
+  # anchor_now, when given, is asked for the anchor again when the owner is resized (see
+  # anchor_now); nil from it closes the popup.
+  pub def self.open(owner : WinWindow, root : Widget, anchor : Rect, below : Bool = true, keep : Bool = false, theme : Theme? = nil, slide : Float32 = POPUP_SLIDE, open_ms : Float32 = POPUP_OPEN_MS, follows : Bool? = nil, anchor_now : (-> Rect?)? = nil, apart : Bool = false) : Popup
+    slot = slot_for(owner)
+    unless apart
+      if prev = slot.popup
+        prev.close("Popup.open replaced")
+      end
+      slot.closing.dup.each { |old| old.end_fade }
+    end
+    p = Popup.new(owner, root, keep || apart, theme)
+    p.follows = follows.nil? ? keep || apart : (follows == true)
+    p.anchor_now = anchor_now
+    p.motion(slide, open_ms)
+    apart ? slot.apart << p : (slot.popup = p)
+    p.attach(owner, anchor, below)
+    p
+  end
+
+  # The owner's open popup, nil if it has none (it is dropped when it closes).
+  pub def self.current(owner : WinWindow) : Popup?
+    @@slots.each do |s|
+      return s.popup if s.owner == owner
+    end
+    nil
+  end
+
+  # The owner's open popups that stand beside that one (see `open`, apart:).
+  pub def self.apart(owner : WinWindow) : Array(Popup)
+    @@slots.each do |s|
+      return s.apart.dup if s.owner == owner
+    end
+    [] of Popup
+  end
+
+  # Replaces what sends the replayed mouse-down (screen x, y in pixels and the
+  # MOUSEEVENTF_* flags of `replay_flags`); nil restores SendInput, which quiet mode
+  # never calls. For tests.
+  pub def self.injector=(f : (Int32, Int32, UInt32 -> Nil)?) : Nil
+    @@injector = f
+  end
+
+  # Replaces the mouse's state as a replay reads it: whether the buttons are swapped,
+  # and whether the button pressed is still held; nil reads the system. For tests.
+  pub def self.button_state=(s : Tuple(Bool, Bool)?) : Nil
+    @@button_state = s
+  end
+
+  # Runs the block with each popup as its window is shown, before any animation step;
+  # nil removes it. For tests.
+  pub def self.on_shown=(f : (Popup -> Nil)?) : Nil
+    @@on_shown = f
+  end
+
+  # Replaces the monitor's work area (left, top, right, bottom, in screen pixels) for
+  # placement; nil reads the monitor, or takes quiet mode's fixed area. For tests.
+  pub def self.work_area=(a : Tuple(Int32, Int32, Int32, Int32)?) : Nil
+    @@work_area = a
+  end
+
+  # From where to where a popup anchored at x, y (in the owner's client area, in logical units) can go up and down: the top
+  # and the bottom of the work area, in the same units. For content that is to fit there before it opens.
+  pub def self.room(owner : WinWindow, x : Float32, y : Float32) : Tuple(Float32, Float32)
+    d = owner.density
+    o = LibWin::Point.new
+    LibWin.ClientToScreen(owner.handle, pointerof(o))
+    mi = work_area_at(o.x + (x * d).round.to_i, o.y + (y * d).round.to_i, d)
+    {(mi.work_top - o.y) / d, (mi.work_bottom - o.y) / d}
+  end
+
+  # The SendInput flags that replay the button-down msg reports. Windows reports the
+  # primary button as the left one, SendInput names the physical buttons: with the
+  # buttons swapped, left and right trade places. A button already released is pressed
+  # and released, so none is left held down.
+  pub def self.replay_flags(msg : UInt32) : UInt32
+    state = @@button_state
+    swapped = state ? state[0] : LibWin.GetSystemMetrics(SM_SWAPBUTTON) != 0
+    primary = msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK
+    secondary = msg == WM_RBUTTONDOWN || msg == WM_RBUTTONDBLCLK
+    down, up, vk = if (primary && !swapped) || (secondary && swapped)
+                     {MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, VK_LBUTTON}
+                   elsif primary || secondary
+                     {MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, VK_RBUTTON}
+                   else
+                     {MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, VK_MBUTTON}
+                   end
+    held = state ? state[1] : LibWin.GetAsyncKeyState(vk) < 0
+    held ? down : down | up
+  end
+
+  # A screen pixel as SendInput wants it with MOUSEEVENTF_VIRTUALDESK: 0..65535 across
+  # the virtual desktop (origin vx, vy; size vw, vh).
+  pub def self.virtual_point(x : Int32, y : Int32, vx : Int32, vy : Int32, vw : Int32, vh : Int32) : Tuple(Int32, Int32)
+    {scale(x - vx, vw), scale(y - vy, vh)}
+  end
+
+  def self.scale(v : Int32, span : Int32) : Int32
+    return 0 if span <= 1
+    (v.to_f64 * 65535_f64 / (span - 1).to_f64).round.to_i
+  end
+
+  def self.slot_for(owner : WinWindow) : OwnerSlot
+    @@slots.each do |s|
+      return s if s.owner == owner
+    end
+    slot = OwnerSlot.new(owner)
+    @@slots << slot
+    owner.on_message do |msg, wp, lp|
+      if Trace.on? && slot.popup && (msg == WM_ACTIVATEAPP || msg == WM_ACTIVATE || msg == WM_SHOWWINDOW || msg == WM_SIZE || msg == WM_DESTROY)
+        Trace.log("popup owner_message #{Trace.name(msg)} wp=#{Trace.hex(wp)} lp=#{Trace.hexi(lp)} owner=#{Trace.h(owner.handle)}")
+      end
+      Popup.owner_message(slot, msg, wp, lp)
+    end
+    slot
+  end
+
+  def self.owner_message(slot : OwnerSlot, msg : UInt32, wp : UInt64, lp : Int64) : Int64?
+    if msg == WM_DESTROY
+      if pop = slot.popup
+        pop.close("owner WM_DESTROY")
+      end
+      slot.apart.dup.each { |a| a.close("owner WM_DESTROY") }
+      @@slots.delete(slot)
+      return nil
+    end
+    slot.apart.dup.each { |a| a.owner_message(msg, wp, lp) }
+    pop = slot.popup
+    return nil unless pop
+    pop.owner_message(msg, wp, lp)
+  end
+
+  def self.forget(p : Popup) : Nil
+    @@slots.each do |s|
+      s.popup = nil if s.popup == p
+      s.apart.delete(p)
+    end
+  end
+
+  def self.fading(owner : WinWindow, p : Popup) : Nil
+    @@slots.each do |s|
+      s.closing << p if s.owner == owner && !s.closing.includes?(p)
+    end
+  end
+
+  def self.faded(p : Popup) : Nil
+    @@slots.each do |s|
+      s.closing.delete(p)
+    end
+  end
+
+  def self.replay(x : Int32, y : Int32, flags : UInt32) : Nil
+    if f = @@injector
+      f.call(x, y, flags)
+      return
+    end
+    # Tests never send real input.
+    return if quiet_mode?
+    nx, ny = virtual_point(x, y, LibWin.GetSystemMetrics(SM_XVIRTUALSCREEN), LibWin.GetSystemMetrics(SM_YVIRTUALSCREEN), LibWin.GetSystemMetrics(SM_CXVIRTUALSCREEN), LibWin.GetSystemMetrics(SM_CYVIRTUALSCREEN))
+    # The press, then the release if there is one.
+    ups = MOUSEEVENTF_LEFTUP | MOUSEEVENTF_RIGHTUP | MOUSEEVENTF_MIDDLEUP
+    inputs = [] of LibWin::MouseInput
+    [flags & ~ups, flags & ups].each do |part|
+      next if part == 0
+      i = LibWin::MouseInput.new
+      i.kind = INPUT_MOUSE
+      i.dx = nx
+      i.dy = ny
+      i.flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | part
+      inputs << i
+    end
+    LibWin.SendInput(inputs.size.to_u32, inputs.to_unsafe, sizeof(LibWin::MouseInput).to_i32)
+  end
+
+  def initialize(@owner : WinWindow, root : Widget, @keep : Bool = false, theme : Theme? = nil)
+    @frame = PopupFrame.new(root, theme)
+    @window = WinWindow.new("", 10, 10, @frame, WindowOptions.new(visible: false, popup: true, owner: owner))
+    round_corners
+    @open = true
+    @releasing = false
+    @closed_fns = [] of -> Nil
+    @press_fns = [] of (Float32, Float32) -> Nil
+    @pointer = LibWin::Point.new
+    @at_x = 0
+    @at_y = 0
+    @lift = 0_f32
+    @slide = 0_f32
+    @want_x = 0
+    @want_y = 0
+    @org_x = 0
+    @org_y = 0
+    @w = 0
+    @h = 0
+    @dens = 0_f32
+    @mon = 0_u64
+    @layered = false
+    @alpha = 1_f32
+    @opening = [] of Tween
+    @parent = nil
+    @child = nil
+    @beside = false
+    @fade_out = nil
+    @mid_release = false
+    @disposed = false
+    @pointer_led = false
+    @anchor = Rect.new(0_f32, 0_f32, 0_f32, 0_f32)
+    @below = true
+    @slide_by = POPUP_SLIDE
+    @open_ms = POPUP_OPEN_MS
+  end
+
+  pub def open? : Bool
+    @open
+  end
+
+  # What the popup was opened beside, in the owner's client area (see `open`).
+  pub def anchor : Rect
+    @anchor
+  end
+
+  # The popup this one is a submenu of, nil for the first of a chain.
+  pub def parent : Popup?
+    @parent
+  end
+
+  # The popup opened beside one of this one's rows, nil when none is open.
+  pub def child : Popup?
+    c = @child
+    c && c.open? ? c : nil
+  end
+
+  # Opens a child popup of root beside row (a rect in this popup's own units): to the right of
+  # this popup, the top at row's top, moved up to fit and cut to the work area; at the left
+  # when there is no room at the right, and over the parent's right edge, against the edge of
+  # the work area, when there is room on neither side (`beside_place`). A child already open is
+  # closed first. The child takes the mouse capture; this popup stays open. beside false: it opens below row, over this
+  # popup, as the menu of a thing in it does.
+  pub def open_child(root : Widget, row : Rect, theme : Theme? = nil, slide : Float32 = POPUP_SLIDE, open_ms : Float32 = POPUP_OPEN_MS, beside : Bool = true) : Popup
+    if old = @child
+      old.close("another child opened")
+    end
+    c = Popup.new(@owner, root, false, theme || @frame.theme)
+    c.motion(slide, open_ms)
+    c.link(self, beside)
+    @child = c
+    o = origin
+    c.attach(@owner, Rect.new(o[0] + row.x, o[1] + row.y, row.w, row.h), true)
+    c
+  end
+
+  def link(parent : Popup, beside : Bool) : Nil
+    @parent = parent
+    @beside = beside
+  end
+
+  def child_closed(c : Popup) : Nil
+    @child = nil if @child == c
+  end
+
+  # This popup and the ones it opened, outermost first.
+  pub def chain_root : Popup
+    p = self
+    while up = p.parent
+      p = up
+    end
+    p
+  end
+
+  # The innermost popup of the chain this one is in.
+  def innermost : Popup
+    p = self
+    while down = p.child
+      p = down
+    end
+    p
+  end
+
+  def contains_screen?(sx : Int32, sy : Int32) : Bool
+    top = @at_y + @slide.round.to_i
+    sx >= @at_x && sx < @at_x + @w && sy >= top && sy < top + @h
+  end
+
+  # Where the popup's top left is in the owner's client area, in the owner's logical units.
+  pub def origin : Tuple(Float32, Float32)
+    d = @dens > 0_f32 ? @dens : 1_f32
+    {(@at_x - @org_x).to_f32 / d, (@at_y - @org_y).to_f32 / d}
+  end
+
+  def motion(slide : Float32, open_ms : Float32) : Nil
+    @slide_by = slide
+    @open_ms = open_ms
+  end
+
+  # The popup's opacity from 0 to 1 and how far it is from its place, in logical units
+  # (negative: above it).
+  pub def alpha : Float32
+    @alpha
+  end
+
+  pub def offset : Float32
+    d = @window.density
+    d > 0_f32 ? @slide / d : @slide
+  end
+
+  # The content changed size: the popup is sized to it again, in place and keeping the
+  # slide it is in. The content must have been invalidated.
+  pub def refit : Nil
+    return unless @open
+    pd = @window.density
+    @window.ui.ready_styles
+    h = (@frame.preferred(@window.canvas).h * pd).round.to_i
+    mi = work_area(@at_x, @at_y, @dens)
+    above = @at_y < @org_y + ((@anchor.y + @anchor.h) * @dens).round.to_i
+    edge = @at_y + @h
+    y = above ? edge - h : @at_y
+    # Kept in the work area: one above its anchor stays on the anchor's edge and is cut at
+    # the top, one below keeps its top and is cut at the bottom.
+    if above
+      y = mi.work_top if y < mi.work_top
+      h = edge - y
+    else
+      h = mi.work_bottom - y if y + h > mi.work_bottom
+    end
+    h = 1 if h < 1
+    return if y == @at_y && h == @h
+    LibWin.SetWindowPos(@window.handle, null, @at_x, y + @slide.round.to_i, @w, h, SWP_NOZORDER | SWP_NOACTIVATE)
+    @at_y = y
+    @want_y = y
+    @h = h
+  end
+
+  # The popup takes the size w by h (logical units) at once, keeping its right edge and the
+  # edge it is anchored on (its top below the anchor, its bottom above it, as refit does),
+  # cut to the work area (a popup that grows into a panel). The content must lay itself out
+  # in the new size.
+  pub def resize(w : Float32, h : Float32) : Nil
+    return unless @open
+    pd = @window.density
+    mi = work_area(@at_x, @at_y, @dens)
+    nw = (w * pd).round.to_i
+    nh = (h * pd).round.to_i
+    nw = mi.work_right - mi.work_left if nw > mi.work_right - mi.work_left
+    nw = 1 if nw < 1
+    above = @at_y < @org_y + ((@anchor.y + @anchor.h) * @dens).round.to_i
+    edge = @at_y + @h
+    y = above ? edge - nh : @at_y
+    if above
+      y = mi.work_top if y < mi.work_top
+      nh = edge - y
+    else
+      nh = mi.work_bottom - y if y + nh > mi.work_bottom
+    end
+    nh = 1 if nh < 1
+    x = @at_x + @w - nw
+    x = mi.work_left if x < mi.work_left
+    return if x == @at_x && y == @at_y && nw == @w && nh == @h
+    LibWin.SetWindowPos(@window.handle, null, x, y + @slide.round.to_i, nw, nh, SWP_NOZORDER | SWP_NOACTIVATE)
+    @at_x = x
+    @want_x = x
+    @at_y = y
+    @want_y = y
+    @w = nw
+    @h = nh
+  end
+
+  # Windows 11 rounds the popup's corners and draws its 1 px edge in the theme's border
+  # colour; the frame then draws no edge of its own. An older Windows does not know the
+  # attributes: the calls fail and the frame keeps drawing its square edge.
+  def round_corners : Nil
+    style = DWMWCP_ROUND
+    return unless LibDwm.DwmSetWindowAttribute(@window.handle, DWMWA_WINDOW_CORNER_PREFERENCE, pointerof(style).as(Void*), 4_u32) == 0
+    return unless set_edge(@frame.theme.border)
+    sent = @frame.theme.border
+    @frame.edge = ->(c : Color) {
+      unless c == sent
+        sent = c
+        set_edge(c)
+      end
+      nil
+    }
+  end
+
+  # The edge colour as Windows takes it (0x00BBGGRR); false when Windows refused it.
+  def set_edge(c : Color) : Bool
+    ref = c.r.to_u32 | (c.g.to_u32 << 8) | (c.b.to_u32 << 16)
+    LibDwm.DwmSetWindowAttribute(@window.handle, DWMWA_BORDER_COLOR, pointerof(ref).as(Void*), 4_u32) == 0
+  end
+
+  # Runs the block once, when the popup has closed (however it did).
+  pub def on_closed(&fn : -> Nil) : Nil
+    @closed_fns << fn
+  end
+
+  # Runs the block when the popup closes because of a mouse-down outside it, with the
+  # press point in the owner's client area (logical units). It runs after the popup has
+  # closed and before the press is replayed, so the owner can know the next press on
+  # its window is that replay. Does not run for any other way of closing.
+  pub def on_outside_press(&fn : Float32, Float32 -> Nil) : Nil
+    @press_fns << fn
+  end
+
+  # Closes the popup: at once it lets go of the mouse, lets clicks through, is no
+  # longer current and runs on_closed; then it fades out and its window is destroyed.
+  # Does nothing if it is closed already. why and the caller tag say in the trace what
+  # closed it.
+  pub def close(why : String = "explicit close from unknown caller") : Nil
+    if Trace.on?
+      Trace.log("popup close why=\"#{why}\" popup=#{Trace.h(@window.handle)} open=#{@open} releasing=#{@releasing} #{Trace.state}")
+    end
+    return unless @open
+    @open = false
+    Popup.forget(self)
+    if c = @child
+      c.close("parent closed")
+    end
+    up = @parent
+    if up
+      up.child_closed(self)
+    end
+    LibWin.ReleaseCapture if LibWin.GetCapture.address == @window.handle.address
+    # The mouse goes back to the popup this one opened from.
+    LibWin.SetCapture(up.window.handle) if up && up.open? && !up.kept?
+    # Closed by a row's action while kilim is still handling that mouse-up, which goes
+    # on to use the window and its Ui: the window must outlive it.
+    @mid_release = @releasing
+    fade_away
+    finish
+  end
+
+  # Whether it is a kept popup (see the header).
+  pub def kept? : Bool
+    @keep
+  end
+
+  # A fade out still running ends now, and the window goes with it.
+  def end_fade : Nil
+    if t = @fade_out
+      t.finish
+    end
+  end
+
+  # A key the owner received (its WM_KEYDOWN; goodnet also hands over the ones the
+  # page takes). Escape closes the popup. Left and Right go to the highlighted row first
+  # (a child popup closes on Left). Up, Down, PageUp, PageDown, Home, End, Enter
+  # and Space go to the highlighted row first; one it leaves alone moves the highlight:
+  # Up and Down to the row above or below (round at either end), Home and End to the
+  # first and last. Enter and Space choose the highlighted row. Tab and Shift+Tab go as Down
+  # and Up do, for a row that leaves them alone, and Delete is only the row's. True if the key
+  # was the popup's, false if it is left to the owner.
+  pub def key(e : KeyDown) : Bool
+    return false unless @open
+    if c = child
+      return c.key(e)
+    end
+    k = e.key
+    if k.escape?
+      close("key Escape")
+      return true
+    end
+    if k.left?
+      if @parent
+        close("key Left")
+        return true
+      end
+      ui = @window.ui
+      f = ui.focused
+      return !f.nil? && f.handle(e, ui)
+    end
+    if k.right? || k.delete?
+      ui = @window.ui
+      f = ui.focused
+      return !f.nil? && f.handle(e, ui)
+    end
+    if k.tab?
+      ui = @window.ui
+      f = ui.focused
+      move(e.mods.shift ? Key::Up : Key::Down) unless !f.nil? && f.handle(e, ui)
+      return true
+    end
+    return false unless k.up? || k.down? || k.page_up? || k.page_down? || k.home? || k.end? || k.enter? || k.space?
+    ui = @window.ui
+    if f = ui.focused
+      return true if f.handle(e, ui)
+    end
+    move(k) if k.up? || k.down? || k.home? || k.end? || ((k.page_up? || k.page_down?) && @frame.scrolls?)
+    true
+  end
+
+  # Text the owner received, for the popup's focused widget. True if one took it, false
+  # when none takes text.
+  pub def text(s : String) : Bool
+    return false unless @open
+    ui = @window.ui
+    return false unless ui.wants_text_input?
+    ui.dispatch TextInput.new(s)
+    true
+  end
+
+  # The mouse wheel turned dy notches (positive is up). True if the popup scrolled
+  # for it; a popup that fits does not.
+  pub def wheel(dy : Float32) : Bool
+    return false unless @open
+    if c = child
+      return true if c.wheel(dy)
+    end
+    return false unless @frame.scrolls? && dy != 0_f32
+    @frame.scroll_by(-dy * WHEEL_STEP)
+    true
+  end
+
+  # The highlighted row: the popup's own focus (its Ui's), never the system's. A row is
+  # a widget that can take the focus; nil for none.
+  pub def highlighted : Widget?
+    @window.ui.focused
+  end
+
+  # Whether the highlight last moved with the pointer rather than a key: a row can ease
+  # its highlight for the pointer and show it at once for keys, which repeat.
+  pub def pointer_led? : Bool
+    @pointer_led
+  end
+
+  # Highlights the first row, as a menu opened from the keyboard does.
+  pub def highlight_first : Nil
+    @pointer_led = false
+    order = rows
+    highlight(order.empty? ? nil : order[0])
+  end
+
+  def highlight(w : Widget?) : Nil
+    @window.ui.focus(w)
+    w.reveal if w
+  end
+
+  # The rows, top to bottom.
+  def rows : Array(Widget)
+    acc = [] of Widget
+    collect(@frame, acc)
+    acc
+  end
+
+  def collect(w : Widget, acc : Array(Widget)) : Nil
+    acc << w if w.focusable?
+    w.children.each { |c| collect(c, acc) }
+  end
+
+  def move(k : Key) : Nil
+    order = rows
+    return if order.empty?
+    n = order.size
+    i : Int32? = nil
+    if f = @window.ui.focused
+      i = order.index(f)
+    end
+    @pointer_led = false
+    j = if k.home?
+          0
+        elsif k.end?
+          n - 1
+        elsif k.page_up? || k.page_down?
+          step = (@frame.visible_h / order[0].bounds.h).to_i - 1
+          step = 1 if step < 1
+          t = (i || (k.page_down? ? -1 : n)) + (k.page_down? ? step : -step)
+          t < 0 ? 0 : (t > n - 1 ? n - 1 : t)
+        elsif i
+          (i + (k.down? ? 1 : n - 1)) % n
+        else
+          k.down? ? 0 : n - 1
+        end
+    highlight(order[j])
+  end
+
+  # The pointer moved: the row under it is highlighted, none when it is over no row. A
+  # move to where the pointer already was (Windows sends one when a window appears
+  # under it) changes nothing.
+  def follow_pointer(lp : Int64) : Nil
+    spot = LibWin::Point.new
+    spot.x = lo16(lp)
+    spot.y = hi16(lp)
+    LibWin.ClientToScreen(@window.handle, pointerof(spot))
+    return if spot.x == @pointer.x && spot.y == @pointer.y
+    @pointer = spot
+    return unless @pointer_highlights
+    d = @window.density
+    w = @window.ui.hit_at(lo16(lp).to_f32 / d, hi16(lp).to_f32 / d)
+    while w && !w.focusable?
+      w = w.parent
+    end
+    @pointer_led = true
+    highlight(w)
+  end
+
+  def attach(owner : WinWindow, anchor : Rect, below : Bool) : Nil
+    @window.on_message do |msg, wp, lp|
+      watch(msg, wp, lp)
+    end
+    @anchor = anchor
+    @below = below
+    place(owner, anchor, below)
+    @layered = Motion.level != MotionLevel::Off && layer
+    slides = @layered && Motion.duration(@open_ms, true) > 0_f32
+    shift(@lift) if slides
+    LibWin.GetCursorPos(pointerof(@pointer))
+    @window.show(activate: false)
+    if f = @@on_shown
+      f.call(self)
+    end
+    return unless @open
+    LibWin.SetCapture(@window.handle) unless @keep
+    # Only now: a tween on a hidden window ends at once.
+    if @layered
+      @opening << Tween.run(@window, 0_f32, 1_f32, @open_ms) { |v| show_alpha(v); nil }
+      @opening << Tween.run(@window, @lift, 0_f32, @open_ms, movement: true) { |v| shift(v); nil } if slides
+    end
+  end
+
+  # Makes the window layered and fully transparent, before its first frame. False,
+  # with the window left as it was, when Windows refuses.
+  def layer : Bool
+    h = @window.handle
+    ex = LibWin.GetWindowLongPtrW(h, GWL_EXSTYLE)
+    LibWin.SetWindowLongPtrW(h, GWL_EXSTYLE, ex | WS_EX_LAYERED.to_i64)
+    if LibWin.SetLayeredWindowAttributes(h, 0_u32, 0_u8, LWA_ALPHA) != 0
+      @alpha = 0_f32
+      return true
+    end
+    LibWin.SetWindowLongPtrW(h, GWL_EXSTYLE, ex)
+    false
+  end
+
+  # Opacity from 0 to 1.
+  def show_alpha(v : Float32) : Nil
+    @alpha = v
+    a = (v * 255_f32).round
+    a = 0_f32 if a < 0_f32
+    a = 255_f32 if a > 255_f32
+    LibWin.SetLayeredWindowAttributes(@window.handle, 0_u32, a.to_u8, LWA_ALPHA)
+  end
+
+  # Moves the popup dy pixels down from its place.
+  def shift(dy : Float32) : Nil
+    @slide = dy
+    LibWin.SetWindowPos(@window.handle, null, @at_x, @at_y + dy.round.to_i, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
+  end
+
+  # The closing popup lets clicks through and fades out, then its window goes; with
+  # no fade to run the window goes now.
+  def fade_away : Nil
+    @opening.each { |t| t.cancel }
+    @opening.clear
+    unless @layered && Motion.duration(POPUP_CLOSE_MS, false) > 0_f32 && @window.animatable?
+      dispose
+      return
+    end
+    h = @window.handle
+    LibWin.SetWindowLongPtrW(h, GWL_EXSTYLE, LibWin.GetWindowLongPtrW(h, GWL_EXSTYLE) | WS_EX_TRANSPARENT.to_i64)
+    Popup.fading(@owner, self)
+    t = Tween.run(@window, @alpha, 0_f32, POPUP_CLOSE_MS) { |v| show_alpha(v); nil }
+    @fade_out = t
+    t.on_done { dispose; nil }
+  end
+
+  def dispose : Nil
+    return if @disposed
+    @disposed = true
+    Popup.faded(self)
+    if @mid_release
+      # Gone from sight now, destroyed on a later pass.
+      w = @window
+      w.hide
+      w.after(0) { w.close; nil }
+    else
+      @window.close
+    end
+  end
+
+  # The owner's messages, from its one hook. Returns a value to take the message.
+  def owner_message(msg : UInt32, wp : UInt64, lp : Int64) : Int64?
+    if !@open
+      nil
+    elsif msg == WM_MOVE
+      if @follows
+        follow_owner
+      else
+        close("owner WM_MOVE")
+      end
+      nil
+    elsif msg == WM_ENTERSIZEMOVE
+      close("owner WM_ENTERSIZEMOVE") unless @follows
+      nil
+    elsif msg == WM_DPICHANGED
+      # A follower is placed again by the WM_MOVE and WM_SIZE that the new size brings: the
+      # owner's density is only the new one once those come.
+      close("owner WM_DPICHANGED") unless @follows
+      nil
+    elsif msg == WM_MOUSEWHEEL
+      return nil if @keep
+      wheel(hi16(wp.unsafe_to_i64).to_f32 / 120_f32) ? 0_i64 : nil
+    elsif msg == WM_ACTIVATEAPP && wp == 0_u64 && !@keep
+      close("owner WM_ACTIVATEAPP")
+      nil
+    elsif msg == WM_ACTIVATE && wp & 0xFFFF_u64 == WA_INACTIVE && !@keep
+      # Another window, of this app too, became the active one.
+      close("owner WM_ACTIVATE inactive")
+      nil
+    elsif msg == WM_SHOWWINDOW && wp == 0_u64
+      close("owner WM_SHOWWINDOW")
+      end_fade
+      nil
+    elsif msg == WM_SIZE && wp == SIZE_MINIMIZED
+      close("owner WM_SIZE")
+      end_fade
+      nil
+    elsif msg == WM_SIZE
+      if @follows
+        reposition
+      else
+        close("owner WM_SIZE")
+      end
+      nil
+    elsif msg == WM_KEYDOWN && !@keep
+      shifted = HeldKeys.down?(VK_SHIFT)
+      # lParam bit 30: the key was down already, as the one that opened a menu is while it is held.
+      key(KeyDown.new(@owner.key(wp), Mods.new(shift: shifted), (lp >> 30) & 1 != 0)) ? 0_i64 : nil
+    else
+      nil
+    end
+  end
+
+  # The popup window's messages. Returns nil to leave one to kilim.
+  def watch(msg : UInt32, wp : UInt64, lp : Int64) : Int64?
+    if Trace.on?
+      Trace.log("popup hook #{Trace.name(msg)} wp=#{Trace.hex(wp)} lp=#{Trace.hexi(lp)} open=#{@open} releasing=#{@releasing} popup=#{Trace.h(@window.handle)}")
+    end
+    case msg
+    when WM_DESTROY
+      # Gone with its owner.
+      if @open
+        @open = false
+        Popup.forget(self)
+        finish
+      end
+      nil
+    when WM_MOUSEACTIVATE
+      MA_NOACTIVATE
+    when WM_NCHITTEST
+      # A closing popup hands the mouse to the window below it, as WS_EX_TRANSPARENT
+      # does when the window is layered.
+      @open ? nil : HTTRANSPARENT
+    when WM_MOUSEMOVE
+      # A closing popup takes no mouse input.
+      return 0_i64 unless @open
+      if @parent && outside?(lp)
+        return 0_i64 if hand_to_parent(msg, wp, lp)
+      end
+      follow_pointer(lp)
+      nil
+    when WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_MBUTTONDOWN, WM_LBUTTONDBLCLK, WM_RBUTTONDBLCLK, WM_MBUTTONDBLCLK
+      return 0_i64 unless @open
+      if !@keep && outside?(lp)
+        return 0_i64 if @parent && hand_to_parent(msg, wp, lp)
+        spot = LibWin::Point.new
+        spot.x = lo16(lp)
+        spot.y = hi16(lp)
+        LibWin.ClientToScreen(@window.handle, pointerof(spot))
+        flags = Popup.replay_flags(msg)
+        top = chain_root
+        close("outside press")
+        top.close("outside press")
+        tell_press(spot.x, spot.y)
+        top.tell_press(spot.x, spot.y) unless top == self
+        Popup.replay(spot.x, spot.y, flags)
+        return 0_i64
+      end
+      nil
+    when WM_LBUTTONUP, WM_RBUTTONUP, WM_MBUTTONUP
+      # A row pressed before the popup closed is not chosen by this release.
+      return 0_i64 unless @open
+      # kilim releases the mouse after this; the capture comes back below.
+      @releasing = true
+      nil
+    when WM_CAPTURECHANGED
+      return nil unless @open
+      return nil if lp.unsafe_to_u64 == @window.handle.address
+      if c = @child
+        if lp.unsafe_to_u64 == c.window.handle.address
+          @releasing = false
+          return nil
+        end
+      end
+      if @keep
+        @releasing = false
+        return nil
+      end
+      if @releasing
+        @releasing = false
+        LibWin.SetCapture(@window.handle)
+      else
+        close("capture lost")
+      end
+      0_i64
+    else
+      nil
+    end
+  end
+
+  # A mouse message of a child that landed in one of the popups above it goes to that popup as
+  # if it had been sent there, after the popups below it close on a press; false when it is in
+  # none of them.
+  def hand_to_parent(msg : UInt32, wp : UInt64, lp : Int64) : Bool
+    spot = LibWin::Point.new
+    spot.x = lo16(lp)
+    spot.y = hi16(lp)
+    LibWin.ClientToScreen(@window.handle, pointerof(spot))
+    up = @parent
+    while up
+      if up.open? && up.contains_screen?(spot.x, spot.y)
+        origin = LibWin::Point.new
+        LibWin.ClientToScreen(up.window.handle, pointerof(origin))
+        to = (spot.x - origin.x) & 0xFFFF
+        at = (spot.y - origin.y) & 0xFFFF
+        sent = to.to_i64 | (at.to_i64 << 16)
+        press = msg != WM_MOUSEMOVE
+        if press
+          close("press in the popup above")
+        end
+        LibWin.SendMessageW(up.window.handle, msg, wp, sent)
+        return true
+      end
+      up = up.parent
+    end
+    false
+  end
+
+  def outside?(lp : Int64) : Bool
+    r = LibWin::RectI.new
+    LibWin.GetClientRect(@window.handle, pointerof(r))
+    x = lo16(lp)
+    y = hi16(lp)
+    x < 0 || y < 0 || x >= r.right || y >= r.bottom
+  end
+
+  def tell_press(sx : Int32, sy : Int32) : Nil
+    fns = @press_fns.dup
+    @press_fns.clear
+    return if fns.empty?
+    o = LibWin::Point.new
+    LibWin.ClientToScreen(@owner.handle, pointerof(o))
+    d = @owner.density
+    fns.each { |f| f.call((sx - o.x).to_f32 / d, (sy - o.y).to_f32 / d) }
+  end
+
+  def finish : Nil
+    fns = @closed_fns.dup
+    @closed_fns.clear
+    fns.each { |f| f.call }
+  end
+
+  # The work area around a screen point, in pixels.
+  def work_area(left : Int32, top : Int32, d : Float32) : LibWin::MonitorInfo
+    Popup.work_area_at(left, top, d)
+  end
+
+  def self.work_area_at(left : Int32, top : Int32, d : Float32) : LibWin::MonitorInfo
+    mi = LibWin::MonitorInfo.new
+    mi.size = sizeof(LibWin::MonitorInfo).to_u32
+    if quiet_mode?
+      # The owner is off the screen: keep the popup there, within a fixed area at the
+      # owner's place, the same whatever monitor the tests run on.
+      mi.work_left = QUIET_ORIGIN
+      mi.work_top = QUIET_ORIGIN
+      mi.work_right = QUIET_ORIGIN + (QUIET_WORK_W * d).round.to_i
+      mi.work_bottom = QUIET_ORIGIN + (QUIET_WORK_H * d).round.to_i
+    else
+      at = (left.to_i64 & 0xFFFFFFFF_i64) | (top.to_i64 << 32)
+      LibWin.GetMonitorInfoW(LibWin.MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST), pointerof(mi))
+    end
+    if wa = @@work_area
+      mi.work_left = wa[0]
+      mi.work_top = wa[1]
+      mi.work_right = wa[2]
+      mi.work_bottom = wa[3]
+    end
+    mi
+  end
+
+  # The owner was resized or changed DPI: a follower sits beside its anchor again, at its
+  # size for the new DPI, kept on the work area and still in its slide. An anchor_now is asked
+  # for the anchor first: none any more, the popup closes. An owner whose parts have moved calls it too.
+  pub def reposition : Nil
+    return unless @open
+    if f = @anchor_now
+      a = f.call
+      unless a
+        close("owner WM_SIZE anchor gone")
+        return
+      end
+      @anchor = a
+    end
+    place(@owner, @anchor, @below)
+    shift(@slide) if @slide != 0_f32
+  end
+
+  # The owner moved: the popup shifts by the change of its client origin, kept in the
+  # work area, in one move that keeps its size and the slide it is in. Only another
+  # density or monitor places it afresh.
+  def follow_owner : Nil
+    d = @owner.density
+    mon = LibWin.MonitorFromWindow(@owner.handle, MONITOR_DEFAULTTONEAREST).address
+    if d != @dens || mon != @mon
+      place(@owner, @anchor, @below)
+      shift(@slide) if @slide != 0_f32
+      return
+    end
+    o = LibWin::Point.new
+    LibWin.ClientToScreen(@owner.handle, pointerof(o))
+    return if o.x == @org_x && o.y == @org_y
+    @want_x += o.x - @org_x
+    @want_y += o.y - @org_y
+    @org_x = o.x
+    @org_y = o.y
+    mi = work_area(@want_x, @want_y, d)
+    x = @want_x
+    x = mi.work_right - @w if x + @w > mi.work_right
+    x = mi.work_left if x < mi.work_left
+    y = @want_y
+    y = mi.work_bottom - @h if y + @h > mi.work_bottom
+    y = mi.work_top if y < mi.work_top
+    @at_x = x
+    @at_y = y
+    LibWin.SetWindowPos(@window.handle, null, x, y + @slide.round.to_i, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
+  end
+
+  # Screen placement, in pixels. The popup is first moved next to the anchor so its
+  # density is that of the monitor it will be on, then sized to its content.
+  def place(owner : WinWindow, anchor : Rect, below : Bool) : Nil
+    d = owner.density
+    o = LibWin::Point.new
+    LibWin.ClientToScreen(owner.handle, pointerof(o))
+    left = o.x + (anchor.x * d).round.to_i
+    top = o.y + (anchor.y * d).round.to_i
+    bottom = o.y + ((anchor.y + anchor.h) * d).round.to_i
+    mi = work_area(left, top, d)
+    LibWin.SetWindowPos(@window.handle, null, left, bottom, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
+    pd = @window.density
+    @window.ui.ready_styles
+    s = @frame.preferred(@window.canvas)
+    w = (s.w * pd).round.to_i
+    h = (s.h * pd).round.to_i
+    w = mi.work_right - mi.work_left if w > mi.work_right - mi.work_left
+    if @beside && (up = @parent)
+      place_beside(owner, anchor, up, mi, w, h, o, d, pd)
+      return
+    end
+    x = left
+    x = mi.work_right - w if x + w > mi.work_right
+    x = mi.work_left if x < mi.work_left
+    fits_below = bottom + h <= mi.work_bottom
+    fits_above = top - h >= mi.work_top
+    if fits_below || fits_above
+      y = below ? (fits_below ? bottom : top - h) : (fits_above ? top - h : bottom)
+    elsif !@keep && anchor.h <= 1_f32 && h <= mi.work_bottom - mi.work_top && (left + 1 + w <= mi.work_right || left - w >= mi.work_left)
+      # A menu opened at a point, with room for it neither below nor above: beside the point, moved up until it is whole.
+      x = left + 1 + w <= mi.work_right ? left + 1 : left - w
+      y = mi.work_bottom - h
+    elsif mi.work_bottom - bottom >= top - mi.work_top
+      # Neither side has room: the one with more, cut to it, off the anchor.
+      h = mi.work_bottom - bottom
+      y = bottom
+    else
+      h = top - mi.work_top
+      y = top - h
+    end
+    h = 1 if h < 1
+    # Beside an anchor that is off the screen itself, it stays on the screen.
+    y = mi.work_bottom - h if y + h > mi.work_bottom
+    y = mi.work_top if y < mi.work_top
+    LibWin.SetWindowPos(@window.handle, null, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE)
+    @at_x = x
+    @at_y = y
+    @want_x = x
+    @want_y = y
+    @w = w
+    @h = h
+    @org_x = o.x
+    @org_y = o.y
+    @dens = d
+    @mon = LibWin.MonitorFromWindow(owner.handle, MONITOR_DEFAULTTONEAREST).address
+    # The opening slide starts on the anchor's side: above a popup below it.
+    @lift = (y >= top ? -@slide_by : @slide_by) * pd
+  end
+
+  # Where a child of w by h pixels goes beside its parent (which spans parent_left to
+  # parent_right) at a row whose top is row_top, in the work area (left, top, right, bottom).
+  # At the right of the parent, overlapping it by a pixel; at its left when the right has no
+  # room; when neither side has, over the parent's right edge with its own right edge on the
+  # work area's, as Windows menus do. Moved up to fit and cut to the work area. Returns the
+  # child's x, y, width and height.
+  pub def self.beside_place(parent_left : Int32, parent_right : Int32, row_top : Int32, w : Int32, h : Int32, work_left : Int32, work_top : Int32, work_right : Int32, work_bottom : Int32) : Tuple(Int32, Int32, Int32, Int32)
+    w = work_right - work_left if w > work_right - work_left
+    x = parent_right - 1
+    if x + w > work_right
+      x = parent_left + 1 - w
+      x = work_right - w if x < work_left
+    end
+    x = work_left if x < work_left
+    room = work_bottom - work_top
+    h = room if h > room
+    y = row_top
+    y = work_bottom - h if y + h > work_bottom
+    y = work_top if y < work_top
+    h = 1 if h < 1
+    {x, y, w, h}
+  end
+
+  # Places a child beside its parent at the row's top (see beside_place).
+  def place_beside(owner : WinWindow, row : Rect, up : Popup, mi : LibWin::MonitorInfo, w : Int32, h : Int32, o : LibWin::Point, d : Float32, pd : Float32) : Nil
+    spot = Popup.beside_place(up.at_x, up.at_x + up.width_px, o.y + (row.y * d).round.to_i, w, h, mi.work_left, mi.work_top, mi.work_right, mi.work_bottom)
+    x = spot[0]
+    y = spot[1]
+    w = spot[2]
+    h = spot[3]
+    LibWin.SetWindowPos(@window.handle, null, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE)
+    @at_x = x
+    @at_y = y
+    @want_x = x
+    @want_y = y
+    @w = w
+    @h = h
+    @org_x = o.x
+    @org_y = o.y
+    @dens = d
+    @mon = LibWin.MonitorFromWindow(owner.handle, MONITOR_DEFAULTTONEAREST).address
+    @lift = -@slide_by * pd
+  end
+
+  def at_x : Int32
+    @at_x
+  end
+
+  def width_px : Int32
+    @w
+  end
+
+  @owner : WinWindow
+  @frame : PopupFrame
+  @parent : Popup?
+  @child : Popup?
+  # A child popup, placed beside its parent's row.
+  @beside : Bool
+  @open : Bool
+  # The popup's own mouse release is under way (it is not another window taking the mouse).
+  @releasing : Bool
+  @closed_fns : Array(-> Nil)
+  @press_fns : Array((Float32, Float32) -> Nil)
+  # Where the pointer was last seen, in screen pixels.
+  @pointer : LibWin::Point
+  # Its place on the screen, in pixels, and where the opening slide starts from it.
+  @at_x : Int32
+  @at_y : Int32
+  @lift : Float32
+  # Where the slide has the window now, from its place; and its place before clamping.
+  @slide : Float32
+  @want_x : Int32
+  @want_y : Int32
+  # The owner's client origin, density and monitor when it was last placed; the size.
+  @org_x : Int32
+  @org_y : Int32
+  @w : Int32
+  @h : Int32
+  @dens : Float32
+  @mon : UInt64
+  # The window is layered: it can fade.
+  @layered : Bool
+  @alpha : Float32
+  @opening : Array(Tween)
+  @fade_out : Tween?
+  # It was closed during its own mouse-up.
+  @mid_release : Bool
+  @disposed : Bool
+  @pointer_led : Bool
+  @keep : Bool
+  # Where the popup is anchored, to place it again when a kept popup's owner moves.
+  @anchor : Rect
+  @below : Bool
+  @slide_by : Float32
+  @open_ms : Float32
+end

@@ -1,0 +1,208 @@
+# The popup of a pinned extension on a real normal profile. A click opens it under its pinned button at the
+# size of its page (300 by 200 here); Escape, a loss of focus, a click on the button, and a move or a resize of
+# the window each close it, and the view count goes back down; a press that closed it by losing the focus does
+# not open it again at once; a private window opens none; an extension without a popup opens nothing. A popup
+# stays on its extension's pages: an https navigation of it is cancelled, a goodnet:// window.open opens
+# nothing, and an https one opens a normal tab. Prints the open times and `extension_popup ok`, and exits 0,
+# or the reason and 1.
+
+module tests/app/extension_popup_test
+
+import src/app/native::{tick_ms, window_rect, client_to_screen}
+import src/app/browser_window::{BrowserWindow}
+import src/app/extensions_host::{ExtensionsHost}
+import src/app/extension_popup::{ExtensionPopup}
+import src/app/shortcuts::{Command}
+import src/extensions/popup_page::{extension_root, popup_opens?}
+import src/frame/pinned_buttons::{PinItem}
+import src/tabs/tab_events::{WindowKind}
+import src/web/web_view::{WebEnv, WebView}
+import tests/support/extension_pages::{package_with_pages, install_package, popup_address}
+import tests/support/extension_rig::{developer_id, make_env, package_for, StepQueue}
+import tests/support/real_press::{RealPress, CTRL_KEY}
+import tests/support/session_rig::{temp_folder, remove_folder}
+import tests/support/store_rig::{expect, wait}
+
+WM_MOVE = 0x0003_u32
+WM_SIZE = 0x0005_u32
+# The popup's budgets, asserted at 10 times: the first open under 150 ms, the next under 300 ms.
+FIRST_BUDGET_MS = 1500
+NEXT_BUDGET_MS = 3000
+# Longer than the guard that keeps a press which closed a popup from opening it again.
+GUARD_MS = 400
+
+# The pinned buttons of the window, from the host's pinned extensions in pin order.
+def refresh(bw : BrowserWindow, host : ExtensionsHost) : Nil
+  bw.set_pins(host.pinned.map { |r| PinItem.new(r.id, r.name, host.icon_for(r.id, 16)) })
+end
+
+# Runs the queue and the message loop for ms milliseconds.
+def pump(queue : StepQueue, ms : Int32) : Nil
+  wait(ms) { queue.run_due; false }
+  nil
+end
+
+# A press on a pinned button opens or closes its popup, as the app does it.
+def wire(bw : BrowserWindow, host : ExtensionsHost, env : WebEnv) : Nil
+  bw.on_pin_press do |id, at|
+    url = host.popup_url(id)
+    bw.toggle_extension_popup(env, url.as(String), at) unless url.nil?
+    nil
+  end
+end
+
+# Waits until the window's popup is shown, and gives it.
+def await_popup(bw : BrowserWindow, queue : StepQueue) : ExtensionPopup
+  expect(wait(20000) { queue.run_due; p = bw.extension_popup; !p.nil? && p.as(ExtensionPopup).shown_ms >= 0 }, "the popup did not show")
+  bw.extension_popup.as(ExtensionPopup)
+end
+
+def main : Int32
+  dir = temp_folder("ext-popup")
+  root = dir + "\\extensions"
+  env = make_env(dir + "\\profile", true)
+  queue = StepQueue.new
+  # The window and its first view come before the extensions start, as the app does.
+  bw = BrowserWindow.new(nil)
+  bw.show(false)
+  bw.window.step
+  pump(queue, 1500)
+  host = ExtensionsHost.new(env, root, ->(ms : Int32, f : Proc(Nil)) { queue.later(ms, f); nil }, -> { tick_ms })
+  host.start
+  expect(wait(60000) { queue.run_due; host.finished? }, "the start did not finish")
+
+  alpha = developer_id(1)
+  plain = developer_id(0)
+  install_package(host, queue, alpha, package_with_pages(1, "Alpha", true, false))
+  install_package(host, queue, plain, package_for(0, "Plain", "1.0.0"))
+  host.set_pinned(alpha, true)
+  host.set_pinned(plain, true)
+  expect(host.loaded.size == 2, "two extensions did not load: #{host.loaded.size}")
+
+  bw.show_extensions_button(true)
+  wire(bw, host, env)
+  refresh(bw, host)
+  bw.window.step
+  expect(wait(20000) { queue.run_due; bw.toolbar.pins_shown == 2 }, "the pinned buttons did not show")
+  expect(bw.toolbar.pins[0].id == alpha && bw.toolbar.pins[1].id == plain, "the pins are not in pin order")
+  pump(queue, 3000)
+  base = WebView.live_count
+  pin = bw.toolbar.pins[0]
+
+  # A click opens the popup under its button, sized to its page.
+  pin.click
+  popup = await_popup(bw, queue)
+  sw, sh = popup.size
+  expect(sw == 300 && sh == 200, "the popup is #{sw} by #{sh}, not 300 by 200")
+  d = bw.window.density
+  right_px, bottom_px = client_to_screen(bw.window, ((pin.bounds.x + pin.bounds.w) * d).round.to_i32, ((pin.bounds.y + pin.bounds.h) * d).round.to_i32)
+  x, y, w, h = window_rect(popup.window)
+  expect((x + w - right_px).abs <= 2, "the popup's right edge is #{x + w}, not #{right_px}")
+  expect((y - (bottom_px + (4_f32 * d).round.to_i32)).abs <= 2, "the popup's top is #{y}, not under the button at #{bottom_px}")
+  first_ms = popup.shown_ms - popup.opened_ms
+  puts "extension popup first open #{first_ms} ms"
+  expect(first_ms < FIRST_BUDGET_MS, "the first popup took #{first_ms} ms")
+  expect(WebView.live_count == base + 1, "the popup made no view")
+
+  # Escape closes it and destroys its view.
+  popup.accelerated(Command::ClosePopup.value.to_i32)
+  expect(popup.closed?, "Escape did not close the popup")
+  expect(wait(20000) { queue.run_due; WebView.live_count == base }, "the popup's view was not destroyed")
+  expect(bw.extension_popup.nil?, "the window still holds the popup")
+
+  # A loss of focus (a click outside) closes it, and the next open is timed.
+  pin.click
+  popup = await_popup(bw, queue)
+  next_ms = popup.shown_ms - popup.opened_ms
+  puts "extension popup next open #{next_ms} ms"
+  expect(next_ms < NEXT_BUDGET_MS, "the next popup took #{next_ms} ms")
+  popup.lost_focus
+  expect(popup.by_focus?, "the popup did not record the loss of focus")
+  expect(wait(20000) { queue.run_due; WebView.live_count == base }, "the popup's view was not destroyed after a click outside")
+
+  # goodnet's shortcuts pressed in it, with real presses: the popup goes, and the browser window does what they are for.
+  [{0x54, Command::NewTab}, {0x53, Command::ToggleSidebar}, {0x4B, Command::CommandBar}].each do |k|
+    pump(queue, GUARD_MS)
+    pin.click
+    popup = await_popup(bw, queue)
+    heard = [] of Command
+    bw.command_tap = ->(c : Command) { heard << c; nil }
+    RealPress.activate(popup.window)
+    popup.view.as(WebView).move_focus
+    pump(queue, 300)
+    expect(RealPress.quick(bw, k[0], [CTRL_KEY], 1000) { heard.includes?(k[1]) }, "#{k[1]} pressed in the popup of an extension did nothing")
+    bw.command_tap = nil
+    expect(popup.closed?, "the popup stays after #{k[1]}")
+    expect(wait(20000) { queue.run_due; WebView.live_count == base }, "the popup's view was not destroyed after #{k[1]}")
+  end
+  pin.click
+  popup = await_popup(bw, queue)
+  popup.lost_focus
+  expect(wait(20000) { queue.run_due; WebView.live_count == base }, "the popup's view was not destroyed after a second click outside")
+
+  # The press that closed it does not open it at once; after the guard it does.
+  pin.click
+  expect(bw.extension_popup.nil?, "a press straight after a loss of focus opened the popup again")
+  pump(queue, GUARD_MS)
+  pin.click
+  popup = await_popup(bw, queue)
+
+  # A click on the button closes it.
+  pin.click
+  expect(popup.closed?, "a click on the button did not close the popup")
+  expect(wait(20000) { queue.run_due; WebView.live_count == base }, "the popup's view was not destroyed by its button")
+
+  # A move, and a resize, of the window close it.
+  pin.click
+  popup = await_popup(bw, queue)
+  bw.message(WM_MOVE, 0_u64, 0_i64)
+  expect(popup.closed?, "a move of the window did not close the popup")
+  pin.click
+  popup = await_popup(bw, queue)
+  bw.message(WM_SIZE, 0_u64, 0_i64)
+  expect(popup.closed?, "a resize of the window did not close the popup")
+  expect(wait(20000) { queue.run_due; WebView.live_count == base }, "the popup's view was not destroyed by a move or resize")
+
+  # The popup stays on its own pages. Its https navigation is cancelled and reported; its goodnet:// link
+  # opens nothing; its https link opens a normal tab. The rules are checked on their own too.
+  expect(extension_root("chrome-extension://#{alpha}/popup.html") == "chrome-extension://#{alpha}/", "the root of a popup is not its extension's")
+  expect(popup_opens?("https://example.test/", "chrome-extension://#{alpha}/") && !popup_opens?("goodnet://settings", "chrome-extension://#{alpha}/"), "the popup link rule is wrong")
+  opened = [] of String
+  refused = [] of String
+  guest = ExtensionPopup.new(bw.window, popup_address(alpha), pin.bounds, env, ->(page : String) { opened << page; nil }, ->(gone : ExtensionPopup) { nil })
+  expect(wait(20000) { queue.run_due; guest.shown_ms >= 0 }, "the guest popup did not show")
+  guest_view = guest.view.as(WebView)
+  guest_view.on_refused { |url| refused << url; nil }
+  guest_view.navigate("https://example.test/")
+  expect(wait(20000) { queue.run_due; refused.size == 1 }, "the popup's https navigation was not cancelled")
+  expect(refused[0] == "https://example.test/", "the popup's refusal names #{refused[0]}")
+  guest_view.run_script("window.open('goodnet://settings'); 1") { |text| nil }
+  pump(queue, 1500)
+  expect(opened.empty?, "the popup's goodnet:// window.open opened #{opened}")
+  guest_view.run_script("window.open('https://example.test/'); 1") { |text| nil }
+  expect(wait(20000) { queue.run_due; opened.size == 1 }, "the popup's https link did not open a tab")
+  expect(opened[0] == "https://example.test/", "the popup's https link opened #{opened[0]}")
+  guest.close
+  expect(wait(20000) { queue.run_due; WebView.live_count == base }, "the guest popup's view was not destroyed")
+
+  # An extension without a popup opens nothing.
+  bw.toolbar.pins[1].click
+  pump(queue, 3000)
+  expect(bw.extension_popup.nil? && WebView.live_count == base, "the extension without a popup opened something")
+
+  # A private window shows no popup, and holds no pinned button.
+  pv = BrowserWindow.new(nil, WindowKind::Private)
+  pv.show(false)
+  refresh(pv, host)
+  expect(pv.toolbar.pins.size == 0, "a private window holds pinned buttons")
+  pv.toggle_extension_popup(env, popup_address(alpha), pin.bounds)
+  expect(pv.extension_popup.nil? && WebView.live_count == base, "a private window opened a popup")
+  pv.shut_down
+
+  bw.shut_down
+  remove_folder(dir)
+  puts "extension_popup ok"
+  0
+end
+
+exit main

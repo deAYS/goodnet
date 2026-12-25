@@ -1,0 +1,84 @@
+# The jobs goodnet gives to a thread by address (a scan of other browsers, a read of one profile, a
+# bookmarks file, an update) are still there when the thread takes them, however soon the garbage
+# collector runs: many are started at once with a collection right after them, again and again.
+# Prints `thread_jobs ok` and exits 0, or the reason and 1; a job that is gone ends the program with
+# a memory fault.
+
+module tests/app/thread_jobs_test
+
+import std/box::{Box}
+import std/gc::{GC}
+import std/file::{File}
+import src/app/import_host::{ScanJob, ReadJob}
+import src/app/update_host::{UpdateRun, RunKind}
+import src/store/import_job::{ImportJob, ImportKind, ImportStatus}
+import src/store/import_sources::{history_profiles}
+import src/update/keys::{TrustedKey}
+import tests/support/session_rig::{temp_folder}
+
+TIMES = 60
+# So many threads start at once that some have not taken their job when the collection comes.
+AT_ONCE = 24
+
+def fail(why : String) : NoReturn
+  puts "thread_jobs FAIL: #{why}"
+  exit 1
+end
+
+class Filler
+  def initialize(@a : UInt64)
+  end
+end
+
+KEPT = [] of Box(Filler)
+
+# A collection, and then things of the size of what it freed, as a page or a tab makes them.
+def collect_now : Nil
+  GC.collect
+  KEPT.clear
+  2000.times { |i| KEPT << Box(Filler).new(Filler.new(0x00AD0000_u64 + i.to_u64)) }
+end
+
+# Starts the jobs in a row with a collection after them, and waits for their ends.
+def run_all(what : String, jobs : Array(T)) : Nil forall T
+  jobs.each { |j| j.start }
+  collect_now
+  jobs.each do |j|
+    n = 0
+    until j.done?
+      sleep(1)
+      n += 1
+      fail("#{what} did not end") if n > 5000
+    end
+    j.join
+  end
+end
+
+def main : Int32
+  dir = temp_folder("jobs")
+  missing = File.join(dir, "none")
+  # The profiles of a folder with no browser in it: every one is missing or empty.
+  entries = history_profiles(missing, missing)
+  files = entries.map { |_e| "" }
+  TIMES.times do |i|
+    scans = (0...AT_ONCE).map { |_n| ScanJob.new(entries, files, dir) }
+    run_all("a scan", scans)
+    scans.each { |j| fail("a scan read #{j.visits.size} of #{entries.size} profiles") unless j.visits.size == entries.size }
+
+    reads = (0...AT_ONCE).map { |_n| ReadJob.new(nil, "", dir, "Chrome") }
+    run_all("a read", reads)
+    reads.each { |j| fail("a read found something") unless j.visits.empty? && j.items.empty? }
+
+    marks = (0...AT_ONCE).map { |_n| ImportJob.new(File.join(missing, "Bookmarks"), ImportKind::Chrome, dir) }
+    run_all("a bookmarks file", marks)
+    marks.each { |j| fail("a bookmarks file gave #{j.status}") unless j.status == ImportStatus::Unreadable }
+
+    runs = (0...AT_ONCE).map { |_n| UpdateRun.new(RunKind::Scan, missing, "1.0.0", [] of TrustedKey, false) }
+    run_all("an update run", runs)
+    runs.each { |j| fail("an update run is ready") if j.ready }
+  end
+  puts "thread_jobs ok"
+  0
+end
+
+exit main

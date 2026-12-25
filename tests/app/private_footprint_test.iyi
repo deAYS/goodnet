@@ -1,0 +1,283 @@
+# What a private session leaves behind. A normal window session fills a data folder, a state
+# file and a log file (the data folder is then idle); a private session follows (a page that
+# sets a cookie, local storage and an IndexedDB database, a renderer crash, a second window, a
+# closed tab); after it no file under the data folder, the state file or the log changed
+# (path, size, modification time and a SHA-256 of files under 1 MB), the temp root has no
+# goodnet-private-* folder and no list file, and no crash report (.dmp) was left in the private
+# folder at any look. With the first-run note not yet seen, pressing Got it changes the state
+# file by notes_seen only. Prints `private footprint ok` and exits 0, or the reason and 1.
+
+@[Unsafe("redirects the test's own standard error to a file")]
+module tests/app/private_footprint_test
+
+import std/dir::{Dir}
+import std/digest::{SHA256}
+import std/file::{File}
+import std/json::{JSON, Any}
+import std/random::{Random}
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import github.com/tuntii/kilim/kilim/win32::{wide}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/app/native::{tick_ms}
+import src/app/placement::{Monitor, Place, PlacementStore}
+import src/app/private_environment::{PRIVATE_LIST}
+import src/frame/choice_card::{ChoiceCard}
+import src/frame/palette::{ThemeChoice}
+import src/tabs/tab::{Tab}
+import tests/support/private_rig::{Rig, A_URL, B_URL}
+
+@[Link("kernel32")]
+lib LibFoot
+  fun CreateFileW(name : UInt16*, access : Int32, share : Int32, security : Void*, disposition : Int32, flags : Int32, template : Void*) : Void*
+  fun GetStdHandle(which : Int32) : Void*
+  fun SetStdHandle(which : UInt32, handle : Void*) : Int32
+  fun CloseHandle(handle : Void*) : Int32
+end
+
+def expect(ok : Bool, what : String) : Nil
+  Rig.expect(ok, what)
+end
+
+# Path, size, modification time and (under 1 MB) a SHA-256 for every file under dir.
+def snapshot(dir : String) : Hash(String, String)
+  list = {} of String => String
+  Rig.files_under(dir).each do |rel|
+    path = File.join(dir, rel)
+    info = File.info?(path)
+    if info.nil?
+      list[rel] = "gone"
+      next
+    end
+    hash = ""
+    if info.size < 1_000_000_i64
+      text = File.read?(path)
+      hash = text.is_a?(String) ? SHA256.hexdigest(text) : "unreadable"
+    end
+    list[rel] = "#{info.size} #{info.modification_time} #{hash}"
+  end
+  list
+end
+
+def single(path : String) : String
+  info = File.info?(path)
+  return "missing" if info.nil?
+  text = File.read?(path)
+  "#{info.size} #{info.modification_time} #{text.is_a?(String) ? SHA256.hexdigest(text) : "unreadable"}"
+end
+
+def differences(a : Hash(String, String), b : Hash(String, String)) : Array(String)
+  list = [] of String
+  a.each { |k, v| list << "#{k} changed" if b[k]? != v }
+  b.each_key { |k| list << "#{k} added" unless a.has_key?(k) }
+  list
+end
+
+def dumps(root : String) : Array(String)
+  list = [] of String
+  Rig.private_folders(root).each do |n|
+    Rig.files_under(File.join(root, n)).each { |f| list << "#{n}/#{f}" if f.downcase.ends_with?(".dmp") }
+  end
+  list
+end
+
+def seed(dir : String, name : String, notes : Bool) : String
+  state = File.join(dir, name)
+  s = PlacementStore.new(state)
+  m = Monitor.new("\\\\.\\DISPLAY1", 96, 0, 0, 1920, 1040, true)
+  s.remember(m, Place.new(200, 150, 1100, 750))
+  s.note_seen("private") if notes
+  Rig.expect(s.save, "the state file could not be written")
+  state
+end
+
+def app_for(dir : String, state : String, troot : String) : GoodnetApp
+  GoodnetApp.new(File.join(dir, "data"), ThemeChoice::Light, -> { false }, state_path: state, agent_root: troot, private_root: troot)
+end
+
+def window(w : BrowserWindow?) : BrowserWindow
+  Rig.fail("no private window") if w.nil?
+  w.as(BrowserWindow)
+end
+
+# Waits until the data folder has stopped changing: its browser has gone.
+def idle(data : String) : Nil
+  last = snapshot(data)
+  quiet = 0
+  start = tick_ms
+  # Its browser holds the lock file until it exits.
+  while quiet < 6 || File.exists?(File.join(data, "EBWebView", "lockfile"))
+    Rig.fail("the data folder keeps changing: #{File.exists?(File.join(data, "EBWebView", "lockfile"))}") if tick_ms - start > 60000
+    sleep(500)
+    now = snapshot(data)
+    quiet = differences(last, now).empty? ? quiet + 1 : 0
+    last = now
+  end
+  puts "the data folder was idle after #{(tick_ms - start) // 1000} s"
+end
+
+def normal_session(dir : String, state : String, troot : String) : Nil
+  app = app_for(dir, state, troot)
+  nw = app.open(A_URL)
+  Rig.loaded(nw, nw.active_tab, "a")
+  Rig.settle(nw, 500)
+  nw.close_window
+  app.run
+  idle(File.join(dir, "data"))
+  Rig.expect(Rig.files_under(File.join(dir, "data")).size > 20, "the normal session left no profile")
+end
+
+def folder_of(app : GoodnetApp) : String
+  pe = app.private_env
+  pe.nil? ? "" : pe.folder
+end
+
+# At the end of the run the program deletes the private folder in a few tries, 100 ms apart,
+# and leaves it for the next start when its browser is slow to exit (a busy machine). The test
+# wants the folder gone, so before the first try it waits for this folder's own browser process
+# to exit and for its helper processes to let go of the files; engines of other tests are not
+# looked at.
+def patient(app : GoodnetApp, pid : UInt32) : Nil
+  if pe = app.private_env
+    folder = pe.folder
+    pe.pause = ->(ms : Int32) do
+      Rig.wait_exit(pid, folder, 60000)
+      Rig.clear(folder, 30000)
+      sleep(ms)
+      nil
+    end
+  end
+end
+
+# Puts a file named like a crash report in the private engine's report folder.
+def plant_decoy(app : GoodnetApp) : String
+  folder = folder_of(app)
+  Rig.fail("no private environment") if folder.empty?
+  dir = File.join([folder, "EBWebView", "Crashpad", "reports"])
+  Dir.mkdir_p(dir)
+  path = File.join(dir, "decoy.dmp")
+  File.write(path, "a url and a title")
+  Rig.expect(File.exists?(path), "the decoy was not written")
+  path
+end
+
+def decoy_gone(w : BrowserWindow, path : String, what : String) : Nil
+  start = tick_ms
+  while File.exists?(path) && tick_ms - start < 2000
+    w.window.step
+    sleep(20)
+  end
+  Rig.expect(!File.exists?(path), "the planted report stayed 2 s after #{what}")
+end
+
+def private_session(dir : String, state : String, troot : String, log : String) : Nil
+  app = app_for(dir, state, troot)
+  saved = LibFoot.GetStdHandle(-12)
+  h = LibFoot.CreateFileW(wide(log).to_unsafe, 0x4, 0x3, Pointer(Void).new(0_u64), 4, 0x80, Pointer(Void).new(0_u64))
+  Rig.fail("the log cannot be opened") if h.address == 0 || h.address == 0xFFFFFFFFFFFFFFFF_u64
+  LibFoot.SetStdHandle(0xFFFFFFF4_u32, h)
+  w = window(app.open_private(A_URL))
+  Rig.pump(w, "the page") { !w.active_tab.page.nil? && w.active_tab.title == "a" && !w.active_tab.loading && w.window.visible? }
+  t = w.active_tab
+  Rig.ask(w, t, "localStorage.setItem('x', String(document.cookie.length)); sessionStorage.setItem('y', '1'); 1", "storage")
+  Rig.settle(w, 800)
+  folder = Rig.private_folders(troot)
+  Rig.expect(folder.size == 1, "private folders: #{folder}")
+  # The page's process fails; a planted report must be gone 2 s after the failure.
+  decoy = plant_decoy(app)
+  Rig.page_of(t).devtools("Page.crash", "{}")
+  Rig.pump(w, "the page to crash", 10000) { t.crashed }
+  decoy_gone(w, decoy, "the page crashed")
+  seen = false
+  start = tick_ms
+  while tick_ms - start < 7000
+    seen = true if !dumps(troot).empty?
+    w.window.step
+    sleep(20)
+  end
+  Rig.expect(dumps(troot).empty?, "a crash report stayed: #{dumps(troot)}")
+  w.pages.reload_crashed(t)
+  Rig.pump(w, "the page again", 20000) { !t.crashed && !Rig.page_of(t).loading? }
+  # A second window and a tab closed.
+  w2 = window(app.open_private(B_URL))
+  Rig.pump(w2, "the second window") { !w2.active_tab.page.nil? && w2.active_tab.title == "b" && !w2.active_tab.loading }
+  extra = w2.new_tab(B_URL)
+  Rig.loaded(w2, extra, "b")
+  w2.close_tab(extra.id)
+  Rig.settle(w2, 500)
+  Rig.expect(dumps(troot).empty?, "a crash report appeared later: #{dumps(troot)}")
+  # The private browser process ends: a planted report must be gone 2 s after it.
+  decoy = plant_decoy(app)
+  old = folder_of(app)
+  Rig.terminate(Rig.page_of(w2.active_tab).browser_pid, old)
+  decoy_gone(w2, decoy, "the browser process ended")
+  Rig.pump(w2, "a new private engine", 30000) { folder_of(app) != old && !w2.active_tab.page.nil? && !w2.active_tab.loading }
+  Rig.pump(w2, "the old folder to go", 30000) { !Dir.exists?(old) }
+  Rig.settle(w2, 1500)
+  # Quitting: both windows close and the program ends its loop.
+  w2.close_window
+  w.close_window
+  app.run
+  LibFoot.SetStdHandle(0xFFFFFFF4_u32, saved)
+  LibFoot.CloseHandle(h)
+  puts "a private session with a page that crashed: a report #{seen ? "was seen and deleted" : "was never seen"}"
+end
+
+def note_pressed(dir : String, troot : String, data_before : Hash(String, String)) : Nil
+  state = seed(dir, "unseen.json", false)
+  before = JSON.parse(File.read(state)).as_h
+  app = app_for(dir, state, troot)
+  w = window(app.open_private(B_URL))
+  Rig.pump(w, "the page") { !w.active_tab.page.nil? && w.active_tab.title == "b" && !w.active_tab.loading && w.window.visible? }
+  Rig.pump(w, "the note", 10000) { !ChoiceCard.shown.nil? }
+  card = ChoiceCard.shown
+  Rig.fail("no card") unless card
+  card.choose_highlighted
+  after = JSON.parse(File.read(state)).as_h
+  added = after.keys.reject { |k| before.has_key?(k) }
+  changed = [] of String
+  before.each do |k, v|
+    a = after[k]?
+    changed << k if a.nil? || a.to_json != v.to_json
+  end
+  expect(added == ["notes_seen"] && changed.empty?, "Got it changed #{added} and #{changed}")
+  w.close_window
+  app.run
+  expect(differences(data_before, snapshot(File.join(dir, "data"))).empty?, "the data folder changed while the note was pressed")
+  puts "Got it changes the state file by notes_seen only"
+end
+
+def main : Int32
+  Rig.name = "private footprint"
+  HeldKeys.fake = [] of Int32
+  dir = Rig.pages_folder
+  troot = File.join(dir, "temp")
+  Dir.mkdir_p(troot)
+  state = seed(dir, "state.json", true)
+  log = File.join(dir, "goodnet.log")
+  File.write(log, "goodnet: an earlier line\n")
+
+  normal_session(dir, state, troot)
+  data = File.join(dir, "data")
+  data_before = snapshot(data)
+  state_before = single(state)
+  log_before = single(log)
+
+  private_session(dir, state, troot, log)
+
+  differ = differences(data_before, snapshot(data))
+  expect(differ.empty?, "the data folder changed: #{differ.first(5)}")
+  expect(single(state) == state_before, "the state file changed")
+  expect(single(log) == log_before, "the log changed: #{File.read(log)}")
+  expect(Rig.private_folders(troot).empty? && !File.exists?(File.join(troot, PRIVATE_LIST)), "the temp root has private leftovers: #{Dir.children(troot)}")
+  puts "no file under the data folder, the state file or the log changed; the private folder and its list are gone"
+
+  note_pressed(dir, troot, data_before)
+
+  HeldKeys.fake = nil
+  Rig.remove(dir)
+  puts "private footprint ok"
+  0
+end
+
+exit main

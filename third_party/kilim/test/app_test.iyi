@@ -1,0 +1,182 @@
+# The application loop: two windows in one loop, the first closed by WM_CLOSE while
+# the second's timers and inbox keep working; a popup owned by the first goes with
+# it; hidden windows, show without activation, on_close keeping a window, App.quit.
+# Windows only; elsewhere it only checks that it builds.
+
+@[Unsafe("posts window messages and reads window styles through the Win32 API")]
+module test/app_test
+
+import kilim/testing::*
+
+{% if flag?(:win32) && !flag?(:sdl) %}
+  import std/time::{Time}
+  import kilim/win32::*
+  import kilim/win_window::{WinWindow, WindowOptions}
+  import kilim/app::{App}
+  import kilim/label::{Label}
+
+  @[Link("user32")]
+  lib LibAppTest
+    fun GetForegroundWindow : Void*
+    fun IsWindow(hwnd : Void*) : Int32
+    fun GetWindow(hwnd : Void*, cmd : UInt32) : Void*
+  end
+
+  GW_OWNER           =          4_u32
+  GWL_STYLE          =            -16
+  GWL_EXSTYLE        =            -20
+  WS_POPUP_T         = 0x80000000_i64
+  WS_CAPTION_T       = 0x00C00000_i64
+  WS_THICKFRAME_T    = 0x00040000_i64
+  WS_EX_TOOLWINDOW_T = 0x00000080_i64
+  WS_EX_NOACTIVATE_T = 0x08000000_i64
+
+  def post(win : WinWindow, msg : UInt32) : Nil
+    expect LibWin.PostMessageW(win.handle, msg, 0_u64, 0_i64) != 0, "PostMessageW"
+  end
+
+  def alive?(win : WinWindow) : Bool
+    LibAppTest.IsWindow(win.handle) != 0
+  end
+
+  def ms_since(t0 : Time::Span) : Float64
+    (Time.monotonic - t0).total_milliseconds
+  end
+
+  def check_app : Nil
+    t0 = Time.monotonic
+    a = WinWindow.new("first", 240, 120, Label.new("first"))
+    first_ms = ms_since(t0)
+    expect a.visible?, "a new window is visible"
+    expect a.canvas.attached? && !a.ui.needs_frame?, "a window's first frame is drawn before it shows"
+    t0 = Time.monotonic
+    b = WinWindow.new("second", 240, 120, Label.new("second"))
+    second_ms = ms_since(t0)
+    expect b.visible?, "a second window is visible"
+
+    # Hidden until shown; shown without activation the foreground window stays.
+    t0 = Time.monotonic
+    pop = WinWindow.new("popup", 160, 90, Label.new("popup"), WindowOptions.new(visible: false, popup: true, owner: a))
+    expect !pop.visible?, "a window made with visible: false is hidden"
+    fg = LibAppTest.GetForegroundWindow
+    pop.show(activate: false)
+    popup_ms = ms_since(t0)
+    expect pop.visible?, "show makes a hidden window visible"
+    expect pop.canvas.attached? && !pop.ui.needs_frame?, "show draws the first frame"
+    expect_eq LibAppTest.GetForegroundWindow.address, fg.address, "show(activate: false) leaves the foreground window"
+    style = LibWin.GetWindowLongPtrW(pop.handle, GWL_STYLE)
+    ex = LibWin.GetWindowLongPtrW(pop.handle, GWL_EXSTYLE)
+    expect style & WS_POPUP_T != 0 && style & WS_CAPTION_T == 0, "a popup has no frame"
+    expect ex & WS_EX_NOACTIVATE_T != 0 && ex & WS_EX_TOOLWINDOW_T != 0, "a popup does not activate and has no taskbar button"
+    expect_eq LibAppTest.GetWindow(pop.handle, GW_OWNER).address, a.handle.address, "a popup is owned by its owner"
+    r = LibWin::RectI.new
+    LibWin.GetClientRect(pop.handle, pointerof(r))
+    expect_eq r.right, (160 * pop.density).round.to_i, "a popup's client area is its whole size"
+    pop.hide
+    expect !pop.visible?, "hide hides"
+    pop.show(activate: false)
+
+    plain = WinWindow.new("plain", 200, 100, Label.new("plain"), WindowOptions.new(visible: false, resizable: false))
+    expect !plain.visible?, "a plain window made with visible: false is hidden"
+    fg = LibAppTest.GetForegroundWindow
+    plain.show(activate: false)
+    expect plain.visible?, "show makes a plain hidden window visible"
+    expect_eq LibAppTest.GetForegroundWindow.address, fg.address, "show(activate: false) of a plain window leaves the foreground window"
+    expect LibWin.GetWindowLongPtrW(plain.handle, GWL_STYLE) & WS_THICKFRAME_T == 0, "resizable: false has no sizing border"
+    plain.title = "renamed"
+    expect_eq LibWin.SendMessageW(plain.handle, WM_GETTEXTLENGTH, 0_u64, 0_i64), 7_i64, "title= sets the title"
+    plain.close
+    expect plain.closed? && !alive?(plain), "close destroys the window"
+
+    # A lost device takes every window's target with it; each window then makes its
+    # own again on the new device. The step before handles the WM_PAINTs of the first
+    # shows, which would recreate the targets within the same step.
+    a.step
+    a.canvas.lose_device
+    a.ui.repaint_all
+    a.step
+    expect !a.canvas.attached? && !b.canvas.attached? && !pop.canvas.attached?, "a lost device drops every window's target"
+    a.step
+    expect a.canvas.attached? && b.canvas.attached? && pop.canvas.attached?, "every window draws again after a lost device"
+
+    # on_close returning false keeps the window; returning true lets it close.
+    keep = true
+    asked = 0
+    b.on_close { asked += 1; !keep }
+    LibWin.SendMessageW(b.handle, WM_CLOSE, 0_u64, 0_i64)
+    expect_eq asked, 1, "on_close runs on WM_CLOSE"
+    expect !b.closed? && alive?(b), "on_close returning false keeps the window"
+    keep = false
+
+    # The loop: a closes at 30 ms (its popup with it); b's timer still ticks after
+    # that, and a value sent from another thread still reaches b's inbox. Then b
+    # closes too, and App.run returns.
+    got = 0
+    ticks_after = 0
+    box = b.inbox(Int32) { |v| got = v; nil }
+    a.after(30) { post(a, WM_CLOSE); nil }
+    b.every(20) do
+      if a.closed?
+        ticks_after += 1
+        post(b, WM_CLOSE) if got == 7 && ticks_after >= 2
+      end
+      nil
+    end
+    b.after(5000) { expect false, "the loop did not end within 5 s"; nil }
+    group do |g|
+      g.spawn(unit: :new) { sleep(80); box.send(7); nil }
+      App.run
+    end
+    expect a.closed? && !alive?(a), "WM_CLOSE destroyed the first window"
+    expect pop.closed? && !alive?(pop), "the popup went with its owner"
+    expect ticks_after >= 2, "the second window's timer ran after the first closed"
+    expect_eq got, 7, "the second window's inbox received the value"
+    expect_eq asked, 2, "on_close ran for the second WM_CLOSE"
+    expect b.closed? && !alive?(b), "the last window closed"
+
+    # A hook that handles WM_DESTROY and WM_NCDESTROY does not stop the teardown.
+    hooked = WinWindow.new("hooked", 200, 100, Label.new("hooked"))
+    hooked.on_message { |m, _w, _l| m == WM_DESTROY || m == WM_NCDESTROY ? 0_i64 : nil }
+    LibWin.DestroyWindow(hooked.handle)
+    expect hooked.closed? && !alive?(hooked), "a hook returning a value for WM_DESTROY still closes the window"
+    expect !hooked.canvas.attached?, "its canvas is released"
+    hooked.after(5000) { expect false, "the loop kept the destroyed window"; App.quit; nil }
+    App.run
+    expect true, "the loop does not wait for a window destroyed under a hook"
+
+    # Nothing is drawn to a closed window.
+    expect_eq hooked.screenshot("closed.bmp").size, 0, "screenshot of a closed window is empty"
+    hooked.step
+
+    # A popup does not take the foreground unless asked to.
+    base = WinWindow.new("base", 200, 100, Label.new("base"))
+    fg = LibAppTest.GetForegroundWindow
+    quiet = WinWindow.new("quiet", 100, 60, Label.new("quiet"), WindowOptions.new(popup: true, owner: base))
+    expect quiet.visible?, "a popup made visible is shown"
+    expect_eq LibAppTest.GetForegroundWindow.address, fg.address, "a popup made visible does not change the foreground window"
+    expect !WindowOptions.new(popup: true).activate, "a popup does not activate by default"
+    expect WindowOptions.new.activate && WindowOptions.new(popup: true, activate: true).activate, "other windows activate by default"
+    base.close
+    expect quiet.closed?, "the popup went with its owner"
+
+    # App.quit ends the loop and leaves the windows open.
+    c = WinWindow.new("quit", 200, 100, Label.new("quit"))
+    c.after(10) { App.quit; nil }
+    c.after(5000) { expect false, "App.quit did not end the loop"; nil }
+    App.run
+    expect !c.closed? && alive?(c), "App.quit leaves the windows open"
+    c.close
+
+    puts "first window: #{first_ms.round(1)} ms, second window: #{second_ms.round(1)} ms, popup: #{popup_ms.round(1)} ms"
+  end
+{% end %}
+
+def main : Int32
+  {% if flag?(:win32) && !flag?(:sdl) %}
+    check_app
+  {% end %}
+  puts "app ok"
+  0
+end
+
+exit main

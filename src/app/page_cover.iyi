@@ -1,0 +1,389 @@
+# What goodnet lays over a page while the user chooses a part of it (src/frame/hide_bar): blue edges round places of the page, and
+# under them a sheet nobody sees that takes the mouse, so a press there chooses a part and the page hears of nothing. The page is
+# a child window that covers whatever the browser window draws under it, so both are windows of their own, owned by the browser
+# window and never activated. The edges have an opacity for each pixel (UpdateLayeredWindow) and are as large as they need to be;
+# the sheet is as large as the page and one 255th as solid as a window, which is what Windows needs to give it the mouse.
+# Beside that it draws the green lines of "What is new here?" (src/frame/news_card), which take no mouse and no sheet.
+# In quiet mode neither is ever shown where a monitor is.
+
+@[Unsafe("makes layered Win32 windows and hands them a bitmap through raw handles")]
+module src/app/page_cover
+
+import github.com/tuntii/kilim/kilim/win32::*
+import github.com/tuntii/kilim/kilim/canvas::{Color}
+import github.com/tuntii/kilim/kilim/geom::{Rect}
+import github.com/tuntii/kilim/kilim/d2d_canvas::{D2dCanvas, AlphaBitmap}
+import github.com/tuntii/kilim/kilim/win_window::{WinWindow, quiet_mode?}
+
+@[Link("user32")]
+lib LibCover
+  fun UpdateLayeredWindow(hwnd : Void*, screen : Void*, at : LibWin::Point*, size : LibWin::Point*, src : Void*, src_at : LibWin::Point*, key : UInt32, blend : UInt32*, flags : UInt32) : Int32
+  fun IsWindow(hwnd : Void*) : Int32
+  fun GetWindow(hwnd : Void*, cmd : UInt32) : Void*
+end
+
+COVER_CLASS = wide("goodnet cover")
+ULW_ALPHA = 2_u32
+MONITOR_DEFAULTTONULL = 0_u32
+MA_NOACTIVATE = 3_i64
+WHEEL_NOTCH = 120.0
+GW_HWNDPREV = 3_u32
+SWP_SHOWWINDOW = 0x0040_u32
+
+# An edge stands this far outside its place and is this wide, with corners of this radius, in logical units.
+EDGE_OUT = 4_f32
+EDGE_W = 2_f32
+EDGE_RADIUS = 8_f32
+# How solid the ground in an edge is, of 255; a place that goes with the chosen one is fainter.
+EDGE_GROUND = 34_f32
+# An edge that would stand just outside the page is drawn along the page's side; one that goes on far out of view stays open there.
+EDGE_NEAR = 12_f32
+
+# A line stands this far left of its place, this wide, and the one the user has gone to this wide.
+LINE_GAP = 11_f32
+LINE_W = 3_f32
+LINE_HERE_W = 5_f32
+# It keeps this far from the side of the page, and is at least this high.
+LINE_EDGE = 3_f32
+LINE_LEAST = 14_f32
+# How solid the ground is that shows for a moment where the user has gone to, of 255.
+LINE_GROUND = 40_f32
+
+# A place with a green line at its left.
+pub struct CoverLine
+  getter rect : Rect
+  # Which green stands off the page there.
+  getter ink : Color
+  getter here : Bool
+
+  def initialize(@rect : Rect, @ink : Color, @here : Bool)
+  end
+end
+
+pub class PageCover
+  # The covers that are up, by the window they are over, and the windows that tell theirs of a move.
+  @@up = [] of PageCover
+  @@told = [] of UInt64
+  @@made : Bool = false
+
+  getter owner : WinWindow
+  # The page's place, in pixels of the owner's client area.
+  getter page : Tuple(Int32, Int32, Int32, Int32) = {0, 0, 0, 0}
+  # The places that have an edge, in pixels of the page, the chosen one first, and how solid all of it is, from 0 to 1.
+  getter places : Array(Rect) = [] of Rect
+  getter strength : Float32 = 0_f32
+  # For lines, in place of edges, and how solid the ground is at the one the user has gone to, from 0 to 1.
+  getter lines : Array(CoverLine) = [] of CoverLine
+  getter glow : Float32 = 0_f32
+  # Where the window with the edges is, in screen pixels: x, y, width, height; no width when there is nothing to see.
+  getter at : Tuple(Int32, Int32, Int32, Int32) = {0, 0, 0, 0}
+  getter edges : Void*
+  getter sheet : Void*
+  @blue : Color = Color.rgb(64, 112, 220)
+  @takes : Bool = true
+  @canvas : D2dCanvas
+  @bitmap : AlphaBitmap
+  # A press in the page's place (pixels of the page), and the wheel there: notches to the right and up.
+  @press : Proc(Int32, Int32, Nil)? = nil
+  @wheel : Proc(Int32, Int32, Float64, Float64, Nil)? = nil
+
+  def self.register : Nil
+    return if @@made
+    @@made = true
+    wc = LibWin::WndClassExW.new
+    wc.cb_size = sizeof(LibWin::WndClassExW).to_u32
+    wc.wnd_proc = ->(hwnd : Void*, msg : UInt32, wp : UInt64, lp : Int64) { PageCover.message(hwnd, msg, wp, lp) }
+    wc.instance = LibWin.GetModuleHandleW(Pointer(UInt16).new(0_u64))
+    wc.cursor = LibWin.LoadCursorW(null, IDC_ARROW)
+    wc.class_name = COVER_CLASS.to_unsafe
+    LibWin.RegisterClassExW(pointerof(wc))
+  end
+
+  def self.message(hwnd : Void*, msg : UInt32, wp : UInt64, lp : Int64) : Int64
+    cover = @@up.find { |c| c.sheet.address == hwnd.address }
+    return LibWin.DefWindowProcW(hwnd, msg, wp, lp) if cover.nil?
+    case msg
+    when WM_MOUSEACTIVATE
+      return MA_NOACTIVATE
+    when WM_LBUTTONDOWN, WM_RBUTTONDOWN
+      cover.pressed(lo16(lp), hi16(lp))
+      return 0_i64
+    when WM_MOUSEWHEEL, WM_MOUSEHWHEEL
+      cover.wheeled(lo16(lp), hi16(lp), hi16(wp.unsafe_to_i64) / WHEEL_NOTCH, msg == WM_MOUSEHWHEEL)
+      return 0_i64
+    end
+    LibWin.DefWindowProcW(hwnd, msg, wp, lp)
+  end
+
+  # The cover over a window, nil for none. for_lines: the one with the green lines.
+  pub def self.over(owner : WinWindow, for_lines : Bool = false) : PageCover?
+    @@up.find { |c| c.owner == owner && c.for_lines == for_lines }
+  end
+
+  # Both windows, not shown yet; check ok?.
+  def initialize(@owner : WinWindow, @for_lines : Bool = false)
+    PageCover.register
+    @canvas = D2dCanvas.new
+    @bitmap = AlphaBitmap.new(1, 1)
+    @sheet = make(0_u32)
+    @edges = make(WS_EX_TRANSPARENT)
+    LibWin.SetLayeredWindowAttributes(@sheet, 0_u32, 1_u8, LWA_ALPHA) if @sheet.address != 0
+    @@up << self
+    PageCover.hear(@owner)
+  end
+
+  def make(extra : UInt32) : Void*
+    LibWin.CreateWindowExW(WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | extra, COVER_CLASS.to_unsafe, COVER_CLASS.to_unsafe,
+      WS_POPUP, 0, 0, 0, 0, @owner.handle, null, LibWin.GetModuleHandleW(Pointer(UInt16).new(0_u64)), null)
+  end
+
+  getter for_lines : Bool
+
+  # Where the page is now, asked when the window has moved or has another size.
+  property place : Proc(Tuple(Int32, Int32, Int32, Int32)?)? = nil
+
+  pub def on_press(&fn : Int32, Int32 -> Nil) : Nil
+    @press = fn
+  end
+
+  pub def on_wheel(&fn : Int32, Int32, Float64, Float64 -> Nil) : Nil
+    @wheel = fn
+  end
+
+  # The sheet directly above the window and the edges on it: under every card and menu there is by now.
+  def stack : Nil
+    over(@owner.handle, @sheet)
+    over(@sheet, @edges)
+  end
+
+  def over(below : Void*, h : Void*) : Nil
+    return if h.address == 0
+    LibWin.SetWindowPos(h, LibCover.GetWindow(below, GW_HWNDPREV), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+  end
+
+  # Shown in that order, which ShowWindow would not keep.
+  def reveal(h : Void*) : Nil
+    stack if LibWin.IsWindowVisible(h) == 0
+    LibWin.SetWindowPos(h, null, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW)
+  end
+
+  # Hooks of a window cannot be taken away, so each has one for all the covers it ever gets.
+  def self.hear(owner : WinWindow) : Nil
+    return if @@told.includes?(owner.handle.address)
+    @@told << owner.handle.address
+    owner.on_message do |msg, _wp, _lp|
+      @@up.select { |c| c.owner == owner }.each do |c|
+        c.lay if msg == WM_MOVE
+        # The page has its new place once the window has laid itself out.
+        owner.after(0) { c.follow; nil } if msg == WM_SIZE
+      end
+      nil
+    end
+  end
+
+  pub def ok? : Bool
+    @sheet.address != 0 && @edges.address != 0
+  end
+
+  def pressed(x : Int32, y : Int32) : Nil
+    if f = @press
+      f.call(x, y)
+    end
+  end
+
+  def wheeled(x : Int32, y : Int32, notches : Float64, across : Bool) : Nil
+    at = LibWin::Point.new
+    at.x = x
+    at.y = y
+    LibWin.ScreenToClient(@sheet, pointerof(at))
+    if f = @wheel
+      across ? f.call(at.x, at.y, notches, 0.0) : f.call(at.x, at.y, 0.0, notches)
+    end
+  end
+
+  # Lays the sheet over the page, and the edges where they were in it. sheet: false for edges alone, with the mouse left to the page.
+  pub def lay(page : Tuple(Int32, Int32, Int32, Int32) = @page, sheet : Bool = @takes) : Nil
+    return unless ok? && !@owner.closed?
+    @page = page
+    @takes = sheet
+    o = origin
+    x, y, w, h = page
+    LibWin.SetWindowPos(@sheet, null, o[0] + x, o[1] + y, w, h, SWP_NOZORDER | SWP_NOACTIVATE)
+    sheet && free?(o[0] + x, o[1] + y, w, h) ? reveal(@sheet) : LibWin.ShowWindow(@sheet, SW_HIDE)
+    draw
+  end
+
+  # Puts edges round these places of the page.
+  pub def show(places : Array(Rect), strength : Float32, blue : Color) : Nil
+    @places = places
+    @strength = strength
+    @blue = blue
+    draw
+  end
+
+  # Puts lines beside these places of the page.
+  pub def show_lines(lines : Array(CoverLine), strength : Float32, glow : Float32) : Nil
+    @lines = lines
+    @strength = strength
+    @glow = glow
+    draw
+  end
+
+  # The line beside a place, in pixels of the page.
+  pub def line(l : CoverLine) : Rect
+    d = @owner.density
+    w = (l.here ? LINE_HERE_W : LINE_W) * d
+    r = l.rect
+    x = r.x - LINE_GAP * d - (l.here ? 1_f32 * d : 0_f32)
+    x = LINE_EDGE * d if x < LINE_EDGE * d
+    h = r.h < LINE_LEAST * d ? LINE_LEAST * d : r.h
+    Rect.new(x.round, r.y - (h - r.h) / 2, w, h)
+  end
+
+  # What a line and its ground take.
+  def reach(l : CoverLine) : Rect
+    a = line(l)
+    return a unless l.here && @glow > 0_f32
+    right = l.rect.x + l.rect.w + LINE_GAP * @owner.density / 2
+    Rect.new(a.x, a.y, right - a.x, a.h)
+  end
+
+  def draw_line(l : CoverLine, x0 : Int32, y0 : Int32) : Nil
+    d = @owner.density
+    a = line(l)
+    if l.here && @glow > 0_f32
+      g = reach(l)
+      @canvas.fill_round_rect(Rect.new(g.x - x0, g.y - y0, g.w, g.h), 4_f32 * d, Color.new(l.ink.r, l.ink.g, l.ink.b, (LINE_GROUND * @glow).to_u8))
+    end
+    @canvas.fill_round_rect(Rect.new(a.x - x0, a.y - y0, a.w, a.h), a.w / 2, l.ink)
+  end
+
+  def follow : Nil
+    f = @place
+    at = f ? f.call : nil
+    lay(at) if at && at != @page
+  end
+
+  def origin : Tuple(Int32, Int32)
+    o = LibWin::Point.new
+    LibWin.ClientToScreen(@owner.handle, pointerof(o))
+    {o.x, o.y}
+  end
+
+  # The edge round a place, in pixels of the page.
+  pub def edge(r : Rect) : Rect
+    d = @owner.density
+    out = EDGE_OUT * d
+    near = EDGE_NEAR * d
+    pw = @page[2].to_f32
+    ph = @page[3].to_f32
+    left = r.x - out
+    top = r.y - out
+    right = r.x + r.w + out
+    bottom = r.y + r.h + out
+    left = 0_f32 if left < 0_f32 && left > -near
+    top = 0_f32 if top < 0_f32 && top > -near
+    right = pw if right > pw && right < pw + near
+    bottom = ph if bottom > ph && bottom < ph + near
+    Rect.new(left, top, right - left, bottom - top)
+  end
+
+  def draw : Nil
+    return unless ok? && !@owner.closed?
+    list = @for_lines ? @lines.map { |l| reach(l) } : @places.map { |r| edge(r) }
+    x0 = y0 = 2147483647
+    x1 = y1 = 0
+    list.each do |r|
+      l = r.x.floor.to_i.clamp(0, @page[2])
+      t = r.y.floor.to_i.clamp(0, @page[3])
+      rt = (r.x + r.w).ceil.to_i.clamp(0, @page[2])
+      bt = (r.y + r.h).ceil.to_i.clamp(0, @page[3])
+      next if rt - l < 1 || bt - t < 1
+      x0 = l if l < x0
+      y0 = t if t < y0
+      x1 = rt if rt > x1
+      y1 = bt if bt > y1
+    end
+    w = x1 - x0
+    h = y1 - y0
+    if w < 1 || h < 1 || @strength <= 0_f32
+      @at = {0, 0, 0, 0}
+      LibWin.ShowWindow(@edges, SW_HIDE)
+      return
+    end
+    return unless room(w, h)
+    d = @owner.density
+    drawn = @canvas.draw_alpha(@bitmap, w, h) do
+      @lines.each { |l| draw_line(l, x0, y0) } if @for_lines
+      list.each_with_index do |r, i|
+        break if @for_lines
+        q = Rect.new(r.x - x0, r.y - y0, r.w, r.h)
+        ground = i == 0 ? EDGE_GROUND : EDGE_GROUND * 0.6_f32
+        @canvas.fill_round_rect(q, EDGE_RADIUS * d, Color.new(@blue.r, @blue.g, @blue.b, ground.to_u8))
+        @canvas.stroke_round_rect(q, EDGE_RADIUS * d, i == 0 ? @blue : Color.new(@blue.r, @blue.g, @blue.b, 170_u8), EDGE_W * d)
+      end
+      nil
+    end
+    return unless drawn
+    o = origin
+    @at = {o[0] + @page[0] + x0, o[1] + @page[1] + y0, w, h}
+    unless free?(@at[0], @at[1], w, h)
+      LibWin.ShowWindow(@edges, SW_HIDE)
+      return
+    end
+    at = LibWin::Point.new
+    at.x = @at[0]
+    at.y = @at[1]
+    size = LibWin::Point.new
+    size.x = w
+    size.y = h
+    src = LibWin::Point.new
+    # BLENDFUNCTION { AC_SRC_OVER, 0, the opacity of all of it, AC_SRC_ALPHA } as its four bytes.
+    blend = 0x01000000_u32 | ((@strength.clamp(0_f32, 1_f32) * 255_f32).round.to_u32 << 16)
+    LibCover.UpdateLayeredWindow(@edges, null, pointerof(at), pointerof(size), @bitmap.dc, pointerof(src), 0_u32, pointerof(blend), ULW_ALPHA)
+    reveal(@edges)
+  end
+
+  # The pixel of the edges' window at x, y, premultiplied 0xAARRGGBB; for tests, as a picture of the screen would have the owner's.
+  pub def pixel(x : Int32, y : Int32) : UInt32
+    @at[2] > 0 ? @bitmap.pixel(x, y) : 0_u32
+  end
+
+  # A bitmap of that size, made larger in steps so that a growing edge does not have a new one for each frame.
+  def room(w : Int32, h : Int32) : Bool
+    return true if @bitmap.ok? && w <= @bitmap.width && h <= @bitmap.height
+    wide = w > @bitmap.width ? (w + 255) // 256 * 256 : @bitmap.width
+    high = h > @bitmap.height ? (h + 255) // 256 * 256 : @bitmap.height
+    @bitmap.close
+    @bitmap = AlphaBitmap.new(wide, high)
+    @bitmap.ok?
+  end
+
+  # Quiet mode (tests) keeps every window off the screen.
+  def free?(x : Int32, y : Int32, w : Int32, h : Int32) : Bool
+    return true unless quiet_mode?
+    {x, x + w - 1}.each do |px|
+      {y, y + h - 1}.each do |py|
+        at = (px.to_i64 & 0xFFFFFFFF_i64) | (py.to_i64 << 32)
+        return false if LibWin.MonitorFromPoint(at, MONITOR_DEFAULTTONULL).address != 0
+      end
+    end
+    true
+  end
+
+  # The page has its mouse again; the edges may still fade.
+  pub def let_go : Nil
+    @takes = false
+    LibWin.ShowWindow(@sheet, SW_HIDE) if @sheet.address != 0
+  end
+
+  # Destroyed, unless the owner took them along already.
+  pub def close : Nil
+    @@up.delete(self)
+    {@sheet, @edges}.each { |h| LibWin.DestroyWindow(h) if h.address != 0 && LibCover.IsWindow(h) != 0 }
+    @sheet = null
+    @edges = null
+    @canvas.close
+    @bitmap.close
+  end
+end

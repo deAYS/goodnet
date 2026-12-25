@@ -1,0 +1,261 @@
+# The settings messages through the bridge (src/content/settings_page.iyi), with a real settings.json in
+# a temp folder: a page reads every setting and one at a time; a change is checked, written and
+# applied; a bad value, an unknown name and a card-only name change nothing; a web page, a child frame,
+# another page and a message without a token change nothing; a private window changes no data setting; the
+# folder dialog's answer is checked and written, or refused with the reason.
+# Prints `settings page ok` and exits 0, or the reason and 1.
+
+module tests/content/settings_page_test
+
+import std/file::{File}
+import std/json::{Any}
+import src/app/settings_values::{SettingValues}
+import src/frame/themes::{ThemeFamily}
+import src/content/bridge::{Bridge}
+import src/content/settings_page::{SettingsPage, FolderPorts}
+import src/settings/settings_file::{SettingsFile}
+import tests/support/session_rig::{temp_folder, remove_folder}
+
+TOKEN = "0123456789abcdef0123456789abcdef"
+SETTINGS = "goodnet://settings/"
+
+def fail(why : String) : NoReturn
+  puts "settings page FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+# The text the shim forwards: the source, the navigation's token and the message, one per line.
+def forwarded(source : String, token : String, body : String) : String
+  "#{source}\n#{token}\n#{body}"
+end
+
+# A settings.set message with its value as JSON text.
+def set_msg(id : Int32, name : String, value : String) : String
+  "{\"type\":\"settings.set\",\"id\":#{id},\"token\":\"#{TOKEN}\",\"name\":\"#{name}\",\"value\":#{value}}"
+end
+
+def get_msg(id : Int32, name : String) : String
+  "{\"type\":\"settings.get\",\"id\":#{id},\"token\":\"#{TOKEN}\",\"name\":\"#{name}\"}"
+end
+
+# One message from the page at source, as the shim forwards it; time moves a second on each send.
+def ask(b : Bridge, now : Array(Int64), main : Bool, source : String, token : String, body : String) : String
+  now[0] += 1000_i64
+  b.receive(main, forwarded(source, token, body))
+end
+
+def page_ask(b : Bridge, now : Array(Int64), body : String) : String
+  ask(b, now, true, SETTINGS, TOKEN, body)
+end
+
+def refused?(reply : String, code : String) : Bool
+  reply.includes?("\"ok\":false") && reply.includes?("\"code\":\"#{code}\"")
+end
+
+# How many times part is in text.
+def count_of(text : String, part : String) : Int32
+  text.split(part).size - 1
+end
+
+# "Choose folder" (settings.choose_folder): the dialog's answer is checked by the app and then as settings.set checks a
+# value, written, and answered once the dialog is closed.
+def folder_messages(b : Bridge, now : Array(Int64), private_now : Array(Bool), file : SettingsFile, dir : String) : Nil
+  ask_folder = "{\"type\":\"settings.choose_folder\",\"id\":60,\"token\":\"#{TOKEN}\"}"
+  get_all = "{\"type\":\"settings.get\",\"id\":61,\"token\":\"#{TOKEN}\"}"
+  expect(refused?(page_ask(b, now, ask_folder), "unavailable"), "with no app the dialog was not refused")
+  expect(!page_ask(b, now, get_all).includes?("\"downloads\":"), "with no app the page is told a folder")
+  opened = [0]
+  up = [true]
+  dialog = [] of String?
+  dialog << nil
+  problem = [""]
+  look = ->do
+    h = {} of String => Any
+    h["path"] = Any.new("D:\\Files")
+    h["state"] = Any.new("gone")
+    Any.new(h)
+  end
+  SettingsPage.attach_folder(FolderPorts.new(look, ->(answer : Proc(String?, Nil)) { opened[0] += 1; answer.call(dialog.last) if up[0]; up[0] }, ->(path : String) { problem[0] }))
+  shown = page_ask(b, now, get_all)
+  expect(shown.includes?("\"downloads\":{") && shown.includes?("\"state\":\"gone\"") && shown.includes?("Files"), "the page is not told the folder: #{shown}")
+
+  private_now[0] = true
+  expect(refused?(page_ask(b, now, ask_folder), "private") && opened[0] == 0, "a private window opened the folder dialog")
+  private_now[0] = false
+  up[0] = false
+  expect(refused?(page_ask(b, now, ask_folder), "busy"), "a dialog that cannot open was not refused")
+  up[0] = true
+
+  dialog << dir
+  reply = page_ask(b, now, ask_folder)
+  expect(reply.includes?("\"ok\":true") && file.value_of("downloads_folder").as_s == dir, "the folder chosen gave #{reply}")
+  dialog << nil
+  reply = page_ask(b, now, ask_folder)
+  expect(reply.includes?("\"ok\":true") && file.value_of("downloads_folder").as_s == dir, "a cancel gave #{reply}")
+  dialog << File.join(dir, "missing")
+  expect(refused?(page_ask(b, now, ask_folder), "value"), "a folder that is not there was accepted")
+  dialog << "Downloads"
+  expect(refused?(page_ask(b, now, ask_folder), "value"), "a relative folder was accepted")
+  dialog << dir
+  problem[0] = "locked"
+  expect(refused?(page_ask(b, now, ask_folder), "locked"), "the app's reason did not reach the page")
+  expect(file.value_of("downloads_folder").as_s == dir, "a refused folder was written")
+  dialog << ""
+  expect(page_ask(b, now, ask_folder).includes?("\"ok\":true") && file.value_of("downloads_folder").as_s == "", "the usual folder was not taken back")
+  SettingsPage.attach_folder(nil)
+  puts "a folder chosen in the dialog is checked and written, a refusal says why, and a private window has no dialog"
+end
+
+def main : Int32
+  dir = temp_folder("settings-page")
+  path = File.join(dir, "settings.json")
+  File.write(path, "{\"keep_history\":\"1y\"}")
+  file = SettingsFile.new(path)
+  applied = [] of String
+  SettingsPage.attach(file, ->(key : String) { applied << key; nil })
+  now = [0_i64]
+  private_now = [false]
+  b = Bridge.standard(-> { now[0] }, -> { private_now[0] })
+
+  # Reads: all of them, and one at a time.
+  all = page_ask(b, now, "{\"type\":\"settings.get\",\"id\":1,\"token\":\"#{TOKEN}\"}")
+  expect(all.includes?("\"ok\":true") && all.includes?("\"values\":{") && all.includes?("\"theme\":\"system\"") && all.includes?("\"keep_history\":\"1y\""), "reading all gave #{all}")
+  one = page_ask(b, now, get_msg(2, "keep_history"))
+  expect(one.includes?("\"value\":\"1y\""), "keep_history read gave #{one}")
+  expect(refused?(page_ask(b, now, get_msg(3, "no_such_key")), "name"), "an unknown name was read")
+  puts "a page reads every setting, and one at a time"
+
+  # A change is checked, written and applied.
+  before = File.read(path)
+  reply = page_ask(b, now, set_msg(4, "theme", "\"dark\""))
+  expect(reply.includes?("\"ok\":true") && reply.includes?("\"value\":\"dark\""), "the theme change gave #{reply}")
+  expect(File.read(path).includes?("\"theme\":\"dark\""), "the theme was not written")
+  expect(applied == ["theme"], "the theme was not applied once: #{applied}")
+  expect(page_ask(b, now, set_msg(5, "ui_size", "13")).includes?("\"value\":13"), "the size change was not read back")
+  expect(applied == ["theme", "ui_size"], "the size was not applied: #{applied}")
+  puts "a change is checked, written to settings.json and applied"
+
+  # Bad values, unknown and card-only names: refused, and the file and the apply stay as they were.
+  kept_file = File.read(path)
+  kept_applied = applied.size
+  refusals = [
+    {set_msg(6, "theme", "\"blue\""), "value"},
+    {set_msg(7, "theme", "1"), "value"},
+    {set_msg(8, "ui_size", "17"), "value"},
+    {set_msg(9, "ui_size", "\"13\""), "value"},
+    {set_msg(10, "keep_history", "\"2y\""), "value"},
+    {set_msg(11, "ask_where_to_save", "\"yes\""), "value"},
+    {set_msg(12, "search_engine", "\"custom\""), "value"},
+    {set_msg(13, "no_such_key", "true"), "name"},
+    {set_msg(14, "home_page", "\"https://gn.test/\""), "later"},
+    {set_msg(15, "agents_access", "true"), "later"},
+    {set_msg(16, "custom_search", "\"x\""), "card"},
+    {set_msg(26, "custom_search", "{}"), "schema"},
+  ]
+  refusals.each do |pair|
+    expect(refused?(page_ask(b, now, pair[0]), pair[1]), "#{pair[0]} was not refused as #{pair[1]}")
+  end
+  expect(File.read(path) == kept_file && applied.size == kept_applied, "a refused change reached the file or a window")
+  puts "a bad value, an unknown name and a card-only name are refused"
+
+  # A web page, a child frame of a page, another page and a message without a token change nothing.
+  body = set_msg(17, "theme", "\"light\"")
+  expect(refused?(ask(b, now, true, "https://gn.test/", TOKEN, body), "origin"), "a web page changed a setting")
+  expect(refused?(ask(b, now, false, SETTINGS, TOKEN, body), "origin"), "a child frame changed a setting")
+  expect(refused?(ask(b, now, true, "goodnet://history/", TOKEN, body), "type"), "the history page changed a setting")
+  expect(refused?(ask(b, now, true, SETTINGS, "", body), "token"), "a message without a token changed a setting")
+  expect(refused?(ask(b, now, true, SETTINGS, "ffffffffffffffffffffffffffffffff", body), "token"), "an earlier navigation's token changed a setting")
+  expect(File.read(path) == kept_file && applied.size == kept_applied, "a message from outside reached the file")
+  puts "a web page, a child frame, another page and a message without a token change nothing"
+
+  # A private window reads everything and changes no data setting; the theme is not a data setting.
+  private_now[0] = true
+  expect(page_ask(b, now, get_msg(18, "keep_history")).includes?("\"value\":\"1y\""), "a private window could not read history")
+  expect(refused?(page_ask(b, now, set_msg(19, "keep_history", "\"off\"")), "private"), "a private window changed the history")
+  expect(refused?(page_ask(b, now, set_msg(20, "downloads_folder", "\"C:\\\\x\"")), "private"), "a private window changed the download folder")
+  expect(refused?(page_ask(b, now, set_msg(21, "continue_where_left_off", "false")), "private"), "a private window changed continue where you left off")
+  expect(refused?(page_ask(b, now, set_msg(22, "ask_where_to_save", "true")), "private"), "a private window changed ask where to save")
+  expect(page_ask(b, now, set_msg(23, "theme", "\"dark\"")).includes?("\"ok\":true"), "a private window could not change the theme")
+  expect(File.read(path).includes?("\"keep_history\":\"1y\""), "a private window changed settings.json")
+  private_now[0] = false
+  puts "a private window reads every setting and changes no data setting"
+
+  # A download folder that is not an absolute path to a folder is refused before anything is asked.
+  expect(refused?(page_ask(b, now, set_msg(26, "downloads_folder", "\"Downloads\"")), "value"), "a relative download folder was accepted")
+  # A change the hook before the write refuses is neither written nor applied; the hook saw it first.
+  hook_seen = [] of String
+  SettingsPage.attach(file, ->(key : String) { applied << key; nil }, ->(key : String, v : Any) { hook_seen << "#{key}=#{v.to_json}"; false })
+  applied_before = applied.size
+  kept_text = File.read(path)
+  expect(refused?(page_ask(b, now, set_msg(27, "theme", "\"light\"")), "write"), "a change the hook refused was not refused")
+  expect(hook_seen == ["theme=\"light\""], "the hook did not see the change: #{hook_seen}")
+  expect(File.read(path) == kept_text && applied.size == applied_before, "a refused change reached the file or a window")
+  SettingsPage.attach(file, ->(key : String) { applied << key; nil })
+  puts "a download folder that is not usable is refused, and a change the hook refuses is not written"
+
+  folder_messages(b, now, private_now, file, dir)
+
+  # The Appearance section's colours come from the app: six colour themes and eleven accents (the custom one last),
+  # and a colour theme or an accent that is not one of them is refused.
+  SettingsPage.attach(file, ->(key : String) { applied << key; nil }, nil, -> { SettingValues.appearance(false) })
+  shown = page_ask(b, now, "{\"type\":\"settings.get\",\"id\":28,\"token\":\"#{TOKEN}\"}")
+  expect(shown.includes?("\"appearance\":{") && count_of(shown, "\"surface\":\"#") == 6, "the colour themes were not six: #{shown}")
+  # The custom row's colour is one more "colour" than the eleven accents' bands.
+  expect(count_of(shown, "\"brand\":\"#") == 11 && count_of(shown, "\"colour\":\"#") == 12, "the accents were not eleven: #{shown}")
+  expect(!shown.includes?("appearance.accent_custom"), "the custom colour is a row of the page: #{shown}")
+  expect(refused?(page_ask(b, now, set_msg(29, "appearance.theme", "\"blue\"")), "value"), "an unknown colour theme was accepted")
+  expect(refused?(page_ask(b, now, set_msg(30, "appearance.accent", "\"purple\"")), "value"), "an unknown accent was accepted")
+  expect(refused?(page_ask(b, now, set_msg(31, "appearance.accent", "3")), "value"), "a number was accepted as an accent")
+  expect(page_ask(b, now, set_msg(32, "appearance.theme", "\"mocha\"")).includes?("\"value\":\"mocha\""), "the mocha colour theme was not accepted")
+  expect(page_ask(b, now, set_msg(33, "appearance.accent", "\"teal\"")).includes?("\"value\":\"teal\""), "the teal accent was not accepted")
+  expect(File.read(path).includes?("\"appearance.theme\":\"mocha\"") && File.read(path).includes?("\"appearance.accent\":\"teal\""), "the colour choices were not written")
+  puts "the Appearance colours are sent with six themes and eleven accents, and an unknown one is refused"
+
+  # The custom accent's colour is set by the page but is no row: #rrggbb in lower case only. A saved colour is
+  # written and applied, and the page is given it again with the colours.
+  expect(refused?(page_ask(b, now, set_msg(37, "appearance.accent_custom", "\"#A1B2C3\"")), "value"), "an uppercase colour was accepted")
+  expect(refused?(page_ask(b, now, set_msg(38, "appearance.accent_custom", "\"a1b2c3\"")), "value"), "a colour without # was accepted")
+  expect(refused?(page_ask(b, now, set_msg(39, "appearance.accent_custom", "\"#a1b2c\"")), "value"), "a short colour was accepted")
+  expect(refused?(page_ask(b, now, set_msg(40, "appearance.accent_custom", "5")), "value"), "a number was accepted as a colour")
+  applied.clear
+  expect(page_ask(b, now, set_msg(41, "appearance.accent_custom", "\"#a1b2c3\"")).includes?("\"value\":\"#a1b2c3\""), "the custom colour was not accepted")
+  expect(applied == ["appearance.accent_custom"] && File.read(path).includes?("\"appearance.accent_custom\":\"#a1b2c3\""), "the custom colour was not written and applied: #{applied}")
+  SettingsPage.attach(file, ->(key : String) { applied << key; nil }, nil, -> { SettingValues.appearance(false, true, ThemeFamily::Graphite, SettingValues.custom_colour(file.value_of("appearance.accent_custom"))) })
+  shown = page_ask(b, now, "{\"type\":\"settings.get\",\"id\":42,\"token\":\"#{TOKEN}\"}")
+  expect(shown.includes?("\"custom\":{\"colour\":\"#a1b2c3\""), "the custom colour is not given to the page: #{shown}")
+  # #a1b2c3 is under 3:1 on the light surface, so the windows show it lifted, and the page is told.
+  expect(shown.includes?("\"adjusted\":true"), "a colour lifted for contrast was not marked: #{shown}")
+  puts "the custom accent's colour is set by the page, in #rrggbb, and is no row"
+
+  # Reset puts every setting back to its default and keeps the first-run flag, the sidebar width and how long history is
+  # kept (the prompt says the history stays). Each setting that changed is applied; a private window cannot reset.
+  File.write(path, "{\"keep_history\":\"1y\",\"first_run.done\":true,\"tabs.sidebar_width\":300,\"theme\":\"dark\",\"appearance.accent_custom\":\"#a1b2c3\"}")
+  applied.clear
+  private_now[0] = true
+  expect(refused?(page_ask(b, now, "{\"type\":\"settings.reset\",\"id\":34,\"token\":\"#{TOKEN}\"}"), "private"), "a private window reset the settings")
+  private_now[0] = false
+  reset_reply = page_ask(b, now, "{\"type\":\"settings.reset\",\"id\":35,\"token\":\"#{TOKEN}\"}")
+  expect(reset_reply.includes?("\"ok\":true"), "the reset was refused: #{reset_reply}")
+  kept_text = File.read(path)
+  expect(kept_text.includes?("\"first_run.done\":true") && kept_text.includes?("\"tabs.sidebar_width\":300"), "the reset lost a kept setting: #{kept_text}")
+  expect(kept_text.includes?("\"keep_history\":\"1y\""), "the reset changed how long history is kept: #{kept_text}")
+  expect(!kept_text.includes?("\"theme\"") && !kept_text.includes?("\"appearance.accent_custom\""), "the reset kept a changed setting: #{kept_text}")
+  expect(applied.includes?("theme") && applied.includes?("appearance.accent_custom") && !applied.includes?("keep_history") && !applied.includes?("tabs.sidebar_width"), "the reset applied #{applied}")
+  expect(page_ask(b, now, get_msg(36, "theme")).includes?("\"value\":\"system\""), "the theme is not back to its default")
+  expect(page_ask(b, now, get_msg(43, "keep_history")).includes?("\"value\":\"1y\""), "the page does not read the kept history length after a reset")
+  puts "reset puts every setting back to its default, keeps the first-run flag, the sidebar width and the history length, and applies them"
+
+  # With no file attached a page reads the defaults, and a change is refused.
+  SettingsPage.attach(nil, nil)
+  expect(page_ask(b, now, get_msg(24, "theme")).includes?("\"value\":\"system\""), "no file did not give the default")
+  expect(refused?(page_ask(b, now, set_msg(25, "theme", "\"dark\"")), "unavailable"), "a change with no file was not refused")
+  remove_folder(dir)
+  puts "settings page ok"
+  0
+end
+
+exit main

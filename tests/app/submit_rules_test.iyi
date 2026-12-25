@@ -1,0 +1,152 @@
+# What Enter in the address box does with typed text:
+# - a drive path or a file: address opens as a file: address;
+# - a network path and a script address are refused: the suggestions popup shows a first row
+#   that says why, and nothing is opened;
+# - a one-word host the window knows opens as an address;
+# - a data: address opens only in a test build;
+# - edge:, chrome: and devtools: addresses are refused;
+# - about: opens only about:blank, any other about: text is a search.
+# The real navigation is replaced, so nothing is loaded.
+# Prints `submit_rules ok` and exits 0, or the reason and 1.
+
+@[Unsafe("sends window messages to the test window")]
+module tests/app/submit_rules_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/process::{Process}
+import std/random::{Random}
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import github.com/tuntii/kilim/kilim/win32::{WM_CLOSE}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/frame/palette::{ThemeChoice}
+import src/suggest/ranker::{RowKind}
+import src/suggest/address_rules::{NOTE_SCRIPT, NOTE_DATA, NOTE_NETWORK, NOTE_BROWSER}
+import src/web/web_view::{WebView}
+
+ONE_URL = "data:text/html,<title>one</title>"
+SEARCH = "https://duckduckgo.com/?q="
+
+def fail(why : String) : NoReturn
+  puts "submit_rules FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def now_ms : Int64
+  LibWin.GetTickCount64.unsafe_to_i64
+end
+
+def pump(bw : BrowserWindow, what : String, &cond : -> Bool) : Nil
+  start = now_ms
+  until cond.call
+    fail("still waiting for #{what} after 30 s") if now_ms - start > 30000
+    bw.window.step
+    sleep(10)
+  end
+end
+
+# The popup's first row says why, and goes when the popup is closed.
+def note_says(bw : BrowserWindow, text : String) : Nil
+  pop = bw.suggest_popup
+  expect(!pop.nil?, "no popup row for #{text.inspect}")
+  if p = pop
+    first = p.rows.first?
+    expect(!first.nil? && first.kind == RowKind::Refused, "the first row is not the refusal")
+    if f = first
+      expect(f.title == text, "the row says #{f.title.inspect}, want #{text.inspect}")
+    end
+    p.close
+  end
+  pump(bw, "the popup to go") { bw.suggest_popup.nil? }
+end
+
+def refused(bw : BrowserWindow, navigated : Array(String), typed : String, note : String) : Nil
+  before = navigated.size
+  bw.submit(typed)
+  expect(navigated.size == before, "#{typed.inspect} was opened: #{navigated.last?.inspect}")
+  note_says(bw, note)
+end
+
+def opened(bw : BrowserWindow, navigated : Array(String), typed : String, url : String) : Nil
+  bw.submit(typed)
+  expect(navigated.last? == url, "#{typed.inspect} opened #{navigated.last?.inspect}, want #{url.inspect}")
+  expect(bw.suggest_popup.nil?, "#{typed.inspect} showed a refusal")
+end
+
+# A typed address that is searched: the search goes out, and nothing else is opened.
+def searched(bw : BrowserWindow, navigated : Array(String), typed : String) : Nil
+  before = navigated.size
+  bw.submit(typed)
+  expect(navigated.size == before + 1, "#{typed.inspect} opened nothing or more than one address")
+  expect((navigated.last? || "").starts_with?(SEARCH), "#{typed.inspect} opened #{navigated.last?.inspect}, want a search")
+  expect(bw.suggest_popup.nil?, "#{typed.inspect} showed a refusal")
+end
+
+def main : Int32
+  HeldKeys.fake = [] of Int32
+  dir = File.join(Dir.tempdir, "goodnet-test-#{Random.rand(1_000_000_000)}")
+  app = GoodnetApp.new(dir, ThemeChoice::Light, -> { false })
+  bw = app.open(ONE_URL)
+  navigated = [] of String
+  WebView.navigator = ->(_v : WebView, url : String) { navigated << url; nil }
+  pump(bw, "the window's page") { !bw.page.nil? }
+
+  opened(bw, navigated, "C:\\Users\\me\\a.html", "file:///C:/Users/me/a.html")
+  opened(bw, navigated, "c:/x y.txt", "file:///c:/x%20y.txt")
+  opened(bw, navigated, "file:///C:/x.txt", "file:///C:/x.txt")
+  opened(bw, navigated, "FILE:///C:/x.txt", "file:///C:/x.txt")
+  puts "a drive path or a file: address opens as a file: address"
+
+  refused(bw, navigated, "\\\\server\\share\\x", NOTE_NETWORK)
+  refused(bw, navigated, "file://server/share/x", NOTE_NETWORK)
+  refused(bw, navigated, "file:////server/share/x", NOTE_NETWORK)
+  puts "a network path is refused with a row"
+
+  refused(bw, navigated, "javascript:alert(1)", NOTE_SCRIPT)
+  refused(bw, navigated, "  JavaScript:void(0)", NOTE_SCRIPT)
+  puts "a script address is refused with a row"
+
+  refused(bw, navigated, "edge://settings", NOTE_BROWSER)
+  refused(bw, navigated, "chrome://version", NOTE_BROWSER)
+  refused(bw, navigated, "devtools://devtools/bundled/inspector.html", NOTE_BROWSER)
+  opened(bw, navigated, "about:blank", "about:blank")
+  searched(bw, navigated, "about:blanken.wikipedia.org/wiki/Bosporus")
+  puts "edge, chrome and devtools addresses are refused; a typed about: address other than about:blank is a search"
+
+  # The test build lets a typed data: address through (the windows' tests open pages that
+  # way); address_rules_test holds the other side, that a normal build refuses it.
+  opened(bw, navigated, "data:text/html,<title>two</title>", "data:text/html,<title>two</title>")
+  expect(NOTE_DATA.includes?("data:"), "the data note")
+  puts "a data: address opens in a test build"
+
+  # A one-word host is a search until the window knows it.
+  opened(bw, navigated, "intranet", SEARCH + "intranet")
+  bw.known_host = ->(host : String) { host == "intranet" }
+  opened(bw, navigated, "intranet", "https://intranet")
+  opened(bw, navigated, "intranet/wiki", "https://intranet/wiki")
+  opened(bw, navigated, "other", SEARCH + "other")
+  puts "a known one-word host opens as an address"
+
+  bw.submit("   ")
+  expect(bw.suggest_popup.nil?, "blank text showed a refusal")
+
+  WebView.navigator = nil
+  LibWin.PostMessageW(bw.window.handle, WM_CLOSE, 0_u64, 0_i64)
+  app.run
+  tries = 0
+  while Dir.exists?(dir) && tries < 40
+    Process.run("cmd.exe", ["/c", "rd", "/s", "/q", dir])
+    sleep(250) if Dir.exists?(dir)
+    tries += 1
+  end
+  puts "temp folder left behind: #{dir}" if Dir.exists?(dir)
+  puts "submit_rules ok"
+  0
+end
+
+exit main

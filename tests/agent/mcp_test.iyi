@@ -1,0 +1,527 @@
+# What goodnet says to an MCP client, without a pipe or a window: both protocol eras
+# (server/discover with per-request metadata, and initialize), tools/list and tools/call,
+# strict reading (malformed JSON, batches, duplicate keys, deep nesting, 4 MB), unknown
+# methods, the consent flow (waiting, Allow, Deny, Always, Stop taking it all back, a
+# connection ending while it is asked), the rate limit, and how the program asking is read
+# from Windows (its path, its parent, its signature).
+# Prints `mcp ok` and exits 0, or the reason and 1.
+
+module tests/agent/mcp_test
+
+import std/env::{ENV}
+import std/dir::{Dir}
+import std/json::{JSON, Any}
+import std/file::{File}
+import std/process::{Process}
+import src/agent/mcp::{McpHost, ToolRegistry, Tool, ToolResult, Session, Choice, Grant, Era, WAITING_TEXT, DENIED_TEXT, RATE_TEXT, MAX_MESSAGE_BYTES}
+import src/agent/pipe::{pipe_name, MAX_LINE_BYTES}
+import src/agent/program::{Program, ProcessView, image_path, parent_pid, publisher_of, signer_of, program_of, file_name_of, clean, user_writable?, interpreter_name?, NOT_SIGNED}
+
+def fail(why : String) : NoReturn
+  puts "mcp FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+# What the host reported.
+class Seen
+  property asked : Array(Session) = [] of Session
+  property withdrawn : Array(Session) = [] of Session
+  property dropped : Array(Int32) = [] of Int32
+  property changes : Int32 = 0
+  property now : Int64 = 1000_i64
+  property identified : Int32 = 0
+end
+
+class Rig
+  getter host : McpHost
+  getter seen : Seen
+
+  def initialize(known : Bool = true, prog : Program? = nil)
+    seen = Seen.new
+    reg = ToolRegistry.new
+    reg.add(Tool.new("ping", "Answers pong.", "{\"type\":\"object\",\"properties\":{}}", true,
+      ->(s : Session, a : Hash(String, Any)) { ToolResult.text("pong") }))
+    reg.add(Tool.new("wait", "Does not count.", "{\"type\":\"object\"}", false,
+      ->(s : Session, a : Hash(String, Any)) { ToolResult.text("waited") }))
+    reg.add(Tool.new("fail", "Always fails.", "{\"type\":\"object\"}", true,
+      ->(s : Session, a : Hash(String, Any)) { ToolResult.failure("no") }))
+    host = McpHost.new(reg, ->(c : Int32, l : String) { true }, ->(c : Int32) { seen.dropped << c; nil }, ->(c : Int32) { 4242_u32 }, -> { seen.now })
+    shown = prog || Program.new("C:\\Tools\\Agent.exe", "Acme Ltd", "AB12CD")
+    host.identify = ->(pid : UInt32) { seen.identified += 1; known ? shown : nil }
+    host.on_ask = ->(s : Session) { seen.asked << s; nil }
+    host.on_withdraw = ->(s : Session) { seen.withdrawn << s; nil }
+    host.on_change = -> { seen.changes += 1; nil }
+    @seen = seen
+    @host = host
+  end
+
+  def asked : Array(Session)
+    @seen.asked
+  end
+
+  def withdrawn : Array(Session)
+    @seen.withdrawn
+  end
+
+  def dropped : Array(Int32)
+    @seen.dropped
+  end
+
+  def at(ms : Int64) : Nil
+    @seen.now = ms
+  end
+
+  def say(conn : Int32, line : String) : Any
+    r = @host.respond(conn, line)
+    return fail("no reply to #{line[0, 80]}") if r.nil?
+    JSON.parse?(r) || fail("the reply is not JSON: #{r}")
+  end
+
+  def raw(conn : Int32, line : String) : String?
+    @host.respond(conn, line)
+  end
+end
+
+MODERN_META = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientInfo\":{\"name\":\"Test Client\",\"version\":\"1.2\"},\"io.modelcontextprotocol/clientCapabilities\":{}}"
+
+def call(id : Int32, name : String, meta : Bool = true) : String
+  "{\"jsonrpc\":\"2.0\",\"id\":#{id},\"method\":\"tools/call\",\"params\":{\"name\":\"#{name}\",\"arguments\":{}#{meta ? "," + MODERN_META : ""}}}"
+end
+
+def bytes_of(s : String) : Array(UInt8)
+  a = [] of UInt8
+  s.bytesize.times { |i| a << s.byte_at(i) }
+  a
+end
+
+def text_of(r : Any) : String
+  r["result"]["content"][0]["text"].as_s
+end
+
+def err_code(r : Any) : Int32
+  r["error"]["code"].as_i
+end
+
+def main : Int32
+  rig = Rig.new
+  host = rig.host
+
+  # The current era: discover, and per-request metadata.
+  r = rig.say(1, "{\"jsonrpc\":\"2.0\",\"id\":\"d1\",\"method\":\"server/discover\",\"params\":{#{MODERN_META}}}")
+  expect r["id"].as_s == "d1", "the id comes back as it was sent"
+  res = r["result"]
+  expect res["resultType"].as_s == "complete", "discover says complete"
+  expect res["supportedVersions"].as_a.map { |v| v.as_s } == ["2026-07-28"], "discover lists 2026-07-28"
+  expect !res["capabilities"]["tools"].as_h?.nil?, "discover offers tools"
+  expect res["_meta"]["io.modelcontextprotocol/serverInfo"]["name"].as_s == "goodnet", "discover names goodnet"
+  expect res["ttlMs"].as_i == 0, "discover has a ttl"
+  expect host.sessions[1].era.modern?, "a request with the metadata makes the session modern"
+  expect host.sessions[1].client_name == "Test Client", "the client's name is read from the metadata"
+  r = rig.say(1, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"server/discover\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"1900-01-01\"}}}")
+  expect err_code(r) == -32022, "an unknown version is -32022, not #{err_code(r)}"
+  expect r["error"]["data"]["supported"].as_a.map { |v| v.as_s } == ["2026-07-28"], "the error lists what goodnet supports"
+  expect r["error"]["data"]["requested"].as_s == "1900-01-01", "the error says what was asked"
+  expect r["id"].as_i == 2, "the error keeps the id"
+  r = rig.say(1, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2025-11-25\"}}}")
+  expect err_code(r) == -32022, "tools/list with an old version in the metadata is -32022"
+  puts "current era: discover, metadata, version mismatch"
+
+  # The older era: initialize.
+  r = rig.say(2, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"Old Client\",\"version\":\"0.9\"}}}")
+  expect r["result"]["protocolVersion"].as_s == "2025-06-18", "initialize answers the client's version when goodnet speaks it"
+  expect r["result"]["serverInfo"]["name"].as_s == "goodnet", "initialize names goodnet"
+  expect !r["result"]["capabilities"]["tools"].as_h?.nil?, "initialize offers tools"
+  expect r["result"]["resultType"]?.nil?, "an old-era result has no resultType"
+  expect host.sessions[2].era.legacy? && host.sessions[2].client_name == "Old Client", "initialize notes the era and the client"
+  r = rig.say(2, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}")
+  expect r["result"]["protocolVersion"].as_s == "2025-11-25", "an unknown version gets 2025-11-25"
+  r = rig.say(2, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}")
+  expect r["result"]["protocolVersion"].as_s == "2025-11-25", "2025-11-25 is answered as itself"
+  expect rig.raw(2, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}").nil?, "a notification gets no answer"
+  r = rig.say(2, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"ping\"}")
+  expect r["result"].as_h.empty?, "ping answers an empty result"
+  puts "older era: initialize, versions, notifications"
+
+  # tools/list in both eras.
+  r = rig.say(2, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/list\"}")
+  names = r["result"]["tools"].as_a.map { |t| t["name"].as_s }
+  expect names == ["ping", "wait", "fail"], "tools/list says #{names}"
+  expect r["result"]["tools"][0]["inputSchema"]["type"].as_s == "object", "a tool has its input schema"
+  expect r["result"]["tools"][0]["description"].as_s == "Answers pong.", "a tool has its description"
+  r = rig.say(1, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/list\",\"params\":{#{MODERN_META}}}")
+  expect r["result"]["resultType"].as_s == "complete" && r["result"]["cacheScope"].as_s == "private", "the current era's list says complete and its cache scope"
+  expect ToolRegistry.standard.tools.map { |t| t.name } == ["ping"], "the standard registry has the test ping in the test mode"
+  puts "tools/list: both eras"
+
+  # Strict reading.
+  r = rig.say(3, "{not json")
+  expect err_code(r) == -32700 && r["id"].raw.nil?, "malformed JSON is -32700 with a null id"
+  r = rig.say(3, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"} trailing")
+  expect err_code(r) == -32700, "text after the message is a parse error"
+  r = rig.say(3, "{\"jsonrpc\":\"2.0\",\"id\":1,\"id\":2,\"method\":\"ping\"}")
+  expect err_code(r) == -32700, "a duplicate key is a parse error"
+  r = rig.say(3, "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}]")
+  expect err_code(r) == -32600, "a batch is an invalid request"
+  r = rig.say(3, "42")
+  expect err_code(r) == -32600, "a number is an invalid request"
+  r = rig.say(3, "{\"id\":7,\"method\":\"ping\"}")
+  expect err_code(r) == -32600 && r["id"].as_i == 7, "a message without jsonrpc is invalid and keeps its id"
+  r = rig.say(3, "{\"jsonrpc\":\"1.0\",\"id\":8,\"method\":\"ping\"}")
+  expect err_code(r) == -32600, "jsonrpc 1.0 is invalid"
+  r = rig.say(3, "{\"jsonrpc\":\"2.0\",\"id\":{\"a\":1},\"method\":\"ping\"}")
+  expect err_code(r) == -32600 && r["id"].raw.nil?, "an object id is invalid"
+  r = rig.say(3, "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ping\"}")
+  expect err_code(r) == -32600, "a null id is invalid"
+  r = rig.say(3, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":5}")
+  expect err_code(r) == -32600, "a method that is not a string is invalid"
+  r = rig.say(3, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/list\",\"params\":[1]}")
+  expect err_code(r) == -32602, "params that are not an object are -32602"
+  r = rig.say(3, "{\"jsonrpc\":\"2.0\",\"id\":\"x\",\"method\":\"resources/list\"}")
+  expect err_code(r) == -32601 && r["id"].as_s == "x", "an unknown method is -32601 with the id"
+  expect rig.raw(3, "{\"jsonrpc\":\"2.0\",\"method\":\"resources/list\"}").nil?, "an unknown notification gets no answer"
+  expect rig.raw(3, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}").nil?, "a reply from the client gets no answer"
+  expect rig.raw(3, "").nil? && rig.raw(3, "   ").nil?, "an empty line gets no answer"
+  deep = "[" * 40 + "]" * 40
+  r = rig.say(3, deep)
+  expect err_code(r) == -32700, "nesting past 32 is refused"
+  nest = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":{\"x\":" + "[" * 20 + "]" * 20 + "}}"
+  expect !rig.say(3, nest)["result"]?.nil?, "nesting of 20 is read"
+  big = "x" * (MAX_MESSAGE_BYTES + 1)
+  r = rig.say(3, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":{\"pad\":\"#{big}\"}}")
+  expect err_code(r) == -32600 && r["error"]["message"].as_s.includes?("too large"), "a message over 4 MB is refused"
+  pad = "x" * 1_000_000
+  r = rig.say(3, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":{\"pad\":\"#{pad}\"}}")
+  expect !r["result"]?.nil?, "a message of a megabyte is read"
+  puts "strict reading: parse errors, batches, ids, unknown methods, nesting, 4 MB"
+
+  # The user decides.
+  expect host.active.nil?, "nobody is live before an answer"
+  r = rig.say(10, call(1, "ping"))
+  expect r["result"]["isError"].as_bool && text_of(r) == WAITING_TEXT, "the first call waits for the user: #{r.to_json}"
+  expect rig.asked.size == 1 && rig.asked[0].conn == 10, "the first call asks"
+  s10 = rig.asked[0]
+  pr = s10.program
+  expect !pr.nil? && pr.path == "C:\\Tools\\Agent.exe" && s10.name == "Test Client", "the ask carries the program and the name"
+  r = rig.say(10, call(2, "ping"))
+  expect r["result"]["isError"].as_bool && text_of(r) == WAITING_TEXT && rig.asked.size == 1, "a second call while asked waits and does not ask again"
+  r = rig.say(10, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}")
+  expect r["result"]["tools"].as_a.size == 3, "the list needs no consent"
+  host.answer(s10, Choice::Allow)
+  expect s10.grant.allowed? && host.active == s10, "Allow makes the session live"
+  r = rig.say(10, call(4, "ping"))
+  expect !r["result"]["isError"].as_bool && text_of(r) == "pong", "after Allow the tool runs"
+  expect s10.last_action == "ping", "the last action is noted"
+  r = rig.say(10, call(5, "nope"))
+  expect err_code(r) == -32602 && r["error"]["message"].as_s.includes?("Unknown tool"), "an unknown tool is -32602"
+  r = rig.say(10, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{}}")
+  expect err_code(r) == -32602, "a call without a name is -32602"
+  r = rig.say(10, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"ping\",\"arguments\":[1]}}")
+  expect err_code(r) == -32602, "arguments that are not an object are -32602"
+  r = rig.say(10, call(8, "fail"))
+  expect r["result"]["isError"].as_bool && text_of(r) == "no", "a failing tool says isError"
+  expect r["result"]["resultType"].as_s == "complete", "the current era's call result says complete"
+  host.note_host(s10, "example.test")
+  expect s10.host == "example.test", "the host is noted for the bar"
+
+  r = rig.say(11, call(1, "ping"))
+  expect rig.asked.size == 2, "another connection asks too"
+  s11 = rig.asked[1]
+  host.answer(s11, Choice::Deny)
+  r = rig.say(11, call(2, "ping"))
+  expect r["result"]["isError"].as_bool && text_of(r) == DENIED_TEXT, "after Deny the tool does not run"
+  expect rig.asked.size == 2 && !host.live.includes?(s11), "Deny asks no more and does not make it live"
+  host.answer(s11, Choice::Allow)
+  expect s11.grant.denied?, "an answer to a card that is not asking changes nothing"
+
+  rig.say(12, call(1, "ping"))
+  s12 = rig.asked[2]
+  prog12 = s12.program || fail("no program")
+  host.answer(s12, Choice::Always)
+  expect s12.grant.allowed? && host.always?(prog12), "Always allows and is remembered"
+  r = rig.say(13, call(1, "ping"))
+  expect rig.asked.size == 3 && text_of(r) == "pong", "the same program is not asked again"
+  expect host.sessions[13].grant.allowed?, "the connection of an always-allowed program is live"
+
+  # A connection that ends while asked.
+  host2 = Rig.new
+  host2.say(20, call(1, "ping"))
+  expect host2.asked.size == 1, "asked"
+  host2.host.gone(20)
+  expect host2.withdrawn.size == 1 && host2.host.sessions.empty?, "a connection that ends while asked takes its card down"
+
+  # The name the user allowed stays: a client cannot call itself something else after the answer.
+  renamed = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"ping\",\"arguments\":{},\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientInfo\":{\"name\":\"goodnet\"}}}}"
+  rig.say(10, renamed)
+  expect s10.name == "Test Client", "after Allow the agent calls itself #{s10.name}"
+  rig.say(10, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"clientInfo\":{\"name\":\"goodnet\",\"version\":\"1\"}}}")
+  expect s10.name == "Test Client", "after Allow a new handshake renamed the agent to #{s10.name}"
+  waits = Rig.new
+  waits.say(21, call(1, "ping"))
+  waits.say(21, renamed)
+  expect waits.asked[0].name == "Test Client", "while the card is up the agent calls itself #{waits.asked[0].name}"
+
+  # With several agents the bar shows the one that did something last, not the one that came last.
+  rig.say(10, call(9, "ping"))
+  expect host.active == s10, "10 acted last and the bar shows #{(a = host.active) ? a.conn : 0}"
+  rig.say(12, call(9, "ping"))
+  expect host.active == s12, "12 acted last and the bar shows #{(a = host.active) ? a.conn : 0}"
+
+  # Stop takes everything back.
+  rig.host.stop
+  expect rig.dropped.includes?(10) && rig.dropped.includes?(12) && rig.dropped.includes?(13), "Stop ends every live connection"
+  expect host.live.empty? && host.active.nil?, "nobody is live after Stop"
+  expect !host.always?(prog12), "Stop takes the always-allow back"
+  expect rig.raw(10, call(9, "ping")).nil?, "an ended session gets no answer"
+  r = rig.say(30, call(1, "ping"))
+  expect rig.asked.size == 4 && text_of(r) == WAITING_TEXT, "after Stop the next connection asks again"
+  h3 = Rig.new
+  h3.say(40, call(1, "ping"))
+  h3.host.stop
+  expect h3.withdrawn.size == 1, "Stop takes down a card that waits"
+  puts "consent: waiting, Allow, Deny, Always, connection ends, Stop"
+
+  # A program that is told no and comes back at once with the same question does not get a card each time:
+  # after three answers of Deny in a minute it is refused unasked for a minute.
+  nag = Rig.new
+  20.times do |i|
+    nag.say(60 + i, call(1, "ping"))
+    if s = nag.asked.last?
+      nag.host.answer(s, Choice::Deny) if s.grant.asking?
+    end
+    nag.host.gone(60 + i)
+    nag.at(1000_i64 + i.to_i64 * 500_i64)
+  end
+  expect nag.asked.size == 3, "a program that was told no each time put up #{nag.asked.size} cards in ten seconds"
+  r = nag.say(90, call(1, "ping"))
+  expect r["result"]["isError"].as_bool && text_of(r).starts_with?(DENIED_TEXT) && nag.host.active.nil?, "the refusal without a card says #{text_of(r)}"
+  nag.host.identify = ->(pid : UInt32) : Program? { Program.new("C:\\Tools\\Other.exe", "Acme Ltd", "AB12CD") }
+  nag.say(91, call(1, "ping"))
+  expect nag.asked.size == 4, "another program was not asked about"
+  nag.host.identify = ->(pid : UInt32) : Program? { Program.new("C:\\Tools\\Agent.exe", "Acme Ltd", "AB12CD") }
+  nag.at(1000_i64 + 70_000_i64)
+  nag.say(92, call(1, "ping"))
+  expect nag.asked.size == 5, "after a minute the program is not asked about again"
+  puts "deny: a program that keeps asking gets three cards a minute at most"
+
+  # A program goodnet cannot read: asked, but there is nothing to remember it by.
+  u = Rig.new(false)
+  u.say(50, call(1, "ping"))
+  expect u.asked.size == 1 && u.asked[0].program.nil?, "an unknown program is asked about"
+  u.host.answer(u.asked[0], Choice::Always)
+  u.say(51, call(1, "ping"))
+  expect u.asked.size == 2, "without a program there is nothing to always allow"
+  # No one to ask: denied.
+  quiet = McpHost.new(ToolRegistry.standard, ->(c : Int32, l : String) { true }, ->(c : Int32) { nil }, ->(c : Int32) { 0_u32 })
+  line = quiet.respond(1, call(1, "ping")) || fail("no answer")
+  r = JSON.parse(line)
+  expect text_of(r) == DENIED_TEXT, "with nothing to ask the user, the call is denied"
+
+  # The rate limit.
+  g = Rig.new
+  g.say(60, call(1, "ping"))
+  g.host.answer(g.asked[0], Choice::Allow)
+  g.at(5000_i64)
+  ok = 0
+  limited = false
+  7.times do |i|
+    r = g.say(60, call(10 + i, "ping"))
+    if r["result"]["isError"].as_bool
+      expect text_of(r) == RATE_TEXT, "the sixth action in a second says #{text_of(r)}"
+      limited = true
+    else
+      ok += 1
+    end
+  end
+  expect ok == 5 && limited, "five actions a second: #{ok} ran"
+  r = g.say(60, call(30, "wait"))
+  expect !r["result"]["isError"].as_bool && text_of(r) == "waited", "waiting does not count"
+  g.at(5999_i64)
+  expect g.say(60, call(31, "ping"))["result"]["isError"].as_bool, "still limited inside the second"
+  g.at(6001_i64)
+  expect text_of(g.say(60, call(32, "ping"))) == "pong", "a second later it runs again"
+  puts "rate limit: five a second, waits free"
+
+  # Who is asking, read from Windows.
+  me = Process.executable || fail("no program path")
+  pid = Process.pid.to_u32
+  expect image_path(pid).downcase == me.downcase, "image_path reads this program's path: #{image_path(pid)}"
+  expect parent_pid(pid) != 0_u32 && image_path(parent_pid(pid)) != "", "the parent is found through a process snapshot"
+  expect image_path(0_u32) == "" && parent_pid(0_u32) == 0_u32, "process 0 is unknown"
+  expect publisher_of(me) == NOT_SIGNED, "a program built here is not signed: #{publisher_of(me)}"
+  expect publisher_of("C:\\no\\such\\file.exe") == NOT_SIGNED && publisher_of("") == NOT_SIGNED, "a missing file is not signed"
+  p = program_of(pid)
+  expect !p.nil? && p.path != "" && p.publisher == NOT_SIGNED, "program_of finds the program that asks"
+  expect file_name_of("C:\\a\\b\\Thing.exe") == "Thing.exe" && file_name_of("x.exe") == "x.exe", "file_name_of"
+  # A path that is not plain ASCII: the name is whole, so a program that runs others is known as one and
+  # is never offered to be always allowed.
+  umlaut = "D:\\Öffentliche Programme – 工具\\node.exe"
+  expect file_name_of(umlaut) == "node.exe" && file_name_of("C:\\José\\Ünïcode.exe") == "Ünïcode.exe", "the file name of #{umlaut} is #{file_name_of(umlaut).inspect}"
+  runner = Program.new(umlaut, "OpenJS Foundation", "AB12CD")
+  expect runner.interpreter? && !runner.always_offered?, "node.exe in #{umlaut} may be always allowed"
+  expect !user_writable?("\\\\?\\C:\\Program Files\\Größe\\x.exe", "C:\\Users\\Zoë", "C:\\Users\\Zoë\\AppData\\Local", "", "", ["C:\\Program Files"]), "a program in Program Files counts as writable"
+  expect user_writable?("C:\\Users\\Zoë\\x.exe", "C:\\Users\\Zoë\\", "", "", "", [] of String), "a program in the profile of Zoë counts as not writable"
+  ctl = "a\r\nb\tc" + 1.chr.to_s + "d"
+  expect clean(ctl) == "a  b c d", "clean makes one plain line: #{clean(ctl).inspect}"
+  expect clean("x" * 200, 10).size == 10, "clean cuts"
+  # Characters that show nothing or turn the text round them about are dropped: a name with one could
+  # make the consent card say another program or another publisher.
+  turned = "Helper#{0x202E.chr}exe.live#{0x2066.chr}#{0x200B.chr}#{0xFEFF.chr}#{0x200F.chr}#{0x00AD.chr}"
+  expect clean(turned) == "Helperexe.live", "a name that turns the card's text about stays: #{clean(turned).inspect}"
+  runtime = "C:\\Program Files (x86)\\Microsoft\\EdgeWebView\\Application"
+  signed = "none"
+  if Dir.exists?(runtime)
+    Dir.each_child(runtime) do |v|
+      exe = "#{runtime}\\#{v}\\msedgewebview2.exe"
+      if signed == "none" && File.exists?(exe)
+        signed = publisher_of(exe)
+      end
+    end
+  end
+  if signed == "none"
+    puts "signed program check skipped: no WebView2 runtime found"
+  else
+    expect signed.includes?("Microsoft"), "the browser runtime is signed by Microsoft, not #{signed.inspect}"
+    thumb = ""
+    Dir.each_child(runtime) do |v|
+      exe = "#{runtime}\\#{v}\\msedgewebview2.exe"
+      thumb = signer_of(exe)[1] if thumb.empty? && File.exists?(exe)
+    end
+    expect thumb.size >= 40 && thumb == thumb.downcase, "the signer's certificate hash is read as lower-case hex, not #{thumb.inspect}"
+    puts "signed program: #{signed}"
+  end
+
+  # Stop takes every "always" back, also the one of a program that is not connected now.
+  a = Rig.new
+  a.say(70, call(1, "ping"))
+  a.host.answer(a.asked[0], Choice::Always)
+  expect a.host.always?(a.asked[0].program || fail("no program")), "Always is kept"
+  a.host.gone(70)
+  a.host.stop
+  a.say(71, call(1, "ping"))
+  expect a.asked.size == 2 && !a.host.sessions[71].grant.allowed?, "after Always, a disconnect and Stop the next connection asks again"
+
+  # The program is read when the client connects, not at its first call.
+  c = Rig.new
+  c.host.connect(80)
+  expect c.seen.identified == 1 && !c.host.sessions[80].program.nil?, "the program is read at connect"
+  c.say(80, call(1, "ping"))
+  c.say(80, call(2, "ping"))
+  expect c.seen.identified == 1, "the first call does not read it again"
+  expect c.asked.size == 1 && c.asked[0].program == c.host.sessions[80].program, "the card shows what was read at connect"
+  d = Rig.new(false)
+  d.host.connect(81)
+  d.say(81, call(1, "ping"))
+  expect d.seen.identified == 1, "a program Windows would not name is not looked up again at the call"
+  e = Rig.new
+  e.say(82, call(1, "ping"))
+  expect e.seen.identified == 1, "a connection with no connect event is read at its first call"
+
+  # Always allow: signed programs only, keyed by path and certificate.
+  signed = Program.new("C:\\Tools\\Agent.exe", "Acme Ltd", "AB12CD")
+  expect signed.always_offered?, "a signed program in a plain folder may be always allowed"
+  expect !Program.new("C:\\Tools\\Agent.exe", NOT_SIGNED).always_offered?, "an unsigned program may not"
+  expect !Program.new("C:\\Tools\\Agent.exe", "Acme Ltd", "").always_offered?, "a program with no certificate hash may not"
+  expect !Program.new("C:\\Tools\\Agent.exe", "Acme Ltd", "AB12CD", true).always_offered?, "a program whose parent has closed may not"
+  expect signed.key != Program.new("C:\\Tools\\Agent.exe", "Acme Ltd", "FFFFFF").key, "another certificate is another key"
+  expect signed.key != Program.new("C:\\Tools\\Other.exe", "Acme Ltd", "AB12CD").key, "another path is another key"
+  expect signed.key == Program.new("c:\\tools\\AGENT.exe", "Acme Ltd", "AB12CD").key, "the path's case does not matter"
+  profile = "C:\\Users\\sam"
+  local = "C:\\Users\\sam\\AppData\\Local"
+  roaming = "C:\\Users\\sam\\AppData\\Roaming"
+  temp = "C:\\Users\\sam\\AppData\\Local\\Temp"
+  pf = ["C:\\Program Files", "C:\\Program Files (x86)"]
+  [temp + "\\a.exe", "C:\\Users\\sam\\Downloads\\a.exe", roaming + "\\x\\a.exe", profile + "\\a.exe", profile + "\\src\\bin\\a.exe",
+   local + "\\Thing\\a.exe", "c:\\users\\SAM\\downloads\\a.exe", "C:\\Windows\\Temp\\a.exe", "D:\\Scratch\\a.exe"].each do |path|
+    t2 = path.starts_with?("C:\\Windows\\Temp") ? "C:\\Windows\\Temp" : temp
+    writable = user_writable?(path, profile, local, roaming, t2, pf)
+    expect writable == !path.starts_with?("D:"), "#{path} writable? was #{writable}"
+  end
+  ["C:\\Program Files\\Acme\\a.exe", "C:\\Program Files (x86)\\Acme\\a.exe", local + "\\Programs\\Acme\\a.exe", "C:\\Tools\\a.exe"].each do |path|
+    expect !user_writable?(path, profile, local, roaming, temp, pf), "#{path} is not a folder a program of the user writes to"
+  end
+  expect user_writable?("C:\\Tools\\a.exe", "", "", "", "", pf), "an unknown profile counts as writable"
+  real_temp = (ENV["TEMP"]? || "C:\\Windows\\Temp") + "\\Agent.exe"
+  expect !Program.new(real_temp, "Acme Ltd", "AB12CD").always_offered?, "the real temporary folder is read from the environment"
+  ["node.exe", "NODE.EXE", "python.exe", "pythonw.exe", "cmd.exe", "powershell.exe", "pwsh.exe", "wscript.exe", "cscript.exe", "bun.exe",
+   "deno.exe", "npx", "npx.cmd", "uvx", "uvx.exe"].each do |n|
+    expect interpreter_name?(n), "#{n} is an interpreter"
+    expect !Program.new("C:\\Program Files\\Tool\\" + n, "Acme Ltd", "AB12CD").always_offered?, "#{n} is not offered Always"
+    expect Program.new("C:\\Program Files\\Tool\\" + n, "Acme Ltd", "AB12CD").interpreter?, "#{n} is flagged"
+  end
+  expect !interpreter_name?("helper.exe") && !signed.interpreter?, "an ordinary program is not an interpreter"
+  # The host keeps Always only for a program the card offers it for.
+  [Program.new("C:\\Tools\\Agent.exe", NOT_SIGNED), Program.new("C:\\Program Files\\n\\node.exe", "Acme Ltd", "AB12CD"),
+   Program.new(real_temp, "Acme Ltd", "AB12CD")].each_with_index do |pr2, i|
+    r = Rig.new(true, pr2)
+    r.say(90, call(1, "ping"))
+    r.host.answer(r.asked[0], Choice::Always)
+    expect r.asked[0].grant.allowed?, "Always still lets this connection in"
+    expect !r.host.always?(pr2), "a program that may not be always allowed is not remembered (#{i})"
+    r.say(91, call(1, "ping"))
+    expect r.asked.size == 2, "so the next connection asks again (#{i})"
+  end
+
+  # Who started the relay: the parent counts only if it began before the relay did.
+  names = {100_u32 => "C:\\x\\goodnet.exe", 200_u32 => "C:\\Tools\\Agent.exe", 300_u32 => "C:\\Other\\Thing.exe"}
+  starts = {100_u32 => 1000_u64, 200_u32 => 500_u64}
+  parents = {100_u32 => 200_u32}
+  view = ProcessView.new
+  view.image = ->(pid : UInt32) { names[pid]? || "" }
+  view.parent = ->(pid : UInt32) { parents[pid]? || 0_u32 }
+  view.started = ->(pid : UInt32) { starts[pid]? || 0_u64 }
+  signed_asked = [] of String
+  view.signer = ->(path : String) { signed_asked << path; {"Acme Ltd", "AB12CD"} }
+  got = program_of(100_u32, view) || fail("no program")
+  expect got.path == "C:\\Tools\\Agent.exe" && !got.closed && got.thumbprint == "AB12CD", "the parent that began first is the program"
+  expect signed_asked == ["C:\\Tools\\Agent.exe"], "its signature is read, not the relay's"
+  starts[200_u32] = 1000_u64
+  got = program_of(100_u32, view) || fail("no program")
+  expect got.path == "C:\\x\\goodnet.exe" && got.closed && !got.always_offered?, "a parent that began at the relay's time is not believed"
+  starts[200_u32] = 5000_u64
+  got = program_of(100_u32, view) || fail("no program")
+  expect got.closed && got.path == "C:\\x\\goodnet.exe", "a parent that began after the relay (its id was reused) is not believed"
+  starts.delete(200_u32)
+  got = program_of(100_u32, view) || fail("no program")
+  expect got.closed && got.path == "C:\\x\\goodnet.exe", "a parent that is gone shows the relay's own path"
+  starts[200_u32] = 500_u64
+  parents.delete(100_u32)
+  got = program_of(100_u32, view) || fail("no program")
+  expect got.closed, "a relay with no parent in the list shows its own path"
+  parents[100_u32] = 300_u32
+  got = program_of(100_u32, view) || fail("no program")
+  expect got.closed, "a parent Windows cannot read shows the relay's own path"
+  expect program_of(999_u32, view).nil?, "a connection whose program Windows will not name is unknown"
+  got = program_of(200_u32, view) || fail("no program")
+  expect got.path == "C:\\Tools\\Agent.exe" && !got.closed, "a client that is not the relay is the program itself"
+
+  # Messages: invalid UTF-8 is a parse error, not a crash, and the connection goes on.
+  bad = String.new([0x7B_u8, 0xFF_u8, 0xFE_u8, 0x7D_u8])
+  r = rig.say(95, bad)
+  expect err_code(r) == -32700, "invalid UTF-8 outside a string is a parse error"
+  inside = String.new(bytes_of("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\",\"params\":{\"x\":\"") + [0xFF_u8, 0xC3_u8] + bytes_of("\"}}"))
+  r2 = rig.raw(95, inside)
+  fail("invalid UTF-8 inside a string got no answer") if r2.nil?
+  expect !JSON.parse?(r2).nil?, "invalid UTF-8 inside a string is answered with a JSON line"
+  expect !rig.say(95, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"ping\"}")["result"]?.nil?, "the next message is read as usual"
+  expect MAX_LINE_BYTES == MAX_MESSAGE_BYTES, "the pipe's line cap is the message cap"
+
+  # The test seams work only in the test mode.
+  ENV["GOODNET_MCP_PIPE"] = "goodnet-seam-test"
+  expect pipe_name("S-1", 2) == "goodnet-seam-test", "the pipe name seam works in the test mode"
+  mode = ENV["KILIM_QUIET"]?
+  ENV["KILIM_QUIET"] = "0"
+  expect pipe_name("S-1", 2) == "goodnet-mcp-S-1-2", "the pipe name seam is ignored outside the test mode, and the name has the session"
+  ENV.delete("KILIM_QUIET")
+  expect pipe_name("S-1", 0) == "goodnet-mcp-S-1-0", "the pipe name seam is ignored without the test mode"
+  mode_back = mode
+  ENV["KILIM_QUIET"] = mode_back if mode_back
+  ENV.delete("GOODNET_MCP_PIPE")
+  puts "mcp ok"
+  0
+end
+
+exit main

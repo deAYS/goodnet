@@ -1,0 +1,326 @@
+# D-Bus messages as bytes, as far as asking xdg-desktop-portal and speaking to a screen
+# reader need them. Little-endian, like every system kilim runs on. No sockets here
+# (kilim/x11_bus has them).
+
+module kilim/dbus
+
+import kilim/file_dialog::{unescape}
+
+pub METHOD_CALL = 1_u8
+pub METHOD_RETURN = 2_u8
+pub ERROR = 3_u8
+pub SIGNAL = 4_u8
+
+LITTLE_ENDIAN = 108_u8 # 'l'
+PROTOCOL = 1_u8
+# A longer message than a portal ever sends is a stream gone wrong.
+MAX_MESSAGE = 0x1000000_u32
+
+# Values one after another, each padded to its type's alignment.
+pub class DbusWriter
+  getter bytes : Array(UInt8)
+
+  def initialize
+    @bytes = [] of UInt8
+  end
+
+  pub def align(n : Int32) : Nil
+    while @bytes.size % n != 0
+      @bytes << 0_u8
+    end
+  end
+
+  pub def byte(v : UInt8) : Nil
+    @bytes << v
+  end
+
+  # Also the type of a boolean: 0 or 1.
+  pub def u32(v : UInt32) : Nil
+    align(4)
+    4.times { |i| @bytes << ((v >> (8 * i)) & 0xFF_u32).to_u8 }
+  end
+
+  # Object paths are written the same way.
+  pub def string(s : String) : Nil
+    u32(s.bytesize.to_u32)
+    raw(s)
+  end
+
+  pub def signature(s : String) : Nil
+    @bytes << s.bytesize.to_u8
+    raw(s)
+  end
+
+  def raw(s : String) : Nil
+    s.bytesize.times { |i| @bytes << s.byte_at(i) }
+    @bytes << 0_u8
+  end
+
+  # An array; the block writes the elements, which align to n.
+  pub def array(n : Int32, & : -> Nil) : Nil
+    u32(0_u32)
+    at = @bytes.size - 4
+    align(n)
+    start = @bytes.size
+    yield
+    len = (@bytes.size - start).to_u32
+    4.times { |i| @bytes[at + i] = ((len >> (8 * i)) & 0xFF_u32).to_u8 }
+  end
+
+  # An entry of an a{sv}; the block writes the value, whose type is sig.
+  pub def entry(key : String, sig : String, & : -> Nil) : Nil
+    align(8)
+    string(key)
+    signature(sig)
+    yield
+  end
+
+  # A header field: a (yv) struct.
+  def field(code : UInt8, sig : String, v : String) : Nil
+    align(8)
+    byte(code)
+    signature(sig)
+    sig == "g" ? signature(v) : string(v)
+  end
+end
+
+# A message whose body's types are sig; the block writes the other header fields.
+pub def dbus_message(type : UInt8, serial : UInt32, sig : String, body : DbusWriter, & : DbusWriter -> Nil) : Array(UInt8)
+  w = DbusWriter.new
+  w.byte(LITTLE_ENDIAN)
+  w.byte(type)
+  w.byte(0_u8)
+  w.byte(PROTOCOL)
+  w.u32(body.bytes.size.to_u32)
+  w.u32(serial)
+  w.array(8) do
+    yield w
+    w.field(8_u8, "g", sig) unless sig.empty?
+  end
+  w.align(8)
+  w.bytes.concat(body.bytes)
+  w.bytes
+end
+
+# A call of member; body holds its arguments, whose types are sig.
+pub def dbus_call(serial : UInt32, to : String, path : String, interface : String, member : String, sig : String, body : DbusWriter) : Array(UInt8)
+  dbus_message(METHOD_CALL, serial, sig, body) do |w|
+    w.field(1_u8, "o", path)
+    w.field(2_u8, "s", interface)
+    w.field(3_u8, "s", member)
+    w.field(6_u8, "s", to)
+  end
+end
+
+pub def dbus_signal(serial : UInt32, path : String, interface : String, member : String, sig : String, body : DbusWriter) : Array(UInt8)
+  dbus_message(SIGNAL, serial, sig, body) do |w|
+    w.field(1_u8, "o", path)
+    w.field(2_u8, "s", interface)
+    w.field(3_u8, "s", member)
+  end
+end
+
+# The answer to a call; with an error's name it says that there is none.
+pub def dbus_reply(serial : UInt32, call : DbusMessage, sig : String, body : DbusWriter, error : String? = nil) : Array(UInt8)
+  dbus_message(error ? ERROR : METHOD_RETURN, serial, sig, body) do |w|
+    w.field(4_u8, "s", error) if error
+    w.align(8)
+    w.byte(5_u8)
+    w.signature("u")
+    w.u32(call.serial)
+    w.field(6_u8, "s", call.sender)
+  end
+end
+
+# Reads values back. Past the end, or at a type it does not know, it sets bad and gives
+# zeros and empty strings from there on.
+pub class DbusReader
+  getter bad : Bool = false
+  property pos : Int32
+
+  def initialize(@bytes : Array(UInt8), @pos : Int32, @stop : Int32)
+  end
+
+  pub def align(n : Int32) : Nil
+    move((n - @pos % n) % n)
+  end
+
+  pub def move(n : Int32) : Nil
+    if n < 0 || n > @stop - @pos
+      @bad = true
+      @pos = @stop
+    else
+      @pos += n
+    end
+  end
+
+  pub def byte : UInt8
+    at = @pos
+    move(1)
+    @bad ? 0_u8 : @bytes[at]
+  end
+
+  pub def u32 : UInt32
+    align(4)
+    at = @pos
+    move(4)
+    return 0_u32 if @bad
+    v = 0_u32
+    4.times { |i| v |= @bytes[at + i].to_u32 << (8 * i) }
+    v
+  end
+
+  pub def string : String
+    text(u32)
+  end
+
+  pub def signature : String
+    text(byte.to_u32)
+  end
+
+  def text(n : UInt32) : String
+    at = @pos
+    move(length(n))
+    move(1)
+    @bad ? "" : String.new(@bytes, at, n.to_i32)
+  end
+
+  # A length as move takes it; one that cannot be is past the end.
+  def length(n : UInt32) : Int32
+    n > MAX_MESSAGE ? -1 : n.to_i32
+  end
+
+  # The strings of an "as".
+  pub def strings : Array(String)
+    l = [] of String
+    each_in_array(4) { l << string }
+    l
+  end
+
+  # Runs the block until the array is read; it must read one element, aligned to n.
+  pub def each_in_array(n : Int32, & : -> Nil) : Nil
+    len = length(u32)
+    align(n)
+    stop = @pos + len
+    while !@bad && @pos < stop
+      yield
+    end
+  end
+
+  # Passes over one value, of the type at sig[at]; returns where the next type starts.
+  pub def skip(sig : String, at : Int32 = 0) : Int32
+    case sig[at]?
+    when 'y'                then byte
+    when 'n', 'q'           then align(2); move(2)
+    when 'b', 'i', 'u', 'h' then u32
+    when 'x', 't', 'd'      then align(8); move(8)
+    when 's', 'o'           then string
+    when 'g'                then signature
+    when 'v'                then skip(signature)
+    when 'a'
+      len = length(u32)
+      align(alignment(sig[at + 1]?))
+      move(len)
+      return type_end(sig, at + 1)
+    when '(', '{'
+      align(8)
+      i = at + 1
+      while !@bad && sig[i]? != ')' && sig[i]? != '}'
+        i = skip(sig, i)
+      end
+      return i + 1
+    else
+      @bad = true
+    end
+    at + 1
+  end
+
+  def alignment(c : Char?) : Int32
+    case c
+    when 'y', 'g', 'v'                then 1
+    when 'n', 'q'                     then 2
+    when 'x', 't', 'd', '(', '{'      then 8
+    else                                   4
+    end
+  end
+
+  def type_end(sig : String, at : Int32) : Int32
+    return type_end(sig, at + 1) if sig[at]? == 'a'
+    depth = 0
+    i = at
+    while c = sig[i]?
+      depth += 1 if c == '(' || c == '{'
+      depth -= 1 if c == ')' || c == '}'
+      i += 1
+      break if depth == 0
+    end
+    i
+  end
+end
+
+# A message from the bus; what it does not carry is "" or 0.
+pub class DbusMessage
+  getter type : UInt8
+  getter serial : UInt32
+  # The serial of the call this answers.
+  getter reply_to : UInt32 = 0_u32
+  getter sender : String = ""
+  getter path : String = ""
+  getter member : String = ""
+  getter error : String = ""
+  getter body : DbusReader
+
+  # bytes hold one whole message (see message_size).
+  def initialize(bytes : Array(UInt8))
+    @type = bytes[1]
+    @serial = DbusReader.new(bytes, 8, 12).u32
+    r = DbusReader.new(bytes, 12, bytes.size)
+    r.each_in_array(8) do
+      r.align(8)
+      code = r.byte
+      sig = r.signature
+      case code
+      when 1_u8 then @path = r.string
+      when 3_u8 then @member = r.string
+      when 4_u8 then @error = r.string
+      when 5_u8 then @reply_to = r.u32
+      when 7_u8 then @sender = r.string
+      else           r.skip(sig)
+      end
+    end
+    r.align(8)
+    # The body starts at a multiple of 8, so its values align as they do in the message.
+    @body = r
+  end
+end
+
+# How long the message at the start of bytes is: 0 until all of it is there, -1 when it is
+# none kilim can read.
+pub def message_size(bytes : Array(UInt8)) : Int32
+  return 0 if bytes.size < 16
+  return -1 if bytes[0] != LITTLE_ENDIAN || bytes[3] != PROTOCOL
+  r = DbusReader.new(bytes, 4, 16)
+  body = r.u32
+  r.u32
+  fields = r.u32
+  return -1 if body > MAX_MESSAGE || fields > MAX_MESSAGE
+  size = (16 + fields.to_i32 + 7) // 8 * 8 + body.to_i32
+  bytes.size < size ? 0 : size
+end
+
+# The session bus's sockets as DBUS_SESSION_BUS_ADDRESS lists them, to be tried in order:
+# file names, or abstract ones after a NUL.
+pub def bus_sockets(address : String) : Array(String)
+  names = [] of String
+  address.split(';').each do |a|
+    next unless a.starts_with?("unix:")
+    a[5, a.bytesize].split(',').each do |pair|
+      eq = pair.index('=')
+      next unless eq
+      value = unescape(pair[eq + 1, pair.bytesize])
+      names << value if pair.starts_with?("path=")
+      names << "\0#{value}" if pair.starts_with?("abstract=")
+    end
+  end
+  names
+end

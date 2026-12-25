@@ -1,0 +1,855 @@
+# A Markdown text to read (kilim/markdown says what it understands). It wraps to the width
+# it gets and is as high as that takes, so a long one goes in a Scroll. Text can be
+# selected and copied; links are clicked, or walked with the arrow keys and opened with Enter.
+
+module kilim/markdown_view
+
+import std/float
+import std/math::{Math}
+import std/time::{Time}
+import kilim/geom::{Rect, Size}
+import kilim/canvas::{Canvas, Color, Font}
+import kilim/css::{HOVER, FOCUS}
+import kilim/default_sheet::{more_rules}
+import kilim/event::*
+import kilim/graphemes::*
+import kilim/markdown::*
+import kilim/style::{Cursor, Insets, Style}
+import kilim/text_edit::{TextEdit}
+import kilim/widget::*
+
+# How long one layout measures new text before it leaves the rest to the next frame.
+SLICE_NS = 4_000_000_i64
+# Characters measured at once, and in a line whatever they measure: a text without spaces,
+# or of characters with no width, is cut into pieces no canvas is slow with.
+PIECE_MAX =   64
+ROW_MAX   = 2000
+# The narrowest a column of text gets, however deep in lists it is.
+MIN_COLUMN = 40_f32
+# Between a list marker and its text.
+MARKER_GAP = 6_f32
+# How far the box behind code in a line reaches past it.
+CODE_PAD = 2_f32
+# Lower than any text ends.
+FAR = 1.0e9_f32
+
+LINK_STATES = [0_u8, HOVER, FOCUS, HOVER | FOCUS]
+
+# A run of non-spaces in one style and the spaces after it, measured: characters
+# [start, stop), spaces up to `after`; ink is its width without them, full with them. A line
+# can break where there are spaces. A line break is a piece with an ink of -1.
+struct Piece
+  getter start : Int32
+  getter stop : Int32
+  getter after : Int32
+  getter ink : Float32
+  getter full : Float32
+
+  def initialize(@start : Int32, @stop : Int32, @after : Int32, @ink : Float32, @full : Float32)
+  end
+end
+
+# A line as wrapped: characters [start, stop), its top from the text's.
+struct Row
+  getter block : Int32
+  getter start : Int32
+  getter stop : Int32
+  getter y : Float32
+
+  def initialize(@block : Int32, @start : Int32, @stop : Int32, @y : Float32)
+  end
+end
+
+# Where a block is, from the text's corner: x is its left edge, row its first line.
+struct Place
+  getter x : Float32
+  getter y : Float32
+  getter h : Float32
+  getter row : Int32
+
+  def initialize(@x : Float32, @y : Float32, @h : Float32, @row : Int32)
+  end
+end
+
+# A stretch of a line in one style, as it is drawn.
+struct Run
+  getter start : Int32
+  getter stop : Int32
+  getter flags : UInt8
+  getter link : Int32
+  getter font : Font
+  getter x : Float32
+  getter w : Float32
+
+  def initialize(@start : Int32, @stop : Int32, @flags : UInt8, @link : Int32, @font : Font, @x : Float32, @w : Float32)
+  end
+end
+
+# What apps name. The rest is in MarkdownViewBody, which only comes along where one is made.
+pub abstract class MarkdownView < Widget
+  # Gets the address of a link the user opens; nil: the system's browser does. Only http
+  # and https addresses are links.
+  property on_link : (String -> Nil)? = nil
+
+  pub def self.new(text : String = "", on_link : (String -> Nil)? = nil) : MarkdownView forall T
+    MarkdownViewBody(Nil).new(text, on_link)
+  end
+
+  pub abstract def text : String
+  pub abstract def text=(s : String) : Nil
+  # The selected text, as it is shown; "" when nothing is selected.
+  pub abstract def selected_text : String
+  # Selects the whole text, as Ctrl/Cmd+A does.
+  pub abstract def select_all : Nil
+end
+
+MARKDOWN_RULES = <<-CSS
+  markdown { padding: 8; gap: 12; min-width: 120; cursor: text; radius: var(--radius); }
+  markdown:focus { border-color: var(--focus-ring); }
+  /* A heading's padding is more space above it. */
+  markdown::h1 { font-size: calc(widget(font-size) * 1.6); font-weight: bold; padding: 8 0 0 0; }
+  markdown::h2 { font-size: calc(widget(font-size) * 1.3); font-weight: bold; padding: 6 0 0 0; }
+  markdown::h3 { font-size: calc(widget(font-size) * 1.1); font-weight: bold; padding: 4 0 0 0; }
+  /* The padding is a code block's. */
+  markdown::code { background: var(--button-bg); radius: var(--half-radius); padding: 8 10; }
+  markdown::link { color: widget(accent-color); cursor: pointer; radius: var(--half-radius); }
+  markdown::link:focus { border-color: var(--focus-ring); }
+  markdown::quote { width: 3; padding: 0 0 0 12; background: var(--border); color: widget(muted-color); }
+  markdown::marker { width: 24; color: widget(muted-color); }
+  markdown::box { width: 14; height: 14; background: var(--button-bg); border-color: var(--border); radius: var(--half-radius); color: widget(accent-color); }
+  markdown::rule { height: 1; background: var(--border); }
+  markdown::selection { background: var(--selection); }
+  CSS
+
+class MarkdownViewBody(T) < MarkdownView
+  getter text : String
+
+  def initialize(@text : String = "", @on_link : (String -> Nil)? = nil)
+    more_rules(MARKDOWN_RULES)
+    @doc = parse_markdown(@text)
+    find_widest
+  end
+
+  pub def text=(s : String) : Nil
+    return if s == @text
+    @text = s
+    @doc = parse_markdown(s)
+    find_widest
+    @anchor = 0
+    @caret = 0
+    @link = -1
+    @hover = -1
+    @press = -1
+    forget
+    invalidate
+  end
+
+  pub def selected_text : String
+    a, b = selection
+    chars_between(@doc.chars, a, b)
+  end
+
+  pub def select_all : Nil
+    select_range(0, @doc.chars.size)
+  end
+
+  pub def style_type : String
+    "markdown"
+  end
+
+  pub def part_type : String
+    "markdown"
+  end
+
+  pub def style_parts : Array(String)
+    type_parts
+  end
+
+  # A link is drawn in its own state.
+  pub def part_state_sets(part : String) : Array(UInt8)
+    part == "link" ? LINK_STATES : super
+  end
+
+  pub def focusable? : Bool
+    true
+  end
+
+  # --- Layout ---
+
+  pub def preferred(c : Canvas) : Size
+    p = style.padding
+    Size.new(style.min_width, @height + p.t + p.b)
+  end
+
+  pub def layout(r : Rect, c : Canvas) : Nil
+    @bounds = r
+    @canvas = c
+    looks = [style, part_style("h1"), part_style("h2"), part_style("h3"), part_style("code"),
+             part_style("quote"), part_style("marker"), part_style("rule")]
+    same = looks.size == @looks.size
+    looks.each_with_index { |s, i| same &&= s.layout_same?(@looks[i]) }
+    unless same
+      forget
+      @looks = looks
+    end
+    w = Math.max(r.w - style.padding.l - style.padding.r, 0_f32)
+    if w != @wrap_w
+      rewind
+      @wrap_w = w
+    end
+    return if @block == @doc.blocks.size && @height == @y
+    was = @height
+    wrap(c)
+    # As a wrapping label does: the parent gives it its new height in the next pass. Text
+    # still to be wrapped goes on there, and then in the next frame.
+    invalidate if @height != was || @block < @doc.blocks.size
+  end
+
+  # A new font measures differently at the same width.
+  pub def drop_caches : Nil
+    super
+    forget
+  end
+
+  # Nothing measured holds any more.
+  def forget : Nil
+    @pieces.clear
+    @scan = 0
+    @scan_span = 0
+    rewind
+  end
+
+  # Wraps from the start again, by the measures there are.
+  def rewind : Nil
+    @rows.clear
+    @places.clear
+    @block = 0
+    @piece = 0
+    @pos = 0
+    @y = 0_f32
+    @more = false
+  end
+
+  # The largest number of each numbered list, for the room its markers need.
+  def find_widest : Nil
+    @widest.clear
+    @doc.blocks.each do |b|
+      if (it = b.item) && it.number > 9
+        @widest[list_of(b).id] = it.number
+      end
+    end
+  end
+
+  def list_of(b : Block) : Nest
+    i = b.nest.size - 1
+    while b.nest[i].quote?
+      i -= 1
+    end
+    b.nest[i]
+  end
+
+  # Goes on wrapping where it stopped, for SLICE_NS once it has to measure.
+  def wrap(c : Canvas) : Nil
+    @since = 0_i64
+    while @block < @doc.blocks.size
+      b = @doc.blocks[@block]
+      f = font_of(b)
+      code = b.kind.code? ? code_pad : NO_PAD
+      lh = c.line_height(f)
+      if @places.size == @block
+        @y += lead(@block)
+        x = 0_f32
+        b.nest.each { |n| x += nest_w(c, n) }
+        @places << Place.new(x, @y, 0_f32, @rows.size)
+        @pos = b.start
+        @scan = b.start if @scan < b.start
+        @y += code.t
+        @more = !b.kind.rule?
+        @y += Math.max(part_style("rule").height, 1_f32) unless @more
+      end
+      at = @places[@block]
+      w = Math.max(@wrap_w - at.x - code.l - code.r, MIN_COLUMN)
+      while @more
+        if late?
+          @places[@block] = Place.new(at.x, at.y, @y - at.y, at.row)
+          # The rest is as high for its length as what is done.
+          @height = @pos > 0 ? @y * @doc.chars.size.to_f32 / @pos.to_f32 : @y
+          return
+        end
+        @more = wrap_row(c, b, f, w)
+        @y += lh
+      end
+      @y += code.b
+      @places[@block] = Place.new(at.x, at.y, @y - at.y, at.row)
+      @block += 1
+    end
+    @height = @y
+  end
+
+  def late? : Bool
+    @since != 0 && Time.monotonic_nanoseconds.to_i64 - @since > SLICE_NS
+  end
+
+  def measure(c : Canvas, s : String, f : Font) : Float32
+    @since = Time.monotonic_nanoseconds.to_i64 if @since == 0
+    c.measure(s, f).w
+  end
+
+  # Adds the line of block b that starts at @pos; false if it is the last.
+  def wrap_row(c : Canvas, b : Block, f : Font, w : Float32) : Bool
+    from = @pos
+    at = from
+    k = @piece
+    acc = 0_f32
+    # The piece after the last spaces: where the line can break.
+    mark = -1
+    while at < b.stop
+      p = piece(c, k, b, f)
+      return end_row(from, p.start, k + 1, p.after) if p.ink < 0
+      s = p.start
+      ink = p.ink
+      full = p.full
+      if at > s
+        # The line before cut this piece.
+        s = at
+        ink = s < p.stop ? measure(c, chars_between(@doc.chars, s, p.stop), set(f, flags_at(s))) : 0_f32
+        full += ink - p.ink
+      end
+      long = at - from > ROW_MAX
+      if acc + ink > w || long
+        return end_row(from, @pieces[mark].start, mark, @pieces[mark].start) if mark >= 0
+        e = long && s > from ? s : fit(c, s, p.stop, w - acc, s == from, set(f, flags_at(s)))
+        return end_row(from, e, k, e) if e < p.stop
+      end
+      acc += full
+      at = p.after
+      k += 1
+      mark = k if p.after > p.stop
+    end
+    @rows << Row.new(@block, from, b.stop, @y)
+    @piece = k
+    @pos = b.stop
+    false
+  end
+
+  def end_row(from : Int32, stop : Int32, piece : Int32, pos : Int32) : Bool
+    @rows << Row.new(@block, from, stop, @y)
+    @piece = piece
+    @pos = pos
+    true
+  end
+
+  # The end of the longest run from s, up to e, that is no wider than room; with must at
+  # least one character, so that a line always gets on.
+  def fit(c : Canvas, s : Int32, e : Int32, room : Float32, must : Bool, f : Font) : Int32
+    cs = @doc.chars[s, e - s]
+    least = must ? grapheme_after(cs, 0) : 0
+    s + last_fit(cs, least, cs.size) { |i| measure(c, chars_between(cs, 0, i), f) <= room }
+  end
+
+  # The k-th piece of the text, measured when it is first asked for: b is its block, f that
+  # block's font.
+  def piece(c : Canvas, k : Int32, b : Block, f : Font) : Piece
+    return @pieces[k] if k < @pieces.size
+    chars = @doc.chars
+    s = @scan
+    if chars[s] == '\n'
+      @scan = s + 1
+      @pieces << Piece.new(s, s, s + 1, -1_f32, 0_f32)
+      return @pieces.last
+    end
+    spans = @doc.spans
+    while @scan_span < spans.size && spans[@scan_span].stop <= s
+      @scan_span += 1
+    end
+    stop = b.stop
+    flags = 0_u8
+    if @scan_span < spans.size
+      span = spans[@scan_span]
+      flags = span.flags if span.start <= s
+      stop = Math.min(stop, span.start <= s ? span.stop : span.start)
+    end
+    e = s
+    while e < stop && e - s < PIECE_MAX && chars[e] != ' ' && chars[e] != '\n'
+      e += 1
+    end
+    if e - s == PIECE_MAX && e < stop
+      # Between two characters as seen, unless one is as long as this.
+      cut = grapheme_floor(chars[s, PIECE_MAX + 1], PIECE_MAX)
+      e = s + cut if cut > 0
+    end
+    n = e
+    while n < stop && chars[n] == ' '
+      n += 1
+    end
+    f = set(f, flags)
+    ink = e > s ? measure(c, chars_between(chars, s, e), f) : 0_f32
+    full = ink
+    full += f.spacing if e > s
+    full += (n - e) * (measure(c, " ", f) + f.spacing) if n > e
+    @scan = n
+    @pieces << Piece.new(s, e, n, ink, full)
+    @pieces.last
+  end
+
+  # The space above block i.
+  def lead(i : Int32) : Float32
+    return 0_f32 if i == 0
+    b = @doc.blocks[i]
+    return style.gap / 4 if b.tight
+    b.kind.heading? ? style.gap + Math.max(heading(b).padding.t, 0_f32) : style.gap
+  end
+
+  def code_pad : Insets
+    part_padding_or(part_style("code").padding, NO_PAD)
+  end
+
+  # The width a quote's bar or a list's markers take.
+  def nest_w(c : Canvas, n : Nest) : Float32
+    if n.quote?
+      q = part_style("quote")
+      return q.width + Math.max(q.padding.l, 0_f32)
+    end
+    w = part_style("marker").width
+    return w unless k = @widest[n.id]?
+    Math.max(w, c.measure("#{k}.", style.font).w + MARKER_GAP)
+  end
+
+  # Levels 4 to 6 look like 3.
+  def heading(b : Block) : Style
+    part_style(b.level == 1 ? "h1" : (b.level == 2 ? "h2" : "h3"))
+  end
+
+  def font_of(b : Block) : Font
+    b.kind.heading? ? heading(b).font : (b.kind.code? ? part_style("code").font : style.font)
+  end
+
+  # f as a run with these flags sets it.
+  def set(f : Font, flags : UInt8) : Font
+    f = f.bolder if flags & BOLD != 0
+    f = f.slanted if flags & ITALIC != 0
+    f
+  end
+
+  # The first span that ends after character i.
+  def span_at(i : Int32) : Int32
+    first(@doc.spans.size) { |k| @doc.spans[k].stop > i }
+  end
+
+  def flags_at(i : Int32) : UInt8
+    k = span_at(i)
+    k < @doc.spans.size && @doc.spans[k].start <= i ? @doc.spans[k].flags : 0_u8
+  end
+
+  # The first k below n the block holds for, as it does for all after it; n if for none.
+  def first(n : Int32, & : Int32 -> Bool) : Int32
+    lo = 0
+    hi = n
+    while lo < hi
+      mid = (lo + hi) // 2
+      if yield mid
+        hi = mid
+      else
+        lo = mid + 1
+      end
+    end
+    lo
+  end
+
+  # --- Drawing ---
+
+  def text_x : Float32
+    @bounds.x + style.padding.l
+  end
+
+  def text_y : Float32
+    @bounds.y + style.padding.t
+  end
+
+  pub def draw(c : Canvas) : Nil
+    st = style
+    draw_shadow(c, bounds, st.radius, st)
+    st.paint_background(c, bounds, st.radius)
+    draw_border(c, bounds, st.radius, st.border_color, st) if st.border_color.a > 0
+    # Deep lists in a narrow window reach past it.
+    c.push_clip(bounds)
+    top = text_y
+    i = first(@places.size) { |k| c.visible?(Rect.new(bounds.x, top, bounds.w, @places[k].y + @places[k].h)) }
+    from = i
+    while i < @places.size
+      p = @places[i]
+      break unless c.visible?(Rect.new(bounds.x, top + p.y - lead(i), bounds.w, FAR))
+      draw_nest(c, i, @doc.blocks[i], p, i == from)
+      draw_block(c, i, @doc.blocks[i], p)
+      i += 1
+    end
+    c.pop_clip
+  end
+
+  def draw_block(c : Canvas, i : Int32, b : Block, p : Place) : Nil
+    y = text_y + p.y
+    if b.kind.rule?
+      rule = part_style("rule")
+      rule.faded(c) { rule.paint_background(c, Rect.new(text_x + p.x, y, Math.max(@wrap_w - p.x, 0_f32), p.h), part_radius(rule.radius, 0_f32)) }
+      return
+    end
+    look = b.kind.heading? ? heading(b) : (b.kind.code? ? part_style("code") : (b.nest.any?(&.quote?) ? part_style("quote") : style))
+    pad = 0_f32
+    if b.kind.code?
+      pad = code_pad.l
+      box = Rect.new(text_x + p.x, y, Math.max(@wrap_w - p.x, MIN_COLUMN), p.h)
+      look.faded(c) { look.paint_background(c, box, part_radius(look.radius, 0_f32)) }
+    end
+    f = font_of(b)
+    lh = c.line_height(f)
+    last = i + 1 < @places.size ? @places[i + 1].row : @rows.size
+    k = p.row + first(last - p.row) { |j| c.visible?(Rect.new(bounds.x, text_y, bounds.w, @rows[p.row + j].y + lh)) }
+    while k < last
+      row = @rows[k]
+      break unless c.visible?(Rect.new(bounds.x, text_y + row.y, bounds.w, lh))
+      draw_row(c, b, row, text_x + p.x + pad, f, look)
+      k += 1
+    end
+  end
+
+  # The bars of the quotes that start at block i, or show from it on if it is the first
+  # one drawn, and the marker of its list item.
+  def draw_nest(c : Canvas, i : Int32, b : Block, p : Place, top : Bool) : Nil
+    x = text_x
+    marked = b.item ? list_of(b).id : -1
+    b.nest.each_with_index do |n, l|
+      w = nest_w(c, n)
+      if n.quote?
+        # One bar through all blocks of the quote: pieces would show where they meet.
+        goes_on = in_quote?(i - 1, l, n.id)
+        draw_bar(c, x, goes_on ? @places[i - 1].y : p.y, i, l, n.id) if top || !goes_on
+      elsif n.id == marked && (it = b.item)
+        draw_marker(c, it, x + w - MARKER_GAP, text_y + p.y, c.line_height(font_of(b)))
+      end
+      x += w
+    end
+  end
+
+  # The bar of quote id, l levels in, from y to the end of its last block that shows.
+  def draw_bar(c : Canvas, x : Float32, y : Float32, i : Int32, l : Int32, id : Int32) : Nil
+    stop = @places[i].y + @places[i].h
+    while in_quote?(i + 1, l, id) && c.visible?(Rect.new(bounds.x, text_y + stop, bounds.w, FAR))
+      i += 1
+      stop = @places[i].y + @places[i].h
+    end
+    q = part_style("quote")
+    q.faded(c) { q.paint_background(c, Rect.new(x, text_y + y, q.width, stop - y), part_radius(q.radius, 0_f32)) }
+  end
+
+  # Whether block k is measured and in quote id, l levels in.
+  def in_quote?(k : Int32, l : Int32, id : Int32) : Bool
+    return false if k < 0 || k >= @places.size
+    nest = @doc.blocks[k].nest
+    l < nest.size && nest[l].id == id
+  end
+
+  # An item's task box, number or dot, with its right edge at `right` in a line lh high.
+  def draw_marker(c : Canvas, it : Item, right : Float32, y : Float32, lh : Float32) : Nil
+    done = it.done
+    unless done.nil?
+      box = part_style("box")
+      w = part_size(box.width, 14_f32)
+      h = part_size(box.height, w)
+      r = Rect.new((right - w).round, (y + (lh - h) / 2).round, w, h)
+      k = part_radius(box.radius, 0_f32)
+      box.faded(c) do
+        box.paint_background(c, r, k)
+        draw_border(c, r, k, box.border_color, box)
+        draw_tick(c, r, box.color) if done
+      end
+      return
+    end
+    m = part_style("marker")
+    m.faded(c) do
+      if it.number < 0
+        # Drawn, not a "•": a face of the app's own may lack it.
+        d = (m.font_size / 3).round
+        c.fill_round_rect(Rect.new((right - d - 1).round, (y + (lh - d) / 2).round, d, d), d / 2, m.color)
+      else
+        s = "#{it.number}."
+        c.text(right - c.measure(s, m.font).w, y + (lh - c.line_height(m.font)) / 2, s, m.color, m.font)
+      end
+    end
+  end
+
+  # The runs of a line whose text starts at x, without the spaces at its end.
+  def runs(c : Canvas, row : Row, x : Float32, f : Font) : Array(Run)
+    found = [] of Run
+    stop = row.stop
+    while stop > row.start && @doc.chars[stop - 1] == ' '
+      stop -= 1
+    end
+    k = span_at(row.start)
+    s = row.start
+    while s < stop
+      span = k < @doc.spans.size ? @doc.spans[k] : nil
+      e = stop
+      flags = 0_u8
+      link = -1
+      if span && span.start <= s
+        e = Math.min(e, span.stop)
+        flags = span.flags
+        link = span.link
+        k += 1
+      elsif span
+        e = Math.min(e, span.start)
+      end
+      g = set(f, flags)
+      w = c.measure(chars_between(@doc.chars, s, e), g).w
+      found << Run.new(s, e, flags, link, g, x, w)
+      x += w + g.spacing
+      s = e
+    end
+    found
+  end
+
+  def draw_row(c : Canvas, b : Block, row : Row, x : Float32, f : Font, look : Style) : Nil
+    y = text_y + row.y
+    lh = c.line_height(f)
+    found = runs(c, row, x, f)
+    code = part_style("code")
+    found.each do |r|
+      next if r.flags & CODE == 0
+      code.faded(c) { code.paint_background(c, Rect.new(r.x - CODE_PAD, y, r.w + 2 * CODE_PAD, lh), part_radius(code.radius, 0_f32)) }
+    end
+    a, z = selection
+    if a < row.stop && z > row.start || (a <= row.start && z > row.stop)
+      xa = x_of(c, found, x, Math.max(a, row.start))
+      xz = x_of(c, found, x, Math.min(z, row.stop))
+      # What goes on past the line shows a little past it, so that empty lines show too.
+      xz += MARKER_GAP if z > row.stop
+      sel = part_style("selection")
+      sel.faded(c) { c.fill_rect(Rect.new(xa, y, xz - xa, lh), sel.background) }
+    end
+    found.each do |r|
+      s = chars_between(@doc.chars, r.start, r.stop)
+      if r.link >= 0
+        focus = focused && r.link == @link
+        link = part_style("link", (hovered && r.link == @hover ? HOVER : 0_u8) | (focus ? FOCUS : 0_u8))
+        link.faded(c) do
+          c.text(r.x, y, s, link.color, r.font)
+          # shortcut: a canvas does not tell its baseline; this is below Kilim Sans's.
+          core = c.line_height(r.font.core)
+          c.fill_rect(Rect.new(r.x, (y + (lh + core) / 2 - core * 0.12_f32).round, r.w, 1_f32), link.color)
+          draw_border(c, Rect.new(r.x - 2, y, r.w + 4, lh), part_radius(link.radius, 0_f32), link.border_color, link) if focus
+        end
+      elsif r.flags & CODE != 0
+        code.faded(c) { c.text(r.x, y, s, code.color, r.font) }
+      elsif look.same?(style)
+        c.text(r.x, y, s, look.color, r.font)
+      else
+        look.faded(c) { c.text(r.x, y, s, look.color, r.font) }
+      end
+    end
+  end
+
+  # x of character i in a line with these runs that starts at x.
+  def x_of(c : Canvas, found : Array(Run), x : Float32, i : Int32) : Float32
+    found.each do |r|
+      return r.x + c.measure(chars_between(@doc.chars, r.start, i), r.font).w if i < r.stop
+      x = r.x + r.w
+    end
+    x
+  end
+
+  # --- Input ---
+
+  # The line at or above y; nil when there is none.
+  def row_at(y : Float32) : Int32?
+    return nil if @rows.empty?
+    Math.max(first(@rows.size) { |k| @rows[k].y > y - text_y } - 1, 0)
+  end
+
+  def runs_of(c : Canvas, row : Row) : Array(Run)
+    b = @doc.blocks[row.block]
+    x = text_x + @places[row.block].x
+    x += code_pad.l if b.kind.code?
+    runs(c, row, x, font_of(b))
+  end
+
+  # The place between two characters nearest to x, y; with under the start of the character there.
+  def index_at(c : Canvas, x : Float32, y : Float32, under : Bool = false) : Int32
+    return 0 unless k = row_at(y)
+    row = @rows[k]
+    found = runs_of(c, row)
+    return row.start if found.empty?
+    r = found.find { |q| x < q.x + q.w } || found.last
+    cs = @doc.chars[r.start, r.stop - r.start]
+    i = last_fit(cs, 0, cs.size) { |n| r.x + c.measure(chars_between(cs, 0, n), r.font).w <= x }
+    return r.start + Math.min(i, cs.size - 1) if under
+    return r.start + i if i >= cs.size
+    n = grapheme_after(cs, i)
+    a = r.x + c.measure(chars_between(cs, 0, i), r.font).w
+    z = r.x + c.measure(chars_between(cs, 0, n), r.font).w
+    r.start + (x - a < z - x ? i : n)
+  end
+
+  # The link under x, y; -1: none.
+  def link_at(x : Float32, y : Float32) : Int32
+    return -1 unless (c = @canvas) && (k = row_at(y))
+    row = @rows[k]
+    return -1 if y < text_y || y >= text_y + row.y + c.line_height(font_of(@doc.blocks[row.block]))
+    r = runs_of(c, row).find { |q| x >= q.x && x < q.x + q.w }
+    r ? r.link : -1
+  end
+
+  def selection : {Int32, Int32}
+    @anchor < @caret ? {@anchor, @caret} : {@caret, @anchor}
+  end
+
+  def select_range(a : Int32, b : Int32) : Nil
+    return if a == @anchor && b == @caret
+    @anchor = a
+    @caret = b
+    invalidate
+  end
+
+  # The word, or run of spaces or signs, at character i.
+  def select_word(i : Int32, y : Float32) : Nil
+    return unless k = row_at(y)
+    row = @rows[k]
+    e = TextEdit.new
+    e.set(chars_between(@doc.chars, row.start, row.stop))
+    e.select_word(i - row.start)
+    if s = e.selection
+      select_range(row.start + s[0], row.start + s[1])
+    end
+  end
+
+  # Brings the line of character i into view.
+  def show(c : Canvas, i : Int32) : Nil
+    k = first(@rows.size) { |j| @rows[j].start > i } - 1
+    return if k < 0
+    row = @rows[k]
+    reveal(Rect.new(bounds.x, text_y + row.y, bounds.w, c.line_height(font_of(@doc.blocks[row.block]))))
+  end
+
+  # Chooses the next link (d 1) or the one before (-1); false if there is none.
+  def step_link(c : Canvas, d : Int32) : Bool
+    k = @link + d
+    return false if k < 0 || k >= @doc.links.size
+    @link = k
+    @doc.spans.each do |s|
+      if s.link == k
+        show(c, s.start)
+        break
+      end
+    end
+    invalidate
+    true
+  end
+
+  def open_link(k : Int32, ui : Context) : Nil
+    url = @doc.links[k]
+    if f = @on_link
+      f.call(url)
+    else
+      ui.open_url(url)
+    end
+  end
+
+  pub def pointer_move(x : Float32, y : Float32) : Bool
+    k = link_at(x, y)
+    return false if k == @hover
+    @hover = k
+    true
+  end
+
+  pub def pointer_shape : Cursor
+    hovered && @hover >= 0 && enabled? ? part_style("link").cursor : style.cursor
+  end
+
+  pub def handle(e : Event, ui : Context) : Bool
+    return false unless c = @canvas
+    case e
+    when MouseDown
+      return false unless e.button.left?
+      @press = link_at(e.x, e.y)
+      @link = -1
+      if e.clicks >= 2
+        select_word(index_at(c, e.x, e.y, under: true), e.y)
+      else
+        i = index_at(c, e.x, e.y)
+        select_range(i, i)
+      end
+      invalidate
+      true
+    when MouseMove
+      # Only with the button held.
+      i = index_at(c, e.x, e.y)
+      return true if i == @caret
+      select_range(@anchor, i)
+      show(c, i)
+      true
+    when MouseUp
+      k = @press
+      @press = -1
+      open_link(k, ui) if k >= 0 && @anchor == @caret && link_at(e.x, e.y) == k
+      true
+    when KeyDown
+      case e.key
+      when Key::C
+        return false unless e.mods.primary
+        ui.clipboard.set(selected_text) if @anchor != @caret
+        true
+      when Key::A
+        return false unless e.mods.primary
+        select_all
+        true
+      when Key::Right, Key::Down then step_link(c, 1)
+      when Key::Left, Key::Up    then step_link(c, -1)
+      when Key::Enter
+        return false if @link < 0
+        open_link(@link, ui) unless e.repeat
+        true
+      else
+        false
+      end
+    else
+      false
+    end
+  end
+
+  @text : String
+  @doc : Document
+  @canvas : Canvas? = nil
+  # Numbered lists that go past 9, by Nest#id: their largest number.
+  @widest : Hash(Int32, Int32) = {} of Int32 => Int32
+
+  # Measured so far, and where the next piece starts: its character and span.
+  @pieces : Array(Piece) = [] of Piece
+  @scan : Int32 = 0
+  @scan_span : Int32 = 0
+  # What they were measured and wrapped by.
+  @looks : Array(Style) = [] of Style
+  @wrap_w : Float32 = -1_f32
+
+  # Wrapped so far: the blocks done, and in the next one the piece and character its next
+  # line starts at and whether there is one; @y is the height of it all.
+  @rows : Array(Row) = [] of Row
+  @places : Array(Place) = [] of Place
+  @block : Int32 = 0
+  @piece : Int32 = 0
+  @pos : Int32 = 0
+  @more : Bool = false
+  @y : Float32 = 0_f32
+  # The whole text's height, a guess until all is wrapped.
+  @height : Float32 = 0_f32
+  # When this layout first measured something; 0: not yet.
+  @since : Int64 = 0_i64
+
+  # The selection, from where it began to where it is now.
+  @anchor : Int32 = 0
+  @caret : Int32 = 0
+  # The link chosen with the keyboard, under the pointer, and pressed; -1: none.
+  @link : Int32 = -1
+  @hover : Int32 = -1
+  @press : Int32 = -1
+end
+
+NO_PAD = Insets.new(0_f32, 0_f32, 0_f32, 0_f32)

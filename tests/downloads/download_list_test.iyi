@@ -1,0 +1,487 @@
+# The downloads list with the shim's events made by hand: the last row of a download wins; a
+# progress event writes nothing to the log, a new row and each change of state do, and a row that
+# ended is flushed; a private row and an agent row are never given to the log, and an agent row
+# is dropped at the session's end; a private row goes when no private window is open; the shim's
+# packed row is read as written; rows come back from a real log after a reopen, and a download
+# that was going on then is Failed (and stays so); a row's number is never one the log has, also
+# for what the shim said before the log was read; clear_list returns the rows it took for Undo and
+# Undo brings them back, in the log too; a row taken off the list stays off after a reopen; pause,
+# resume, cancel and retry go to what the app gave; a file deleted by hand reads exists false;
+# the quit question names up to three files; a download the shim cancelled says why; only an http
+# or https address is retried (the page goes along as the referrer), and a data or blob one says
+# it cannot be; an agent's file warns on Open like a risky type; forget_from takes the finished
+# normal rows of a range off the list and no others; a row taken off is stored with no address,
+# page or path; the speed is that of the last seconds; a file that fails again and again is one row, in the log
+# too, and a Retry takes the failed row's place. Prints `download list ok` and exits 0, or the
+# reason and 1.
+
+module tests/downloads/download_list_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/time::{Time}
+import src/downloads/download_list::{DownloadList, Download, DlState, ShimRow, ClearWhat, running_text, encode_row, decode_row, ACTION_PAUSE, ACTION_RESUME, ACTION_CANCEL}
+import src/downloads/download_text::{time_left, sub_text, trouble_line}
+import src/store/history_store::{HistoryStore, StoredDownload}
+import tests/support/session_rig::{temp_folder, remove_folder}
+import tests/support/store_rig::{open_in, wait, expect}
+
+NOW = 1_760_000_000_000_i64
+FLAG_PRIVATE = 1
+FLAG_AGENT = 2
+FLAG_MARK_FAILED = 4
+FLAG_REVIEW = 8
+FLAG_HELD = 16
+FLAG_STALLED = 32
+FLAG_NO_VIEW = 64
+
+def row(state : DlState, got : Int64, flags : Int32 = 0, name : String = "a.zip", dir : String = "C:\\Users\\x\\Downloads", url : String = "https://site.test/f/a.zip") : ShimRow
+  finished = state == DlState::InProgress || state == DlState::Paused ? 0_i64 : NOW + 5000
+  ShimRow.new(NOW, finished, 1000_i64, got, state, flags, url, "https://site.test/page", dir + "\\" + name, "application/zip")
+end
+
+def need(d : Download?, what : String) : Download
+  fail_now("no row: #{what}") if d.nil?
+  d.as(Download)
+end
+
+def fail_now(why : String) : NoReturn
+  puts "download list FAIL: #{why}"
+  exit 1
+end
+
+class Writes
+  getter ids : Array(Int32) = [] of Int32
+  getter flushed : Array(Bool) = [] of Bool
+  getter removed : Array(Bool) = [] of Bool
+  property size : Int32 = 0
+end
+
+def counted(list : DownloadList) : Writes
+  w = Writes.new
+  list.writer = ->(d : Download, flush : Bool, removed : Bool) do
+    w.ids << d.id
+    w.flushed << flush
+    w.removed << removed
+    nil
+  end
+  w
+end
+
+# The packed row of the shim's event, as wvshim.h writes it.
+def pack(r : ShimRow) : Array(UInt8)
+  acc = [] of UInt8
+  [r.start_ms, r.end_ms, r.total, r.received].each { |v| 8.times { |i| acc << ((v >> (8 * i)) & 0xFF_i64).to_u8 } }
+  acc << r.state.value.to_u8
+  acc << r.flags.to_u8
+  [r.url, r.referrer, r.path, r.mime].each do |t|
+    units = [] of UInt16
+    t.each_char do |c|
+      o = c.ord
+      if o >= 0x10000
+        o -= 0x10000
+        units << (0xD800 + (o >> 10)).to_u16
+        units << (0xDC00 + (o & 0x3FF)).to_u16
+      else
+        units << o.to_u16
+      end
+    end
+    acc << (units.size & 0xFF).to_u8
+    acc << (units.size >> 8).to_u8
+    units.each { |u| acc << (u & 0xFF).to_u8; acc << (u >> 8).to_u8 }
+  end
+  8.times { |i| acc << ((r.view >> (8 * i)) & 0xFF_i64).to_u8 }
+  acc << r.why.to_u8 << r.more.to_u8
+  acc
+end
+
+# What the folder did with the file: a full disk is named, and a file that Windows would not rename may only be shown,
+# also after a start.
+def file_troubles : Nil
+  list = DownloadList.new
+  dir = temp_folder("dl-kept")
+  file = File.join(dir, "a.zip")
+  File.write(file, "x")
+  told = ->(state : DlState, why : Int32, more : Int32) {
+    r = ShimRow.decode(pack(ShimRow.new(NOW, 0_i64, 1000_i64, 400_i64, state, 0, "https://site.test/#{state}#{why}#{more}", "", file, "", 0_i64, why, more)))
+    list.apply(60 + why + more, r.as(ShimRow))
+    list.rows.last
+  }
+  full = told.call(DlState::Interrupted, 3, 0)
+  expect(sub_text(full, NOW, false).starts_with?("Interrupted: The disk is full."), "with a full disk the row says #{sub_text(full, NOW, false)}")
+  expect(told.call(DlState::Interrupted, 12, 0).failure.empty?, "a lost network is told as the folder's fault")
+  beside = told.call(DlState::Complete, 0, 2)
+  expect(beside.marked && trouble_line(beside).includes?("in use"), "a file beside the one in use says #{trouble_line(beside).inspect}")
+  kept = told.call(DlState::Complete, 0, 1)
+  expect(!kept.marked && trouble_line(kept).includes?("refused to rename"), "a file that kept its other name says #{trouble_line(kept).inspect}")
+  began = [] of UInt8
+  8.times { |i| began << ((NOW >> (8 * i)) & 0xFF_i64).to_u8 }
+  again = decode_row(StoredDownload.new(kept.id, began + encode_row(kept)))
+  expect(!again.nil? && again[0].kept && !again[0].marked, "after a start it is handed on like any other")
+  remove_folder(dir)
+end
+
+# The time left counts from when a download last went on, not through its pause; a size no file has, which a server may
+# say, is no size, and no size or time is too large to work with.
+def times : Nil
+  now = [NOW]
+  Download.clock = -> { now[0] }
+  list = DownloadList.new
+  big = ->(state : DlState, total : Int64, got : Int64) { ShimRow.new(NOW, 0_i64, total, got, state, 0, "https://site.test/f/a.zip", "", "C:\\a.zip", "application/zip") }
+  list.apply(1, big.call(DlState::InProgress, 1000_i64, 0_i64))
+  list.apply(1, big.call(DlState::InProgress, 1000_i64, 500_i64))
+  d = list.rows[0]
+  expect(time_left(d, NOW + 10_000) == 10_000_i64, "half of it in 10 s leaves #{time_left(d, NOW + 10_000)} ms")
+  list.apply(1, big.call(DlState::Paused, 1000_i64, 500_i64))
+  now[0] = NOW + 3_610_000
+  list.apply(1, big.call(DlState::InProgress, 1000_i64, 500_i64))
+  expect(time_left(d, now[0] + 1000) == -1_i64, "nothing came since the pause, yet #{time_left(d, now[0] + 1000)} ms are left")
+  list.apply(1, big.call(DlState::InProgress, 1000_i64, 600_i64))
+  expect(time_left(d, now[0] + 2000) == 8000_i64, "after an hour's pause 100 of 500 in 2 s leave #{time_left(d, now[0] + 2000)} ms")
+  [9_000_000_000_000_000_000_i64, 9_223_372_036_854_775_807_i64, (1_i64 << 50) + 1, -5_i64].each do |n|
+    list.apply(2, big.call(DlState::InProgress, n, 5000_i64))
+    x = list.rows[1]
+    expect(x.total_bytes == 0 && sub_text(x, NOW + 5000, false).starts_with?("4.9 KB"), "a size of #{n} reads as #{sub_text(x, NOW + 5000, false)}")
+  end
+  list.apply(2, big.call(DlState::InProgress, 1_i64 << 50, 1_i64))
+  expect(time_left(list.rows[1], NOW + 86_400_000) == -1_i64, "1024 TB at a byte a day are told a time")
+  Download.clock = -> { Time.utc.to_unix_ms }
+  puts "the time left does not count a pause, and a size no file has is no size"
+end
+
+# The speed is that of the last seconds, and falls while nothing comes; the popup's line has it with the time left.
+def speeds : Nil
+  now = [NOW]
+  Download.clock = -> { now[0] }
+  list = DownloadList.new
+  mb = 1_048_576_i64
+  at = ->(ms : Int64, got : Int64, state : DlState) do
+    now[0] = NOW + ms
+    list.apply(1, ShimRow.new(NOW, 0_i64, mb * 100, got, state, 0, "https://site.test/f/a.zip", "", "C:\\a.zip", "application/zip"))
+    list.rows[0]
+  end
+  d = at.call(0_i64, 0_i64, DlState::InProgress)
+  expect(d.speed(NOW + 500) == -1_i64, "a speed after half a second: #{d.speed(NOW + 500)}")
+  10.times { |i| at.call(i.to_i64 * 1000, i.to_i64 * 10 * mb, DlState::InProgress) }
+  expect(d.speed(now[0]) == 10 * mb, "10 MB in each second are #{d.speed(now[0])} a second")
+  expect(sub_text(d, now[0], false) == "90 MB of 100 MB · 10 MB/s · 1 s left", "the line of the popup is #{sub_text(d, now[0], false)}")
+  # The server slows down: the speed is the new one after a few seconds, not the mean of all.
+  5.times { |i| at.call(9000_i64 + 1000 * (i + 1), (91 + i).to_i64 * mb, DlState::InProgress) }
+  expect(d.speed(now[0]) == mb, "after it slowed down to 1 MB it is told #{d.speed(now[0])}")
+  expect(d.speed(now[0] + 60_000) < mb // 10, "a minute with nothing is told #{d.speed(now[0] + 60_000)}")
+  d.open_when_done = true
+  expect(sub_text(d, now[0], false).includes?("opens in "), "one to be opened when done: #{sub_text(d, now[0], false)}")
+  at.call(20_000_i64, mb * 95, DlState::Paused)
+  expect(d.speed(now[0] + 5000) == -1_i64 && sub_text(d, now[0], false) == "Paused · 95 MB of 100 MB · Opens when done", "a paused one: #{sub_text(d, now[0], false)}")
+  Download.clock = -> { Time.utc.to_unix_ms }
+  puts "the speed is that of the last seconds and falls while nothing comes"
+end
+
+# One row for a file that fails again and again: the next row of the same file, or the one a Retry brought, takes its
+# place; another file, a finished one, and a row of another kind of window stay.
+def places : Nil
+  list = DownloadList.new
+  list.retrier = ->(_u : String, _r : String) { true }
+  w = counted(list)
+  told = 0
+  list.on_list_change { told += 1; nil }
+  names = -> { list.rows.map { |d| "#{d.filename}:#{d.state}" } }
+  5.times { |i| list.apply(i + 1, row(DlState::Failed, 10_i64)) }
+  expect(names.call == ["a.zip:Failed"] && told == 4 && w.removed.count { |x| x } == 4, "after failing five times: #{names.call}, told #{told}")
+  # A key in the address that is new each time.
+  list.apply(10, row(DlState::Failed, 10_i64, 0, "b.zip", url: "https://site.test/b.zip?key=1"))
+  list.apply(11, row(DlState::Cancelled, 10_i64, 0, "b.zip", url: "https://site.test/b.zip?key=2"))
+  expect(names.call == ["a.zip:Failed", "b.zip:Cancelled"], "the same file under another key: #{names.call}")
+  list.apply(12, row(DlState::Failed, 10_i64, 0, "c.zip", url: "https://site.test/get?id=1"))
+  list.apply(13, row(DlState::Failed, 10_i64, 0, "d.zip", url: "https://site.test/get?id=2"))
+  list.apply(14, row(DlState::Failed, 10_i64, 0, "e.txt", url: "blob:https://site.test/11"))
+  list.apply(15, row(DlState::Failed, 10_i64, 0, "e.txt", url: "blob:https://site.test/22"))
+  list.apply(16, row(DlState::Failed, 10_i64, FLAG_PRIVATE))
+  expect(names.call == ["a.zip:Failed", "b.zip:Cancelled", "c.zip:Failed", "d.zip:Failed", "e.txt:Failed", "a.zip:Failed"], "other files: #{names.call}")
+  # Retry, whose address goes on to another one of the site: the failed row waits for the new one, and goes with it.
+  old = need(list.rows.find { |d| d.filename == "c.zip" }, "c.zip")
+  expect(list.retry(old.id) && list.rows.includes?(old), "Retry took the row before a new one came")
+  list.apply(17, row(DlState::InProgress, 0_i64, 0, "c-2.zip", url: "https://site.test/files/77"))
+  expect(!list.rows.includes?(old) && list.rows.last.filename == "c-2.zip" && list.size == 6, "after Retry: #{names.call}")
+  list.apply(18, row(DlState::InProgress, 0_i64, 0, "other.zip", url: "https://site.test/other"))
+  expect(list.size == 7, "a later download of the site took a place too: #{names.call}")
+  # A finished one stays when it is downloaded once more; a page's own download is not what Retry brought.
+  list.apply(18, row(DlState::Complete, 10_i64, 0, "other.zip", url: "https://site.test/other"))
+  list.apply(19, row(DlState::Complete, 10_i64, 0, "other (1).zip", url: "https://site.test/other"))
+  expect(list.size == 8, "a second copy took the place of the first: #{names.call}")
+  puts "one row for a file that fails again and again, and a Retry takes the failed row's place"
+end
+
+def pure : Nil
+  list = DownloadList.new
+  w = counted(list)
+  seen = [] of Int32
+  list.on_change { |d| seen << d.id; nil }
+  list.apply(7, row(DlState::InProgress, 0_i64))
+  expect(list.size == 1 && w.ids.size == 1 && !w.flushed[0], "a new row was not written once, unflushed (#{w.ids.size})")
+  5.times { |i| list.apply(7, row(DlState::InProgress, ((i + 1) * 100).to_i64)) }
+  expect(w.ids.size == 1, "progress wrote to the log (#{w.ids.size} writes)")
+  d = list.rows[0]
+  expect(d.bytes_received == 500 && d.total_bytes == 1000 && d.state == DlState::InProgress && d.running?, "the row is #{d.bytes_received} #{d.state}")
+  expect(seen.size == 6, "listeners heard #{seen.size} changes, not 6")
+  list.apply(7, row(DlState::Paused, 500_i64))
+  expect(w.ids.size == 2 && !w.flushed[1] && list.rows[0].state == DlState::Paused && list.rows[0].running?, "a pause was not written")
+  list.apply(7, row(DlState::Complete, 1000_i64))
+  expect(w.ids.size == 3 && w.flushed[2] && list.size == 1, "the finished row was not written and flushed once (#{w.ids.size})")
+  expect(list.rows[0].state == DlState::Complete && list.rows[0].handle == 0 && !list.rows[0].running? && list.rows[0].marked, "the finished row is #{list.rows[0].state}")
+  # The shim's number is not heard of again, but a row of the same number is a new download.
+  list.apply(7, row(DlState::InProgress, 0_i64, name: "b.zip"))
+  expect(list.size == 2 && w.ids.last != w.ids[0], "a new download with a used handle did not make a row")
+  puts "download list: the last row of a download wins; progress writes nothing; each change of state and the end are written, the end flushed"
+
+  # A private row and an agent row never reach the log.
+  before = w.ids.size
+  list.apply(21, row(DlState::InProgress, 0_i64, FLAG_PRIVATE, "p.zip"))
+  list.apply(21, row(DlState::Complete, 1000_i64, FLAG_PRIVATE, "p.zip"))
+  list.apply(22, row(DlState::InProgress, 0_i64, FLAG_AGENT, "g.zip"))
+  list.apply(22, row(DlState::Complete, 1000_i64, FLAG_AGENT, "g.zip"))
+  expect(w.ids.size == before, "a private or agent row was given to the log")
+  expect(list.rows.count { |x| x.private? } == 1 && list.rows.count { |x| x.agent? } == 1, "private and agent rows were not listed")
+  expect(list.shown_in(false).none? { |x| x.private? || x.agent? } && list.shown_in(true).any? { |x| x.private? } && list.shown_in(true).none? { |x| x.agent? }, "a window shows rows it should not")
+  list.drop_agent
+  expect(list.rows.none? { |x| x.agent? }, "the agent row stayed")
+  list.apply(23, row(DlState::InProgress, 10_i64, FLAG_PRIVATE, "q.zip"))
+  list.private_open = false
+  expect(list.rows.count { |x| x.private? } == 1 && list.running.size == 2, "a private download that goes on was dropped")
+  list.apply(23, row(DlState::Complete, 1000_i64, FLAG_PRIVATE, "q.zip"))
+  expect(list.rows.none? { |x| x.private? }, "private rows stayed with no private window")
+  list.private_open = true
+  puts "download list: private rows are never given to the log and go with the last private window; agent rows go with the session"
+
+  # The packed row.
+  bytes = pack(row(DlState::Interrupted, 321_i64, FLAG_HELD | FLAG_REVIEW | FLAG_MARK_FAILED, "ü😀.exe"))
+  r = ShimRow.decode(bytes)
+  expect(!r.nil?, "the packed row was not read")
+  if r
+    expect(r.state == DlState::Interrupted && r.received == 321 && r.total == 1000 && r.url == "https://site.test/f/a.zip" && r.path.ends_with?("ü😀.exe") && r.mime == "application/zip" && r.referrer == "https://site.test/page", "the packed row read as #{r.path}")
+    expect(r.flags == (FLAG_HELD | FLAG_REVIEW | FLAG_MARK_FAILED), "flags #{r.flags}")
+  end
+  expect(!r.nil? && r.view == 0, "a row with no view did not read as view 0")
+  vr = ShimRow.decode(pack(ShimRow.new(NOW, 0_i64, 10_i64, 1_i64, DlState::InProgress, 0, "https://site.test/v", "", "C:\d\v.zip", "", 123456789012_i64)))
+  expect(!vr.nil? && vr.view == 123456789012_i64, "the view of a row was not read")
+  expect(ShimRow.decode(bytes[0, 40]).nil? && ShimRow.decode([] of UInt8).nil?, "a short row was read")
+  list.receive(31, bytes)
+  last = list.rows.last
+  expect(last.state == DlState::Interrupted && last.held && last.waiting && !last.marked && last.filename == "ü😀.exe", "receive made #{last.filename} held #{last.held} waiting #{last.waiting} marked #{last.marked}")
+  expect(last.risky_type? && !last.insecure?, "risky_type? or insecure? is wrong for an https exe from its page")
+  list.receive(32, [1_u8, 2_u8])
+  puts "download list: the shim's packed row is read as written; a short one is dropped"
+
+  # Control and retry go to what the app gave.
+  calls = [] of Tuple(Int32, Int32)
+  list.control = ->(h : Int32, a : Int32) { calls << {h, a}; true }
+  asked = [] of String
+  pages = [] of String
+  list.retrier = ->(u : String, r : String) { asked << u; pages << r; true }
+  running = list.running.first
+  expect(list.pause(running.id) && list.resume(running.id) && list.cancel(running.id), "a control call was refused")
+  expect(calls == [{running.handle, ACTION_PAUSE}, {running.handle, ACTION_RESUME}, {running.handle, ACTION_CANCEL}], "the calls were #{calls}")
+  done = need(list.rows.find { |x| x.state == DlState::Complete }, "a finished one")
+  expect(!list.pause(done.id) && calls.size == 3, "a finished download was paused")
+  list.apply(40, row(DlState::Failed, 100_i64, 0, "f.zip"))
+  f = list.rows.last
+  expect(f.retryable? && list.retry(f.id) && asked == ["https://site.test/f/a.zip"] && pages == ["https://site.test/page"], "retry did not go to the app: #{asked} #{pages}")
+  # Only an http or https address is tried again; a data or blob one belongs to its page.
+  list.apply(42, row(DlState::Failed, 10_i64, 0, "d.txt", url: "data:text/plain,hi"))
+  dd = list.rows.last
+  expect(!dd.retryable? && !list.retry(dd.id) && dd.retry_note.includes?("cannot be downloaded again") && asked.size == 1, "a data address was retried")
+  list.apply(43, row(DlState::Cancelled, 10_i64, 0, "b.txt", url: "blob:https://site.test/1234"))
+  expect(!list.rows.last.retryable? && list.rows.last.retry_note != "", "a blob address was retried")
+  list.apply(44, row(DlState::Failed, 10_i64, 0, "e.txt", url: "ftp://site.test/e.txt"))
+  expect(!list.rows.last.retryable?, "an ftp address was retried")
+  expect(f.retry_note == "" && done.retry_note == "", "a row that can be retried, or one that finished, gave a note")
+  # A finished download whose file is gone can be tried again; one whose file is there cannot.
+  expect(done.retryable? && list.retry(done.id) && asked.size == 2, "a download whose file is gone was not retried")
+  here = temp_folder("dl-retry")
+  File.write(File.join(here, "kept.bin"), "x")
+  list.apply(45, row(DlState::Complete, 100_i64, 0, "kept.bin", here))
+  expect(!list.rows.last.retryable? && !list.retry(list.rows.last.id) && asked.size == 2, "a finished download whose file is there was retried")
+  remove_folder(here)
+  list.apply(41, row(DlState::Failed, 100_i64, FLAG_PRIVATE, "pf.zip"))
+  expect(!list.retry(list.rows.last.id), "a private download was retried")
+  puts "download list: pause, resume, cancel and retry go to the app; only a download that did not finish can be retried"
+
+  # A download the shim cancelled says why; an agent's file warns like a risky type.
+  list.apply(45, row(DlState::Failed, 1000_i64, FLAG_STALLED, "stuck.bin"))
+  expect(list.rows.last.failure.includes?("100%") && list.rows.last.state == DlState::Failed, "a stalled download gave no reason")
+  list.apply(46, row(DlState::Failed, 1000_i64, FLAG_NO_VIEW, "needs.js"))
+  expect(list.rows.last.failure.includes?("security check"), "a download with no window to show gave no reason")
+  list.apply(47, row(DlState::Failed, 10_i64, 0, "other.bin"))
+  expect(list.rows.last.failure == "", "an ordinary failure gave a reason")
+  file_troubles
+  list.apply(48, row(DlState::Complete, 1000_i64, FLAG_AGENT, "agent.zip"))
+  list.apply(49, row(DlState::Complete, 1000_i64, 0, "plain.zip"))
+  list.apply(50, row(DlState::Complete, 1000_i64, 0, "setup.exe"))
+  warned = list.rows.last(3).map { |x| x.warn_on_open? }
+  expect(warned == [true, false, true], "warn_on_open? is #{warned}")
+  list.drop_agent
+
+  # remove, clear_list and Undo.
+  n = list.size
+  w2 = counted(list)
+  victim = need(list.rows.find { |x| x.state == DlState::Complete && !x.private? }, "a finished one to remove")
+  expect(list.remove(victim.id) && list.size == n - 1 && w2.removed == [true], "remove did not take the row off and write it")
+  expect(!list.remove(list.running.first.id), "a running download was removed")
+  bad = list.clear_list(false, false, ClearWhat::Failed)
+  expect(!bad.empty? && bad.all? { |x| x.fruitless? } && list.rows.none? { |x| x.fruitless? && !x.private? }, "clearing the failed ones took #{bad.map { |x| x.state }}")
+  list.restore(bad)
+  good = list.clear_list(false, false, ClearWhat::Finished)
+  expect(!good.empty? && good.all? { |x| x.state == DlState::Complete }, "clearing the finished ones took #{good.map { |x| x.state }}")
+  list.restore(good)
+  expect(list.size == n - 1, "Undo of both left #{list.size} rows of #{n - 1}")
+  took = list.clear_list(false)
+  expect(list.rows.all? { |x| x.running? || x.private? } && took.size >= 2 && took.none? { |x| x.private? }, "clear_list left #{list.size} rows, took #{took.size}")
+  list.restore(took)
+  expect(list.size == n - 1 + 0 && took.all? { |x| list.rows.includes?(x) }, "Undo did not bring the rows back")
+  expect(w2.removed.last == false, "Undo wrote the rows as removed")
+  puts "download list: remove and clear_list take rows off (the files stay) and give them back for Undo"
+
+  # Clear list is per window kind: a private window takes only private rows, a normal window the
+  # normal rows and the agents' only when that group is shown; Undo skips private rows once no
+  # private window is open.
+  kl = DownloadList.new
+  kl.apply(1, row(DlState::Complete, 10_i64, 0, "norm.zip"))
+  kl.apply(2, row(DlState::Complete, 10_i64, FLAG_PRIVATE, "priv.zip"))
+  kl.apply(3, row(DlState::Complete, 10_i64, FLAG_AGENT, "agent.zip"))
+  kl.apply(4, row(DlState::InProgress, 5_i64, FLAG_PRIVATE, "going-priv.zip"))
+  kl.apply(5, row(DlState::InProgress, 5_i64, 0, "going-norm.zip"))
+  pt = kl.clear_list(true)
+  expect(pt.map { |x| x.filename } == ["priv.zip"] && kl.size == 4, "a private window cleared #{pt.map { |x| x.filename }}")
+  nt = kl.clear_list(false)
+  expect(nt.map { |x| x.filename } == ["norm.zip"] && kl.rows.any? { |x| x.agent? }, "a normal window cleared #{nt.map { |x| x.filename }}")
+  at = kl.clear_list(false, true)
+  expect(at.map { |x| x.filename } == ["agent.zip"] && kl.size == 2, "the agents' group was cleared as #{at.map { |x| x.filename }}")
+  kl.private_open = false
+  kl.restore(pt + nt + at)
+  expect(kl.rows.none? { |x| x.filename == "priv.zip" } && kl.rows.any? { |x| x.filename == "norm.zip" } && kl.rows.any? { |x| x.filename == "agent.zip" }, "Undo with no private window gave #{kl.rows.map { |x| x.filename }}")
+  puts "download list: Clear list takes the rows of its own window kind, and Undo leaves private rows out once no private window is open"
+
+  # A file deleted by hand.
+  dir = temp_folder("dl-exists")
+  path = File.join(dir, "kept.bin")
+  File.write(path, "x")
+  l2 = DownloadList.new
+  l2.apply(1, ShimRow.new(NOW, NOW + 1, 1_i64, 1_i64, DlState::Complete, 0, "https://site.test/kept.bin", "", path, "application/octet-stream"))
+  e = l2.rows[0]
+  expect(e.exists && e.filename == "kept.bin", "an existing file read as missing")
+  File.delete(path)
+  expect(!e.exists, "a deleted file read as there")
+  remove_folder(dir)
+  l3 = DownloadList.new
+  l3.apply(1, row(DlState::InProgress, 5_i64))
+  expect(!l3.rows[0].exists, "a running download exists")
+  puts "download list: a file deleted by hand reads exists false at the next look"
+
+  # forget_from: finished normal rows of the range, no others.
+  fl = DownloadList.new
+  mk = ->(start : Int64, finish : Int64, state : DlState, flags : Int32) { ShimRow.new(start, finish, 10_i64, 10_i64, state, flags, "https://site.test/x", "", "C:\\d\\x#{start}.zip", "") }
+  fl.apply(1, mk.call(1000_i64, 2000_i64, DlState::Complete, 0))
+  fl.apply(2, mk.call(5000_i64, 6000_i64, DlState::Complete, 0))
+  fl.apply(3, mk.call(5000_i64, 0_i64, DlState::InProgress, 0))
+  fl.apply(4, mk.call(5000_i64, 6000_i64, DlState::Complete, FLAG_PRIVATE))
+  fl.apply(5, mk.call(5000_i64, 6000_i64, DlState::Complete, FLAG_AGENT))
+  gone = fl.forget_from(3000_i64, 9_000_000_000_000_i64)
+  expect(gone == 1 && fl.size == 4 && fl.rows.any? { |x| x.start_time == 1000 } && fl.running.size == 1, "forget_from took #{gone} rows and left #{fl.size}")
+  expect(fl.forget_from(0_i64, 9_000_000_000_000_i64) == 1 && fl.size == 3 && fl.rows.all? { |x| x.running? || x.private? || x.agent? }, "forget_from left a finished normal row")
+
+  # A row taken off the list is stored with no address, page or path.
+  tomb = encode_row(list.rows[0], true)
+  live = encode_row(list.rows[0], false)
+  expect(tomb.size == 34 && live.size > tomb.size, "a taken-off row holds #{tomb.size} bytes, a live one #{live.size}")
+  puts "download list: a cancelled download says why, only web addresses are retried, an agent's file warns, forget_from takes a range, a taken-off row is stored bare"
+
+  expect(running_text(["a.zip"]) == "1 download is still running: a.zip. Quit anyway?", running_text(["a.zip"]))
+  expect(running_text(["photos.zip", "setup.exe"]) == "2 downloads are still running: photos.zip, setup.exe. Quit anyway?", running_text(["photos.zip", "setup.exe"]))
+  expect(running_text(["a", "b", "c", "d", "e"]) == "5 downloads are still running: a, b, c and 2 more. Quit anyway?", running_text(["a", "b", "c", "d", "e"]))
+  long = running_text(["x" * 200])
+  expect(long.size < 100 && long.includes?("..."), "a long name was not cut: #{long}")
+  puts "download list: the quit question counts files and names up to three"
+end
+
+def lines(list : DownloadList) : Array(String)
+  list.rows.map { |d| "#{d.filename}:#{d.state}:#{d.marked}" }
+end
+
+def open_pair(dir : String, early : Array(Tuple(Int32, ShimRow))) : Tuple(HistoryStore, DownloadList)
+  store = HistoryStore.new(dir)
+  list = DownloadList.new(true)
+  early.each { |e| list.apply(e[0], e[1]) }
+  open_in(store)
+  list.attach(store)
+  {store, list}
+end
+
+# The rows an older goodnet left of one file that failed again and again are one after a start.
+def repeats : Nil
+  dir = temp_folder("dl-repeats")
+  store = HistoryStore.new(dir)
+  open_in(store)
+  3.times { |i| store.download(i + 1, NOW + i, encode_row(Download.new(i + 1, 0, "https://site.test/f/a.zip", "", "C:\\a.zip", "", NOW + i, NOW + i, 0_i64, 0_i64, DlState::Failed, true, false, false, false, false)), true) }
+  store.download(4, NOW, encode_row(Download.new(4, 0, "https://site.test/f/b.zip", "", "C:\\b.zip", "", NOW, NOW, 0_i64, 0_i64, DlState::Failed, true, false, false, false, false)), true)
+  list = DownloadList.new(true)
+  list.attach(store)
+  expect(wait { list.size > 0 }, "never loaded")
+  expect(list.rows.map { |d| d.id }.sorted == [3, 4], "the rows after a start are #{list.rows.map { |d| d.id }}")
+  store.close
+  remove_folder(dir)
+end
+
+def stored : Nil
+  dir = temp_folder("dl-store")
+  store, list = open_pair(dir, [] of Tuple(Int32, ShimRow))
+  expect(wait { list.size == 0 }, "never loaded")
+  list.apply(1, row(DlState::InProgress, 0_i64, 0, "done.zip"))
+  list.apply(1, row(DlState::Complete, 1000_i64, 0, "done.zip"))
+  list.apply(2, row(DlState::InProgress, 10_i64, 0, "going.zip", "C:\\Users\\x\\Downloads", "https://site.test/going.zip"))
+  list.apply(3, row(DlState::InProgress, 10_i64, 0, "unmarked.zip"))
+  list.apply(3, row(DlState::Complete, 1000_i64, FLAG_MARK_FAILED, "unmarked.zip"))
+  list.apply(4, row(DlState::InProgress, 0_i64, FLAG_PRIVATE, "priv.zip"))
+  list.apply(5, row(DlState::InProgress, 0_i64, FLAG_AGENT, "agent.zip"))
+  # What the Web Store's own button once left there is not listed again.
+  list.apply(6, row(DlState::Failed, 0_i64, 0, "aapbdbdomjkkjkaonfhkkikfgjllcleb_133.crx", "C:\\Users\\x\\Downloads", "https://permanently-removed.invalid/service/update2/crx?response=redirect&x=id%3Daapbdbdomjkkjkaonfhkkikfgjllcleb%26uc"))
+  expect(wait { store.stats.downloads == 4 }, "the log holds #{store.stats.downloads} download rows, not 4")
+  store.close
+  # What the shim says before the log is read waits, and gets a number the log does not have.
+  store2, back = open_pair(dir, [{9, row(DlState::InProgress, 1_i64, 0, "early.zip")}] of Tuple(Int32, ShimRow))
+  expect(wait { back.size == 4 }, "the list holds #{back.size} rows after a reopen: #{lines(back)}")
+  names = lines(back)
+  expect(names.includes?("done.zip:Complete:true") && names.includes?("going.zip:Failed:true") && names.includes?("unmarked.zip:Complete:false"), "the rows came back as #{names}")
+  expect(names.none? { |n| n.starts_with?("priv.zip") || n.starts_with?("agent.zip") }, "a private or agent row came back")
+  ids = back.rows.map { |x| x.id }
+  expect(ids.uniq.size == 4, "two rows share a number: #{ids}")
+  going = need(back.rows.find { |x| x.filename == "going.zip" }, "going.zip")
+  expect(going.url == "https://site.test/going.zip" && going.retryable? && going.handle == 0 && !going.running?, "a download that was going on is not Failed with Retry")
+  done = need(back.rows.find { |x| x.filename == "done.zip" }, "done.zip")
+  expect(done.referrer == "https://site.test/page" && done.path == "C:\\Users\\x\\Downloads\\done.zip" && done.mime == "application/zip" && done.total_bytes == 1000 && done.start_time == NOW && done.end_time == NOW + 5000, "a row lost a field")
+  # Taken off the list and cleared rows stay off; Undo is kept.
+  expect(back.remove(done.id), "remove")
+  took = back.clear_list(false)
+  back.restore(took.select { |x| x.filename == "unmarked.zip" })
+  expect(wait { store2.stats.downloads == 5 }, "the log holds #{store2.stats.downloads} rows")
+  store2.close
+  store3, third = open_pair(dir, [] of Tuple(Int32, ShimRow))
+  expect(wait { third.size > 0 }, "no rows after the third open")
+  names = lines(third)
+  expect(names.size == 2 && names.includes?("unmarked.zip:Complete:false") && names.includes?("early.zip:Failed:true"), "after remove, clear and Undo the rows are #{names}")
+  store3.close
+  remove_folder(dir)
+  repeats
+  puts "download list: rows come back from the log after a reopen; one that was going on is Failed with Retry and stays so; what the shim said before the log was read waits and gets a free number; rows taken off stay off, Undo stays"
+end
+
+def main : Int32
+  times
+  speeds
+  places
+  pure
+  stored
+  puts "download list ok"
+  0
+end
+
+exit main

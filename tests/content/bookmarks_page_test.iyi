@@ -1,0 +1,404 @@
+# The bookmarks page in a real view (goodnet://bookmarks) over a model read from a seeded file: the
+# folder tree and its order, a folder's rows, a drag that reorders and one that moves into a folder
+# (refused for a folder into itself), Alt+Down and Alt+Up, an edit whose alias clashes (the message
+# shows and nothing is saved), a delete with Undo by click (Ctrl+Z does nothing), the note going after
+# 10 seconds, Recently deleted with its restore, search, a script in a title shown as text, an address
+# with no web scheme shown without a link, and Import offering the HTML file and the sources found.
+# Runs in a kilim window that is never shown, with the file in a temp folder and no network. Prints
+# `bookmarks page ok` and exits 0, or the reason and 1.
+
+module tests/content/bookmarks_page_test
+
+import github.com/tuntii/kilim
+import src/app/native::{tick_ms}
+import src/web/shim::{hwnd_of}
+import src/web/web_view::{WebEnv, WebView}
+import std/json::{Any}
+import src/content/bookmarks_page::{BookmarksPage}
+import src/store/bookmark_codec::{encode, decode}
+import src/store/bookmarks::{Bookmarks, BookmarkNode, ROOT_ID}
+import src/store/import_sources::{Source}
+import tests/support/content_seams::{allow_internal}
+import tests/support/store_rig::{wait}
+import tests/support/session_rig::{temp_folder, remove_folder}
+
+HOSTILE_TITLE = "<script>alert(1)</script>"
+
+# The clock the model and the page's Undo read; the test moves it.
+class FakeClock
+  @@now : Int64 = 1_800_000_000_000_i64
+
+  def self.now : Int64
+    @@now
+  end
+
+  def self.move(ms : Int64) : Nil
+    @@now += ms
+  end
+end
+
+def fail(why : String) : NoReturn
+  puts "bookmarks page FAIL: #{why}"
+  exit 1
+end
+
+def check(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def make_env(dir : String) : WebEnv
+  got = [] of WebEnv
+  failed = [] of String
+  WebEnv.create(dir, extensions: false, private_mode: false) do |env, err|
+    if env
+      got << env
+    else
+      failed << (err || "no environment")
+    end
+    nil
+  end
+  check(wait(60000) { !got.empty? || !failed.empty? }, "no environment in #{dir}")
+  check(failed.empty?, "environment in #{dir}: #{failed}")
+  got[0]
+end
+
+def new_view(win : Kilim::Window::Window, env : WebEnv) : WebView
+  views = [] of WebView
+  WebView.create(env, hwnd_of(win)) do |v|
+    views << v if v
+    nil
+  end
+  check(wait(20000) { !views.empty? }, "no view")
+  views[0]
+end
+
+# The result of a script in the page, as the engine gives it (JSON text; a string comes quoted).
+def run(v : WebView, js : String) : String
+  got = [] of String
+  v.run_script(js) { |r| got << r; nil }
+  check(wait(10000) { !got.empty? }, "the script did not finish: #{js}")
+  got[0]
+end
+
+# A string the script returned, without its quotes.
+def text(v : WebView, js : String) : String
+  r = run(v, js)
+  r.size >= 2 && r.starts_with?("\"") ? r[1, r.size - 2] : r
+end
+
+# The titles in the list, in order, as one text with a comma between them.
+def rows(v : WebView) : String
+  text(v, "[...document.querySelectorAll('#list .brow .bn')].map((e) => e.textContent).join(',')")
+end
+
+# A model's folder, its titles in order.
+def titles(b : Bookmarks, folder : String) : String
+  out = [] of String
+  b.children(folder).each { |n| out << n.title }
+  out.join(",")
+end
+
+# Script for a pointer drag of the row titled `from` onto the top half of the row titled `to`. Pointer
+# events are dispatched by the page's own script, not by real input.
+def pointer_drag(from : String, to : String) : String
+  "(() => { const row = (t) => [...document.querySelectorAll('#list .brow')].find((r) => r.querySelector('.bn').textContent === t); const from = row('#{from}'); const to = row('#{to}'); const g = from.querySelector('.grip').getBoundingClientRect(); const tr = to.getBoundingClientRect(); const y = tr.top + 4; from.querySelector('.grip').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, clientX: g.left + 2, clientY: g.top + 2, pointerId: 1 })); document.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, clientX: tr.left + 20, clientY: y, pointerId: 1 })); document.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, clientX: tr.left + 20, clientY: y, pointerId: 1 })); return 'ok'; })()"
+end
+
+# Script for a pointer drag of the row titled `from` onto the sidebar's folder `folder_id`. It answers
+# 'none' and drops nothing when the row or the folder is not in the page (the list is drawn again
+# after each move), so the caller can wait for them with `drop_ready`.
+def pointer_drop_on_folder(from : String, folder_id : String) : String
+  "(() => { const from = [...document.querySelectorAll('#list .brow')].find((r) => r.querySelector('.bn').textContent === '#{from}'); const to = document.querySelector('.fi[data-folder=\"#{folder_id}\"]'); if (!from || !to) return 'none'; const g = from.querySelector('.grip').getBoundingClientRect(); const f = to.getBoundingClientRect(); from.querySelector('.grip').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, clientX: g.left + 2, clientY: g.top + 2, pointerId: 1 })); document.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, clientX: f.left + 10, clientY: f.top + 8, pointerId: 1 })); document.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, clientX: f.left + 10, clientY: f.top + 8, pointerId: 1 })); return 'ok'; })()"
+end
+
+# "ok" when the row of a title and the sidebar's folder are both in the page, so a drop can be made.
+def drop_ready(from : String, folder_id : String) : String
+  "(() => { const from = [...document.querySelectorAll('#list .brow')].find((r) => r.querySelector('.bn').textContent === '#{from}'); return from && document.querySelector('.fi[data-folder=\"#{folder_id}\"]') ? 'ok' : 'none'; })()"
+end
+
+# Script that sends an Alt key press of key to the row titled `title`, after focusing it.
+def key_on(title : String, key : String) : String
+  "(() => { const r = [...document.querySelectorAll('#list .brow')].find((x) => x.querySelector('.bn').textContent === '#{title}'); r.focus(); r.dispatchEvent(new KeyboardEvent('keydown', { key: '#{key}', altKey: true, bubbles: true })); return 'ok'; })()"
+end
+
+# "ok" when the row of a title is in the list.
+def row_there(title : String) : String
+  "(() => { const r = [...document.querySelectorAll('#list .brow')].find((x) => x.querySelector('.bn').textContent === '#{title}'); return r ? 'ok' : 'none'; })()"
+end
+
+# The state of the editor's Done button.
+def done_state : String
+  "(() => { const d = [...document.querySelectorAll('.edit button')].find((b) => b.textContent === 'Done'); return d.disabled ? 'off' : 'on'; })()"
+end
+
+# Types text into the search field and sends its input event.
+def search_to(text_value : String) : String
+  "(() => { const q = document.getElementById('q'); q.value = '#{text_value}'; q.dispatchEvent(new Event('input', { bubbles: true })); return 'ok'; })()"
+end
+
+def seed(dir : String) : Bookmarks
+  made = Bookmarks.new
+  made.clock = -> { FakeClock.now }
+  made.add("https://example.test/", "Example", ROOT_ID)
+  rust = made.add_folder("Rust", ROOT_ID) || fail("no folder")
+  made.add("https://doc.test/book/", "The Rust Programming Language", rust.id)
+  made.add("https://blog.test/", "Rust Blog", rust.id)
+  made.add("https://clippy.test/", "Clippy lints", rust.id)
+  made.add("https://crates.test/", "crates.io", rust.id)
+  made.add("file:///C:/notes/todo.txt", "Local notes", ROOT_ID)
+  made.add("https://hostile.test/", HOSTILE_TITLE, ROOT_ID)
+  reading = made.add_folder("Reading", ROOT_ID) || fail("no folder")
+  made.add("https://typo.test/", "Typography", reading.id)
+  book = made.children(rust.id)[0]
+  made.update(book.id, "The Rust Programming Language", "https://doc.test/book/", rust.id, ["docs", "learn"], "rustbook")
+  blog = made.children(rust.id)[1]
+  made.update(blog.id, "Rust Blog", "https://blog.test/", rust.id, ["news"], "rblog")
+  path = File.join(dir, "bookmarks.json")
+  File.write(path, encode(made))
+  # The file is read the way the app reads it: its text, then the model it makes.
+  read = File.read?(path)
+  text_in = read.is_a?(String) ? read : ""
+  back = decode(text_in)
+  got = back.bookmarks || fail("the seeded file does not read back")
+  got.clock = -> { FakeClock.now }
+  got
+end
+
+def id_of(b : Bookmarks, title : String) : String
+  n = b.all_nodes.find { |x| x.title == title } || fail("no #{title} in the model")
+  n.id
+end
+
+# Scripts for the layout checks: the search box's placeholder measured against the box's text room, and the folder row or column.
+PLACEHOLDER_FITS = "(() => { const q = document.getElementById('q'); const s = getComputedStyle(q); const c = document.createElement('canvas').getContext('2d'); c.font = s.fontWeight + ' ' + s.fontSize + ' ' + s.fontFamily; const room = q.clientWidth - parseFloat(s.paddingLeft) - parseFloat(s.paddingRight); return q.value === '' && q.scrollWidth <= q.clientWidth && c.measureText(q.placeholder).width <= room; })()"
+FOLDERS_ABOVE = "(() => { const t = document.querySelector('.bt').getBoundingClientRect(); const m = document.querySelector('.bl').getBoundingClientRect(); const f = [...document.querySelectorAll('#folders .fi')].map((e) => e.getBoundingClientRect()); return t.bottom <= m.top && new Set(f.map((r) => Math.round(r.top))).size === 1; })()"
+FOLDERS_NO_BAR = "(() => { const f = document.getElementById('folders'); return f.offsetHeight === f.clientHeight; })()"
+FOLDERS_BESIDE = "(() => { const t = document.querySelector('.bt').getBoundingClientRect(); const m = document.querySelector('.bl').getBoundingClientRect(); return t.right <= m.left + 1 && t.width <= 260; })()"
+
+# The bookmarks page in a window of css px width (the view is placed at that width): the search box's placeholder fits,
+# and under 760 px the folders are a row above the list with no bar, at 760 px and over a column beside it.
+def layout_checks(title : String, css : Int32, env : WebEnv, narrow : Bool) : Nil
+  win = Kilim.window(title, 300, 200, Kilim.column)
+  v = new_view(win, env)
+  v.place(0, 0, css, 720)
+  allow_internal(v, "goodnet://bookmarks")
+  check(v.navigate("goodnet://bookmarks"), "the bookmarks page did not start at #{css} px")
+  check(wait(20000) { text(v, "document.querySelectorAll('#list .brow').length + ''") == "8" }, "the list was not drawn at #{css} px")
+  check(text(v, "(Math.abs(innerWidth - #{css}) <= 15) + ''") == "true","the page is not about #{css} px wide: #{text(v, "innerWidth")}")
+  check(text(v, PLACEHOLDER_FITS) == "true", "the search placeholder is cut at #{css} px")
+  if narrow
+    check(text(v, FOLDERS_ABOVE) == "true", "the folders are not a row above the list at #{css} px")
+    check(text(v, FOLDERS_NO_BAR) == "true", "the folder row shows a scrollbar at #{css} px")
+  else
+    check(text(v, FOLDERS_BESIDE) == "true", "the folders are not a column beside the list at #{css} px")
+  end
+  v.close
+  win.close
+end
+
+def main : Int32
+  win = Kilim.window("bookmarks_page_test", 320, 240, Kilim.column)
+  dir = temp_folder("bookmarks-page")
+  model = seed(dir)
+  started = [] of Int32
+  BookmarksPage.attach(model,
+    -> { [Source.new("Chrome, Default", File.join(dir, "Bookmarks"))] },
+    ->(i : Int32) { started << i; true },
+    ->(u : String) { true })
+  rust_id = id_of(model, "Rust")
+  reading_id = id_of(model, "Reading")
+
+  env = make_env(File.join(dir, "normal"))
+  v = new_view(win, env)
+  titles_seen = [] of String
+  v.on_title { |t| titles_seen << t; nil }
+  allow_internal(v, "goodnet://bookmarks")
+  check(v.navigate("goodnet://bookmarks"), "the bookmarks page did not start")
+  check(wait(20000) { titles_seen.includes?("Bookmarks") }, "the bookmarks page did not show: #{titles_seen}")
+  check(wait(20000) { text(v, "document.querySelectorAll('#list .brow').length + ''") == "8" }, "the list of all bookmarks was not drawn")
+
+  # The tree: All bookmarks, the root folder, the folders in order, then Recently deleted; Import.
+  order = text(v, "[...document.querySelectorAll('#folders .fi')].map((e) => e.dataset.folder).join(',')")
+  check(order == "all,1,#{rust_id},#{reading_id},deleted", "the tree is not in order: #{order}")
+  check(text(v, "document.getElementById('import').textContent.startsWith('Import') + ''") == "true", "there is no Import button")
+  puts "the tree lists All bookmarks, the folders, Recently deleted and Import, in that order"
+
+  # All bookmarks: a script in a title is text, and an address with no web scheme has no link.
+  check(text(v, "[...document.querySelectorAll('#list .bn')].some((e) => e.textContent === '#{HOSTILE_TITLE}') + ''") == "true", "the hostile title is not shown as text")
+  check(text(v, "document.querySelectorAll('#list script').length + ''") == "0", "a title made a script element")
+  check(text(v, "document.querySelectorAll('#list .brow a').length + ''") == "7", "the web addresses did not get their links")
+  check(text(v, "[...document.querySelectorAll('#list .brow a')].every((a) => /^https?:/.test(a.href)) + ''") == "true", "a non-web address has a link")
+  puts "a title with a script shows as text; only web addresses are links"
+
+  # A folder's rows, in their order.
+  check(text(v, "(() => { document.querySelector('.fi[data-folder=\"#{rust_id}\"]').click(); return 'ok'; })()") == "ok", "the Rust folder could not be chosen")
+  check(wait(20000) { rows(v) == "The Rust Programming Language,Rust Blog,Clippy lints,crates.io" }, "the Rust rows are not in order: #{rows(v)}")
+  puts "a folder's rows are listed in their order"
+
+  # A drag with pointer events: crates.io goes before Rust Blog.
+  check(text(v, pointer_drag("crates.io", "Rust Blog")) == "ok", "the drag could not be made")
+  check(wait(20000) { titles(model, rust_id) == "The Rust Programming Language,crates.io,Rust Blog,Clippy lints" }, "the drag did not reorder the model: #{titles(model, rust_id)}")
+  check(wait(20000) { rows(v) == "The Rust Programming Language,crates.io,Rust Blog,Clippy lints" }, "the drag did not reorder the rows: #{rows(v)}")
+  puts "a drag reorders the row and the model keeps the new order"
+
+  # Alt+Down and Alt+Up move the focused row by one and keep it focused.
+  # The key goes to the row as the page lists it: the list is drawn again after the drag, so the
+  # row is waited for in the list first.
+  check(wait(20000) { text(v, row_there("crates.io")) == "ok" }, "the crates.io row is not listed: #{rows(v)}")
+  check(text(v, key_on("crates.io", "ArrowDown")) == "ok", "the key could not be sent")
+  check(wait(20000) { titles(model, rust_id) == "The Rust Programming Language,Rust Blog,crates.io,Clippy lints" }, "Alt+Down did not move the row: #{titles(model, rust_id)}")
+  check(wait(20000) { text(v, "document.activeElement && document.activeElement.querySelector('.bn') ? document.activeElement.querySelector('.bn').textContent : ''") == "crates.io" }, "the row lost its focus")
+  check(wait(20000) { rows(v) == "The Rust Programming Language,Rust Blog,crates.io,Clippy lints" }, "the list did not show the Alt+Down move: #{rows(v)}")
+  check(text(v, key_on("crates.io", "ArrowUp")) == "ok", "the key could not be sent")
+  check(wait(20000) { titles(model, rust_id) == "The Rust Programming Language,crates.io,Rust Blog,Clippy lints" }, "Alt+Up did not move the row back")
+  check(wait(20000) { rows(v) == "The Rust Programming Language,crates.io,Rust Blog,Clippy lints" }, "the list did not show the Alt+Up move: #{rows(v)}")
+  puts "Alt+Down and Alt+Up move the row by one and keep it focused"
+
+  # A row dropped on a folder in the sidebar moves into it. The drop is made once the page shows the
+  # row and the folder, so it does not depend on when the list was last drawn.
+  check(wait(20000) { text(v, drop_ready("Clippy lints", reading_id)) == "ok" }, "the row and the folder are not both on the page: #{rows(v)}")
+  check(text(v, pointer_drop_on_folder("Clippy lints", reading_id)) == "ok", "the drop could not be made")
+  check(wait(20000) { titles(model, reading_id) == "Typography,Clippy lints" }, "the drop did not move the row: #{titles(model, reading_id)}")
+  check(wait(20000) { titles(model, rust_id) == "The Rust Programming Language,crates.io,Rust Blog" }, "the row left its folder in the model: #{titles(model, rust_id)}")
+  check(wait(20000) { rows(v) == "The Rust Programming Language,crates.io,Rust Blog" }, "the list still shows the moved row: #{rows(v)}")
+  puts "dropping a row onto a folder moves it into that folder"
+
+  # A folder dropped onto itself is refused: the note says so and nothing changes.
+  check(text(v, "(() => { document.querySelector('.fi[data-folder=\"1\"]').click(); return 'ok'; })()") == "ok", "the root could not be chosen")
+  check(wait(20000) { rows(v).includes?("Reading") }, "the Reading folder is not listed")
+  before_self = encode(model)
+  check(text(v, pointer_drop_on_folder("Reading", reading_id)) == "ok", "the folder drop could not be made")
+  check(wait(20000) { text(v, "document.getElementById('note-text').textContent") == "That could not be moved." }, "the refusal did not show")
+  check(encode(model) == before_self, "a folder dropped into itself changed the model")
+  puts "a folder dropped into itself is refused and nothing changes"
+
+  # An alias clash: the message shows, Done is off, and nothing is saved.
+  check(text(v, "(() => { document.querySelector('.fi[data-folder=\"#{rust_id}\"]').click(); return 'ok'; })()") == "ok", "the Rust folder could not be chosen")
+  check(wait(20000) { rows(v) == "The Rust Programming Language,crates.io,Rust Blog" }, "the Rust rows did not come back")
+  before_edit = encode(model)
+  check(text(v, "(() => { const r = [...document.querySelectorAll('#list .brow')].find((x) => x.querySelector('.bn').textContent === 'crates.io'); r.querySelector('.bacts button').click(); return 'ok'; })()") == "ok", "the editor could not be opened")
+  check(wait(20000) { text(v, "document.querySelector('.edit') ? 'ok' : 'none'") == "ok" }, "the editor did not open")
+  check(text(v, "(() => { const a = [...document.querySelectorAll('.edit input')].find((i) => i.getAttribute('aria-label') === 'Alias'); a.value = 'rustbook'; a.dispatchEvent(new Event('input', { bubbles: true })); return 'ok'; })()") == "ok", "the alias could not be typed")
+  check(wait(20000) { text(v, "document.querySelector('.edit .err').textContent") == "rustbook is already used by The Rust Programming Language" }, "the clash message did not show")
+  check(text(v, done_state()) == "off", "Done was not off for a clash")
+  check(encode(model) == before_edit, "the clash changed the model")
+  check(text(v, "(() => { const d = [...document.querySelectorAll('.edit button')].find((b) => b.textContent === 'Done'); d.click(); return 'ok'; })()") == "ok", "Done could not be pressed")
+  check(encode(model) == before_edit, "Done saved a clash")
+  check(text(v, done_state()) == "off", "Done came back on for a clash")
+  puts "an alias clash shows the message from the alias rules and saves nothing"
+  check(text(v, "(() => { document.querySelector('.edit').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); return 'ok'; })()") == "ok", "Escape could not be sent")
+  check(wait(20000) { text(v, "document.querySelector('.edit') ? 'open' : 'closed'") == "closed" }, "Escape did not close the editor")
+
+  # A delete with Undo by click brings the row back exactly; Ctrl+Z does nothing.
+  before_delete = encode(model)
+  check(text(v, "(() => { document.querySelector('#list .brow .bacts button[aria-label^=\"Delete crates\"]').click(); return 'ok'; })()") == "ok", "the delete could not be clicked")
+  check(wait(20000) { model.deleted.size == 1 }, "the delete did not reach the model")
+  check(wait(20000) { text(v, "document.getElementById('note').hidden ? 'hidden' : 'shown'") == "shown" }, "the Undo note did not show")
+  check(text(v, "document.getElementById('note-text').textContent.includes('crates.io') + ''") == "true", "the note does not say what was deleted")
+  check(text(v, "document.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', ctrlKey: true, bubbles: true })) + ''") == "true", "Ctrl+Z could not be sent")
+  check(wait(3000) { model.deleted.size == 1 }, "Ctrl+Z changed the model")
+  check(text(v, "(() => { document.getElementById('undo').click(); return 'ok'; })()") == "ok", "Undo could not be clicked")
+  check(wait(20000) { encode(model) == before_delete }, "Undo did not restore the bookmark exactly")
+  check(wait(20000) { rows(v) == "The Rust Programming Language,crates.io,Rust Blog" }, "Undo did not bring the row back: #{rows(v)}")
+  puts "delete then Undo by click restores the bookmark exactly; Ctrl+Z changes nothing"
+
+  # The note goes after 10 seconds and the row stays in Recently deleted.
+  check(text(v, "(() => { document.querySelector('#list .brow .bacts button[aria-label^=\"Delete crates\"]').click(); return 'ok'; })()") == "ok", "the second delete could not be clicked")
+  check(wait(20000) { model.deleted.size == 1 }, "the second delete did not reach the model")
+  check(wait(20000) { text(v, "document.getElementById('note').hidden ? 'hidden' : 'shown'") == "shown" }, "the note did not show")
+  check(wait(15000) { text(v, "document.getElementById('note').hidden ? 'hidden' : 'shown'") == "hidden" }, "the note did not go after 10 seconds")
+  check(model.deleted.size == 1, "the deleted row came back after the note went")
+  puts "after 10 seconds the Undo note is gone and the row stays in Recently deleted"
+
+  # Recently deleted: the row is there with its restore; restoring puts it back in its folder.
+  check(text(v, "(() => { document.querySelector('.fi[data-folder=\"deleted\"]').click(); return 'ok'; })()") == "ok", "Recently deleted could not be chosen")
+  check(wait(20000) { rows(v) == "crates.io" }, "Recently deleted does not show the row: #{rows(v)}")
+  check(text(v, "(() => { document.querySelector('#list .brow .btn').click(); return 'ok'; })()") == "ok", "Restore could not be clicked")
+  check(wait(20000) { titles(model, rust_id).includes?("crates.io") }, "the restore did not reach the model")
+  check(wait(20000) { model.deleted.empty? }, "the restored row is still in Recently deleted")
+  puts "restoring from Recently deleted puts the row back in its folder"
+
+  # Search matches the name, the address, a tag and the alias.
+  check(text(v, "(() => { document.querySelector('.fi[data-folder=\"#{rust_id}\"]').click(); return 'ok'; })()") == "ok", "the Rust folder could not be chosen again")
+  check(wait(20000) { rows(v) == "The Rust Programming Language,crates.io,Rust Blog" }, "the Rust folder did not come back: #{rows(v)}")
+  check(text(v, search_to("news")) == "ok", "the search could not be typed")
+  check(wait(20000) { rows(v) == "Rust Blog" }, "the search for a tag did not find the row: #{rows(v)}")
+  check(text(v, search_to("typo.test")) == "ok", "the search could not be typed")
+  check(wait(20000) { rows(v) == "Typography" }, "the search for an address did not find the row: #{rows(v)}")
+  check(text(v, search_to("rustbook")) == "ok", "the search could not be typed")
+  check(wait(20000) { rows(v) == "The Rust Programming Language" }, "the search for an alias did not find the row: #{rows(v)}")
+  check(text(v, search_to("")) == "ok", "the search could not be cleared")
+  check(wait(20000) { rows(v) == "The Rust Programming Language,crates.io,Rust Blog" }, "clearing the search did not show the folder again: #{rows(v)}")
+  puts "search matches the name, the address, a tag and the alias"
+
+  # Import offers the HTML file and the sources found, and starts the one chosen.
+  check(text(v, "(() => { document.getElementById('import').click(); return 'ok'; })()") == "ok", "Import could not be clicked")
+  check(wait(20000) { text(v, "document.querySelectorAll('#sources button').length + ''") == "2" }, "Import did not offer two sources")
+  check(text(v, "[...document.querySelectorAll('#sources button')].map((b) => b.textContent.startsWith('Bookmarks HTML file') ? 'HTML' : b.textContent).join('|')") == "HTML|Chrome, Default", "the sources are not named as they should be")
+  check(text(v, "(() => { document.querySelectorAll('#sources button')[1].click(); return 'ok'; })()") == "ok", "the Chrome source could not be chosen")
+  check(wait(20000) { started == [1] }, "the Chrome source did not start an import: #{started}")
+  puts "Import offers the HTML file and the sources found, and starts the one chosen"
+
+  # A negative offset shows the list from its first row, as offset 0 does.
+  h0 = {} of String => Any
+  h0["folder"] = Any.new(ROOT_ID)
+  h0["offset"] = Any.new(0_i64)
+  first = BookmarksPage.list(h0, false)
+  hn = {} of String => Any
+  hn["folder"] = Any.new(ROOT_ID)
+  hn["offset"] = Any.new(-5_i64)
+  negative = BookmarksPage.list(hn, false)
+  check(negative.ok, "a negative offset was refused: #{negative.code}")
+  check(negative.data.as_h["rows"].as_a.size == first.data.as_h["rows"].as_a.size && negative.data.as_h["next"].as_i64 == first.data.as_h["next"].as_i64, "a negative offset did not start at the first row")
+  puts "a negative offset starts at the first row"
+
+  # A folder moved into itself, or into what is in it, is a problem: nothing is saved.
+  sub = model.add_folder("Sub", rust_id) || fail("no sub folder")
+  hm = {} of String => Any
+  hm["item"] = Any.new(rust_id)
+  hm["title"] = Any.new("Renamed")
+  hm["url"] = Any.new("")
+  hm["folder"] = Any.new(sub.id)
+  hm["alias"] = Any.new("")
+  hm["tags"] = Any.new("")
+  moved = BookmarksPage.update(hm, false)
+  check(moved.ok && moved.data.as_h["saved"].as_bool == false && moved.data.as_h["message"].as_s == "A folder cannot go inside itself.", "moving a folder into itself was not refused: #{moved.data.to_json}")
+  rust_now = model.get(rust_id) || fail("Rust is gone")
+  check(rust_now.title == "Rust" && rust_now.parent_id == ROOT_ID, "the refused move changed Rust: #{rust_now.title}, #{rust_now.parent_id}")
+  puts "a folder moved into itself is refused and nothing is saved"
+
+  # A tag with a space in it cannot be kept, and the edit says so rather than drop the tag.
+  ht = {} of String => Any
+  ht["item"] = Any.new(id_of(model, "Typography"))
+  ht["title"] = Any.new("Typography")
+  ht["url"] = Any.new("https://typo.test/")
+  ht["folder"] = Any.new(reading_id)
+  ht["alias"] = Any.new("")
+  ht["tags"] = Any.new("to read, fonts")
+  tagged = BookmarksPage.update(ht, false)
+  check(tagged.ok && tagged.data.as_h["saved"].as_bool == false && tagged.data.as_h["message"].as_s == "A tag cannot have a space in it. Put a comma between two tags.", "a tag with a space in it gave #{tagged.data.to_json}")
+  puts "a tag with a space in it is refused with a line"
+
+  layout_checks("bookmarks_view_650", 650, env, true)
+  layout_checks("bookmarks_view_1100", 1100, env, false)
+  puts "at 650 px the search placeholder fits and the folders are a row above the list with no bar; at 1100 px the placeholder fits and the folders are a column beside it"
+
+  # An address with a user name: the row and the editor show it without, and it stays until the field is changed.
+  whole = "https://www.bank.example-long@evil.example/x"
+  model.add(whole, "Named", reading_id)
+  check(text(v, search_to("evil.example")) == "ok", "the search could not be typed")
+  check(wait(20000) { rows(v) == "Named" }, "the search did not find the row: #{rows(v)}")
+  check(text(v, "document.querySelector('#list .ba').textContent") == "evil.example/x", "the row shows #{text(v, "document.querySelector('#list .ba').textContent")}")
+  check(text(v, "(() => { document.querySelector('#list button[aria-label=\"Edit Named\"]').click(); return 'ok'; })()") == "ok", "the editor could not be asked for")
+  check(wait(20000) { text(v, "document.querySelectorAll('.edit input').length + ''") != "0" }, "the editor did not show")
+  check(text(v, "document.querySelectorAll('.edit input')[1].value") == "https://evil.example/x", "the editor holds #{text(v, "document.querySelectorAll('.edit input')[1].value")}")
+  check(text(v, "(() => { document.querySelectorAll('.edit input')[0].value = 'Renamed'; [...document.querySelectorAll('.edit button')].find((b) => b.textContent === 'Done').click(); return 'ok'; })()") == "ok", "Done could not be pressed")
+  check(wait(20000) { model.by_url(whole).any? { |n| n.title == "Renamed" } }, "a new name lost the user name in the address")
+  puts "a user name in an address is not shown in its row or its editor, and is kept"
+
+  remove_folder(dir)
+  puts "bookmarks page ok"
+  0
+end
+
+exit main

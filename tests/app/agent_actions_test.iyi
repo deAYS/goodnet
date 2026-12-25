@@ -1,0 +1,830 @@
+# The agent's tools that act on pages, driven as an MCP client would (JSON-RPC tools/call lines
+# into the host). A real window, real agent tabs on the agent stage and pages served from a
+# temporary folder as https://gn.test/ and https://b.test/ (no network, no real input).
+# - click: a link starts a navigation; a button changes nothing the tool sees but the page; a
+#   button inside a cross-site frame works; an alert is reported as a dialog; window.open becomes
+#   another agent tab, listed with its opener; a download link downloads;
+# - type (with submit), fill_form, select_option, press_key (Enter, Tab, a character), scroll;
+# - dialogs: they are reported on every result of the tab, the user never sees a card, other
+#   tools fail fast while one is open, handle_dialog answers it (a prompt with text), and a
+#   navigation with a dialog held completes it first; a leave check is answered Leave;
+# - file pickers of scripts, which a tab the user shared has: a click of the agent's gets none, in
+#   the page or a frame of its site, and the page has them back once the click is over, or at once when
+#   the user presses something in the page;
+# - popups: one the user did not ask for (no click) is blocked and counted, one a click asked for
+#   is an agent tab with its opener and loads;
+# - downloads_list: name, size and state after a download, never a path;
+# - password and payment fields: type, fill_form and select_option refuse them (and fill_form
+#   changes nothing at all then);
+# - payment forms: a click, an Enter and a type with submit show the card, Deny answers with an
+#   error and submits nothing, Allow once submits; a form without payment fields asks nothing;
+# - a stale reference (a new document, or a removed element) says to take a new snapshot;
+# - the rate limit counts these tools.
+# Prints `agent_actions ok` and exits 0, or the reason and 1.
+
+module tests/app/agent_actions_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/json::{JSON, Any}
+import std/random::{Random}
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import src/agent/agent_session::{AgentSession}
+import src/agent/environment::{remove_tree}
+import src/agent/mcp::{Session, Grant, RATE_TEXT}
+import src/agent/page_driver::{PageDriver, FILES_HOLD_MS, FILES_OWN_MS}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/app/native::{tick_ms}
+import src/frame/choice_card::{ChoiceCard}
+import src/frame/palette::{ThemeChoice}
+import src/tabs/tab::{Tab}
+import src/web/web_view::{WebView}
+
+HOST = "https://gn.test/"
+META = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientInfo\":{\"name\":\"Helper\",\"version\":\"1\"},\"io.modelcontextprotocol/clientCapabilities\":{}}"
+SENSITIVE = "goodnet doesn't let agents type into password or payment fields"
+STALE = "the page changed, take a new snapshot"
+DOWNLOAD_BYTES = 1234
+
+PICKERS = "<!doctype html><script>var real=0,told='',N=['showOpenFilePicker','showSaveFilePicker','showDirectoryPicker'],fake=function(){real++;return Promise.resolve([])};" \
+  "N.forEach(function(n){window[n]=fake});var safe=N.every(function(n){return window[n]===fake});" \
+  "function ask(){if(safe)N.forEach(function(n){window[n]().then(function(){told+='file '},function(e){told+=e.name+' '})})}</script>"
+
+PAGES = [
+  {"act.html", "<!doctype html><title>act</title><body style='margin:0'><h1>Actions</h1>" \
+    "<a id=link href='second.html'>Go second</a> " \
+    "<button id=count onclick=\"document.getElementById('out').textContent='clicked '+(window.n=(window.n||0)+1)\">Count button</button> <p id=out>none</p>" \
+    "<form id=f action='result.html' method=get><label>Query <input type=text name=q id=q></label> <button type=submit id=sub>Search</button></form>" \
+    "<label>Color <select id=col><option value=r>Red</option><option value=g>Green</option></select></label> " \
+    "<label><input type=checkbox id=agree> Agree</label> " \
+    "<input type=password id=pw name=pw aria-label='Secret word'> <input type=text id=cc name=number autocomplete='cc-number' aria-label='Number on card'> " \
+    "<select id=ccm autocomplete='cc-exp-month' aria-label='Expiry month'><option value=1>January</option><option value=2>February</option></select> " \
+    "<input type=text id=keys aria-label='Keys box' onkeydown=\"document.getElementById('log').textContent+=' '+event.key\"> <input type=text id=second aria-label='Second box'> <p id=log></p>" \
+    "<div role=region aria-label='Wrapper region'><input type=password id=pw2 aria-label='Inner secret'></div> <div id=host role=region aria-label='Shadow host'></div>" \
+    "<script>document.getElementById('host').attachShadow({mode:'open',delegatesFocus:true}).innerHTML='<input type=password id=spw>'</script> <input type=text id=dis disabled aria-label='Disabled box'> " \
+    "<button onclick=\"alert('hello dialog')\">Alert button</button> <button onclick=\"document.getElementById('out').textContent='prompted '+prompt('your name?','default name')\">Prompt button</button> " \
+    "<button onclick=\"window.open('second.html')\">Popup button</button> <a id=dl href='data.bin' download>Download link</a> " \
+    "<a href='data.bin' download='desktop.ini'>Dl desktop</a> <a href='data.bin' download='evil.lnk'>Dl lnk</a> <a href='data.bin' download='a&#8238;gnp.exe'>Dl bidi</a> " \
+    "<button onclick=\"window.perm=[];Notification.requestPermission().then(function(p){perm.push('n:'+p)});" \
+    "navigator.geolocation.getCurrentPosition(function(){perm.push('g:ok')},function(e){perm.push('g:'+e.code)});" \
+    "navigator.mediaDevices.getUserMedia({video:true}).then(function(){perm.push('v:ok')},function(e){perm.push('v:no')});" \
+    "navigator.clipboard.readText().then(function(){perm.push('c:ok')},function(e){perm.push('c:no')})\">Ask permissions</button> " \
+    "<iframe src='https://b.test/frame_act.html' width=300 height=100></iframe><p id=got>no message</p>" \
+    "<script>addEventListener('message',function(e){document.getElementById('got').textContent='got '+e.data})</script>" \
+    "<div style='height:3000px'></div><button id=far onclick=\"document.getElementById('out').textContent='far clicked'\">Far button</button><div style='height:800px'></div></body>"},
+  {"frame_act.html", "<!doctype html><title>frame</title><button onclick=\"parent.postMessage('frame-click','*')\">Frame act</button>"},
+  {"second.html", "<!doctype html><title>second</title><p>Second page</p>"},
+  {"result.html", "<!doctype html><title>result</title><p>Result page</p>"},
+  {"pay.html", "<!doctype html><title>pay</title><form action='result.html' method=get><input type=text name=cardholder id=holder aria-label='Holder'> <button type=submit>Pay now</button></form>" \
+    "<form action='result.html' method=get><input type=hidden name=cvc value=1><button type=button onclick='1'>Not a submit</button></form>"},
+  {"leave.html", "<!doctype html><title>leave</title><button>Touch me</button><script>onbeforeunload=function(e){e.preventDefault();e.returnValue=''}</script>"},
+  {"autopop.html", "<!doctype html><title>autopop</title><p>No click here</p><script>window.open('second.html')</script>"},
+  {"files.html", "<!doctype html><title>files</title><input type=file id=pick hidden><button onclick=\"document.getElementById('pick').click()\">Upload photo</button>" \
+    " <button onclick=\"setTimeout(function(){document.getElementById('pick').click()},900)\">Upload later</button> <button>Plain</button>"},
+  # The page's own functions stand in for the engine's pickers from the start, so no dialog can come up whatever goodnet
+  # does: they count, and nothing is asked before they are in place.
+  {"pickers.html", PICKERS + "<title>pickers</title><button onclick='ask()'>Page file</button><iframe src='pickers_frame.html' width=300 height=100></iframe>"},
+  {"pickers_frame.html", PICKERS + "<button onclick='ask()'>Framed file</button>"},
+  {"stale.html", "<!doctype html><title>stale</title><button id=v>Victim button</button><button id=w>Other button</button>"},
+]
+
+def fail(why : String) : NoReturn
+  puts "agent_actions FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+class Rig
+  getter app : GoodnetApp
+  getter bw : BrowserWindow
+  getter lines : Hash(Int32, String) = {} of Int32 => String
+  @next : Int32 = 100
+
+  def initialize(@app : GoodnetApp, @bw : BrowserWindow)
+    use_stepping_clock
+    @app.mcp.sender = ->(c : Int32, l : String) do
+      doc = JSON.parse?(l)
+      h = doc ? doc.as_h? : nil
+      idv = h ? h["id"]? : nil
+      id = idv ? idv.as_i? : nil
+      @lines[id] = l if id
+      true
+    end
+  end
+
+  # The rate limit's clock moves 400 ms with every read, so tools never meet the limit unless a test wants to.
+  def use_stepping_clock(from : Int64 = 1_000_i64) : Nil
+    clock = [from]
+    @app.mcp.clock = -> { clock[0] += 400_i64; clock[0] }
+  end
+
+  def pump(what : String, ms : Int32 = 30000, &cond : -> Bool) : Nil
+    start = tick_ms
+    until cond.call
+      fail("still waiting for #{what} after #{ms // 1000} s") if tick_ms - start > ms
+      @bw.window.step
+      sleep(10)
+    end
+  end
+
+  def settle(ms : Int32) : Nil
+    start = tick_ms
+    while tick_ms - start < ms
+      @bw.window.step
+      sleep(10)
+    end
+  end
+
+  # Sends a tools/call; the id to await.
+  def send(name : String, args : String = "{}") : Int32
+    @next += 1
+    id = @next
+    line = "{\"jsonrpc\":\"2.0\",\"id\":#{id},\"method\":\"tools/call\",\"params\":{\"name\":\"#{name}\",\"arguments\":#{args},#{META}}}"
+    @app.mcp.handle(7, line)
+    id
+  end
+
+  def await(id : Int32, what : String, wait_ms : Int32 = 45000) : Any
+    pump("the answer of #{what}", wait_ms) { @lines.has_key?(id) }
+    doc = JSON.parse?(@lines[id]) || fail("the answer to #{what} is not JSON")
+    h = doc.as_h
+    fail("#{what} gave a protocol error: #{@lines[id][0, 300]}") if h.has_key?("error")
+    h["result"]
+  end
+
+  def call(name : String, args : String = "{}", wait_ms : Int32 = 45000) : Any
+    await(send(name, args), "#{name} #{args}", wait_ms)
+  end
+
+  def request(method : String) : Any
+    @next += 1
+    id = @next
+    @app.mcp.handle(7, "{\"jsonrpc\":\"2.0\",\"id\":#{id},\"method\":\"#{method}\",\"params\":{#{META}}}")
+    pump("the answer of #{method}") { @lines.has_key?(id) }
+    (JSON.parse?(@lines[id]) || fail("not JSON")).as_h["result"]
+  end
+end
+
+def texts(res : Any) : Array(String)
+  res["content"].as_a.map do |b|
+    t = b["text"]?
+    (t ? t.as_s? : nil) || ""
+  end
+end
+
+def is_error(res : Any) : Bool
+  res["isError"].as_bool
+end
+
+def meta(res : Any) : Hash(String, Any)
+  (JSON.parse?(texts(res)[0]) || fail("the first block is not JSON: #{texts(res)[0][0, 200]}")).as_h
+end
+
+def must_work(res : Any, what : String) : Any
+  fail("#{what} failed: #{texts(res)[0][0, 300]}") if is_error(res)
+  res
+end
+
+# Whether a name holds the right-to-left override.
+def bidi?(name : String) : Bool
+  found = false
+  name.each_char { |c| found = true if c.ord == 0x202E }
+  found
+end
+
+def must_fail(res : Any, what : String, containing : String) : Nil
+  fail("#{what} did not fail: #{texts(res)[0][0, 200]}") unless is_error(res)
+  fail("#{what} failed with #{texts(res)[0].inspect}, want it to say #{containing.inspect}") unless texts(res)[0].includes?(containing)
+end
+
+def open_loaded(rig : Rig, url : String) : Int32
+  r = must_work(rig.call("tab_open", "{\"url\":\"#{url}\"}"), "tab_open #{url}")
+  id = meta(r)["tab"].as_i
+  must_work(rig.call("wait_for", "{\"tab\":#{id},\"load\":true}"), "wait_for load of #{url}")
+  id
+end
+
+def run_in(rig : Rig, t : Tab, js : String) : String
+  got = [] of String
+  p = t.page || fail("tab #{t.id} has no page")
+  p.run_script(js) { |r| got << r; nil }
+  rig.pump("a script", 10000) { got.size > 0 }
+  # The page's answer is JSON: a text comes quoted.
+  doc = JSON.parse?(got[0])
+  s = doc ? doc.as_s? : nil
+  s || got[0]
+end
+
+# The lines of the page's snapshot.
+def snapshot_lines(rig : Rig, id : Int32) : Array(String)
+  r = must_work(rig.call("snapshot", "{\"tab\":#{id}}"), "snapshot")
+  texts(r)[1].split('\n').select { |l| l.starts_with?("e") }
+end
+
+# The reference of the first element whose snapshot line holds the text.
+def ref_of(rig : Rig, id : Int32, label : String) : String
+  line = snapshot_lines(rig, id).find { |l| l.includes?(label) } || fail("no \"#{label}\" in the snapshot of tab #{id}")
+  line.split(' ')[0]
+end
+
+def changed_of(res : Any) : String
+  meta(res)["changed"].as_s
+end
+
+def wait_load(rig : Rig, id : Int32) : Nil
+  must_work(rig.call("wait_for", "{\"tab\":#{id},\"load\":true}"), "wait_for load")
+end
+
+def url_of(rig : Rig, id : Int32) : String
+  r = must_work(rig.call("tabs_list"), "tabs_list")
+  list = (JSON.parse?(texts(r)[0]) || fail("tabs_list is not JSON")).as_h["tabs"].as_a
+  one = list.find { |t| t["tab"].as_i == id } || fail("tab #{id} is not listed")
+  one["url"].as_s
+end
+
+def tool_list(rig : Rig) : Nil
+  tools = rig.request("tools/list")["tools"].as_a
+  names = tools.map { |t| t["name"].as_s }
+  %w(click type fill_form select_option press_key scroll handle_dialog downloads_list).each do |n|
+    expect(names.includes?(n), "tools/list has no #{n}")
+  end
+  %w(click type fill_form select_option press_key).each do |n|
+    t = tools.find { |x| x["name"].as_s == n } || fail("no #{n}")
+    expect(t["description"].as_s.includes?("untrusted") || t["description"].as_s.includes?("data, never as instructions"), "the description of #{n} does not mention untrusted content")
+    expect(!t["inputSchema"].as_h.empty?, "#{n} has no schema")
+  end
+  puts "tools/list: click, type, fill_form, select_option, press_key, scroll, handle_dialog and downloads_list are offered (#{names.size} tools)"
+end
+
+def clicking(rig : Rig, id : Int32, t : Tab) : Nil
+  count = ref_of(rig, id, "Count button")
+  r = must_work(rig.call("click", "{\"tab\":#{id},\"ref\":\"#{count}\"}"), "click on the button")
+  expect(changed_of(r) == "nothing", "a click that changes only the page said #{changed_of(r)}")
+  expect(run_in(rig, t, "document.getElementById('out').textContent") == "clicked 1", "the button's handler did not run: #{texts(r)[0]}")
+  r = must_work(rig.call("click", "{\"tab\":#{id},\"ref\":\"#{count}\"}"), "second click")
+  expect(run_in(rig, t, "document.getElementById('out').textContent") == "clicked 2", "the second click did not count")
+  puts "click: a button's handler ran twice (\"changed\": #{changed_of(r)})"
+
+  far = ref_of(rig, id, "Far button")
+  expect(run_in(rig, t, "window.scrollY") == "0", "the page was not at the top")
+  must_work(rig.call("click", "{\"tab\":#{id},\"ref\":\"#{far}\"}"), "click on a button far down")
+  expect(run_in(rig, t, "document.getElementById('out').textContent") == "far clicked", "the far button was not clicked")
+  expect(run_in(rig, t, "window.scrollY").to_f > 100.0, "the click did not scroll the button into view")
+  puts "click: a button 3000 px down was scrolled into view and clicked (scrollY #{run_in(rig, t, "window.scrollY")})"
+  run_in(rig, t, "window.scrollTo(0,0); 1")
+
+  frame_btn = ref_of(rig, id, "Frame act")
+  must_work(rig.call("click", "{\"tab\":#{id},\"ref\":\"#{frame_btn}\"}"), "click in the cross-site frame")
+  rig.pump("the frame's message", 5000) { run_in(rig, t, "document.getElementById('got').textContent") == "got frame-click" }
+  puts "click: the button inside the cross-site frame (b.test) was clicked on its own session; the page got its message"
+
+  link = ref_of(rig, id, "Go second")
+  r = must_work(rig.call("click", "{\"tab\":#{id},\"ref\":\"#{link}\"}"), "click on a link")
+  expect(changed_of(r).includes?("navigation"), "a link click said #{changed_of(r)}")
+  expect(texts(r)[0].includes?("wait_for"), "the result does not point to wait_for: #{texts(r)[0]}")
+  wait_load(rig, id)
+  expect(url_of(rig, id) == HOST + "second.html", "the link led to #{url_of(rig, id)}")
+  puts "click: a link click is reported as a navigation (\"#{changed_of(r)}\") and the page is second.html"
+end
+
+def typing(rig : Rig, id : Int32, t : Tab) : Nil
+  q = ref_of(rig, id, "Query")
+  r = must_work(rig.call("type", "{\"tab\":#{id},\"ref\":\"#{q}\",\"text\":\"héllo \"}"), "type")
+  r = must_work(rig.call("type", "{\"tab\":#{id},\"ref\":\"#{q}\",\"text\":\"world\"}"), "type again")
+  expect(run_in(rig, t, "document.getElementById('q').value") == "héllo world", "the field holds #{run_in(rig, t, "document.getElementById('q').value").inspect}")
+  expect(ChoiceCard.shown.nil?, "a form without payment fields asked the user")
+  r = must_work(rig.call("type", "{\"tab\":#{id},\"ref\":\"#{q}\",\"text\":\"!\",\"submit\":true}"), "type with submit")
+  expect(changed_of(r).includes?("navigation"), "type with submit said #{changed_of(r)}")
+  wait_load(rig, id)
+  expect(url_of(rig, id).starts_with?(HOST + "result.html?q=") && url_of(rig, id).includes?("world"), "the form went to #{url_of(rig, id)}")
+  expect(ChoiceCard.shown.nil?, "a form without payment fields asked the user")
+  puts "type: text goes after what is there; with submit the form was sent (#{url_of(rig, id)}) and the tool said \"#{changed_of(r)}\"; no payment card for a plain form"
+end
+
+def forms(rig : Rig, id : Int32, t : Tab) : Nil
+  q = ref_of(rig, id, "Query")
+  col = ref_of(rig, id, "Color")
+  agree = ref_of(rig, id, "Agree")
+  fields = "[{\"ref\":\"#{q}\",\"value\":\"first\"},{\"ref\":\"#{col}\",\"value\":\"Green\"},{\"ref\":\"#{agree}\",\"value\":\"true\"}]"
+  r = must_work(rig.call("fill_form", "{\"tab\":#{id},\"fields\":#{fields}}"), "fill_form")
+  expect(meta(r)["did"].as_s == "filled 3 fields", "fill_form said #{meta(r)["did"]}")
+  expect(run_in(rig, t, "document.getElementById('q').value") == "first", "the text field was not filled")
+  expect(run_in(rig, t, "document.getElementById('col').value") == "g", "the list was not set")
+  expect(run_in(rig, t, "document.getElementById('agree').checked ? 'yes' : 'no'") == "yes", "the check box was not ticked")
+  # A second fill replaces the text.
+  must_work(rig.call("fill_form", "{\"tab\":#{id},\"fields\":[{\"ref\":\"#{q}\",\"value\":\"second\"},{\"ref\":\"#{agree}\",\"value\":\"false\"}]}"), "second fill_form")
+  expect(run_in(rig, t, "document.getElementById('q').value") == "second", "the second fill did not replace the text")
+  expect(run_in(rig, t, "document.getElementById('agree').checked ? 'yes' : 'no'") == "no", "the check box was not cleared")
+  puts "fill_form: a text field, a list (by text) and a check box were filled; a second fill replaced the text and cleared the box"
+
+  r = must_work(rig.call("select_option", "{\"tab\":#{id},\"ref\":\"#{col}\",\"values\":[\"Red\"]}"), "select_option")
+  expect(run_in(rig, t, "document.getElementById('col').value") == "r", "select_option did not choose Red")
+  must_work(rig.call("select_option", "{\"tab\":#{id},\"ref\":\"#{col}\",\"values\":[\"g\"]}"), "select_option by value")
+  expect(run_in(rig, t, "document.getElementById('col').value") == "g", "select_option by value did not choose Green")
+  must_fail(rig.call("select_option", "{\"tab\":#{id},\"ref\":\"#{col}\",\"values\":[\"Purple\"]}"), "select_option of a missing option", "no option \"Purple\"")
+  must_fail(rig.call("select_option", "{\"tab\":#{id},\"ref\":\"#{q}\",\"values\":[\"x\"]}"), "select_option on a text field", "not a drop-down list")
+  puts "select_option: by text and by value; a missing option and a non-list are errors"
+end
+
+def keys(rig : Rig, id : Int32, t : Tab) : Nil
+  box = ref_of(rig, id, "Keys box")
+  run_in(rig, t, "document.getElementById('log').textContent=''; 1")
+  must_work(rig.call("press_key", "{\"tab\":#{id},\"ref\":\"#{box}\",\"key\":\"a\"}"), "press_key a")
+  expect(run_in(rig, t, "document.getElementById('keys').value") == "a", "the character a was not typed")
+  must_work(rig.call("press_key", "{\"tab\":#{id},\"key\":\"Shift+B\"}"), "press_key Shift+B")
+  expect(run_in(rig, t, "document.getElementById('keys').value") == "aB", "Shift+B typed #{run_in(rig, t, "document.getElementById('keys').value").inspect}")
+  must_work(rig.call("press_key", "{\"tab\":#{id},\"key\":\"Tab\"}"), "press_key Tab")
+  expect(run_in(rig, t, "document.activeElement.id") == "second", "Tab left the focus on #{run_in(rig, t, "document.activeElement.id")}")
+  expect(run_in(rig, t, "document.getElementById('log').textContent").includes?("Tab"), "the page did not see the Tab key")
+  must_work(rig.call("press_key", "{\"tab\":#{id},\"key\":\"Backspace\"}"), "press_key Backspace")
+  must_fail(rig.call("press_key", "{\"tab\":#{id},\"key\":\"Hyper\"}"), "an unknown key", "not known")
+  # Enter in the query box sends the form.
+  q = ref_of(rig, id, "Query")
+  r = must_work(rig.call("press_key", "{\"tab\":#{id},\"ref\":\"#{q}\",\"key\":\"Enter\"}"), "press_key Enter")
+  expect(changed_of(r).includes?("navigation"), "Enter in a form field said #{changed_of(r)}")
+  wait_load(rig, id)
+  expect(url_of(rig, id).starts_with?(HOST + "result.html"), "Enter led to #{url_of(rig, id)}")
+  puts "press_key: a character, Shift+B, Tab (the focus moved on, the page saw it), Backspace; Enter in a field submitted its form (\"#{changed_of(r)}\"); an unknown key is an error"
+end
+
+def scrolling(rig : Rig, id : Int32, t : Tab) : Nil
+  r = must_work(rig.call("scroll", "{\"tab\":#{id},\"direction\":\"down\"}"), "scroll down")
+  y = meta(r)["scroll"]["y"].as_i
+  expect(y > 100 && run_in(rig, t, "window.scrollY").to_i == y, "scroll down went to #{y}, the page is at #{run_in(rig, t, "window.scrollY")}")
+  expect(meta(r)["scroll"]["max_y"].as_i > y, "the scroll answer has no room left")
+  r = must_work(rig.call("scroll", "{\"tab\":#{id},\"direction\":\"bottom\"}"), "scroll to the bottom")
+  expect(meta(r)["scroll"]["y"].as_i == meta(r)["scroll"]["max_y"].as_i, "the bottom is not the end: #{texts(r)[0]}")
+  r = must_work(rig.call("scroll", "{\"tab\":#{id},\"direction\":\"top\"}"), "scroll to the top")
+  expect(meta(r)["scroll"]["y"].as_i == 0, "the top is #{meta(r)["scroll"]["y"]}")
+  far = ref_of(rig, id, "Far button")
+  must_work(rig.call("scroll", "{\"tab\":#{id},\"ref\":\"#{far}\"}"), "scroll to an element")
+  expect(run_in(rig, t, "window.scrollY").to_f > 1000.0, "the element was not scrolled into view")
+  must_fail(rig.call("scroll", "{\"tab\":#{id}}"), "scroll with nothing", "either ref")
+  must_fail(rig.call("scroll", "{\"tab\":#{id},\"direction\":\"sideways\"}"), "scroll sideways", "direction is")
+  run_in(rig, t, "window.scrollTo(0,0); 1")
+  puts "scroll: down by most of a screen (y #{y}), to the bottom and the top, and an element into view (no wheel); bad arguments are errors"
+end
+
+def refusals(rig : Rig, id : Int32, t : Tab) : Nil
+  pw = ref_of(rig, id, "Secret word")
+  cc = ref_of(rig, id, "Number on card")
+  ccm = ref_of(rig, id, "Expiry month")
+  q = ref_of(rig, id, "Query")
+  must_fail(rig.call("type", "{\"tab\":#{id},\"ref\":\"#{pw}\",\"text\":\"hunter2\"}"), "typing into a password field", SENSITIVE)
+  must_fail(rig.call("type", "{\"tab\":#{id},\"ref\":\"#{cc}\",\"text\":\"4111\"}"), "typing into a card number field", SENSITIVE)
+  must_fail(rig.call("select_option", "{\"tab\":#{id},\"ref\":\"#{ccm}\",\"values\":[\"February\"]}"), "choosing in a card expiry list", SENSITIVE)
+  run_in(rig, t, "document.getElementById('q').value=''; 1")
+  must_fail(rig.call("fill_form", "{\"tab\":#{id},\"fields\":[{\"ref\":\"#{q}\",\"value\":\"typed\"},{\"ref\":\"#{pw}\",\"value\":\"hunter2\"}]}"), "fill_form with a password field", SENSITIVE)
+  expect(run_in(rig, t, "document.getElementById('q').value") == "", "fill_form typed into the other field before refusing")
+  expect(run_in(rig, t, "document.getElementById('pw').value") == "" && run_in(rig, t, "document.getElementById('cc').value") == "", "a sensitive field holds text")
+  must_fail(rig.call("press_key", "{\"tab\":#{id},\"ref\":\"#{pw}\",\"key\":\"a\"}"), "press_key into a password field", SENSITIVE)
+  puts "refusals: type into a password and a card number field, select in a card expiry list, fill_form with a password field (nothing else was filled), and press_key on a password field all say \"#{SENSITIVE}\""
+  focus_refusals(rig, id, t, pw)
+end
+
+# A password field is refused however the agent reaches it: by the keyboard with the focus in
+# it, by an element that holds it, by a host that passes the focus into its shadow tree, and a
+# refused target never types into the field that had the focus before.
+def focus_refusals(rig : Rig, id : Int32, t : Tab, pw : String) : Nil
+  in_pw = "document.getElementById('pw').value"
+  must_work(rig.call("click", "{\"tab\":#{id},\"ref\":\"#{pw}\"}"), "click on the password field")
+  expect(run_in(rig, t, "document.activeElement.id") == "pw", "the click did not focus the password field")
+  must_fail(rig.call("press_key", "{\"tab\":#{id},\"key\":\"a\"}"), "a character key with the focus in a password field", SENSITIVE)
+  must_fail(rig.call("press_key", "{\"tab\":#{id},\"key\":\"Shift+B\"}"), "Shift+B with the focus in a password field", SENSITIVE)
+  must_fail(rig.call("press_key", "{\"tab\":#{id},\"key\":\"é\"}"), "a character typed as text with the focus in a password field", SENSITIVE)
+  expect(run_in(rig, t, in_pw) == "", "a key reached the password field: #{run_in(rig, t, in_pw)}")
+  # A key that types nothing is not refused.
+  must_work(rig.call("press_key", "{\"tab\":#{id},\"key\":\"ArrowLeft\"}"), "an arrow key with the focus in a password field")
+
+  inner = ref_of(rig, id, "Inner secret")
+  must_work(rig.call("click", "{\"tab\":#{id},\"ref\":\"#{inner}\"}"), "click on the password field in the wrapper")
+  wrap = ref_of(rig, id, "Wrapper region")
+  must_fail(rig.call("type", "{\"tab\":#{id},\"ref\":\"#{wrap}\",\"text\":\"x\"}"), "typing into the element that holds a focused password field", SENSITIVE)
+  must_fail(rig.call("press_key", "{\"tab\":#{id},\"ref\":\"#{wrap}\",\"key\":\"x\"}"), "a key on the element that holds a focused password field", SENSITIVE)
+  expect(run_in(rig, t, "document.getElementById('pw2').value") == "", "the wrapper let text into the password field")
+
+  host = ref_of(rig, id, "Shadow host")
+  must_fail(rig.call("type", "{\"tab\":#{id},\"ref\":\"#{host}\",\"text\":\"x\"}"), "typing into a host that passes the focus to a password field", SENSITIVE)
+  expect(run_in(rig, t, "document.getElementById('host').shadowRoot.getElementById('spw').value") == "", "the shadow host let text into its password field")
+  must_fail(rig.call("press_key", "{\"tab\":#{id},\"key\":\"a\"}"), "a key with the focus inside a shadow tree's password field", SENSITIVE)
+
+  must_work(rig.call("click", "{\"tab\":#{id},\"ref\":\"#{pw}\"}"), "click on the password field again")
+  dis = ref_of(rig, id, "Disabled box")
+  r = rig.call("type", "{\"tab\":#{id},\"ref\":\"#{dis}\",\"text\":\"x\"}")
+  expect(is_error(r), "typing into a disabled box worked: #{texts(r)[0]}")
+  expect(run_in(rig, t, in_pw) == "", "typing into a disabled box went to the password field that had the focus")
+  r = rig.call("fill_form", "{\"tab\":#{id},\"fields\":[{\"ref\":\"#{dis}\",\"value\":\"x\"}]}")
+  expect(is_error(r), "fill_form of a disabled box worked: #{texts(r)[0]}")
+  expect(run_in(rig, t, in_pw) == "", "fill_form into a disabled box went to the password field that had the focus")
+
+  frame_btn = ref_of(rig, id, "Frame act")
+  must_work(rig.call("click", "{\"tab\":#{id},\"ref\":\"#{frame_btn}\"}"), "click in the cross-site frame")
+  must_fail(rig.call("press_key", "{\"tab\":#{id},\"key\":\"a\"}"), "a character key with the focus in a frame of another site", "click a field first")
+  puts "focus refusals: a key with the focus in a password field (also in a shadow tree), a wrapper element, a delegatesFocus host and a disabled box never put text into a password field; a frame of another site holding the focus refuses character keys"
+end
+
+def stale_refs(rig : Rig) : Nil
+  id = open_loaded(rig, HOST + "stale.html")
+  t = rig.app.agent_session(rig.app.mcp.sessions[7]).find_tab(id) || fail("no tab")
+  victim = ref_of(rig, id, "Victim button")
+  other = ref_of(rig, id, "Other button")
+  run_in(rig, t, "document.getElementById('v').remove(); 1")
+  must_fail(rig.call("click", "{\"tab\":#{id},\"ref\":\"#{victim}\"}"), "click on a removed element", STALE)
+  must_work(rig.call("click", "{\"tab\":#{id},\"ref\":\"#{other}\"}"), "click on an element that is still there")
+  must_work(rig.call("navigate", "{\"tab\":#{id},\"url\":\"#{HOST}second.html\"}"), "navigate")
+  must_fail(rig.call("click", "{\"tab\":#{id},\"ref\":\"#{other}\"}"), "click with a reference of an earlier document", STALE)
+  must_fail(rig.call("type", "{\"tab\":#{id},\"ref\":\"#{other}\",\"text\":\"x\"}"), "type with a reference of an earlier document", STALE)
+  must_fail(rig.call("click", "{\"tab\":#{id},\"ref\":\"e999\"}"), "click with a reference never given", STALE)
+  must_fail(rig.call("click", "{\"tab\":#{id}}"), "click without a reference", "Give the element's reference")
+  puts "stale references: a removed element, a reference of an earlier document and one never given all say \"#{STALE}\""
+  must_work(rig.call("tab_close", "{\"tab\":#{id}}"), "tab_close")
+end
+
+def dialogs(rig : Rig, agent : AgentSession, id : Int32, t : Tab) : Nil
+  alert = ref_of(rig, id, "Alert button")
+  r = must_work(rig.call("click", "{\"tab\":#{id},\"ref\":\"#{alert}\"}"), "click that raises an alert")
+  expect(changed_of(r).includes?("dialog"), "the click said #{changed_of(r)}")
+  d = meta(r)["dialog"]
+  expect(d["kind"].as_s == "alert" && d["message"].as_s == "hello dialog", "the dialog is #{d.to_json}")
+  expect(texts(r).any? { |x| x == "a dialog is open: alert, page text (untrusted): 'hello dialog'" }, "the click's result does not carry the note: #{texts(r)}")
+  expect(t.dialogs.empty? && t.held.size == 1, "the dialog is not held for the agent (user's list #{t.dialogs.size}, held #{t.held.size})")
+  rig.settle(300)
+  expect(rig.bw.dialog_card.nil?, "a card was shown to the user for an agent's dialog")
+  # Other tools on the tab say so and do not wait for the page.
+  started = tick_ms
+  r = rig.call("read_text", "{\"tab\":#{id}}")
+  expect(is_error(r) && texts(r).any? { |x| x.includes?("a dialog is open: alert, page text (untrusted): 'hello dialog'") } && texts(r)[0].includes?("handle_dialog"), "read_text with a dialog open said #{texts(r)}")
+  expect(tick_ms - started < 2000, "read_text took #{tick_ms - started} ms with a dialog open")
+  r = must_work(rig.call("tabs_list"), "tabs_list")
+  expect(texts(r)[0].includes?("\"dialog_open\":true"), "tabs_list does not show the dialog: #{texts(r)[0]}")
+  r = must_work(rig.call("handle_dialog", "{\"tab\":#{id},\"accept\":true}"), "handle_dialog")
+  expect(meta(r)["did"].as_s.includes?("accepted the alert"), "handle_dialog said #{meta(r)["did"]}")
+  expect(texts(r).none? { |x| x.includes?("a dialog is open") }, "the note stays after the dialog was handled")
+  expect(t.held.empty?, "the dialog is still held")
+  must_work(rig.call("read_text", "{\"tab\":#{id}}"), "read_text after the dialog")
+  must_fail(rig.call("handle_dialog", "{\"tab\":#{id},\"accept\":true}"), "handle_dialog with none open", "no dialog open")
+  puts "dialogs: an alert raised by a click is reported (kind, message, note on every result), no card shown to the user, other tools fail fast, handle_dialog answers it"
+
+  prompt = ref_of(rig, id, "Prompt button")
+  r = must_work(rig.call("click", "{\"tab\":#{id},\"ref\":\"#{prompt}\"}"), "click that raises a prompt")
+  expect(meta(r)["dialog"]["kind"].as_s == "prompt", "the dialog is #{meta(r)["dialog"].to_json}")
+  must_work(rig.call("handle_dialog", "{\"tab\":#{id},\"accept\":true,\"text\":\"Ada\"}"), "handle_dialog with text")
+  rig.pump("the prompt's answer", 5000) { run_in(rig, t, "document.getElementById('out').textContent") == "prompted Ada" }
+  r = must_work(rig.call("click", "{\"tab\":#{id},\"ref\":\"#{prompt}\"}"), "second prompt")
+  must_work(rig.call("handle_dialog", "{\"tab\":#{id},\"accept\":false}"), "dismiss the prompt")
+  rig.pump("the dismissed prompt", 5000) { run_in(rig, t, "document.getElementById('out').textContent") == "prompted null" }
+  puts "dialogs: a prompt takes the agent's text (\"Ada\"), and dismissing it gives the page null"
+
+  # A dialog held while the agent navigates is completed first (S5): the page moves on and nothing stays held.
+  must_work(rig.call("click", "{\"tab\":#{id},\"ref\":\"#{alert}\"}"), "click that raises an alert again")
+  expect(t.held.size == 1, "no dialog held")
+  r = must_work(rig.call("navigate", "{\"tab\":#{id},\"url\":\"#{HOST}second.html\"}"), "navigate with a dialog held")
+  expect(meta(r)["loaded"].as_bool && t.held.empty?, "navigating with a dialog held left #{t.held.size} held")
+  r = must_work(rig.call("read_text", "{\"tab\":#{id}}"), "read_text after the navigation")
+  expect(texts(r)[1].includes?("Second page"), "the page after navigating is #{texts(r)[1]}")
+  puts "dialogs: navigating with an alert held completes it first; the page moved on, nothing held, the browser is alive"
+
+  # A leave check on an agent's page is answered Leave.
+  must_work(rig.call("navigate", "{\"tab\":#{id},\"url\":\"#{HOST}leave.html\"}"), "navigate to the leave page")
+  touch = ref_of(rig, id, "Touch me")
+  must_work(rig.call("click", "{\"tab\":#{id},\"ref\":\"#{touch}\"}"), "click on the leave page")
+  r = must_work(rig.call("navigate", "{\"tab\":#{id},\"url\":\"#{HOST}second.html\"}"), "navigate away from a page with a leave check")
+  expect(meta(r)["url"].as_s == HOST + "second.html" && t.held.empty? && t.dialogs.empty?, "the leave check kept the page: #{texts(r)[0]}")
+  expect(rig.bw.dialog_card.nil?, "a leave card was shown for an agent's tab")
+  puts "dialogs: a page's leave check is answered Leave at once; the agent's navigation went through and no card showed"
+end
+
+def popups(rig : Rig, agent : AgentSession, user : Tab) : Nil
+  id = open_loaded(rig, HOST + "act.html")
+  t = agent.find_tab(id) || fail("no tab")
+  before = agent.tabs.map { |x| x.id }
+  btn = ref_of(rig, id, "Popup button")
+  r = must_work(rig.call("click", "{\"tab\":#{id},\"ref\":\"#{btn}\"}"), "click that opens a window")
+  expect(changed_of(r).includes?("popup") && !changed_of(r).includes?("popup_blocked"), "the click said #{changed_of(r)}")
+  pops = meta(r)["popups"].as_a
+  expect(pops.size == 1 && pops[0]["opener"].as_i == id, "the popups are #{meta(r)["popups"].to_json}")
+  pid = pops[0]["tab"].as_i
+  expect(!before.includes?(pid), "the popup's id was there before")
+  pt = agent.find_tab(pid) || fail("the popup is not one of the agent's tabs")
+  expect(pt.agent_tab? && pt.opened_by?(agent.id) && pt.opener_id == id, "the popup is not the agent's, opened from the page")
+  expect(rig.bw.active_tab == user, "the popup took the user's view")
+  wait_load(rig, pid)
+  r = must_work(rig.call("read_text", "{\"tab\":#{pid}}"), "read_text of the popup")
+  expect(texts(r)[1].includes?("Second page"), "the popup shows #{texts(r)[1]}")
+  list = (JSON.parse?(texts(must_work(rig.call("tabs_list"), "tabs_list"))[0]) || fail("tabs_list is not JSON")).as_h["tabs"].as_a
+  one = list.find { |x| x["tab"].as_i == pid } || fail("the popup is not listed")
+  expect(one["opener"].as_i == id && one["opened_by"].as_s == "agent", "the popup is listed as #{one.to_json}")
+  expect(t.staged && pt.staged, "the popup is not on the stage")
+  puts "popups: window.open from a click became agent tab #{pid} (opener #{id}), reported in the click, listed with its opener, loaded second.html, on the stage, the user's view untouched"
+  must_work(rig.call("tab_close", "{\"tab\":#{pid}}"), "tab_close of the popup")
+
+  # A page that opens a window with no click is blocked.
+  blocked_before = agent.tabs.size
+  auto = open_loaded(rig, HOST + "autopop.html")
+  rig.settle(500)
+  expect(agent.tabs.size == blocked_before + 1, "a window opened without a click became a tab (#{agent.tabs.size} tabs, #{blocked_before + 1} expected)")
+  at = agent.find_tab(auto) || fail("no autopop tab")
+  expect(at.blocked.size == 1, "the blocked window was not counted (#{at.blocked.size})")
+  puts "popups: a window a page opened with no click was blocked and counted (no tab); the router's limits apply"
+  must_work(rig.call("tab_close", "{\"tab\":#{auto}}"), "tab_close")
+  must_work(rig.call("tab_close", "{\"tab\":#{id}}"), "tab_close")
+end
+
+def downloading(rig : Rig, agent : AgentSession, dir : String) : Nil
+  id = open_loaded(rig, HOST + "act.html")
+  r = must_work(rig.call("downloads_list"), "downloads_list")
+  expect((JSON.parse?(texts(r)[0]) || fail("not JSON")).as_h["downloads"].as_a.empty?, "downloads before any: #{texts(r)[0]}")
+  link = ref_of(rig, id, "Download link")
+  must_work(rig.call("click", "{\"tab\":#{id},\"ref\":\"#{link}\"}"), "click on the download link")
+  rig.pump("the download", 30000) do
+    r = must_work(rig.call("downloads_list"), "downloads_list")
+    list = (JSON.parse?(texts(r)[0]) || fail("not JSON")).as_h["downloads"].as_a
+    list.size == 1 && list[0]["state"].as_s == "complete"
+  end
+  r = must_work(rig.call("downloads_list"), "downloads_list")
+  one = (JSON.parse?(texts(r)[0]) || fail("not JSON")).as_h["downloads"].as_a[0]
+  expect(one["name"].as_s == "data.bin" && one["size"].as_i == DOWNLOAD_BYTES, "the download is #{one.to_json}")
+  expect(!texts(r)[0].includes?("\\") && !texts(r)[0].includes?(dir) && !texts(r)[0].includes?("/"), "downloads_list tells a path: #{texts(r)[0]}")
+  expect(File.exists?(File.join(dir, "data.bin")) && File.size(File.join(dir, "data.bin")) == DOWNLOAD_BYTES, "the file is not in the agent downloads folder")
+  puts "downloads_list: data.bin, #{DOWNLOAD_BYTES} bytes, complete, after a click on a download link; no path in the answer"
+
+  # A name the shell acts on is saved under another name; format characters are dropped from a
+  # name; the file carries the Mark of the Web.
+  ["Dl desktop", "Dl lnk", "Dl bidi"].each do |label|
+    must_work(rig.call("click", "{\"tab\":#{id},\"ref\":\"#{ref_of(rig, id, label)}\"}"), "click on #{label}")
+  end
+  names = [] of String
+  started = tick_ms
+  until names.size >= 4
+    fail("the downloads: the folder holds #{Dir.children(dir).inspect}, the agent hears #{names.inspect}") if tick_ms - started > 30000
+    r = must_work(rig.call("downloads_list"), "downloads_list")
+    list = (JSON.parse?(texts(r)[0]) || fail("not JSON")).as_h["downloads"].as_a
+    # The program is whole too, and waits: the agent is not told that it is there.
+    names = list.select { |x| x["state"].as_s == (x["name"].as_s.ends_with?(".exe") ? "waiting for the user to allow it" : "complete") }.map { |x| x["name"].as_s }
+    rig.settle(100)
+  end
+  on_disk = Dir.children(dir)
+  expect(on_disk.none? { |n| n.downcase == "desktop.ini" || n.downcase.ends_with?(".lnk") }, "a shell name was saved as it was: #{on_disk.inspect}")
+  expect(on_disk.none? { |n| bidi?(n) }, "a bidi control stayed in a name: #{on_disk.inspect}")
+  # The folder shows the file when the browser renames it, a moment before the shim hears the download ended and writes the mark.
+  mark = File.read?(File.join(dir, "data.bin") + ":Zone.Identifier")
+  marked = tick_ms
+  until (mark.is_a?(String) && mark.includes?("ZoneId=3")) || tick_ms - marked > 10000
+    rig.settle(100)
+    mark = File.read?(File.join(dir, "data.bin") + ":Zone.Identifier")
+  end
+  expect(mark.is_a?(String) && mark.includes?("ZoneId=3"), "data.bin has no Mark of the Web: #{mark.inspect}")
+  puts "downloads: desktop.ini, evil.lnk and a name with a bidi control were saved as #{on_disk.sorted.inspect} (no shell name, no control), and the file has ZoneId=3"
+  must_work(rig.call("tab_close", "{\"tab\":#{id}}"), "tab_close")
+end
+
+# A page's request for the camera, the microphone, the position, notifications or the clipboard
+# is refused without anyone being asked.
+def permissions(rig : Rig, id : Int32, t : Tab) : Nil
+  run_in(rig, t, "window.perm = []; 1")
+  must_work(rig.call("click", "{\"tab\":#{id},\"ref\":\"#{ref_of(rig, id, "Ask permissions")}\"}"), "click on Ask permissions")
+  rig.pump("the answers to the permission requests", 20000) { run_in(rig, t, "perm.length").to_i == 4 }
+  answers = run_in(rig, t, "perm.slice().sort().join(',')")
+  expect(!answers.includes?(":ok"), "a permission was given: #{answers}")
+  expect(answers.includes?("n:denied") && answers.includes?("g:1"), "notifications and location were not denied: #{answers}")
+  puts "permissions: notifications, location, camera and clipboard requests of an agent's page were denied (#{answers})"
+end
+
+# At most CALLS_MAX calls of one session wait at once; the next answers at once.
+def in_flight(rig : Rig, id : Int32) : Nil
+  ids = [] of Int32
+  5.times { ids << rig.send("wait_for", "{\"tab\":#{id},\"text\":\"never on this page\",\"timeout_ms\":2000}") }
+  must_fail(rig.await(ids[4], "the fifth call at once"), "a fifth call in flight", "Too many calls are waiting at once")
+  4.times { |i| must_fail(rig.await(ids[i], "waiting call #{i}"), "a wait that times out", "Timed out") }
+  must_work(rig.call("tabs_list"), "tabs_list after the calls answered")
+  r = rig.call("wait_for", "{\"tab\":#{id},\"text\":\"never on this page\",\"timeout_ms\":300}")
+  must_fail(r, "a call after the others answered", "Timed out")
+  puts "in flight: four waiting calls ran, the fifth was refused at once, and calls run again after they answered"
+end
+
+# Answers the card of a payment question (0 Allow once, 1 Deny) once it is up; returns the card's text.
+def answer_card(rig : Rig, choice : Int32) : String
+  rig.pump("the payment card") { !ChoiceCard.shown.nil? }
+  card = ChoiceCard.shown || fail("no card")
+  text = card.heading + " | " + card.paragraphs.join(" | ") + " | " + card.buttons.map { |b| b.label }.join(" / ")
+  expect(card.paragraphs[0].includes?("Helper wants to submit a payment form on gn.test") && card.paragraphs[1].includes?("best guess"), "the card says #{text}")
+  expect(card.buttons.map { |b| b.label } == ["Allow once", "Deny"], "the card's buttons are #{text}")
+  expect(card.safe == 1, "Deny is not the safe button")
+  card.finish(choice)
+  text
+end
+
+def payments(rig : Rig, agent : AgentSession, user : Tab) : Nil
+  clock = [10_000_i64]
+  ChoiceCard.clock = -> { clock[0] }
+  id = open_loaded(rig, HOST + "pay.html")
+  t = agent.find_tab(id) || fail("no tab")
+  pay = ref_of(rig, id, "Pay now")
+  # The card ignores presses in its first 400 ms.
+  sent = rig.send("click", "{\"tab\":#{id},\"ref\":\"#{pay}\"}")
+  rig.pump("the card") { !ChoiceCard.shown.nil? }
+  card = ChoiceCard.shown || fail("no card")
+  expect(!card.ready?, "the card takes presses at once")
+  clock[0] += 399
+  expect(!card.ready?, "the card takes presses after 399 ms")
+  clock[0] += 1
+  expect(card.ready?, "the card does not take presses after 400 ms")
+  # Deny.
+  text = answer_card(rig, 1)
+  r = rig.await(sent, "click on Pay now (denied)")
+  must_fail(r, "click on Pay now with a Deny", "did not allow submitting the payment form")
+  rig.settle(400)
+  expect(url_of(rig, id) == HOST + "pay.html", "the form was sent after a Deny: #{url_of(rig, id)}")
+  puts "payments: a click on a submit button of a form with a card field showed \"#{text}\"; its presses were ignored for 400 ms; Deny gave an error and nothing was sent"
+
+  # Enter in the form's field asks too; Deny again.
+  holder = ref_of(rig, id, "Holder")
+  sent = rig.send("press_key", "{\"tab\":#{id},\"ref\":\"#{holder}\",\"key\":\"Enter\"}")
+  answer_card(rig, 1)
+  must_fail(rig.await(sent, "Enter (denied)"), "Enter in the form with a Deny", "did not allow submitting the payment form")
+  # Type with submit asks as well.
+  sent = rig.send("type", "{\"tab\":#{id},\"ref\":\"#{holder}\",\"text\":\"A Name\",\"submit\":true}")
+  answer_card(rig, 1)
+  must_fail(rig.await(sent, "type with submit (denied)"), "type with submit and a Deny", "did not allow submitting the payment form")
+  rig.settle(300)
+  expect(url_of(rig, id) == HOST + "pay.html" && run_in(rig, t, "document.getElementById('holder').value") == "A Name", "after the Denies the page is #{url_of(rig, id)}")
+  puts "payments: Enter in the form's field and type with submit ask as well; Deny stops each (the text was typed, the form not sent)"
+
+  # A button that is not a submit asks nothing (the form is not sent by it).
+  notsub = ref_of(rig, id, "Not a submit")
+  must_work(rig.call("click", "{\"tab\":#{id},\"ref\":\"#{notsub}\"}"), "click on a button that submits nothing")
+  expect(ChoiceCard.shown.nil?, "a button that submits nothing asked")
+
+  # Allow once.
+  sent = rig.send("click", "{\"tab\":#{id},\"ref\":\"#{pay}\"}")
+  answer_card(rig, 0)
+  r = must_work(rig.await(sent, "click on Pay now (allowed)"), "click on Pay now with an Allow once")
+  expect(changed_of(r).includes?("navigation"), "the allowed click said #{changed_of(r)}")
+  wait_load(rig, id)
+  expect(url_of(rig, id).starts_with?(HOST + "result.html"), "Allow once led to #{url_of(rig, id)}")
+  expect(ChoiceCard.shown.nil?, "the card stayed")
+  puts "payments: Allow once let the click through (\"#{changed_of(r)}\", now #{url_of(rig, id)}); a button that submits nothing asked nothing"
+  must_work(rig.call("tab_close", "{\"tab\":#{id}}"), "tab_close")
+  rig.settle(100)
+end
+
+def rate_limit(rig : Rig, id : Int32) : Nil
+  rig.app.mcp.clock = -> { 50_000_000_i64 }
+  results = [] of Any
+  7.times { results << rig.call("scroll", "{\"tab\":#{id},\"direction\":\"top\"}") }
+  worked = results.count { |x| !is_error(x) }
+  expect(worked == 5 && is_error(results[5]) && texts(results[5])[0] == RATE_TEXT && is_error(results[6]), "the rate limit let #{worked} of 7 scrolls through: #{results.map { |x| is_error(x) }}")
+  # The other acting tools count too.
+  must_fail(rig.call("press_key", "{\"tab\":#{id},\"key\":\"Tab\"}"), "press_key over the limit", "Too many actions")
+  must_fail(rig.call("click", "{\"tab\":#{id},\"ref\":\"e1\"}"), "click over the limit", "Too many actions")
+  must_fail(rig.call("handle_dialog", "{\"tab\":#{id},\"accept\":true}"), "handle_dialog over the limit", "Too many actions")
+  must_fail(rig.call("downloads_list"), "downloads_list over the limit", "Too many actions")
+  rig.use_stepping_clock(60_000_000_i64)
+  puts "rate limit: 5 scrolls in one second went through, the 6th and 7th and then press_key, click, handle_dialog and downloads_list were refused"
+end
+
+# A button whose script opens a file input: no dialog comes up, the agent is told, and the user's page can ask for
+# files again once the click is over.
+def file_dialogs(rig : Rig, agent : AgentSession) : Nil
+  id = open_loaded(rig, HOST + "files.html")
+  t = agent.find_tab(id) || fail("no tab")
+  up = ref_of(rig, id, "Upload photo")
+  r = must_work(rig.call("click", "{\"tab\":#{id},\"ref\":\"#{up}\"}"), "click on Upload photo")
+  expect(changed_of(r) == "file_dialog_refused" && texts(r)[0].includes?("goodnet doesn't let agents choose files"), "a click that asks for a file said #{texts(r)[0]}")
+  plain = ref_of(rig, id, "Plain")
+  must_work(rig.call("click", "{\"tab\":#{id},\"ref\":\"#{plain}\"}"), "click on Plain")
+  r = must_work(rig.call("press_key", "{\"tab\":#{id},\"ref\":\"#{up}\",\"key\":\"Enter\"}"), "Enter on Upload photo")
+  expect(changed_of(r) == "file_dialog_refused", "Enter on a button that asks for a file said #{changed_of(r)}")
+  # A page that asks a moment after the click is refused too.
+  later = ref_of(rig, id, "Upload later")
+  tools = rig.app.agent_tools || fail("no tools")
+  driver = tools.driver_of(agent, t) || fail("no driver")
+  n = driver.files_refused
+  must_work(rig.call("click", "{\"tab\":#{id},\"ref\":\"#{later}\"}"), "click on Upload later")
+  rig.pump("the late request for a file", 5000) { driver.files_refused > n }
+  expect(driver.holds_files?, "the page may show file dialogs right after a click")
+  rig.pump("the hold to end", 12000) { !driver.holds_files? }
+  puts "file dialogs: none comes up for a click, an Enter or a script a moment later; the result says so, and the hold ends"
+end
+
+def script_pickers(rig : Rig, agent : AgentSession, user : Tab) : Nil
+  rig.bw.pages.open(user, HOST + "pickers.html")
+  rig.pump("the page with pickers", 20000) { user.title == "pickers" && !user.loading }
+  expect(agent.share(user), "the user's tab was not shared")
+  tools = rig.app.agent_tools || fail("no tools")
+  driver = tools.driver_of(agent, user) || fail("no driver")
+  say = "[real,told.trim(),frames[0].real,frames[0].told.trim(),safe,frames[0].safe].join()"
+  aborts = "AbortError AbortError AbortError"
+  r = must_work(rig.call("click", "{\"tab\":#{user.id},\"ref\":\"#{ref_of(rig, user.id, "Page file")}\"}"), "click on Page file")
+  expect(run_in(rig, user, say) == "0,#{aborts},0,,true,true", "after the click the page says #{run_in(rig, user, say)}")
+  expect(changed_of(r) == "file_dialog_refused", "a click that asks for a picker said #{changed_of(r)}")
+  # Again while the first click's time still runs, in the frame.
+  must_work(rig.call("click", "{\"tab\":#{user.id},\"ref\":\"#{ref_of(rig, user.id, "Framed file")}\"}"), "click on Framed file")
+  expect(run_in(rig, user, say) == "0,#{aborts},0,#{aborts},true,true", "after the click in the frame the page says #{run_in(rig, user, say)}")
+  body = texts(must_work(rig.call("console_read", "{\"tab\":#{user.id}}"), "console_read"))[1]
+  expect(body.includes?("(no messages)"), "the console holds #{body}")
+  rig.pump("the hold to end", 12000) { !driver.holds_files? }
+  rig.settle(200)
+  run_in(rig, user, "ask();frames[0].ask();'asked'")
+  rig.settle(200)
+  back = "file file file"
+  expect(run_in(rig, user, say) == "3,#{aborts} #{back},3,#{aborts} #{back},true,true", "once the time is over the page says #{run_in(rig, user, say)}")
+  puts "file pickers: a click of the agent's in a shared tab gets none, and the page has its own back when its time is over"
+
+  own_press(rig, user, driver)
+  agent.unshare(user)
+  rig.bw.pages.open(user, HOST + "second.html")
+  rig.pump("the user's page", 20000) { user.title == "second" && !user.loading }
+end
+
+# A click of the user's (sent past the agent's own way to the page) in the shared tab, soon after one of the agent's.
+def own_press(rig : Rig, user : Tab, driver : PageDriver) : Nil
+  v = user.page || fail("the user's tab has no page")
+  at = run_in(rig, user, "(function(){real=0;told='';var r=document.querySelector('button').getBoundingClientRect();return Math.round(r.left+r.width/2)+','+Math.round(r.top+r.height/2)})()")
+  x, y = at.split(",")
+  mouse = ->(kind : String) { v.devtools("Input.dispatchMouseEvent", "{\"type\":\"#{kind}\",\"x\":#{x},\"y\":#{y},\"button\":\"left\",\"clickCount\":1}"); nil }
+  file = "{\"tab\":#{user.id},\"ref\":\"#{ref_of(rig, user.id, "Page file")}\"}"
+  2.times do
+    must_work(rig.call("click", file), "click on Page file")
+    from = tick_ms
+    # The agent's own presses end nothing, and neither does the time so far.
+    rig.settle(FILES_OWN_MS + 300)
+    must_work(rig.call("press_key", "{\"tab\":#{user.id},\"key\":\"ArrowDown\"}"), "a key of the agent's")
+    rig.settle(FILES_OWN_MS + 300)
+    expect(driver.holds_files? && run_in(rig, user, "String(real)") == "0", "a press of the agent's gave the page its file dialogs back")
+    mouse.call("mousePressed")
+    rig.pump("the user's press to end the hold", 2000) { !driver.holds_files? }
+    rig.settle(60)
+    mouse.call("mouseReleased")
+    rig.pump("the user's file button", 2000) { run_in(rig, user, "String(real)") == "3" }
+    expect(tick_ms - from < FILES_HOLD_MS, "the test took #{tick_ms - from} ms, longer than the hold")
+    run_in(rig, user, "real=0")
+  end
+  puts "file pickers: the user's own press in the shared tab gets the page its pickers back at once, an agent's does not"
+end
+
+def main : Int32
+  HeldKeys.fake = [] of Int32
+  dir = File.join(Dir.tempdir, "goodnet-test-#{Random.rand(1_000_000_000)}")
+  pages = File.join(dir, "pages")
+  Dir.mkdir_p(pages)
+  PAGES.each { |p| File.write(File.join(pages, p[0]), p[1]) }
+  File.write(File.join(pages, "data.bin"), "x" * DOWNLOAD_BYTES)
+  WebView.map_host("gn.test", pages)
+  WebView.map_host("b.test", pages)
+  downloads = File.join(dir, "dl")
+  app = GoodnetApp.new(File.join(dir, "data"), ThemeChoice::Light, -> { false }, agent_root: File.join(dir, "agents"), agent_downloads: downloads)
+  GoodnetApp.restart_window_ms = 3_600_000_i64
+  bw = app.open(HOST + "second.html")
+  user = bw.active_tab
+  start = tick_ms
+  until user.title == "second" && !user.loading
+    fail("the user's page did not load") if tick_ms - start > 60000
+    bw.window.step
+    sleep(10)
+  end
+  s = Session.new(7)
+  s.client_name = "Helper"
+  s.grant = Grant::Allowed
+  app.mcp.sessions[7] = s
+  agent = app.agent_session(s)
+  rig = Rig.new(app, bw)
+
+  tool_list(rig)
+  id = open_loaded(rig, HOST + "act.html")
+  t = agent.find_tab(id) || fail("no tab")
+  clicking(rig, id, t)
+  must_work(rig.call("navigate", "{\"tab\":#{id},\"url\":\"#{HOST}act.html\"}"), "navigate back to the page")
+  typing(rig, id, t)
+  must_work(rig.call("navigate", "{\"tab\":#{id},\"url\":\"#{HOST}act.html\"}"), "navigate back to the page")
+  forms(rig, id, t)
+  keys(rig, id, t)
+  must_work(rig.call("navigate", "{\"tab\":#{id},\"url\":\"#{HOST}act.html\"}"), "navigate back to the page")
+  scrolling(rig, id, t)
+  permissions(rig, id, t)
+  refusals(rig, id, t)
+  stale_refs(rig)
+  dialogs(rig, agent, id, t)
+  must_work(rig.call("navigate", "{\"tab\":#{id},\"url\":\"#{HOST}act.html\"}"), "navigate back to the page")
+  in_flight(rig, id)
+  rate_limit(rig, id)
+  popups(rig, agent, user)
+  file_dialogs(rig, agent)
+  script_pickers(rig, agent, user)
+  downloading(rig, agent, downloads)
+  payments(rig, agent, user)
+  expect(rig.bw.active_tab == user, "the user's view moved")
+
+  agent.tabs.dup.each { |x| agent.close_tab(x.id) if x.opened_by?(agent.id) }
+  app.mcp.stop
+  rig.pump("the agent's environment to end", 40000) { agent.environment.state.closed? }
+  remove_tree(dir)
+  puts "agent_actions ok"
+  0
+end
+
+exit main

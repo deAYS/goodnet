@@ -1,0 +1,173 @@
+# The window material (appearance.material). Solid is the default and keeps the old swap chain: a
+# window made Solid has no see-through client area, no composition and the IGNORE alpha mode. Mica
+# and Acrylic make a window with a see-through client area (composition, premultiplied, the system
+# backdrop attribute 2 or 3, the frame's fills see-through down to clear pixels while the page stays
+# opaque; the fills themselves are in material_fills_test and material_contrast_test). An
+# unknown name is refused; a private window, High Contrast and a Windows older than 11 get Solid;
+# a change reaches the open windows and the ones made after it (how an open window goes from one to
+# another is in material_live_test). Off-screen windows and a fake clock.
+# Prints `material ok` and exits 0, or the reason and 1.
+
+module tests/frame/material_test
+
+import std/json::{Any}
+import github.com/tuntii/kilim/kilim/clock::{Clock}
+import src/app/browser_window::{BrowserWindow}
+import src/app/native::{backdrop_attribute, os_build}
+import src/settings/schema::{find_setting, ApplyWhen}
+import src/frame/material::{Material, material_for, material_supported?, backdrop_type, frame_fill, BACKDROP_REACH}
+import src/tabs/tab_events::{WindowKind}
+import tests/support/record_rig::{Folders, make_app}
+
+START = 100000.0
+PERIOD = 10.0
+WM_SETTINGCHANGE = 0x001A_u32
+
+def fail(why : String) : NoReturn
+  puts "material FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+# Steps a window's loop a few fake frames, so its first frame is drawn and presented.
+def run(bw : BrowserWindow) : Nil
+  t = Clock.now_ms
+  6.times do
+    t += PERIOD
+    Clock.fake = t
+    bw.window.step
+  end
+end
+
+def composed?(bw : BrowserWindow) : Bool
+  bw.window.canvas.composition?
+end
+
+# How opaque the title row is in the frame the window draws, 0 to 255.
+def row_alpha(bw : BrowserWindow) : Int32
+  ui = bw.window.ui
+  pixels = bw.window.canvas.capture_alpha(8, 8) { ui.repaint_all; ui.frame; nil }
+  (pixels[2 * 8 + 2] >> 24).to_i32
+end
+
+def main : Int32
+  f = Folders.new("material")
+  app = make_app(f)
+  Clock.fake_period = PERIOD
+  Clock.fake = START
+
+  # The default: Solid, the old swap chain and nothing asked of DWM.
+  solid = app.open
+  run(solid)
+  expect(solid.material == Material::Solid, "the default window is not Solid")
+  expect(!solid.window.translucent?, "a Solid window has a see-through client area")
+  expect(!composed?(solid), "a Solid window is on a composition swap chain")
+  expect(solid.window.canvas.alpha_mode == 3_u32, "a Solid window's swap chain is not IGNORE")
+  expect(backdrop_attribute(solid.window) == 0, "a Solid window asks DWM for a backdrop")
+  puts "the default window keeps the old swap chain"
+
+  # Windows draws its own title bar, with its window buttons, where the frame is extended from the top.
+  expect(BACKDROP_REACH.top == 0 && BACKDROP_REACH.bottom == 0 && BACKDROP_REACH.right == 0, "the frame is extended from another side than the left")
+  expect(BACKDROP_REACH.left > 32767, "the frame does not reach over the widest window")
+  puts "the frame is extended from the left side alone"
+
+  # The setting: an unknown name is refused, and the setting is known as a live one.
+  expect(!app.choose_setting("appearance.material", Any.new("glass")), "an unknown material was accepted")
+  entry = find_setting("appearance.material")
+  fail("appearance.material is not a setting") if entry.nil?
+  expect(entry.apply == ApplyWhen::Live, "the material is not a live setting")
+  puts "an unknown material is refused"
+
+  # Mica: a window made now is see-through, the attribute is 2, the title row is washed and the page is not.
+  row_solid = row_alpha(solid)
+  expect(app.choose_setting("appearance.material", Any.new("mica")), "mica was not saved")
+  mica = app.open
+  run(mica)
+  if app.high_contrast || !material_supported?(os_build)
+    puts "material: Mica is not in use on this Windows or theme; the checks for it are skipped"
+  else
+    expect(mica.material == Material::Mica, "the new window is not Mica")
+    expect(mica.window.translucent?, "a Mica window has no see-through client area")
+    expect(composed?(mica), "a Mica window is not on a composition swap chain")
+    expect(mica.window.canvas.alpha_mode == 1_u32, "a Mica window's swap chain is not premultiplied")
+    expect(backdrop_attribute(mica.window) == 2, "a Mica window's backdrop attribute is #{backdrop_attribute(mica.window)}, not 2")
+    expect(frame_fill(app.palette, Material::Mica).a < 255_u8, "the washed frame fill is opaque")
+    expect(frame_fill(app.palette, Material::Solid).a == 255_u8, "the frame fill is not opaque without a backdrop")
+    expect(app.palette.surface.a == 255_u8 && app.palette.primary.a == 255_u8 && app.palette.field.a == 255_u8, "a tab, page or field fill is see-through")
+    # What the window draws, not only what it was asked for: nothing opaque lies under the row's fill.
+    expect(row_alpha(mica) == frame_fill(app.palette, Material::Mica).a.to_i32, "a Mica window's title row is #{row_alpha(mica)} of 255 opaque: something under the fill hides the backdrop")
+    expect(row_solid == 255, "a Solid window's title row is see-through")
+    run(solid)
+    expect(solid.material == Material::Mica && composed?(solid) && backdrop_attribute(solid.window) == 2, "the change did not reach the window that was open")
+    expect(row_alpha(solid) == row_alpha(mica), "the window that was open has a title row #{row_alpha(solid)} of 255 opaque, a new one #{row_alpha(mica)}")
+    puts "a Mica window is see-through with a washed frame"
+
+    # Behind another window, left to Windows (appearance.material_behind off; tests/frame/material_behind_test has it on),
+    # Windows shows one plain grey, so the frame has its own colours; active again, it lets the
+    # backdrop through. The same without Windows' transparency effects, at once and in a window that is open.
+    washed = frame_fill(app.palette, Material::Mica).a.to_i32
+    expect(app.choose_setting("appearance.material_behind", Any.new(false)), "the material behind other windows was not saved")
+    mica.activated(false)
+    run(mica)
+    expect(row_alpha(mica) == 255, "behind another window the title row is #{row_alpha(mica)} of 255 opaque")
+    mica.activated(true)
+    run(mica)
+    expect(row_alpha(mica) == washed, "active again, the title row is #{row_alpha(mica)} of 255 opaque, want #{washed}")
+    on = [false]
+    app.transparency = -> { on[0] }
+    app.message(mica, WM_SETTINGCHANGE, 0_u64, 0_i64)
+    expect(row_alpha(mica) == 255, "without transparency effects the title row is see-through")
+    mica.activated(true)
+    expect(row_alpha(mica) == 255, "activation made the title row see-through without transparency effects")
+    on[0] = true
+    app.message(mica, WM_SETTINGCHANGE, 0_u64, 0_i64)
+    expect(row_alpha(mica) == washed, "the transparency effects came back and the title row is #{row_alpha(mica)} of 255 opaque")
+    puts "behind another window, or without transparency effects, the frame has its own solid colours"
+  end
+
+  # Acrylic, and back to Solid: each change reaches the windows made after it, and the ones that were open.
+  expect(app.choose_setting("appearance.material", Any.new("acrylic")), "acrylic was not saved")
+  acrylic = app.open
+  run(acrylic)
+  if !app.high_contrast && material_supported?(os_build)
+    expect(backdrop_attribute(acrylic.window) == 3, "an Acrylic window's backdrop attribute is not 3")
+    expect(backdrop_attribute(solid.window) == 3 && backdrop_attribute(mica.window) == 3, "Acrylic did not reach the open windows")
+  end
+  expect(app.choose_setting("appearance.material", Any.new("solid")), "solid was not saved")
+  back = app.open
+  run(back)
+  expect(back.material == Material::Solid && !composed?(back), "a window made Solid after a change is not Solid")
+  [solid, mica, acrylic].each do |bw|
+    run(bw)
+    expect(bw.material == Material::Solid && !composed?(bw) && bw.window.canvas.alpha_mode == 3_u32 && row_alpha(bw) == 255, "an open window is not Solid again")
+    expect(backdrop_attribute(bw.window) == 0, "an open window that is Solid again asks DWM for a backdrop")
+  end
+  puts "a change of material reaches the open windows and the ones made after it"
+
+  # A private window is Solid whatever the setting says, or is changed to.
+  expect(app.choose_setting("appearance.material", Any.new("mica")), "mica was not saved for the private check")
+  pv = app.open(nil, WindowKind::Private)
+  run(pv)
+  expect(pv.material == Material::Solid && !composed?(pv), "a private window is not Solid")
+  expect(app.choose_setting("appearance.material", Any.new("acrylic")), "acrylic was not saved for the private check")
+  run(pv)
+  expect(pv.material == Material::Solid && !composed?(pv) && row_alpha(pv) == 255, "a change of material reached an open private window")
+  puts "a private window stays Solid"
+
+  # The rules that decide the material, on any machine: build, privacy and High Contrast.
+  expect(material_for(Material::Mica, 19045, false, false) == Material::Solid, "Windows 10 got Mica")
+  expect(material_for(Material::Acrylic, 22620, false, false) == Material::Solid, "a build before 22621 got Acrylic")
+  expect(material_for(Material::Mica, 22621, false, false) == Material::Mica, "Windows 11 22H2 did not get Mica")
+  expect(material_for(Material::Mica, 26100, false, true) == Material::Solid, "High Contrast got Mica")
+  expect(material_for(Material::Acrylic, 26100, true, false) == Material::Solid, "a private window got Acrylic")
+  expect(backdrop_type(Material::Solid) == 1 && backdrop_type(Material::Mica) == 2 && backdrop_type(Material::Acrylic) == 3, "the backdrop types are not 1, 2 and 3")
+  puts "the build, privacy and High Contrast rules hold"
+
+  puts "material ok"
+  0
+end
+
+exit main

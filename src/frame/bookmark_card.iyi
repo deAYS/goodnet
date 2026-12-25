@@ -1,0 +1,988 @@
+# The card of a saved page: Name (selected, so typing renames), Address, Folder, Tags and
+# Alias, with Remove and Done. It is a kept popup under the star that never takes the
+# keyboard; the window hands it the keys and the typed text (BookmarkKeys). Enter or Done
+# closes it with the edits (Done waits while the alias clashes or the address cannot be opened, its field ringed; Enter on a focused Remove presses Remove; Name holds 512 characters and Address 8 KB), Escape and a click outside
+# close it keeping the bookmark and the edits made so far, Remove deletes the bookmark and
+# leaves an Undo note. The folder box lists the folders used last, then "Choose folder…"
+# (the whole tree, inside the card) and "New folder…"; tags are suggested from the tags
+# already used; the alias is checked as it is typed.
+
+module src/frame/bookmark_card
+
+import github.com/tuntii/kilim/kilim/geom::{Rect, Size}
+import github.com/tuntii/kilim/kilim/canvas::{Canvas, Color, Shape}
+import github.com/tuntii/kilim/kilim/widget::{Widget, Context}
+import github.com/tuntii/kilim/kilim/event::*
+import github.com/tuntii/kilim/kilim/popup::{Popup}
+import github.com/tuntii/kilim/kilim/textbox::{Textbox}
+import github.com/tuntii/kilim/kilim/theme::{Theme, PADDING}
+import src/app/browser_window::{BrowserWindow, BookmarkKeys}
+import src/app/native::{tick_ms}
+import src/frame/card_keys::{VK_TAB, VK_RETURN, VK_ESCAPE, VK_SPACE, VK_UP, VK_DOWN, edit_key}
+import src/frame/consent_card::{CLICK_DELAY_MS}
+import src/frame/dialog_card::{message_lines}
+import src/frame/folder_tree::{FolderPanel, PanelItem, PanelKind, PANEL_ROW_H}
+import src/frame/icons::{Pen, GRID, CardGlyph}
+import src/frame/palette::{Palette}
+import src/frame/restore_note::{RestoreNote, undo_delete}
+import src/frame/text_fit::{fit_text}
+import src/store/aliases::{AliasProblem, alias_problem, search_shortcut?}
+import src/nav/url_parts::{display_url, edited_url}
+import src/store/bookmarks::{Bookmarks, BookmarkNode, ROOT_ID, ROOT_TITLE, TOP_ID, TITLE_MAX, URL_MAX, clean_tags, bookmark_url?}
+
+pub CARD_W = 372_f32
+PAD = 16_f32
+HEAD_GAP = 14_f32
+LABEL_W = 58_f32
+COL_GAP = 10_f32
+ROW_GAP = 8_f32
+FIELD_H = 30_f32
+FIELD_RADIUS = 7_f32
+ALIAS_W = 112_f32
+FOOT_GAP = 16_f32
+FOOT_PAD = 14_f32
+ACTION_RADIUS = 8_f32
+GHOST_PAD = 10_f32
+ACTION_PAD = 16_f32
+GLYPH = 14_f32
+STAR = 16_f32
+HINT_LINES = 3
+PANEL_GAP = 4_f32
+TAG_SUGGESTIONS = 3
+RING_ALPHA = 191_u8
+pub RECENT_HEADING = "Used last"
+pub CHOOSE_FOLDER = "Choose folder…"
+pub NEW_FOLDER = "New folder…"
+TOO_DEEP = "A folder cannot go that deep."
+NO_FOLDER = "The folder could not be made."
+pub HEADING_ADDED = "Bookmark added"
+pub HEADING_EDIT = "Edit bookmark"
+pub ALIAS_PLACEHOLDER = "Optional"
+pub REMOVED_NOTE = "Bookmark deleted"
+pub ALIAS_CHANGED_NOTE = "Alias changed"
+pub ALIAS_CLEARED_NOTE = "Alias removed"
+
+# A line of the 1 px edge or the 1.5 px ring inside a rounded rectangle.
+def ring(c : Canvas, r : Rect, radius : Float32, ink : Color, w : Float32) : Nil
+  h = w / 2
+  k = (radius - h) * 0.5522847_f32
+  x0 = r.x + h
+  y0 = r.y + h
+  x1 = r.x + r.w - h
+  y1 = r.y + r.h - h
+  rad = radius - h
+  s = Shape.new
+  s.move_to(x0 + rad, y0)
+  s.line_to(x1 - rad, y0)
+  s.cubic_to(x1 - rad + k, y0, x1, y0 + rad - k, x1, y0 + rad)
+  s.line_to(x1, y1 - rad)
+  s.cubic_to(x1, y1 - rad + k, x1 - rad + k, y1, x1 - rad, y1)
+  s.line_to(x0 + rad, y1)
+  s.cubic_to(x0 + rad - k, y1, x0, y1 - rad + k, x0, y1 - rad)
+  s.line_to(x0, y0 + rad)
+  s.cubic_to(x0, y0 + rad - k, x0 + rad - k, y0, x0 + rad, y0)
+  s.close
+  c.stroke_shape(s, ink, w)
+end
+
+def field_edge(c : Canvas, r : Rect, p : Palette, focused : Bool, bad : Bool) : Nil
+  if bad
+    ring(c, r, FIELD_RADIUS, p.warn, 1.5_f32)
+  elsif focused
+    f = p.theme.focus_ring
+    ring(c, r, FIELD_RADIUS, Color.new(f.r, f.g, f.b, RING_ALPHA), 1.5_f32)
+  else
+    ring(c, r, FIELD_RADIUS, p.line, 1_f32)
+  end
+end
+
+# A text field of the card: a rounded fill with a thin edge, an accent ring while it has the
+# keys and a warning ring while its text is not acceptable.
+pub class CardField < Textbox
+  property bad : Bool = false
+  # The most the field takes while typing or pasting, in characters and in bytes; 0: no limit.
+  property max_chars : Int32 = 0
+  property max_bytes : Int32 = 0
+  @palette : -> Palette
+  @hint : String
+
+  def initialize(@palette : -> Palette, @hint : String, text : String, on_change : (String -> Nil)? = nil)
+    super(@hint, text, on_change, nil)
+  end
+
+  pub def preferred(c : Canvas) : Size
+    Size.new(0_f32, FIELD_H)
+  end
+
+  # An edit clears the warning ring and is cut to the limits.
+  pub def handle(e : Event, ui : Context) : Bool
+    before = @edit.text
+    taken = super
+    clamp
+    @bad = false if @edit.text != before
+    taken
+  end
+
+  # Cuts what was typed or pasted past the limits.
+  def clamp : Nil
+    t = @edit.text
+    return if (@max_chars <= 0 || t.size <= @max_chars) && (@max_bytes <= 0 || t.bytesize <= @max_bytes)
+    n = 0
+    bytes = 0
+    cut = String.build do |b|
+      t.each_char do |ch|
+        break if @max_chars > 0 && n >= @max_chars
+        break if @max_bytes > 0 && bytes + ch.bytesize > @max_bytes
+        b << ch
+        n += 1
+        bytes += ch.bytesize
+      end
+    end
+    self.text = cut
+    self.caret = cut.size
+  end
+
+  # What the empty field says.
+  pub def placeholder : String
+    @hint
+  end
+
+  pub def draw(c : Canvas) : Nil
+    p = @palette.call
+    t = p.theme
+    c.fill_round_rect(bounds, FIELD_RADIUS, focused ? p.field_focused : p.field)
+    field_edge(c, bounds, p, focused, @bad)
+    ty = bounds.y + ((bounds.h - c.line_height) / 2).round
+    c.push_clip(bounds.inset(PADDING / 2))
+    sr : Rect? = nil
+    if sel = @edit.selection
+      x0 = text_x
+      xa = x0 + c.measure(@edit.prefix(sel[0])).w
+      xb = x0 + c.measure(@edit.prefix(sel[1])).w
+      sr = Rect.new(xa, ty, xb - xa, c.line_height)
+      c.fill_rect(sr, t.selection)
+    end
+    if @edit.size == 0
+      c.text(bounds.x + PADDING, ty, @hint, t.muted)
+    else
+      c.text(text_x, ty, @edit.text, t.fg)
+      if (r = sr) && t.selection_text_differs?
+        c.push_clip(r)
+        c.text(text_x, ty, @edit.text, t.selection_text)
+        c.pop_clip
+      end
+    end
+    if focused && caret_visible
+      if r = caret_rect
+        c.line(r.x, r.y, r.x, r.y + r.h, t.fg)
+      end
+    end
+    c.pop_clip
+  end
+end
+
+# The folder box: the folder's name between its glyph and a chevron. A click or Space opens
+# the list of folders.
+pub class FolderBox < Widget
+  property label : String = ""
+  @palette : -> Palette
+  @open : Proc(Nil)
+
+  def initialize(@palette : -> Palette, @open : Proc(Nil))
+  end
+
+  pub def focusable? : Bool
+    true
+  end
+
+  pub def preferred(c : Canvas) : Size
+    Size.new(0_f32, FIELD_H)
+  end
+
+  pub def focus_changed : Nil
+    invalidate
+  end
+
+  pub def handle(e : Event, ui : Context) : Bool
+    case e
+    when MouseDown
+      return false unless e.button.left?
+      self.pressed = true
+      true
+    when MouseUp
+      return false unless pressed
+      self.pressed = false
+      @open.call if bounds.contains?(e.x, e.y)
+      true
+    when KeyDown
+      return false unless e.key.space? || e.key.down?
+      @open.call unless e.repeat
+      true
+    else
+      false
+    end
+  end
+
+  pub def draw(c : Canvas) : Nil
+    p = @palette.call
+    b = bounds
+    c.fill_round_rect(b, FIELD_RADIUS, focused ? p.field_focused : p.field)
+    field_edge(c, b, p, focused, false)
+    gy = b.y + ((b.h - GLYPH) / 2).round
+    Pen.new(b.x + 9, gy, GLYPH / GRID).draw_card(c, CardGlyph::Folder, p.muted)
+    Pen.new(b.x + b.w - 9 - GLYPH, gy, GLYPH / GRID).draw_card(c, CardGlyph::Chevron, p.muted)
+    x = b.x + 9 + GLYPH + 7
+    room = b.w - (x - b.x) - 9 - GLYPH - 4
+    c.text(x, b.y + ((b.h - c.line_height) / 2).round, fit_text(c, @label, room), p.text)
+  end
+end
+
+# Remove (plain) and Done (the main button). A press in the first 400 ms after the card
+# opened is ignored, and a switched-off button ignores everything.
+pub class CardAction < Widget
+  getter label : String
+  getter primary : Bool
+  @palette : -> Palette
+  @action : Proc(Nil)
+  @ready : Proc(Bool)
+  @on : Proc(Bool)
+
+  def initialize(@label : String, @primary : Bool, @palette : -> Palette, @ready : Proc(Bool), @on : Proc(Bool), @action : Proc(Nil))
+  end
+
+  pub def focusable? : Bool
+    true
+  end
+
+  pub def on? : Bool
+    @on.call
+  end
+
+  pub def preferred(c : Canvas) : Size
+    pad = @primary ? ACTION_PAD : GHOST_PAD
+    Size.new(c.measure(@label).w + 2 * pad, FIELD_H)
+  end
+
+  pub def focus_changed : Nil
+    invalidate
+  end
+
+  # Runs the button's action from the keyboard (Space, or Enter while it has the keys); a
+  # switched-off button does nothing.
+  pub def press : Nil
+    @action.call if @on.call
+  end
+
+  pub def handle(e : Event, ui : Context) : Bool
+    case e
+    when MouseDown
+      return false unless e.button.left?
+      self.pressed = true
+      true
+    when MouseUp
+      return false unless pressed
+      self.pressed = false
+      @action.call if bounds.contains?(e.x, e.y) && @ready.call
+      true
+    when KeyDown
+      return false unless e.key.space?
+      press unless e.repeat
+      true
+    else
+      false
+    end
+  end
+
+  pub def draw(c : Canvas) : Nil
+    p = @palette.call
+    b = bounds
+    on = @on.call
+    if @primary
+      fill = on ? p.primary : Color.new(p.primary.r, p.primary.g, p.primary.b, 115_u8)
+      c.fill_round_rect(b, ACTION_RADIUS, fill)
+      ink = on ? p.on_primary : Color.new(p.on_primary.r, p.on_primary.g, p.on_primary.b, 160_u8)
+    else
+      c.fill_round_rect(b, ACTION_RADIUS, p.theme.row_selected) if hovered || pressed
+      ink = p.muted
+    end
+    c.stroke_round_rect(b.inset(-2_f32), ACTION_RADIUS + 2, p.theme.focus_ring) if focused
+    w = c.measure(@label).w
+    c.text(b.x + ((b.w - w) / 2).round, b.y + ((b.h - c.line_height) / 2).round, @label, ink, @primary)
+  end
+end
+
+pub enum PanelMode
+  None
+  Recent
+  Tree
+end
+
+pub class BookmarkCard < Widget
+  # The card opened last, for tests.
+  @@shown : BookmarkCard? = nil
+  @@clock : Proc(Int64) = -> { tick_ms }
+
+  getter name : CardField
+  getter address : CardField
+  getter tags : CardField
+  getter alias : CardField
+  getter folder_box : FolderBox
+  getter remove_button : CardAction
+  getter done_button : CardAction
+  # The box that takes the name of a folder being made; nil otherwise.
+  getter new_folder_box : CardField?
+  getter panel : FolderPanel?
+  getter tag_panel : FolderPanel?
+  getter popup : Popup?
+  # The folder the bookmark will be in.
+  getter folder : String
+  getter id : String
+  # The card's heading: "Bookmark added" for a page just saved, else "Edit bookmark".
+  getter heading : String
+  # What is wrong with the alias typed, and the line saying so.
+  getter alias_problem : Tuple(AliasProblem, String)?
+  # The line under the folder box: why no folder was made; "" for none.
+  getter folder_problem : String = ""
+  @window : BrowserWindow
+  @bookmarks : Bookmarks
+  @palette : -> Palette
+  @mode : PanelMode = PanelMode::None
+  @opened : Int64 = 0_i64
+  @settled : Bool = false
+  @removed : Bool = false
+
+  # The time in milliseconds the click guard measures by; tests replace it.
+  pub def self.clock=(f : Proc(Int64)) : Nil
+    @@clock = f
+  end
+
+  pub def self.shown : BookmarkCard?
+    @@shown
+  end
+
+  # Opens the card of the bookmark under anchor (window units: the star's place, the card
+  # lands below it and its right edge follows the anchor's); added: the page was just saved.
+  pub def self.open(window : BrowserWindow, node : BookmarkNode, anchor : Rect, added : Bool = false) : BookmarkCard
+    card = BookmarkCard.new(window, node, added)
+    card.opened_now
+    p = Popup.open(window.window, card, anchor, keep: true, theme: window.popup_theme, anchor_now: -> { window.bookmark_anchor_now })
+    p.pointer_highlights = false
+    card.popup = p
+    @@shown = card
+    keys = BookmarkKeys.new(
+      p,
+      -> { p.open? && Popup.current(window.window) == p },
+      ->(vk : Int32, shift : Bool, ctrl : Bool, repeat : Bool) { card.key(vk, shift, ctrl, repeat) },
+      ->(s : String) { card.text(s) },
+      ->(note : Bool) { card.close_keeping(note); nil },
+      -> { card.ime_caret },
+      -> { card.model_changed })
+    window.bookmark_keys = keys
+    p.on_closed do
+      @@shown = nil if @@shown == card
+      window.bookmark_keys = nil if window.bookmark_keys == keys
+      window.window.ime_caret = nil
+      card.closed
+      window.card_closed
+      nil
+    end
+    window.guard_popup(p)
+    window.window.ime_caret = -> { card.ime_caret }
+    card.focus_field(card.name)
+    card.name.select_all
+    card
+  end
+
+  def initialize(@window : BrowserWindow, node : BookmarkNode, added : Bool = false)
+    @heading = added ? HEADING_ADDED : HEADING_EDIT
+    @bookmarks = @window.bookmarks.as(Bookmarks)
+    @id = node.id
+    @folder = node.parent_id
+    @popup = nil
+    @panel = nil
+    @tag_panel = nil
+    @new_folder_box = nil
+    @alias_problem = nil
+    palette = -> { @window.title_bar.palette }
+    @palette = palette
+    @name = CardField.new(palette, "Name", node.title)
+    @name.max_chars = TITLE_MAX
+    @whole = node.url || ""
+    @address = CardField.new(palette, "Address", display_url(@whole), ->(s : String) { resized; nil })
+    @address.max_bytes = URL_MAX
+    @tags = CardField.new(palette, "Add a tag", node.tags.join(", "), ->(s : String) { refresh_tag_panel; nil })
+    @alias = CardField.new(palette, ALIAS_PLACEHOLDER, node.alias || "", ->(s : String) { check_alias; nil })
+    @folder_box = FolderBox.new(palette, -> { open_recent })
+    @folder_box.label = folder_title(@folder)
+    @remove_button = CardAction.new("Remove", false, palette, -> { ready? }, -> { true }, -> { remove })
+    @done_button = CardAction.new("Done", true, palette, -> { ready? }, -> { @alias_problem.nil? }, -> { done })
+    parts.each { |w| w.parent = self }
+  end
+
+  pub def popup=(p : Popup) : Nil
+    @popup = p
+  end
+
+  pub def opened_now : Nil
+    @opened = @@clock.call
+  end
+
+  # Whether a press on Remove or Done counts yet.
+  pub def ready? : Bool
+    @@clock.call - @opened >= CLICK_DELAY_MS
+  end
+
+  # The fields and buttons in the order Tab goes through them.
+  def parts : Array(Widget)
+    list = [] of Widget
+    list << @name << @address
+    if b = @new_folder_box
+      list << b
+    else
+      list << @folder_box
+    end
+    list << @tags << @alias << @remove_button << @done_button
+    list
+  end
+
+  pub def children : Array(Widget)
+    list = parts
+    if t = @tag_panel
+      list << t
+    end
+    if f = @panel
+      list << f
+    end
+    list
+  end
+
+  def folder_title(id : String) : String
+    f = @bookmarks.get(id)
+    f ? f.title : ROOT_TITLE
+  end
+
+  pub def folder_name : String
+    folder_title(@folder)
+  end
+
+  # The line shown beside the alias: what is wrong with it, else how to use it.
+  pub def hint : String
+    if p = @alias_problem
+      return p[1]
+    end
+    a = @alias.text.strip
+    return "" if a.empty?
+    search_shortcut?(@address.text) ? "Type #{a} and a space in the address box to search with it." : "Type #{a} in the address box to open it."
+  end
+
+  def owner_of(a : String) : String?
+    n = @bookmarks.by_alias(a)
+    n && n.id != @id ? n.title : nil
+  end
+
+  def check_alias : Nil
+    text = @alias.text.strip
+    current = @bookmarks.get(@id)
+    @alias_problem = nil
+    unless text.empty? || (current && current.alias == text)
+      @alias_problem = alias_problem(text, ->(a : String) { owner_of(a) })
+    end
+    @alias.bad = !@alias_problem.nil?
+    resized
+  end
+
+  # The tags typed, as they would be kept.
+  pub def tag_list : Array(String)
+    clean_tags(@tags.text.split(','))
+  end
+
+  # The tags in use that the last word typed in the Tags box starts.
+  pub def tag_suggestions : Array(String)
+    parts_typed = @tags.text.split(',')
+    return [] of String if parts_typed.empty?
+    word = parts_typed[parts_typed.size - 1].strip.downcase
+    return [] of String if word.empty?
+    have = tag_list
+    found = [] of String
+    @bookmarks.used_tags.each do |t|
+      next if t == word || have.includes?(t) || !t.starts_with?(word)
+      found << t
+      break if found.size >= TAG_SUGGESTIONS
+    end
+    found
+  end
+
+  def refresh_tag_panel : Nil
+    names = tag_suggestions
+    if names.empty?
+      return if @tag_panel.nil?
+      @tag_panel = nil
+    else
+      items = names.map { |n| PanelItem.new(PanelKind::Folder, n, "", 0, n) }
+      @tag_panel = FolderPanel.new(items, @palette, tags_width, 200_f32, ->(it : PanelItem) { take_tag(it.id); nil })
+      @tag_panel.as(FolderPanel).parent = self
+    end
+    resized
+  end
+
+  # The last word of the Tags box becomes the tag.
+  def take_tag(name : String) : Nil
+    typed = @tags.text.split(',').map { |t| t.strip }
+    typed.pop unless typed.empty?
+    typed << name
+    @tags.text = typed.join(", ") + ", "
+    @tags.caret = @tags.text.size
+    @tag_panel = nil
+    resized
+  end
+
+  def tags_width : Float32
+    CARD_W - 2 - PAD - (PAD + LABEL_W + COL_GAP)
+  end
+
+  # The card's size may have changed (a list opened or closed, a line of the alias hint came
+  # or went): the popup follows.
+  def resized : Nil
+    invalidate
+    if p = @popup
+      p.refit if p.open?
+    end
+  end
+
+  # Which field has the keys.
+  pub def focused_field : Widget?
+    p = @popup
+    p ? p.window.ui.focused : nil
+  end
+
+  def focus_field(w : Widget) : Nil
+    p = @popup
+    return unless p
+    p.window.ui.focus(w)
+    invalidate
+    @window.window.text_input_changed
+  end
+
+  def text_focused? : Bool
+    f = focused_field
+    f.is_a?(CardField)
+  end
+
+  # Tab and Shift+Tab: the next field or button, round at the ends. A list that is open
+  # closes first.
+  def move_focus(forward : Bool) : Nil
+    close_panel
+    commit_new_folder
+    list = parts
+    f = focused_field
+    i = f ? list.index(f) : nil
+    j = if i.nil?
+          forward ? 0 : list.size - 1
+        else
+          (i + (forward ? 1 : list.size - 1)) % list.size
+        end
+    focus_field(list[j])
+    if (t = list[j]).is_a?(CardField)
+      t.select_all
+    end
+  end
+
+  # --- the lists ---
+
+  pub def open_recent : Nil
+    return if @mode == PanelMode::Recent
+    close_panel
+    @folder_problem = ""
+    items = [PanelItem.new(PanelKind::Heading, RECENT_HEADING)]
+    @bookmarks.recent_folders(5).each do |f|
+      parent = f.id == ROOT_ID ? nil : @bookmarks.get(f.parent_id)
+      note = (f.id != @folder && parent && parent.id != TOP_ID) ? "in #{parent.title}" : ""
+      items << PanelItem.new(PanelKind::Folder, f.title, note, 0, f.id, CardGlyph::Folder, f.id == @folder)
+    end
+    items << PanelItem.new(PanelKind::Rule)
+    items << PanelItem.new(PanelKind::Action, CHOOSE_FOLDER, "", 0, "", CardGlyph::Tree)
+    items << PanelItem.new(PanelKind::Action, NEW_FOLDER, "", 0, "", CardGlyph::NewFolder)
+    show_panel(items, PanelMode::Recent)
+  end
+
+  pub def open_tree : Nil
+    close_panel
+    items = [] of PanelItem
+    tree_items(ROOT_ID, 0, items)
+    show_panel(items, PanelMode::Tree)
+    @panel.as(FolderPanel).select_id(@folder)
+  end
+
+  def tree_items(id : String, depth : Int32, into : Array(PanelItem)) : Nil
+    f = @bookmarks.get(id)
+    return unless f
+    into << PanelItem.new(PanelKind::Folder, f.title, "", depth, f.id, CardGlyph::Folder, f.id == @folder)
+    @bookmarks.children(id).each { |n| tree_items(n.id, depth + 1, into) if n.folder? }
+  end
+
+  def show_panel(items : Array(PanelItem), mode : PanelMode) : Nil
+    @mode = mode
+    w = CARD_W - 2 - PAD - (PAD + LABEL_W + COL_GAP)
+    room = 7_f32 * PANEL_ROW_H + 12_f32
+    panel = FolderPanel.new(items, @palette, w, room, ->(it : PanelItem) { panel_pick(it); nil })
+    panel.parent = self
+    @panel = panel
+    resized
+  end
+
+  pub def close_panel : Nil
+    return if @mode == PanelMode::None
+    @mode = PanelMode::None
+    @panel = nil
+    resized
+  end
+
+  def panel_pick(it : PanelItem) : Nil
+    if it.kind == PanelKind::Folder
+      set_folder(it.id)
+    elsif it.label == CHOOSE_FOLDER
+      open_tree
+    else
+      start_new_folder
+    end
+  end
+
+  pub def set_folder(id : String) : Nil
+    if @bookmarks.get(id)
+      @folder = id
+      @folder_box.label = folder_title(id)
+    end
+    close_panel
+    focus_field(@folder_box)
+  end
+
+  # "New folder…": the folder box becomes a box for the new folder's name.
+  pub def start_new_folder : Nil
+    close_panel
+    unless @bookmarks.folder_fits?(@folder)
+      @folder_problem = TOO_DEEP
+      resized
+      focus_field(@folder_box)
+      return
+    end
+    box = CardField.new(@palette, "Name of the new folder", "")
+    box.parent = self
+    @new_folder_box = box
+    resized
+    focus_field(box)
+  end
+
+  # The name typed makes a folder inside the folder picked, which is then the bookmark's.
+  pub def commit_new_folder : Nil
+    box = @new_folder_box
+    return unless box
+    name = box.text.strip
+    @new_folder_box = nil
+    unless name.empty?
+      if f = @bookmarks.add_folder(name, @folder)
+        @folder = f.id
+        @folder_box.label = f.title
+      else
+        @folder_problem = NO_FOLDER
+      end
+    end
+    resized
+    focus_field(@folder_box)
+  end
+
+  def cancel_new_folder : Nil
+    return unless @new_folder_box
+    @new_folder_box = nil
+    resized
+    focus_field(@folder_box)
+  end
+
+  # --- closing ---
+
+  # Done: the edits are kept and the card closes. False, and nothing happens, while the
+  # alias clashes or the address cannot be opened (its field is ringed).
+  pub def done : Bool
+    return false if @settled || @alias_problem
+    commit_new_folder
+    unless bookmark_url?(@address.text.strip)
+      @address.bad = true
+      invalidate
+      return false
+    end
+    finish(true)
+    true
+  end
+
+  # Escape: the card closes and the bookmark keeps the edits made so far.
+  pub def escape : Nil
+    finish(true)
+  end
+
+  # Closes keeping the edits, with an Undo note for a changed alias when note is true.
+  pub def close_keeping(note : Bool) : Nil
+    commit_new_folder
+    finish(note)
+  end
+
+  # Remove: the edits typed so far are kept in the bookmark, which goes to Recently deleted
+  # and an Undo note says so; Undo brings back the edited version.
+  pub def remove : Nil
+    return if @settled
+    commit_new_folder
+    @settled = true
+    @removed = true
+    id = @id
+    b = @bookmarks
+    apply
+    b.remove(id, b.clock.call)
+    p = @popup
+    p.close("bookmark deleted") if p && p.open?
+    w = @window
+    RestoreNote.open(w, REMOVED_NOTE, -> { undo_delete(w, b, id); nil })
+    nil
+  end
+
+  def finish(note : Bool) : Nil
+    return if @settled
+    @settled = true
+    change = apply
+    p = @popup
+    p.close("bookmark card closed") if p && p.open?
+    if note && change
+      b = @bookmarks
+      RestoreNote.open(@window, change[1].nil? ? ALIAS_CLEARED_NOTE : ALIAS_CHANGED_NOTE, -> { b.undo_alias; nil })
+    end
+  end
+
+  # The bookmarks changed: a bookmark that is gone takes the card with it, and nothing is
+  # written back.
+  pub def model_changed : Nil
+    return if @settled || !@bookmarks.get(@id).nil?
+    @settled = true
+    p = @popup
+    p.close("bookmark gone") if p && p.open?
+  end
+
+  # The popup closed some other way (the page took the focus, the window went away): the
+  # edits are kept, with no note.
+  pub def closed : Nil
+    unless @settled
+      @settled = true
+      apply
+    end
+  end
+
+  # Its address as it was, with the user name and password the field does not show.
+  @whole : String
+
+  # Writes the edits into the bookmark; the old alias and the new one when it changed.
+  def apply : Tuple(String?, String?)?
+    b = @bookmarks
+    n = b.get(@id)
+    return nil if n.nil? || n.folder?
+    title = @name.text.strip
+    title = n.title if title.empty?
+    nick = @alias.text.strip
+    nick = nil if nick.empty?
+    nick = n.alias if @alias_problem
+    url = edited_url(@address.text, @whole)
+    if b.update(@id, title, url, @folder, tag_list, nick)
+      b.update(@id, title, url, @folder, tag_list, n.alias)
+    end
+    after = b.get(@id)
+    now = after ? after.alias : nil
+    n.alias == now ? nil : {n.alias, now}
+  end
+
+  # --- keys and text ---
+
+  # A key the window hands the card. True if the card took it.
+  pub def key(vk : Int32, shift : Bool, ctrl : Bool, repeat : Bool) : Bool
+    p = @popup
+    return false unless p && p.open?
+    if panel = @panel
+      return panel_key(panel, vk, repeat)
+    end
+    if @new_folder_box
+      if vk == VK_ESCAPE
+        cancel_new_folder unless repeat
+        return true
+      elsif vk == VK_RETURN
+        commit_new_folder unless repeat
+        return true
+      end
+    end
+    case vk
+    when VK_RETURN
+      unless repeat
+        f = focused_field
+        if f.is_a?(CardAction)
+          f.press
+        else
+          done
+        end
+      end
+      return true
+    when VK_ESCAPE
+      escape unless repeat
+      return true
+    when VK_TAB
+      move_focus(!shift)
+      return true
+    when VK_SPACE
+      return true if text_focused?
+      p.key(KeyDown.new(Key::Space, Mods.new, repeat))
+      return true
+    when VK_DOWN
+      f = focused_field
+      if f == @tags
+        t = tag_suggestions.first?
+        take_tag(t) if t
+      elsif f == @folder_box
+        open_recent unless repeat
+      else
+        move_focus(true) unless text_focused?
+      end
+      return true
+    when VK_UP
+      move_focus(false) unless text_focused?
+      return true
+    end
+    return false unless text_focused?
+    key = edit_key(vk, shift, ctrl)
+    return false unless key
+    p.window.inject(KeyDown.new(key, Mods.new(shift: shift, primary: ctrl, word: ctrl), repeat))
+    true
+  end
+
+  def panel_key(panel : FolderPanel, vk : Int32, repeat : Bool) : Bool
+    case vk
+    when VK_DOWN
+      panel.move(true)
+    when VK_UP
+      panel.move(false)
+    when VK_RETURN, VK_SPACE
+      panel.pick_current unless repeat
+    when VK_ESCAPE
+      close_panel unless repeat
+    when VK_TAB
+      close_panel unless repeat
+    end
+    true
+  end
+
+  # Typed text for the field that has the keys. True if one took it.
+  pub def text(s : String) : Bool
+    p = @popup
+    return false unless p
+    p.text(s)
+  end
+
+  # Where the caret is, in the owner's client area (logical units), for the IME.
+  pub def ime_caret : Rect?
+    p = @popup
+    return nil unless p && p.open?
+    f = p.window.ui.focused
+    return nil unless f.is_a?(CardField)
+    r = f.caret_rect
+    return nil unless r
+    o = p.origin
+    Rect.new(r.x + o[0] + 1, r.y + o[1] + 1, r.w, r.h)
+  end
+
+  # --- layout ---
+
+  # The rows' tops from the card's top, and the total height: name, address, folder, tags,
+  # alias, the alias row's height, the foot, the whole.
+  def plan(c : Canvas) : Array(Float32)
+    lh = c.line_height
+    y = PAD + (lh > STAR ? lh : STAR) + HEAD_GAP
+    name = y
+    address = y + (FIELD_H + ROW_GAP)
+    folder = y + 2 * (FIELD_H + ROW_GAP)
+    said = @folder_problem.empty? ? 0_f32 : lh + 2
+    tags = y + 3 * (FIELD_H + ROW_GAP) + said
+    al = y + 4 * (FIELD_H + ROW_GAP) + said
+    ah = hint_lines(c).size * (lh + 1) + 2
+    ah = FIELD_H if ah < FIELD_H
+    foot = al + ah + FOOT_GAP
+    total = foot + FIELD_H + FOOT_PAD
+    if (pn = @panel)
+      need = folder + FIELD_H + PANEL_GAP + pn.preferred(c).h + PAD
+      total = need if need > total
+    elsif (tp = @tag_panel)
+      need = tags + FIELD_H + PANEL_GAP + tp.preferred(c).h + PAD
+      total = need if need > total
+    end
+    [name, address, folder, tags, al, ah, foot, total]
+  end
+
+  def hint_lines(c : Canvas) : Array(String)
+    h = hint
+    return [] of String if h.empty?
+    message_lines(c, h, CARD_W - 2 - PAD - (PAD + LABEL_W + COL_GAP) - ALIAS_W - COL_GAP, HINT_LINES)
+  end
+
+  pub def preferred(c : Canvas) : Size
+    Size.new(CARD_W - 2, plan(c)[7])
+  end
+
+  def field_x(r : Rect) : Float32
+    r.x + PAD + LABEL_W + COL_GAP
+  end
+
+  pub def layout(r : Rect, c : Canvas) : Nil
+    super
+    m = plan(c)
+    fx = field_x(r)
+    fw = r.x + r.w - PAD - fx
+    @name.place(Rect.new(fx, r.y + m[0], fw, FIELD_H), c)
+    @address.place(Rect.new(fx, r.y + m[1], fw, FIELD_H), c)
+    if nf = @new_folder_box
+      nf.place(Rect.new(fx, r.y + m[2], fw, FIELD_H), c)
+      @folder_box.place(Rect.new(fx, r.y + m[2], 0_f32, 0_f32), c)
+    else
+      @folder_box.place(Rect.new(fx, r.y + m[2], fw, FIELD_H), c)
+    end
+    @tags.place(Rect.new(fx, r.y + m[3], fw, FIELD_H), c)
+    @alias.place(Rect.new(fx, r.y + m[4], ALIAS_W, FIELD_H), c)
+    @done_button.place(Rect.new(r.x + r.w - PAD - @done_button.preferred(c).w, r.y + m[6], @done_button.preferred(c).w, FIELD_H), c)
+    @remove_button.place(Rect.new(r.x + PAD, r.y + m[6], @remove_button.preferred(c).w, FIELD_H), c)
+    if pn = @panel
+      s = pn.preferred(c)
+      pn.place(Rect.new(fx, r.y + m[2] + FIELD_H + PANEL_GAP, fw, s.h), c)
+    end
+    if tp = @tag_panel
+      s = tp.preferred(c)
+      tp.place(Rect.new(fx, r.y + m[3] + FIELD_H + PANEL_GAP, fw, s.h), c)
+    end
+  end
+
+  pub def draw(c : Canvas) : Nil
+    p = @palette.call
+    b = bounds
+    m = plan(c)
+    lh = c.line_height
+    # The popup window gives the card its rounded corners and its edge.
+    c.fill_rect(b, p.menu)
+    Pen.new(b.x + PAD, b.y + PAD + ((lh > STAR ? lh : STAR) - STAR) / 2, STAR / GRID).draw_star(c, p.brand, true)
+    c.text(b.x + PAD + STAR + 8, b.y + PAD + ((lh > STAR ? lh : STAR) - lh) / 2, @heading, p.text, true)
+    labels = ["Name", "Address", "Folder", "Tags", "Alias"]
+    5.times do |i|
+      c.text(b.x + PAD, b.y + m[i] + ((FIELD_H - lh) / 2).round, labels[i], p.muted)
+    end
+    parts.each { |w| w.draw(c) }
+    c.text(field_x(b), b.y + m[2] + FIELD_H + 3, @folder_problem, p.warn) unless @folder_problem.empty?
+    hint_x = field_x(b) + ALIAS_W + COL_GAP
+    lines = hint_lines(c)
+    top = b.y + m[4] + (m[5] - lines.size * (lh + 1)) / 2
+    ink = @alias_problem.nil? ? p.muted : p.warn
+    lines.each_with_index { |l, i| c.text(hint_x, top + i * (lh + 1), l, ink) }
+    if t = @tag_panel
+      t.draw(c)
+    end
+    if f = @panel
+      f.draw(c)
+    end
+  end
+end

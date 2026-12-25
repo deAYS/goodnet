@@ -1,0 +1,392 @@
+# Rewind's file in the shim (native/wvshim/rewind.cpp, wvshim.h): the calls, and the week it answers with. The file has one
+# worker in the process, so there is one log at a time. This is the only module that touches the shim's raw pointers: the
+# answer is copied, and a week never holds anything the shim owns.
+
+@[Unsafe("binds the wvshim Rewind API, reads the packed week it answers with, hands a boxed callback to C and asks Windows for the time awake")]
+module src/rewind/rewind_log
+
+import std/box::{Box}
+import github.com/tuntii/kilim/kilim/win32::{wide, null}
+
+@[Link("wvshim")]
+lib LibRewind
+  fun wv_rewind_open(file : UInt16*, most : Int64, cb : (Void*, Int32, Int32, Int32 -> Nil), user : Void*) : Int32
+  fun wv_rewind_begin(at_ms : Int64, run : Int64) : Nil
+  fun wv_rewind_tab(tab : Int32, window : Int32, flags : Int32, place : Float64, url : UInt8*, url_len : Int32, title : UInt8*, title_len : Int32) : Int32
+  fun wv_rewind_same(tab : Int32, window : Int32, flags : Int32, place : Float64) : Nil
+  fun wv_rewind_title(tab : Int32, title : UInt8*, title_len : Int32) : Int32
+  fun wv_rewind_gone(tab : Int32) : Nil
+  fun wv_rewind_slept(from_ms : Int64, to_ms : Int64) : Nil
+  fun wv_rewind_clock(by_ms : Int64) : Nil
+  fun wv_rewind_marks(marks : UInt64*, count : Int32) : Nil
+  fun wv_rewind_stop : Nil
+  fun wv_rewind_write : Int32
+  fun wv_rewind_hash(url : UInt8*, url_len : Int32) : UInt64
+  fun wv_rewind_marked(out : UInt64*, capacity : Int32) : Int32
+  fun wv_rewind_read(request : Int32, now_ms : Int64) : Int32
+  fun wv_rewind_week(request : Int32, data : UInt8**, length : Int32*) : Int32
+  fun wv_rewind_wait(request : Int32, wait_ms : Int32) : Int32
+  fun wv_rewind_free(request : Int32) : Nil
+  fun wv_rewind_clear(request : Int32, from_ms : Int64, to_ms : Int64, now_ms : Int64) : Int32
+  fun wv_rewind_forget(request : Int32, url : UInt8*, url_len : Int32) : Int32
+  fun wv_rewind_tidy(keep_from_ms : Int64) : Int32
+  fun wv_rewind_wipe(request : Int32) : Int32
+  fun wv_rewind_close(wait_ms : Int32) : Nil
+  fun wv_rewind_stats(bytes : Int64*, writes : Int32*, rewrites : Int32*, read_us : Int32*) : Int32
+end
+
+@[Link("kernel32")]
+lib LibAwake
+  fun QueryUnbiasedInterruptTime(time : UInt64*) : Int32
+end
+
+EVENT_OPENED = 1
+EVENT_WEEK   = 2
+EVENT_DONE   = 3
+EVENT_LOST   = 4
+# The most hashes of the last run that are taken.
+MARKS_MOST = 4096
+PINNED = 1
+
+# The time the PC was awake since it started, in ms: it stands still while the PC sleeps.
+pub def awake_ms : Int64
+  t = 0_u64
+  LibAwake.QueryUnbiasedInterruptTime(pointerof(t))
+  (t // 10_000_u64).to_i64
+end
+
+pub def address_hash(url : String) : UInt64
+  LibRewind.wv_rewind_hash(url.to_unsafe, url.bytesize)
+end
+
+# C keeps only a pointer, which the GC does not see; the list holds the boxed callback while the file is open.
+class LogUsers
+  @@kept = [] of Void*
+
+  def self.keep(fn : Proc(Int32, Int32, Int32, Nil)) : Void*
+    p = Box(Proc(Int32, Int32, Int32, Nil)).box(fn)
+    @@kept << p
+    p
+  end
+
+  def self.drop_all : Nil
+    @@kept.clear
+  end
+end
+
+# One stay of a tab: at one address in one place, from a moment until another.
+pub struct Stay
+  getter from : Int64
+  getter till : Int64
+  # Orders the tabs of a window.
+  getter place : Float64
+  getter tab : Int32
+  getter window : Int32
+  # The run of goodnet it was in: which one of the week's, and its number, by which a run is known again.
+  getter run : Int64
+  getter pinned : Bool
+  getter url : String
+  getter title : String
+
+  def initialize(@from : Int64, @till : Int64, @place : Float64, @tab : Int32, @window : Int32, @run : Int64, @pinned : Bool, @url : String, @title : String)
+  end
+end
+
+RUN_BYTES  = 24
+NAP_BYTES  = 16
+STEP_BYTES = 16
+STAY_BYTES = 56
+HEAD_BYTES = 24
+
+# All that is kept, as the shim packed it: nothing is unpacked before it is asked for, so a week of many tabs is there at once.
+pub class RewindWeek
+  # Whether the file could be read.
+  getter ok : Bool = false
+  getter runs : Int32 = 0
+  getter naps : Int32 = 0
+  getter steps : Int32 = 0
+  getter stays : Int32 = 0
+  # The moment it was taken.
+  getter now : Int64
+  @run_at : Int32 = 0
+  @nap_at : Int32 = 0
+  @step_at : Int32 = 0
+  @stay_at : Int32 = 0
+  @text_at : Int32 = 0
+
+  # bytes: the packed answer as it came, held in a string as that takes it whole.
+  def initialize(@bytes : String, @now : Int64)
+    return if @bytes.bytesize < HEAD_BYTES
+    @runs = u32(4)
+    @naps = u32(8)
+    @steps = u32(12)
+    @stays = u32(16)
+    @run_at = HEAD_BYTES
+    @nap_at = @run_at + @runs * RUN_BYTES
+    @step_at = @nap_at + @naps * NAP_BYTES
+    @stay_at = @step_at + @steps * STEP_BYTES
+    @text_at = @stay_at + @stays * STAY_BYTES
+    @ok = u32(0) == 1 && @text_at + u32(20) <= @bytes.bytesize
+    unless @ok
+      @runs = 0
+      @naps = 0
+      @steps = 0
+      @stays = 0
+    end
+  end
+
+  pub def self.empty(now : Int64) : RewindWeek
+    RewindWeek.new("", now)
+  end
+
+  def u32(at : Int32) : Int32
+    (@bytes.to_unsafe + at).as(UInt32*).value.to_i32
+  end
+
+  def i64(at : Int32) : Int64
+    (@bytes.to_unsafe + at).as(Int64*).value
+  end
+
+  def text(at : Int32) : String
+    from = @bytes.to_unsafe + (@text_at + u32(at))
+    n = u32(at + 4)
+    String.new(n) { |t| t.copy_from(from, n) }
+  end
+
+  # A run of goodnet: when it began and when it ended.
+  pub def run(i : Int32) : Tuple(Int64, Int64)
+    at = @run_at + i * RUN_BYTES
+    {i64(at + 8), i64(at + 16)}
+  end
+
+  # A time the PC slept while goodnet ran.
+  pub def nap(i : Int32) : Tuple(Int64, Int64)
+    at = @nap_at + i * NAP_BYTES
+    {i64(at), i64(at + 8)}
+  end
+
+  # The moments the number of open tabs changed, in their order, and how many there were from then on.
+  pub def step(i : Int32) : Tuple(Int64, Int32)
+    at = @step_at + i * STEP_BYTES
+    {i64(at), i64(at + 8).to_i32}
+  end
+
+  pub def stay(i : Int32) : Stay
+    at = @stay_at + i * STAY_BYTES
+    run = u32(at + 32)
+    Stay.new(i64(at), i64(at + 8), (@bytes.to_unsafe + (at + 16)).as(Float64*).value, u32(at + 24), u32(at + 28),
+      i64(@run_at + run * RUN_BYTES), u32(at + 36) & PINNED != 0, text(at + 40), text(at + 48))
+  end
+
+  # The stays a moment lies in.
+  pub def open_at(moment : Int64) : Array(Int32)
+    found = [] of Int32
+    p = @bytes.to_unsafe + @stay_at
+    i = 0
+    while i < @stays
+      q = p + i * STAY_BYTES
+      found << i if q.as(Int64*).value <= moment && moment < (q + 8).as(Int64*).value
+      i += 1
+    end
+    found
+  end
+
+  pub def running_at?(moment : Int64) : Bool
+    @runs.times do |i|
+      r = run(i)
+      return true if r[0] <= moment && moment <= r[1]
+    end
+    false
+  end
+
+  pub def asleep_at?(moment : Int64) : Bool
+    @naps.times do |i|
+      n = nap(i)
+      return true if n[0] <= moment && moment < n[1]
+    end
+    false
+  end
+
+  # The first moment anything is known of; nil for an empty week.
+  pub def first : Int64?
+    least : Int64? = nil
+    @runs.times do |i|
+      from = run(i)[0]
+      least = from if least.nil? || from < least
+    end
+    least
+  end
+end
+
+pub class RewindLog
+  # The file can be used (true) or another program holds it (false); a write failed.
+  property on_opened : Proc(Bool, Nil) = ->(_ok : Bool) { nil }
+  property on_lost : Proc(Nil) = -> { nil }
+  @next : Int32 = 0
+  @reads : Hash(Int32, Tuple(Int64, Proc(RewindWeek, Nil))) = {} of Int32 => Tuple(Int64, Proc(RewindWeek, Nil))
+  @jobs : Hash(Int32, Proc(Bool, Nil)) = {} of Int32 => Proc(Bool, Nil)
+  getter started : Bool = false
+
+  def initialize
+  end
+
+  # Opens the file on the shim's worker; what came of it is told from the message loop. most: how large it may get, in bytes.
+  pub def start(path : String, most : Int64) : Bool
+    return true if @started
+    cb = ->(u : Void*, kind : Int32, request : Int32, value : Int32) do
+      Box(Proc(Int32, Int32, Int32, Nil)).unbox(u).call(kind, request, value)
+      nil
+    end
+    LogUsers.drop_all
+    user = LogUsers.keep(->(kind : Int32, request : Int32, value : Int32) { event(kind, request, value); nil })
+    @started = LibRewind.wv_rewind_open(wide(path).to_unsafe, most, cb, user) == 0
+    LogUsers.drop_all unless @started
+    @started
+  end
+
+  # A block: what changed at one moment, and with run (not 0) the beginning of a run of goodnet.
+  pub def begin_block(at : Int64, run : Int64 = 0_i64) : Nil
+    LibRewind.wv_rewind_begin(at, run)
+  end
+
+  pub def tab(id : Int32, window : Int32, pinned : Bool, place : Float64, url : String, title : String) : Nil
+    LibRewind.wv_rewind_tab(id, window, pinned ? PINNED : 0, place, url.to_unsafe, url.bytesize, title.to_unsafe, title.bytesize)
+    nil
+  end
+
+  pub def same(id : Int32, window : Int32, pinned : Bool, place : Float64) : Nil
+    LibRewind.wv_rewind_same(id, window, pinned ? PINNED : 0, place)
+  end
+
+  pub def title(id : Int32, text : String) : Nil
+    LibRewind.wv_rewind_title(id, text.to_unsafe, text.bytesize)
+    nil
+  end
+
+  pub def gone(id : Int32) : Nil
+    LibRewind.wv_rewind_gone(id)
+  end
+
+  pub def slept(from : Int64, till : Int64) : Nil
+    LibRewind.wv_rewind_slept(from, till)
+  end
+
+  pub def clock(by : Int64) : Nil
+    LibRewind.wv_rewind_clock(by)
+  end
+
+  pub def marks(list : Array(UInt64)) : Nil
+    LibRewind.wv_rewind_marks(list.to_unsafe, list.size)
+  end
+
+  pub def stop : Nil
+    LibRewind.wv_rewind_stop
+  end
+
+  # Hands the block over; the worker writes it at once.
+  pub def write : Nil
+    LibRewind.wv_rewind_write
+    nil
+  end
+
+  # The hashes the last run left, once the file is open.
+  pub def marked : Array(UInt64)
+    room = Array(UInt64).new(MARKS_MOST, 0_u64)
+    n = LibRewind.wv_rewind_marked(room.to_unsafe, MARKS_MOST)
+    room.first(n)
+  end
+
+  # Asks for all that is kept. The answer comes from the message loop, or at once when it is there within wait_ms.
+  pub def read(now : Int64, wait_ms : Int32 = 0, &done : RewindWeek -> Nil) : Nil
+    @next += 1
+    id = @next
+    @reads[id] = {now, done}
+    if LibRewind.wv_rewind_read(id, now) != 0
+      @reads.delete(id)
+      done.call(RewindWeek.empty(now))
+    elsif wait_ms > 0 && LibRewind.wv_rewind_wait(id, wait_ms) == 1
+      @reads.delete(id)
+      done.call(take(id, now))
+    end
+    nil
+  end
+
+  pub def clear(from : Int64, till : Int64, now : Int64, &done : Bool -> Nil) : Nil
+    job(done) { |id| LibRewind.wv_rewind_clear(id, from, till, now) }
+  end
+
+  pub def forget(url : String, &done : Bool -> Nil) : Nil
+    job(done) { |id| LibRewind.wv_rewind_forget(id, url.to_unsafe, url.bytesize) }
+  end
+
+  pub def tidy(keep_from : Int64) : Nil
+    LibRewind.wv_rewind_tidy(keep_from)
+    nil
+  end
+
+  pub def wipe(&done : Bool -> Nil) : Nil
+    job(done) { |id| LibRewind.wv_rewind_wipe(id) }
+  end
+
+  def job(done : Proc(Bool, Nil), &ask : Int32 -> Int32) : Nil
+    @next += 1
+    @jobs[@next] = done
+    if ask.call(@next) != 0
+      @jobs.delete(@next)
+      done.call(false)
+    end
+    nil
+  end
+
+  # Writes what waits and ends the worker, waiting up to wait_ms for it. What was asked and not answered is told that it
+  # came to nothing.
+  pub def close(wait_ms : Int32) : Nil
+    return unless @started
+    @started = false
+    LibRewind.wv_rewind_close(wait_ms)
+    LogUsers.drop_all
+    jobs = @jobs
+    @jobs = {} of Int32 => Proc(Bool, Nil)
+    @reads.clear
+    jobs.each_value { |f| f.call(false) }
+  end
+
+  # The size of the file, the blocks written, how often it was written anew, and how long the last read took, in us.
+  pub def stats : Tuple(Int64, Int32, Int32, Int32)
+    bytes = 0_i64
+    writes = 0
+    rewrites = 0
+    read_us = 0
+    LibRewind.wv_rewind_stats(pointerof(bytes), pointerof(writes), pointerof(rewrites), pointerof(read_us))
+    {bytes, writes, rewrites, read_us}
+  end
+
+  def event(kind : Int32, request : Int32, value : Int32) : Nil
+    case kind
+    when EVENT_OPENED then @on_opened.call(value == 0)
+    when EVENT_LOST   then @on_lost.call
+    when EVENT_DONE
+      if f = @jobs.delete(request)
+        f.call(value == 1)
+      end
+    when EVENT_WEEK
+      # None waits for one that was taken already.
+      if r = @reads.delete(request)
+        r[1].call(take(request, r[0]))
+      end
+    end
+    nil
+  end
+
+  def take(request : Int32, now : Int64) : RewindWeek
+    data = null
+    len = 0
+    if LibRewind.wv_rewind_week(request, pointerof(data).as(UInt8**), pointerof(len)) != 0
+      return RewindWeek.empty(now)
+    end
+    src = data.as(UInt8*)
+    bytes = String.new(len) { |t| t.copy_from(src, len) }
+    LibRewind.wv_rewind_free(request)
+    RewindWeek.new(bytes, now)
+  end
+end

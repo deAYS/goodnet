@@ -1,0 +1,394 @@
+# What one AI agent has in goodnet: its own tabs, in an environment of their own that is made
+# when it opens its first one, and the tabs the user shared with it. It sees nothing else
+# (not the user's other tabs, nor their titles or addresses), and it opens only http and
+# https pages and about:blank. When the session ends its tabs close (or, at the user's
+# choice after Stop, become the user's own), what was shared is not any more, and the
+# environment is deleted once its browser exits.
+#
+# The tools of the agent (src/agent/mcp) use `tabs`, `open_tab`, `close_tab`, `show_tab`
+# and `allowed_url?`; the rest is for the app and the tab menu.
+
+module src/agent/agent_session
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/json::{JSON}
+import src/agent/environment::{AgentEnvironment, agent_downloads_dir}
+import src/agent/page_guard::{ARM_JS}
+import src/agent/program::{clean}
+import src/app/browser_window::{BrowserWindow}
+import src/nav/url_parts::{host_of, web_url?}
+import src/tabs/tab::{Tab, AgentTag, URL_CAP}
+import src/web/web_view::{WebEnv}
+
+# What the bar says when the agent's own browser stopped.
+pub STOPPED_TEXT = "The agent's pages stopped"
+# How long the check of a page for password and payment fields may take before it counts
+# as not done (milliseconds).
+pub SHARE_CHECK_MS = 3000
+
+# Whether the page has password fields or card number fields, in its own document and in
+# the frames of its own origin. A heuristic: the fields of a frame of another origin
+# cannot be seen, and a page can name its fields as it likes.
+pub SENSITIVE_JS = "(function(){try{var q='input[type=password],input[autocomplete~=\"current-password\" i],input[autocomplete~=\"new-password\" i],input[autocomplete^=\"cc-\"],input[autocomplete*=\" cc-\"]," \
+                   "input[name*=\"cardnumber\" i],input[name*=\"card-number\" i],input[name*=\"card_number\" i]';" \
+                   "function has(d,n){if(d.querySelector(q))return true;if(n>3)return false;var f=d.querySelectorAll('iframe');" \
+                   "for(var i=0;i<f.length;i++){try{if(f[i].contentDocument&&has(f[i].contentDocument,n+1))return true}catch(e){}}return false}" \
+                   "return has(document,0)}catch(e){return false}})()"
+
+# One file in the agent's downloads folder, as the agent hears of it: its name, its size and whether the
+# download is still going. Never a path.
+pub struct DownloadItem
+  getter name : String
+  getter size : Int64
+  getter state : String
+
+  def initialize(@name : String, @size : Int64, @state : String)
+  end
+end
+
+# The most files downloads_list tells about.
+pub DOWNLOADS_LISTED = 100
+# What is added to the name of a download that is not finished.
+PARTIAL = ".crdownload"
+
+pub class AgentSession
+  @@last : Int32 = 0
+
+  getter id : Int32
+  getter name : String
+  getter tag : AgentTag
+  getter environment : AgentEnvironment
+  # Where its tabs' downloads go; "" for the agent folder in Downloads.
+  property downloads : String = ""
+  # Whether its tabs may go to localhost and the user's network: the user's choice for this
+  # session on the consent card, off unless ticked.
+  getter allow_local : Bool = false
+  # Its control is over (Stop, or the connection ended): no tab can be opened or driven.
+  getter ended : Bool = false
+  # Its own browser stopped by itself: its tabs are gone, and the session can open no more.
+  getter failed : Bool = false
+  # Told when its own browser stopped.
+  property on_failed : Proc(AgentSession, Nil)? = nil
+  @windows : Proc(Array(BrowserWindow))
+  @finished : Bool = false
+  # The names in the downloads folder before the session opened its first tab: not its own.
+  @before : Hash(String, Bool)? = nil
+  # The host each tab was on when the user shared it, by the tab's id.
+  @shared_on : Hash(Int32, String) = {} of Int32 => String
+
+  def initialize(@name : String, @windows : Proc(Array(BrowserWindow)), @environment : AgentEnvironment = AgentEnvironment.new)
+    @@last += 1
+    @id = @@last
+    @tag = AgentTag.new(@id, @name)
+    @environment.on_failure = -> { environment_failed; nil }
+    @environment.on_rest = -> { environment_rested; nil }
+    if @environment.after.nil?
+      # With no window left to wait in, the wait is a sleep (only while the program closes).
+      @environment.after = ->(ms : Int32, f : Proc(Nil)) {
+        unless later(ms, f)
+          sleep(ms)
+          f.call
+        end
+        nil
+      }
+    end
+  end
+
+  # Changes that choice, for the tabs it has too.
+  pub def allow_local=(on : Bool) : Bool
+    @allow_local = on
+    @environment.allow_local = on
+    own_tabs.each do |t|
+      t.allow_local = on
+      if p = t.page
+        p.agent_rules(on)
+      end
+    end
+    on
+  end
+
+  # Runs f after some milliseconds (a window's timer); false when there is no window to wait
+  # in.
+  pub def later(ms : Int32, f : Proc(Nil)) : Bool
+    if w = @windows.call.first?
+      w.window.after(ms) { f.call; nil }
+      return true
+    end
+    false
+  end
+
+  # Whether the user is looking at the tab now: it is the one its window shows.
+  pub def shown?(tab : Tab) : Bool
+    w = window_of(tab)
+    !w.nil? && w.active_tab == tab
+  end
+
+  # Opens the address in the tab's page (when it has none yet, once it has). False when the
+  # address is refused, the session is over, or the tab is not the agent's.
+  pub def navigate(tab : Tab, url : String) : Bool
+    return false if @ended || !allowed_url?(url) || !tab.agent_visible?(@id)
+    w = window_of(tab)
+    return false unless w
+    w.pages.open(tab, url)
+    true
+  end
+
+  # Whether the agent may open this address: http and https pages and about:blank. File,
+  # goodnet, data, blob, javascript and extension pages are refused, as is anything with a
+  # control character or space round it, or too long to be an address.
+  pub def allowed_url?(url : String) : Bool
+    return false if url.empty? || url.size > URL_CAP || url != url.strip
+    ok = true
+    url.each_char { |c| ok = false if c.ord < 0x20 || c.ord == 0x7F }
+    return false unless ok
+    return true if url == "about:blank"
+    web_url?(url)
+  end
+
+  # The tabs the agent sees: the ones it opened and the ones the user shared with it, in
+  # window and strip order. Nothing once its control is over.
+  pub def tabs : Array(Tab)
+    list = [] of Tab
+    return list if @ended
+    @windows.call.each do |w|
+      w.tabs.tabs.each { |t| list << t if t.agent_visible?(@id) }
+    end
+    list
+  end
+
+  # The agent's tab with this id, or nil: also for a tab it cannot see, which looks the same
+  # as one that is not there.
+  pub def find_tab(id : Int32) : Tab?
+    tabs.find { |t| t.id == id }
+  end
+
+  # Whether a tab is in one of the windows (visible to the session or not).
+  pub def holds?(tab : Tab) : Bool
+    !window_of(tab).nil?
+  end
+
+  # The tabs it opened itself.
+  pub def own_tabs : Array(Tab)
+    tabs.select { |t| t.opened_by?(@id) }
+  end
+
+  def window_of(tab : Tab) : BrowserWindow?
+    @windows.call.find { |w| w.has_tab?(tab) }
+  end
+
+  # Opens a tab at the address in the background (the user's view does not move), in the
+  # agent's own environment, made now if this is its first tab. The tab is there at once
+  # and its page follows. Nil when the address is refused, the session is over or its
+  # browser stopped, or there is no window.
+  pub def open_tab(url : String) : Tab?
+    return nil if @ended || @failed || !allowed_url?(url)
+    return nil if @environment.state.closed? || @environment.state.failed? || @environment.state.ending?
+    w = @windows.call.first?
+    return nil unless w
+    tab = w.new_agent_tab(url, @tag, @environment.env, @downloads)
+    return nil unless tab
+    note_downloads_before
+    tab.allow_local = @allow_local
+    @environment.ensure { |e| environment_ready(e); nil }
+    tab
+  end
+
+  # The folder its tabs' downloads go to.
+  pub def downloads_dir : String
+    @downloads.empty? ? agent_downloads_dir : @downloads
+  end
+
+  # Whether a file of that name waits until the user allows it, as the engine asks for programs.
+  property held_back : Proc(String, Bool) = ->(_name : String) { false }
+
+  def note_downloads_before : Nil
+    return if @before
+    names = {} of String => Bool
+    dir = downloads_dir
+    if Dir.exists?(dir)
+      Dir.children(dir).each { |n| names[n] = true }
+    end
+    @before = names
+  end
+
+  # The files its pages downloaded (the ones in the downloads folder that were not there when
+  # the session started), with their sizes. Folders and links are left out, and nothing is
+  # ever opened or reported with a path.
+  pub def downloads_list : Array(DownloadItem)
+    list = [] of DownloadItem
+    dir = downloads_dir
+    return list unless Dir.exists?(dir)
+    before = @before || ({} of String => Bool)
+    Dir.children(dir).sorted.each do |n|
+      next if before.has_key?(n) || list.size >= DOWNLOADS_LISTED
+      path = File.join(dir, n)
+      next if File.symlink?(path) || Dir.exists?(path)
+      # At the end, or before the file's type (wvshim.h).
+      at = n.ends_with?(PARTIAL) ? n.bytesize - PARTIAL.bytesize : n.index(PARTIAL + ".")
+      shown = at ? n[0, at] + n[at + PARTIAL.bytesize, n.bytesize - at - PARTIAL.bytesize] : n
+      state = at ? (@held_back.call(shown) ? "waiting for the user to allow it" : "downloading") : "complete"
+      list << DownloadItem.new(clean(shown, 200), File.size(path), state)
+    end
+    list
+  end
+
+  # Closes a tab it opened. A shared tab is the user's: it is not closed (the user stops
+  # sharing it). False for any other tab, and for the window's last tab.
+  pub def close_tab(id : Int32) : Bool
+    return false if @ended
+    t = find_tab(id)
+    return false unless t
+    return false unless t.opened_by?(@id)
+    w = window_of(t)
+    return false unless w
+    w.close_agent_tab(t)
+  end
+
+  # A tool is about to work on the tab: its view is shown to the engine if it was hidden for
+  # being idle.
+  pub def touch(tab : Tab) : Nil
+    if w = window_of(tab)
+      w.pages.touch(tab)
+    end
+  end
+
+  # Shows a tab of the agent's in its window: the one thing that moves the user's view. The
+  # window itself is not brought forward.
+  pub def show_tab(id : Int32) : Bool
+    return false if @ended
+    t = find_tab(id)
+    return false unless t
+    w = window_of(t)
+    return false unless w
+    w.activate(t.id, by_agent: true)
+    true
+  end
+
+  # Shares the tab with the agent. False for a tab another agent opened or that is shared
+  # with another agent already, and for a goodnet:// tab (its page is goodnet's own, never an
+  # agent's).
+  pub def share(tab : Tab) : Bool
+    return false if @ended || @failed || tab.agent_tab? || tab.private? || tab.internal?
+    return tab.shared_with?(@id) unless tab.shared_with.nil?
+    @shared_on[tab.id] = host_of(tab.committed)
+    tab.shared_with = @tag
+    read_fields(tab)
+    true
+  end
+
+  # What the password fields of the page hold and are named, from before the agent sees anything of the tab.
+  def read_fields(tab : Tab) : Nil
+    p = tab.page
+    return if p.nil? || p.closed?
+    p.run_script(ARM_JS) do |r|
+      # The answer is JSON text in JSON.
+      doc = JSON.parse?(r)
+      told = doc ? doc.as_s? : nil
+      if told && (s = tab.secrets)
+        s.take([told])
+      end
+      nil
+    end
+  end
+
+  # The host (with its port) a tab was on when the user shared it. The tab has the user's sign-ins, so the agent has it
+  # there only: on any other site it would read and use what the user never showed it.
+  pub def shared_host(tab : Tab) : String
+    @shared_on[tab.id]? || ""
+  end
+
+  pub def unshare(tab : Tab) : Nil
+    tab.shared_with = nil if tab.shared_with?(@id)
+    @shared_on.delete(tab.id)
+  end
+
+  # Tells, once, whether the tab's page may have password or payment fields: true also when
+  # that could not be found out (the page has no view, did not answer in time).
+  pub def check_sensitive(tab : Tab, &done : Bool -> Nil) : Nil
+    w = window_of(tab)
+    p = tab.page
+    if w.nil? || p.nil? || p.closed?
+      done.call(true)
+      return
+    end
+    fired = [false]
+    timer = w.window.after(SHARE_CHECK_MS) do
+      unless fired[0]
+        fired[0] = true
+        done.call(true)
+      end
+      nil
+    end
+    p.run_script(SENSITIVE_JS) do |r|
+      unless fired[0]
+        fired[0] = true
+        w.window.cancel_timer(timer)
+        done.call(r != "false")
+      end
+      nil
+    end
+  end
+
+  # The agent's control ends (Stop, or its connection): it can do nothing more and the tabs
+  # shared with it are its no more. Its own tabs stay until `finish`.
+  pub def halt : Nil
+    @ended = true
+    # What was shared is not any more, before the user is asked about the agent's own tabs.
+    @windows.call.each do |w|
+      w.tabs.tabs.each { |t| t.shared_with = nil if t.shared_with?(@id) }
+    end
+  end
+
+  pub def finished? : Bool
+    @finished
+  end
+
+  # The session is over: its tabs close, or with keep become the user's own, what was shared
+  # with it is not any more, and its environment is released and its folder deleted once its
+  # browser exits. The block is told whether the folder is gone.
+  pub def finish(keep : Bool = false, &done : Bool -> Nil) : Nil
+    return if @finished
+    @finished = true
+    @ended = true
+    @windows.call.each { |w| w.end_agent_session(@id, keep && !@failed) }
+    @environment.end { |deleted| done.call(deleted); nil }
+  end
+
+  # The program is closing and the loop will not run again: nothing is waited for. What is
+  # left of the folder is written for the next start.
+  pub def abandon : Nil
+    @finished = true
+    @ended = true
+    @environment.abandon
+  end
+
+  def environment_ready(e : WebEnv?) : Nil
+    if e.nil?
+      environment_failed
+      return
+    end
+    return if @ended
+    @windows.call.each { |w| w.attach_agent_env(@id, e) }
+  end
+
+  # Its browser went because the last page closed. A tab opened just then has no page yet: it
+  # gets one in the browser made anew.
+  def environment_rested : Nil
+    return if @ended || @failed
+    waiting = own_tabs.select { |t| t.page.nil? && t.creating.nil? }
+    return if waiting.empty?
+    waiting.each { |t| t.crashed = false; t.env = nil }
+    @environment.ensure { |e| environment_ready(e); nil }
+  end
+
+  # Its browser stopped, or could not be made: the tabs go and the session stays over.
+  def environment_failed : Nil
+    return if @failed || @finished
+    @failed = true
+    @windows.call.each { |w| w.end_agent_session(@id, false) }
+    if f = @on_failed
+      f.call(self)
+    end
+  end
+end

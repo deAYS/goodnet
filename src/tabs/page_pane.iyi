@@ -1,0 +1,489 @@
+# A place of a window that shows a page: the child window its views are in (src/web/page_frame), where that is, what the frame
+# keeps of it to draw on, and what moves it (src/web/page_mover). A window has one, and a second one while two pages are in
+# view at once (src/tabs/tab_pages): beside the first, or over it, as the one made later lies above. Which tab's page is in it
+# is asked of `tab`, as one of them follows the active tab.
+
+module src/tabs/page_pane
+
+import std/json::{JSON}
+import github.com/tuntii/kilim/kilim/canvas::{Image}
+import github.com/tuntii/kilim/kilim/win_window::{WinWindow}
+import src/app/native::{tick_ms}
+import src/tabs/tab::{Tab}
+import src/web/page_frame::{PageFrameWindow, PageCut}
+import src/web/page_mover::{PageMover, PagePlace}
+import src/web/shim::{Hwnd, hwnd_of, frame_mouse}
+import src/web/web_view::{WebView}
+
+# A page that was brought to the front less than this long ago may not be on the screen yet: there is no picture of it to move.
+FRESH_MS = 250
+
+# How long a page whose edge is pulled may take to draw itself wider.
+REACH_MS = 250
+
+# Where the page's video stands, "x,y,w,h" in its pixels: the largest one, if it takes a good part of the page and all of it is
+# seen, with the black bars of its player; else "". What lies on it (the player's buttons) is no larger than that. LATER: on the way it is
+# taken as it is, also while it seeks or begins again.
+VIDEO_JS = "(()=>{const d=devicePixelRatio,z=visualViewport,R=e=>e.getBoundingClientRect(),A=r=>r.width*r.height;if(z&&z.scale!=1)return'';let b,m=innerWidth*innerHeight/10;" \
+           "for(const v of document.querySelectorAll('video')){const a=A(R(v));if((LATER||v.readyState>1)&&a>m)m=a,b=v}if(!b)return'';let r=R(b);" \
+           "for(let p=b.parentElement;p&&p!=document.body;p=p.parentElement){const q=R(p);if(A(q)>2.5*m)break;" \
+           "if(q.left<=r.left&&q.top<=r.top&&q.right>=r.right&&q.bottom>=r.bottom&&Math.abs(q.left+q.right-r.left-r.right)<8&&Math.abs(q.top+q.bottom-r.top-r.bottom)<8)r=q}" \
+           "if(LATER)return[r.left,r.top,r.width,r.height].map(v=>Math.round(v*d)).join();if(r.left<0||r.top<0||r.right>innerWidth||r.bottom>innerHeight)return'';" \
+           "for(const[x,y]of[[0,0],[1,0],[0,1],[1,1]]){const e=document.elementFromPoint(r.left+16+x*(r.width-32),r.top+16+y*(r.height-32)),q=e&&R(e);if(!q||q.left<r.left-4||q.right>r.right+4||q.top<r.top-4||q.bottom>r.bottom+4)return''}" \
+           "return[r.left,r.top,r.width,r.height].map(v=>Math.round(v*d)).join()})()"
+# The page stays as it is for WAIT ms, while a copy of its video is taken, when it has one.
+WAIT_JS = "queueMicrotask(()=>{const w=performance.now();while(document.querySelector('video')&&performance.now()-w<WAIT);})"
+# Answers `comes` and the time when the page has its new size and is about to be laid out and drawn at it, and waits then. A move that
+# turns round may never give it that size.
+COMING_JS = "new Promise(r=>{const s=performance.now(),is=(a,b)=>Math.abs(a*devicePixelRatio-b)<4,f=()=>{if(is(innerWidth,WIDTH)&&is(innerHeight,HEIGHT)){r('comes '+Date.now());#{WAIT_JS}}" \
+            "else if(performance.now()-s<2000)requestAnimationFrame(f);else r('')};requestAnimationFrame(f)})"
+# Answers with where the video is in the third frame the page draws at its new size: the first one is on the screen then.
+DRAWN_JS = "new Promise(r=>{let n=0;const is=(a,b)=>Math.abs(a*devicePixelRatio-b)<4,f=()=>{is(innerWidth,WIDTH)&&is(innerHeight,HEIGHT)&&++n>2?r(#{VIDEO_JS.gsub("LATER", "1")}):requestAnimationFrame(f)};requestAnimationFrame(f)})"
+# Answers `comes` and the time when it is no longer WAS and the page is about to be drawn like that, and waits then: some sites (YouTube)
+# lay themselves out a second time, a moment after the first. With where it is when nothing came for so long, or the user does something
+# in the page.
+CHANGED_JS = "new Promise(r=>{const s=performance.now(),k=['wheel','pointerdown','keydown'],o={capture:true,passive:true};let u=0,d=0;const i=()=>u=1," \
+             "g=()=>{if(d)return;const v=#{VIDEO_JS.gsub("LATER", "1")},c=v!='WAS';if(!c&&!u&&performance.now()-s<CALM)return;d=1;q.disconnect();k.forEach(e=>removeEventListener(e,i,o));r(c?'comes '+Date.now():v);if(c)#{WAIT_JS}}," \
+             "f=()=>{g();d||requestAnimationFrame(f)},q=new ResizeObserver(g);k.forEach(e=>addEventListener(e,i,o));document.querySelectorAll('video').forEach(v=>q.observe(v));requestAnimationFrame(f)})"
+# How long a site has for its second layout.
+SITE_CALM_MS = 420
+
+# The text a Runtime.evaluate answer returned; nil when the script did not return one (it failed, or there was no page).
+pub def script_text(json : String) : String?
+  doc = JSON.parse?(json)
+  h = doc ? doc.as_h? : nil
+  r = h ? h["result"]? : nil
+  rh = r ? r.as_h? : nil
+  v = rh ? rh["value"]? : nil
+  v ? v.as_s? : nil
+end
+
+pub class PagePane
+  # The frame, which holds its views (made on first use), where it goes and the radius of its corners in pixels, and whether
+  # the window wants it shown (a card shown over the page hides it). Until a view was made (filled) it is kept at no size, so
+  # what the window draws there (the opening's globe) shows.
+  getter frame : PageFrameWindow? = nil
+  # Where the page goes, in physical pixels; nil before the window's first layout.
+  getter rect : Tuple(Int32, Int32, Int32, Int32)? = nil
+  getter radius : Int32 = 0
+  # Takes the frame and the page in it to another place in one go.
+  getter mover : PageMover
+  property filled : Bool = false
+  # When (tick_ms) another tab's page came into it.
+  property switched_at : Int64 = 0_i64
+  # Whose page it is.
+  property tab : Proc(Tab?)
+  @background : UInt32
+  @cut : PageCut = PageCut.new
+  @tried : Bool = false
+  @wanted : Bool = true
+  @aside : Bool = false
+
+  def initialize(@window : WinWindow, @background : UInt32, @tab : Proc(Tab?))
+    @mover = PageMover.new(@window)
+    @mover.size = ->(r : PagePlace) { put_at(r); nil }
+    @mover.drawn = ->(done : Proc(Array(Int32)?, Nil)) { when_drawn(done); nil }
+    @mover.coming = ->(r : PagePlace, ms : Int32, about : Proc(Float64, Nil)) { ask_text(COMING_JS.gsub("WIDTH", r[2].to_s).gsub("HEIGHT", r[3].to_s).gsub("WAIT", ms.to_s)) { |s| comes?(s, about); nil }; nil }
+    @mover.video = ->(done : Proc(Array(Int32)?, Nil)) { ask_page(VIDEO_JS.gsub("LATER", "0"), done); nil }
+    @mover.changed = ->(was : Array(Int32), ms : Int32, about : Proc(Float64, Nil), done : Proc(Array(Int32)?, Nil)) { when_changed(was, ms, about, done); nil }
+  end
+
+  # The window the views are made in: the page frame, or the window itself if the frame
+  # could not be made (the views are then placed in the window's own coordinates).
+  pub def parent_hwnd : Hwnd
+    if f = page_frame
+      return f.hwnd
+    end
+    hwnd_of(@window)
+  end
+
+  def page_frame : PageFrameWindow?
+    unless @tried
+      @tried = true
+      f = PageFrameWindow.create(@window, @background)
+      if f
+        f.color = @background
+        @frame = f
+        f.cut(own_cut)
+        put_frame
+      end
+    end
+    @frame
+  end
+
+  # The page frame's native window, for tests that look at what it shows; nil without one.
+  pub def handle : Hwnd?
+    f = page_frame
+    f ? f.hwnd : nil
+  end
+
+  # Whether the views sit in the page frame: they are placed at its origin then. The
+  # frame is tried once; a window that has none never gets one later.
+  pub def framed? : Bool
+    page_frame
+    !@frame.nil?
+  end
+
+  # A mouse message that came to the window while the page was on its way (src/web/page_mover): the page has it. False when it is
+  # not for the page.
+  pub def mouse(msg : UInt32, wp : UInt64, lp : Int64) : Bool
+    f = @frame
+    return false unless f && @mover.moving? && frame_mouse(f.hwnd, msg, wp, lp)
+    @mover.hurry
+    true
+  end
+
+  pub def background=(argb : UInt32) : Nil
+    @background = argb
+    if f = @frame
+      f.color = argb
+    end
+  end
+
+  # Keeps a part of the page's area for the window to draw on.
+  pub def cut=(c : PageCut) : Nil
+    @cut = c
+    if f = @frame
+      f.cut(own_cut)
+    end
+  end
+
+  # One of two pages in view: the cut counts from the window's corner, where a page alone stands in full screen.
+  getter one_of_two : Bool = false
+  # Of that one: the place of the button that closes it (x, y, side and the radius of its corners, from the frame's corner).
+  getter button : Tuple(Int32, Int32, Int32, Int32)? = nil
+
+  pub def one_of_two=(on : Bool) : Nil
+    return if on == @one_of_two
+    @one_of_two = on
+    @button = nil
+    self.cut = @cut
+  end
+
+  pub def button=(at : Tuple(Int32, Int32, Int32, Int32)?) : Nil
+    return if at == @button
+    @button = at
+    self.cut = @cut
+  end
+
+  # What is cut from the frame, from its own corner.
+  def own_cut : PageCut
+    r = @rect
+    return @cut if r.nil? || !@one_of_two
+    hole = @cut.hole
+    hole = {hole[0] - r[0], hole[1] - r[1], hole[2], hole[3]} if hole[2] > 0
+    round = @cut.radius
+    if hole[2] <= 0 && (b = @button)
+      hole = {b[0], b[1], b[2], b[2]}
+      round = b[3]
+    end
+    PageCut.new((@cut.left - r[0]).clamp(0, r[2]), (@cut.top - r[1]).clamp(0, r[3]), hole, round)
+  end
+
+  # Shows the page frame, or hides it while the window shows a card over the page.
+  pub def frame_visible=(on : Bool) : Nil
+    @mover.stop unless on
+    @wanted = on
+    sync_frame
+  end
+
+  pub def frame_visible? : Bool
+    @wanted
+  end
+
+  # There is no room for it beside the other page.
+  @out : Bool = false
+
+  pub def out? : Bool
+    @out
+  end
+
+  pub def out=(on : Bool) : Nil
+    return if on == @out
+    @mover.stop if on
+    @out = on
+    sync_frame
+  end
+
+  # Whether the page stands beside the window's edge, where it draws and is not seen.
+  pub def aside=(on : Bool) : Nil
+    return if on == @aside
+    @aside = on
+    put_frame
+  end
+
+  # The page lies under a peek (src/app/peek), whose card the window draws: it stands beside the window's edge meanwhile, as
+  # with aside, and does not move by itself, as its picture would be over all.
+  @under : Bool = false
+
+  pub def under=(on : Bool) : Nil
+    return if on == @under
+    @under = on
+    @mover.stop if on
+    put_frame
+  end
+
+  # The window still shows its opening: the page stands beside the window's edge until then, where it loads and draws.
+  @waits : Bool = false
+
+  pub def waits=(on : Bool) : Nil
+    return if on == @waits
+    @waits = on
+    put_frame
+  end
+
+  # A press or a turn of the wheel that came to the window because the page was not in its place yet. False when the page is
+  # not there.
+  pub def hand_over(msg : UInt32, wp : UInt64, lp : Int64) : Bool
+    f = @frame
+    return false if f.nil? || !site_shown?
+    frame_mouse(f.hwnd, msg, wp, lp)
+  end
+
+  def put_frame : Nil
+    f = @frame
+    return unless f
+    r = @rect
+    if r && @filled
+      f.place(@aside || @under || @waits ? -r[2] - 100 : r[0], r[1], r[2], r[3], @radius)
+    else
+      f.place(0, 0, 0, 0, 0)
+    end
+  end
+
+  pub def sync_frame : Nil
+    if f = @frame
+      f.visible = @wanted && !@out
+      put_frame
+    end
+  end
+
+  # Physical pixels, in the window's client coordinates. Only the view of its tab
+  # moves; the others take the rect when they are shown.
+  # The frame's corners get the radius, in pixels; they keep the last one without it.
+  pub def place(x : Int32, y : Int32, w : Int32, h : Int32, radius : Int32? = nil) : Nil
+    r = {x, y, w, h, radius || @radius}
+    if @loose
+      reach(w)
+      @rect = {x, y, w, h}
+      @radius = r[4]
+      return @mover.pull_to(r, @drawn) if @mover.pulled?
+      # Something else moved it meanwhile.
+      @loose = false
+    end
+    if @mover.moving?
+      return if @mover.goal == r
+      @mover.stop
+    end
+    put_at(r)
+  end
+
+  def put_at(r : PagePlace) : Nil
+    @rect = {r[0], r[1], r[2], r[3]}
+    @radius = r[4]
+    self.cut = @cut if @one_of_two
+    put_frame
+    if tab = @tab.call
+      put(tab)
+    end
+  end
+
+  # ---- an edge of the page is pulled by the mouse ----
+
+  # Then the page's picture is seen (PageMover#pull), and its window, unseen, is as wide as the site is laid out: @wide, of which
+  # @drawn is known to be drawn. The site is laid out wider ahead of the edge and in large steps, so it does not follow each
+  # move of the mouse, late; and narrower once the mouse rests.
+  @loose : Bool = false
+  @wide : Int32 = 0
+  @drawn : Int32 = 0
+  @last_w : Int32 = 0
+  @asked_at : Int64 = 0_i64
+  @asking : Int32 = 0
+  # Told when more of the page is drawn than there was.
+  property on_drawn : Proc(Nil)? = nil
+
+  # What it can be wide at most, how near to its edge it is laid out wider, and by how much.
+  @widest : Int32 = 0
+  @lead : Int32 = 0
+  @step : Int32 = 0
+
+  # False when the page cannot be shown like that: it goes with its window then.
+  pub def loosen(widest : Int32, lead : Int32, step : Int32) : Bool
+    f = @frame
+    r = @rect
+    tab = @tab.call
+    return false unless f && r && tab && site_shown? && tab.placed == r
+    @loose = @mover.pull(f.hwnd, {r[0], r[1], r[2], r[3], @radius})
+    @wide = @drawn = @last_w = r[2]
+    @widest = widest
+    @lead = lead
+    @step = step
+    @loose
+  end
+
+  # How wide the page can be now, when it is to be w: more is asked for before it is needed.
+  pub def reach(w : Int32) : Int32
+    return w unless @loose
+    if w > @last_w && w > @wide - @lead && @wide < @widest
+      lay_wide(w + @step < @widest ? w + @step : @widest)
+    end
+    @last_w = w
+    # A page that does not answer holds nobody up.
+    @drawn = @wide if tick_ms - @asked_at > REACH_MS
+    w < @drawn ? w : @drawn
+  end
+
+  # The site is laid out as wide as it is seen, as the mouse rests.
+  pub def rest_here : Nil
+    r = @rect
+    lay_wide(r[2]) if @loose && r && @wide != r[2]
+  end
+
+  def lay_wide(w : Int32) : Nil
+    f = @frame
+    r = @rect
+    tab = @tab.call
+    p = tab ? tab.page : nil
+    return if f.nil? || r.nil? || tab.nil? || p.nil?
+    @drawn = w if w < @drawn
+    @wide = w
+    @asked_at = tick_ms
+    @asking += 1
+    mine = @asking
+    tab.placed = nil
+    # Where the window is matters to nobody, as it is not seen; but it has to be in its parent.
+    f.place(0, r[1], w, r[3], @radius)
+    p.place(0, 0, w, r[3])
+    when_sized(w, r[3], ->(_v : Array(Int32)?) {
+      if mine == @asking && @loose
+        @drawn = w
+        if t = @on_drawn
+          t.call
+        end
+      end
+      nil
+    })
+  end
+
+  # The mouse let go: the page's window comes to where its picture is, and is seen once the site has drawn itself there.
+  pub def tighten : Nil
+    r = @rect
+    return unless @loose && r
+    @loose = false
+    @asking += 1
+    mine = @asking
+    put_at({r[0], r[1], r[2], r[3], @radius})
+    ends = -> { @mover.pull_ends if mine == @asking; nil }
+    when_drawn(->(_v : Array(Int32)?) { ends.call; nil })
+    @window.after(REACH_MS) { ends.call; nil }
+  end
+
+  # Whether the tab's page is there to be seen.
+  pub def site_shown? : Bool
+    tab = @tab.call
+    return false if tab.nil? || tab.crashed || @frame.nil? || !@wanted || @out || !@filled
+    p = tab.page
+    !p.nil? && !p.closed?
+  end
+
+  # Takes the page there in ms, its site laid out anew once (src/web/page_mover). False, with nothing done, when no page is
+  # shown that could move.
+  pub def glide(x : Int32, y : Int32, w : Int32, h : Int32, radius : Int32, ms : Int32) : Bool
+    f = @frame
+    r = @rect
+    tab = @tab.call
+    return false unless f && r && tab && can_glide?(tab, r)
+    # What was made ready is of one document in one tab.
+    @mover.forget(f.hwnd) unless @ready_of == {tab.id, tab.documents}
+    @mover.go(f.hwnd, {r[0], r[1], r[2], r[3], @radius}, {x, y, w, h, radius}, ms)
+  end
+
+  def can_glide?(tab : Tab, r : Tuple(Int32, Int32, Int32, Int32)) : Bool
+    site_shown? && !@under && tab.placed == r && tick_ms - @switched_at >= FRESH_MS
+  end
+
+  # The tab the page was made ready of last, and which of its documents.
+  @ready_of : Tuple(Int32, Int32) = {-1, 0}
+
+  # The page may be moved there in a moment (glide): what that takes time for is done ahead.
+  pub def ready(x : Int32, y : Int32, w : Int32, h : Int32, radius : Int32) : Nil
+    f = @frame
+    r = @rect
+    tab = @tab.call
+    return unless f && r && tab && can_glide?(tab, r)
+    @ready_of = {tab.id, tab.documents}
+    @mover.ready(f.hwnd, {r[0], r[1], r[2], r[3], @radius}, {x, y, w, h, radius})
+  end
+
+  # Calls the block once the page has drawn itself at the size it has now, with where its video stands. Never when it does
+  # not answer.
+  def when_drawn(done : Proc(Array(Int32)?, Nil)) : Nil
+    if r = @rect
+      when_sized(r[2], r[3], done)
+    end
+  end
+
+  def when_sized(w : Int32, h : Int32, done : Proc(Array(Int32)?, Nil)) : Nil
+    ask_page(DRAWN_JS.gsub("WIDTH", w.to_s).gsub("HEIGHT", h.to_s), done)
+  end
+
+  # Calls the first block when the video is about to be drawn elsewhere than it was, and the second with where it is once that is seen,
+  # or as it is when nothing changes.
+  def when_changed(was : Array(Int32), ms : Int32, about : Proc(Float64, Nil), done : Proc(Array(Int32)?, Nil)) : Nil
+    ask_text(CHANGED_JS.gsub("WAS", was.join(',')).gsub("CALM", SITE_CALM_MS.to_s).gsub("WAIT", ms.to_s)) do |s|
+      comes?(s, about) ? when_drawn(done) : done.call(video_of(s))
+      nil
+    end
+  end
+
+  def comes?(s : String, about : Proc(Float64, Nil)) : Bool
+    return false unless s.starts_with?("comes ")
+    about.call((s[6...s.size].to_i64? || 0_i64).to_f64)
+    true
+  end
+
+  # What a script of the page says of its video: x, y, w, h in the page's pixels, nil for none.
+  def ask_page(js : String, done : Proc(Array(Int32)?, Nil)) : Nil
+    ask_text(js) { |s| done.call(video_of(s)); nil }
+  end
+
+  def video_of(s : String) : Array(Int32)?
+    list = s.split(',').compact_map { |v| v.to_i? }
+    list.size == 4 && list[2] > 0 && list[3] > 0 ? list : nil
+  end
+
+  def ask_text(js : String, &done : String -> Nil) : Nil
+    tab = @tab.call
+    p = tab ? tab.page : nil
+    return unless p
+    p.dev_call("Runtime.evaluate", "{\"awaitPromise\":true,\"expression\":\"#{js}\"}") do |_hr, json|
+      done.call(script_text(json) || "")
+      nil
+    end
+  end
+
+  # What the page frame shows now, for a display of this density.
+  pub def picture(density : Float32) : Image?
+    f = @frame
+    f ? f.picture(density) : nil
+  end
+
+  # Moves the tab's view to the page rect unless it is there.
+  pub def put(tab : Tab) : Nil
+    r = @rect
+    return unless r && tab.placed != r
+    tab.placed = r
+    if p = tab.page
+      place_view(p, r)
+    end
+  end
+
+  # A view goes to the page rect: the origin of the frame, or the rect itself without one.
+  pub def place_view(v : WebView, r : Tuple(Int32, Int32, Int32, Int32)) : Nil
+    if framed?
+      v.place(0, 0, r[2], r[3])
+    else
+      v.place(r[0], r[1], r[2], r[3])
+    end
+  end
+end

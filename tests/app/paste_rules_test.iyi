@@ -1,0 +1,243 @@
+# What pasting into the address box and dropping a file on it do, in a real window (no real
+# input: kilim's own calls and window messages; the navigations are stopped before any network):
+# - a paste stops at 8192 bytes; lines are joined with one space and trimmed;
+# - 19 lines paste at once; 20 ask first with a card whose Cancel is highlighted: Cancel keeps
+#   the old text and the other button pastes;
+# - javascript: and data: are refused and the box keeps its text;
+# - Shift+Insert pastes as Ctrl+V does;
+# - a file dropped on the box opens as a file address; one dropped elsewhere is ignored; a
+#   drive path typed opens the same address; a network path is refused;
+# - a folder, a program (the risky types), a missing file and a network path dropped on the
+#   box are refused with the refused row and open nothing; a drop while a search shortcut
+#   chip is up clears the chip and opens as an address.
+# Prints `paste rules ok` and exits 0, or the reason and 1.
+
+@[Unsafe("sends window messages to the test window")]
+module tests/app/paste_rules_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import github.com/tuntii/kilim/kilim/event::*
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import github.com/tuntii/kilim/kilim/popup::{Popup}
+import github.com/tuntii/kilim/kilim/win32
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/app/native::{make_drop}
+import src/nav/url_input::{file_url}
+import src/search/engines::{ENGINES}
+import src/suggest/address_rules::{NOTE_FOLDER, NOTE_PROGRAM, NOTE_MISSING, NOTE_NETWORK}
+import src/suggest/ranker::{RowKind}
+import src/frame/choice_card::{ChoiceCard}
+import src/frame/suggest_popup::{SuggestPopup}
+import src/frame/toolbar::{PASTE_MAX, PASTE_ASK_LINES, paste_text, paste_line_count}
+import src/web/web_view::{WebView}
+import tests/support/private_rig::{Rig}
+import tests/support/record_rig::{HOST, Folders, make_app}
+
+WM_DROPFILES_T = 0x0233_u32
+
+def expect(ok : Bool, what : String) : Nil
+  Rig.expect(ok, what)
+end
+
+def lines(n : Int32) : String
+  String.build do |b|
+    n.times { |i| b << "line" << i << "\n" }
+  end
+end
+
+def joined(n : Int32) : String
+  String.build do |b|
+    n.times { |i| b << " " if i > 0; b << "line" << i }
+  end
+end
+
+# A drop of the paths at the point (client pixels), through the window's own message.
+def drop(bw : BrowserWindow, paths : Array(String), x : Int32, y : Int32) : Nil
+  LibWin.SendMessageW(bw.window.handle, WM_DROPFILES_T, make_drop(paths, x, y), 0_i64)
+  Rig.settle(bw, 60)
+end
+
+# A drop that opens nothing and says why in the popup's first row.
+def refused_drop(bw : BrowserWindow, seen : Array(String), paths : Array(String), x : Int32, y : Int32, note : String) : Nil
+  before = seen.size
+  drop(bw, paths, x, y)
+  expect(seen.size == before, "#{paths} was opened: #{seen.last?.inspect}")
+  pop = bw.suggest_popup
+  expect(!pop.nil?, "no refused row for #{paths}")
+  first = pop.as(SuggestPopup).rows.first?
+  got = first ? first.title : "no row"
+  expect(!first.nil? && first.kind == RowKind::Refused && got == note, "the row for #{paths} says #{got.inspect}, want #{note.inspect}")
+  pop.as(SuggestPopup).close
+  Rig.pump(bw, "the refused row to go", 3000) { bw.suggest_popup.nil? }
+end
+
+# Notes that a paste was asked for and refuses it, so nothing of the clipboard goes in.
+def note_and_refuse(into : Array(String), raw : String) : String?
+  into << "paste"
+  nil
+end
+
+def main : Int32
+  Rig.name = "paste_rules"
+  f = Folders.new("paste-rules")
+  f.page("a.html", "<!doctype html><title>Alpha page</title>")
+  clock = [1_000_000_i64]
+  ChoiceCard.clock = -> { clock[0] }
+  app = make_app(f)
+  bw = app.open(HOST + "a.html")
+  t = bw.active_tab
+  Rig.pump(bw, "the first page") { !t.page.nil? && !t.loading && t.last_nav_ok == true && app.store.open? }
+  box = bw.address_box
+  bw.window.ui.focus(box)
+
+  # The rules on their own.
+  expect(paste_text("a\nb\n c ") == "a b c", "a, b, c became #{paste_text("a\nb\n c ").inspect}")
+  expect(paste_text("a\r\nb\rc") == "a b c", "CR LF became #{paste_text("a\r\nb\rc").inspect}")
+  expect(paste_text("  one  two  ") == "one  two", "spaces inside a line became #{paste_text("  one  two  ").inspect}")
+  expect(paste_text(" JavaScript:alert(1)").nil? && paste_text("data:text/html,x").nil?, "javascript: or data: was not refused")
+  expect(paste_line_count(lines(19)) == 19 && paste_line_count(lines(20)) == 20 && paste_line_count("a\r\nb") == 2, "the lines are miscounted")
+  # Blank lines are not lines, and the count stops where the answer is the same.
+  expect(paste_line_count("a\n\n  \n\r\nb\n\n") == 2 && paste_line_count("  \n \t\n") == 0 && paste_line_count("") == 0, "blank lines were counted")
+  expect(paste_line_count(lines(5000)) == PASTE_ASK_LINES, "5000 lines count #{paste_line_count(lines(5000))}")
+  # Only the first 8 KB count: lines that start after the cut are not asked about.
+  far = "x" * PASTE_MAX + "\n" + lines(30)
+  expect(paste_line_count(far) == 1, "lines after the 8 KB cut counted: #{paste_line_count(far)}")
+
+  # A long paste stops at 8 KB.
+  box.select_all
+  box.paste("x" * 9000)
+  expect(box.text.bytesize == PASTE_MAX, "a 9 KB paste is #{box.text.bytesize} bytes")
+  puts "a paste stops at 8192 bytes"
+
+  # Lines are joined and trimmed.
+  box.select_all
+  box.paste("a\nb\n c ")
+  expect(box.text == "a b c", "the box holds #{box.text.inspect}")
+  puts "lines are joined with spaces and trimmed"
+
+  # 19 lines at once.
+  box.select_all
+  box.paste(lines(19))
+  expect(box.text == joined(19) && ChoiceCard.shown.nil?, "19 lines gave #{box.text.size} characters and a card #{!ChoiceCard.shown.nil?}")
+  puts "19 lines paste at once"
+
+  # 20 lines ask first; Cancel is highlighted and keeps the old text.
+  box.select_all
+  box.paste("keep me")
+  box.select_all
+  box.paste(lines(20))
+  expect(box.text == "keep me", "20 lines changed the box before the answer: #{box.text.size} characters")
+  card = ChoiceCard.shown
+  expect(!card.nil?, "no card for 20 lines")
+  c = card.as(ChoiceCard)
+  expect(c.heading == "Paste 20 or more lines as one line?", "the card asks #{c.heading.inspect}")
+  expect(c.safe == 1 && c.buttons[1].label == "Cancel", "Cancel is not the safe button: #{c.safe}")
+  cp = c.popup
+  expect(!cp.nil? && cp.as(Popup).highlighted == c.buttons[1], "Cancel is not highlighted")
+  clock[0] += 500_i64
+  c.buttons[1].choose
+  Rig.pump(bw, "the card to close", 5000) { ChoiceCard.shown.nil? }
+  expect(box.text == "keep me", "Cancel changed the box: #{box.text.size} characters")
+  puts "20 lines ask first and Cancel keeps the old text"
+
+  # The other button pastes.
+  box.select_all
+  box.paste(lines(23))
+  card = ChoiceCard.shown
+  expect(!card.nil?, "no card for 23 lines")
+  c = card.as(ChoiceCard)
+  expect(c.heading == "Paste 20 or more lines as one line?", "the card asks #{c.heading.inspect}")
+  clock[0] += 500_i64
+  c.buttons[0].choose
+  Rig.pump(bw, "the paste after the card", 5000) { box.text == joined(23) }
+  puts "the card's Paste button pastes the lines as one"
+
+  # javascript: and data: are refused.
+  bw.window.ui.focus(box)
+  box.select_all
+  box.paste("kept text")
+  ["javascript:alert(1)", "data:text/html,x"].each do |bad|
+    box.select_all
+    box.paste("kept text")
+    box.select_all
+    box.paste(bad)
+    expect(box.text == "kept text", "#{bad} changed the box to #{box.text.inspect}")
+  end
+  puts "javascript: and data: are refused and the box keeps its text"
+
+  # Shift+Insert pastes too (the clipboard is the test's own).
+  pasted = [] of String
+  box.on_paste = ->(raw : String) : String? { note_and_refuse(pasted, raw) }
+  bw.window.ui.focus(box)
+  bw.window.inject KeyDown.new(Key::Insert, Mods.new(shift: true))
+  expect(pasted.size == 1, "Shift+Insert asked #{pasted.size} times for a paste")
+  puts "Shift+Insert pastes as Ctrl+V does"
+
+  # A file dropped on the box opens as a file address, through the rules of an address.
+  seen = [] of String
+  WebView.navigator = ->(_v : WebView, url : String) { seen << url; nil }
+  d = bw.window.density
+  b = box.bounds
+  inside_x = ((b.x + b.w / 2) * d).to_i32
+  inside_y = ((b.y + b.h / 2) * d).to_i32
+  real = File.join(f.root, "a b.txt")
+  File.write(real, "hello")
+  want = file_url(real).as(String)
+  drop(bw, [real], inside_x, inside_y)
+  expect(seen.last? == want, "the drop opened #{seen.last?.inspect}, want #{want}")
+  seen.clear
+  drop(bw, [File.join(f.root, "other.txt")], 2, 2)
+  expect(seen.empty?, "a drop outside the box opened #{seen}")
+  puts "a file dropped on the box opens as a file address; elsewhere it does not"
+
+  # Not a regular file that is there: refused with the refused row, nothing opens.
+  folder = File.join(f.root, "a folder")
+  Dir.mkdir_p(folder)
+  exe = File.join(f.root, "setup.exe")
+  File.write(exe, "MZ")
+  File.write(File.join(f.root, "report.pdf.EXE"), "MZ")
+  refused_drop(bw, seen, [folder], inside_x, inside_y, NOTE_FOLDER)
+  refused_drop(bw, seen, [exe], inside_x, inside_y, NOTE_PROGRAM)
+  refused_drop(bw, seen, [File.join(f.root, "report.pdf.EXE")], inside_x, inside_y, NOTE_PROGRAM)
+  ["bat", "cmd", "ps1", "msi", "scr", "lnk", "com", "js", "vbs", "hta"].each do |ext|
+    path = File.join(f.root, "x.#{ext}")
+    File.write(path, "x")
+    refused_drop(bw, seen, [path], inside_x, inside_y, NOTE_PROGRAM)
+  end
+  refused_drop(bw, seen, [File.join(f.root, "gone.txt")], inside_x, inside_y, NOTE_MISSING)
+  refused_drop(bw, seen, ["\\\\server\\share\\x.txt"], inside_x, inside_y, NOTE_NETWORK)
+  refused_drop(bw, seen, ["//server/share/x.txt"], inside_x, inside_y, NOTE_NETWORK)
+  puts "a folder, a program, a missing file and a network path are refused with a row"
+
+  # A drop with a search shortcut in the box opens as an address, and the shortcut ends.
+  bw.start_chip(ENGINES[0], "")
+  expect(!bw.address_box.chip.nil?, "no shortcut chip")
+  seen.clear
+  drop(bw, [real], inside_x, inside_y)
+  expect(seen.last? == want, "the drop with a shortcut opened #{seen.last?.inspect}, want #{want}")
+  expect(bw.address_box.chip.nil?, "the shortcut chip stayed after a drop")
+  bw.start_chip(ENGINES[0], "")
+  refused_drop(bw, seen, [folder], inside_x, inside_y, NOTE_FOLDER)
+  expect(bw.address_box.chip.nil?, "the shortcut chip stayed after a refused drop")
+  puts "a drop while a shortcut chip is up clears it and opens as an address"
+
+  # The same path typed.
+  bw.submit("C:\\tmp\\a b.txt")
+  expect(seen.last? == "file:///C:/tmp/a%20b.txt", "the typed path opened #{seen.last?.inspect}")
+  seen.clear
+  bw.submit("\\\\server\\share\\x.txt")
+  expect(seen.empty?, "a typed network path opened #{seen}")
+  puts "a typed drive path opens as a file address and a network path is refused"
+  WebView.navigator = nil
+
+  app.live.dup.each { |w| w.tabs.tabs.dup.each { |x| w.close_tab(x.id, ask: false) } }
+  bw.window.after(10000) { Rig.fail("the window did not close"); nil }
+  app.run
+  Rig.remove(f.root)
+  puts "paste rules ok"
+  0
+end
+
+exit main

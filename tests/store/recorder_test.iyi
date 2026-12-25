@@ -1,0 +1,466 @@
+# What the recorder writes, with a store that only notes its calls, a clock the test moves and
+# events the test sends (no engine, no windows):
+# - a visit is written after 2 s and a good end; the address has no # part and no sign-in
+#   code; a form result, an error status (404, 500), a failed end and a crash write nothing; a
+#   redirect writes only the final address, from the first; a visit a page replaced by itself
+#   inside the hold is dropped and the next one came from it; replaced after the hold, or by
+#   the user, both are written; an end that never comes writes at 30 s; a burst of changes
+#   inside a document writes the last; the transition is kept; pages that are not http or
+#   https, with a user name, and the tabs of private windows and agents give no visit; Off
+#   writes nothing; a title after the write goes to the store once, cut to 512 characters;
+#   closing a tab writes what ended well; a click inside the hold of a page whose navigation
+#   has not ended keeps that page, written when its navigation ends; a tab that became an
+#   agent's while its visit was held writes nothing; an address that differs only by a
+#   trailing slash is not a redirect; an end counts only for the visit of its own navigation,
+#   however late it comes.
+# Prints `recorder ok` and exits 0, or the reason and 1.
+
+module tests/store/recorder_test
+
+import src/settings/settings_file::{KeepHistory}
+import src/store/history_store::{HistoryStore, Transition, VisitSource}
+import src/store/recorder::{Recorder, HOLD_MS, DONE_WAIT_MS}
+import src/tabs/tab::{Tab, AgentTag, Visit}
+
+def fail(why : String) : NoReturn
+  puts "recorder FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+class Written
+  getter url : String
+  getter title : String
+  getter how : Transition
+  getter from : String?
+  getter at : Int64
+
+  def initialize(@url : String, @title : String, @how : Transition, @from : String?, @at : Int64)
+  end
+end
+
+class FakeStore < HistoryStore
+  getter visits : Array(Written) = [] of Written
+  getter titles : Array(Tuple(String, String)) = [] of Tuple(String, String)
+
+  def initialize
+    super("")
+  end
+
+  pub def visit(url : String, title : String, at_ms : Int64, how : Transition, source : VisitSource = VisitSource::Browsed, from : String? = nil) : Nil
+    @visits << Written.new(url, title, how, from, at_ms)
+    nil
+  end
+
+  pub def retitle(url : String, title : String) : Nil
+    @titles << {url, title}
+    nil
+  end
+end
+
+class Timers
+  property now : Int64 = 1_000_000_i64
+  @due : Array(Tuple(Int64, Proc(Nil))) = [] of Tuple(Int64, Proc(Nil))
+
+  pub def after(ms : Int32, f : Proc(Nil)) : Nil
+    @due << {@now + ms, f}
+    nil
+  end
+
+  # Moves the clock by ms, running what falls due on the way, earliest first.
+  pub def advance(ms : Int32) : Nil
+    target = @now + ms
+    loop do
+      at = -1
+      @due.each_with_index do |d, i|
+        at = i if d[0] <= target && (at < 0 || d[0] < @due[at][0])
+      end
+      break if at < 0
+      due = @due.delete_at(at)
+      @now = due[0] if due[0] > @now
+      due[1].call
+    end
+    @now = target
+  end
+end
+
+class Rig
+  getter store : FakeStore = FakeStore.new
+  getter timers : Timers = Timers.new
+  getter recorder : Recorder
+  getter tab : Tab = Tab.new(1)
+  # The id of the navigation that committed last.
+  getter nav : Int32 = 0
+
+  def initialize
+    t = @timers
+    @recorder = Recorder.new(@store, ->(ms : Int32, f : Proc(Nil)) { t.after(ms, f); nil }, -> { t.now })
+  end
+
+  # A navigation of the tab commits a page; false when no visit was made for it.
+  def commit(url : String, from : String? = nil, title : String = "") : Bool
+    @nav += 1
+    if v = @tab.visit_for_history(url, @timers.now, from, title)
+      @recorder.take(v, @nav)
+      return true
+    end
+    false
+  end
+
+  # The navigation that committed last ended well.
+  def end_ok(status : Int32 = 200) : Nil
+    @recorder.ended(@tab.id, @nav, true, status)
+  end
+
+  # The navigation of this id ended, well or not.
+  def end_of(id : Int32, ok : Bool) : Nil
+    @recorder.ended(@tab.id, id, ok, ok ? 200 : 0)
+  end
+
+  def urls : Array(String)
+    @store.visits.map { |w| w.url }
+  end
+end
+
+def plain_commit : Nil
+  r = Rig.new
+  expect(r.commit("https://a.test/x#y"), "no visit for a plain address")
+  r.end_ok
+  r.timers.advance(HOLD_MS - 1)
+  expect(r.store.visits.empty?, "written before the hold was over")
+  r.timers.advance(2)
+  expect(r.urls == ["https://a.test/x"], "wrote #{r.urls}")
+  expect(r.store.visits[0].how == Transition::Link && r.store.visits[0].from.nil?, "the visit is not a plain link")
+  r.timers.advance(DONE_WAIT_MS)
+  expect(r.store.visits.size == 1, "written twice")
+  puts "a commit is written after 2 s and a good end, without its # part"
+end
+
+def codes : Nil
+  r = Rig.new
+  r.commit("https://a.test/cb?code=1&state=2&page=3")
+  r.end_ok
+  r.timers.advance(HOLD_MS + 1)
+  expect(r.urls == ["https://a.test/cb?page=3"], "wrote #{r.urls}")
+  puts "sign-in parameters are cut"
+end
+
+def dropped : Nil
+  r = Rig.new
+  r.tab.posted = true
+  expect(!r.commit("https://a.test/form-result"), "a form result made a visit")
+  r.tab.posted = false
+  r.commit("https://a.test/missing")
+  r.end_ok(404)
+  r.commit("https://a.test/broken")
+  r.end_ok(500)
+  r.commit("https://a.test/failed")
+  r.end_of(r.nav, false)
+  r.commit("https://a.test/crashed")
+  r.end_ok
+  r.recorder.lost(r.tab.id)
+  r.timers.advance(DONE_WAIT_MS + 1)
+  expect(r.urls.empty?, "wrote #{r.urls}")
+  r.commit("https://a.test/status-zero")
+  r.end_ok(0)
+  r.timers.advance(HOLD_MS + 1)
+  expect(r.urls == ["https://a.test/status-zero"], "a status of 0 with a good end was dropped: #{r.urls}")
+  puts "a form result, 404, 500, a failed end and a crash write nothing; status 0 with a good end counts"
+end
+
+def redirects : Nil
+  r = Rig.new
+  r.commit("https://a.test/final", "https://a.test/first")
+  r.end_ok(200)
+  r.timers.advance(HOLD_MS + 1)
+  expect(r.store.visits.size == 1 && r.store.visits[0].from == "https://a.test/first", "the redirect: #{r.store.visits.map { |w| {w.url, w.from} }}")
+  puts "a redirect writes the final address from the first"
+end
+
+def client_redirects : Nil
+  # Replaced by the page itself after 1.5 s: only the second, from the first.
+  r = Rig.new
+  r.commit("https://a.test/one")
+  r.end_ok
+  r.timers.advance(1500)
+  r.recorder.replaced(r.tab.id, false)
+  r.commit("https://a.test/two")
+  r.end_ok
+  r.timers.advance(HOLD_MS + 1)
+  expect(r.urls == ["https://a.test/two"] && r.store.visits[0].from == "https://a.test/one", "the second visit did not come from the first: #{r.store.visits.map { |x| {x.url, x.from} }}")
+
+  # After 2.5 s both.
+  r = Rig.new
+  r.commit("https://a.test/one")
+  r.end_ok
+  r.timers.advance(2500)
+  r.recorder.replaced(r.tab.id, false)
+  r.commit("https://a.test/two")
+  r.end_ok
+  r.timers.advance(HOLD_MS + 1)
+  expect(r.urls == ["https://a.test/one", "https://a.test/two"], "after the hold: #{r.urls}")
+
+  # By the user's own navigation at 1 s: both.
+  r = Rig.new
+  r.commit("https://a.test/one")
+  r.end_ok
+  r.timers.advance(1000)
+  r.recorder.replaced(r.tab.id, true)
+  r.commit("https://a.test/two")
+  r.end_ok
+  r.timers.advance(HOLD_MS + 1)
+  expect(r.urls == ["https://a.test/one", "https://a.test/two"], "by the user: #{r.urls}")
+  expect(r.store.visits.all? { |x| x.from.nil? }, "a user's move left a from")
+  puts "a visit the page replaced by itself in the hold is dropped; later, or by the user, both are written"
+end
+
+def never_ends : Nil
+  r = Rig.new
+  r.commit("https://a.test/slow")
+  r.timers.advance(DONE_WAIT_MS - 1)
+  expect(r.store.visits.empty?, "written before the wait ran out")
+  r.timers.advance(2)
+  expect(r.urls == ["https://a.test/slow"], "an end that never came wrote #{r.urls}")
+  puts "an end that never comes: written at 30 s"
+end
+
+def bursts : Nil
+  r = Rig.new
+  r.timers.advance(10)
+  [1, 2, 3].each do |i|
+    if v = r.tab.visit_for_history("https://a.test/app/#{i}", r.timers.now, nil, "t")
+      r.recorder.take(v, 0, true)
+    end
+    r.timers.advance(300)
+  end
+  r.timers.advance(HOLD_MS + 1)
+  expect(r.urls == ["https://a.test/app/3"], "a burst wrote #{r.urls}")
+  # The same address again is not a new visit.
+  if v = r.tab.visit_for_history("https://a.test/app/3#x", r.timers.now, nil, "t")
+    r.recorder.take(v, 0, true)
+  end
+  r.timers.advance(HOLD_MS + 1)
+  expect(r.urls.size == 1, "the same address again wrote #{r.urls}")
+  puts "three changes inside a document write the last one"
+end
+
+def transitions : Nil
+  {Transition::Typed, Transition::Generated, Transition::Bookmark, Transition::Keyword}.each do |how|
+    r = Rig.new
+    r.tab.arrived_by = how
+    r.commit("https://a.test/#{how.value}")
+    r.end_ok
+    r.timers.advance(HOLD_MS + 1)
+    expect(r.store.visits.size == 1 && r.store.visits[0].how == how, "#{how} was written as #{r.store.visits.map { |w| w.how }}")
+  end
+  puts "the transition is kept"
+end
+
+def refused : Nil
+  r = Rig.new
+  ["about:blank", "file:///c:/x", "goodnet://settings", "data:text/html,x", "http://u:p@a.test/", "https://u@a.test/", "javascript:1", "https://a.test/\u0001"].each do |u|
+    expect(!r.commit(u), "#{u} made a visit")
+  end
+  priv = Tab.new(1, "", nil, true)
+  expect(priv.visit_for_history("https://a.test/", 1_i64, nil).nil?, "a private tab made a visit")
+  agent = Tab.new(1)
+  agent.opened_by = AgentTag.new(1, "Helper")
+  expect(agent.visit_for_history("https://a.test/", 1_i64, nil).nil?, "an agent's tab made a visit")
+  shared = Tab.new(1)
+  shared.shared_with = AgentTag.new(1, "Helper")
+  expect(!shared.visit_for_history("https://a.test/", 1_i64, nil).nil?, "a tab shared with an agent is the user's")
+  r.timers.advance(DONE_WAIT_MS)
+  expect(r.store.visits.empty?, "wrote #{r.urls}")
+  off = Rig.new
+  off.recorder.keep = KeepHistory::Off
+  off.commit("https://a.test/off")
+  off.end_ok
+  off.timers.advance(HOLD_MS + 1)
+  expect(off.store.visits.empty?, "Off wrote #{off.urls}")
+  puts "other schemes, a user name, private and agent tabs and Off give nothing; a shared tab is the user's"
+end
+
+def titles : Nil
+  r = Rig.new
+  r.commit("https://a.test/t")
+  r.recorder.retitled(r.tab.id, "Early")
+  r.end_ok
+  r.timers.advance(HOLD_MS + 1)
+  expect(r.store.visits[0].title == "Early" && r.store.titles.empty?, "a title inside the hold: #{r.store.visits[0].title.inspect}, #{r.store.titles}")
+  r.recorder.retitled(r.tab.id, "Later")
+  expect(r.store.titles == [{"https://a.test/t", "Later"}], "a title after the write: #{r.store.titles}")
+  r.recorder.retitled(r.tab.id, "Later")
+  expect(r.store.titles.size == 1, "the same title twice")
+  # A page that is not recorded does not retitle the one before it.
+  r.recorder.moved_on(r.tab.id)
+  r.recorder.retitled(r.tab.id, "Other")
+  expect(r.store.titles.size == 1, "an unrecorded page's title went to the log")
+  puts "a title goes to the visit while held, then to the store once"
+end
+
+def closing : Nil
+  r = Rig.new
+  r.commit("https://a.test/good")
+  r.end_ok
+  r.timers.advance(500)
+  r.recorder.closed(r.tab.id)
+  expect(r.urls == ["https://a.test/good"], "closing wrote #{r.urls}")
+  r2 = Rig.new
+  r2.commit("https://a.test/unended")
+  r2.recorder.closed(r2.tab.id)
+  r2.timers.advance(DONE_WAIT_MS)
+  expect(r2.store.visits.empty?, "a page that had not ended was written at close")
+  r3 = Rig.new
+  r3.commit("https://a.test/flushed")
+  r3.end_ok
+  r3.recorder.flush
+  r3.timers.advance(DONE_WAIT_MS)
+  expect(r3.urls == ["https://a.test/flushed"], "flush wrote #{r3.urls}")
+  puts "closing a tab or the end of the run writes what ended well"
+end
+
+def lost_clicks : Nil
+  # A click 500 ms after a commit whose end has not come: both pages are written.
+  r = Rig.new
+  r.commit("https://a.test/one")
+  r.timers.advance(500)
+  r.recorder.replaced(r.tab.id, true)
+  r.commit("https://a.test/two")
+  r.end_of(r.nav - 1, true)
+  r.end_ok
+  r.timers.advance(HOLD_MS + 1)
+  expect(r.urls == ["https://a.test/one", "https://a.test/two"], "a click inside the hold wrote #{r.urls}")
+  # The first one ended badly: only the second.
+  r = Rig.new
+  r.commit("https://a.test/one")
+  r.timers.advance(500)
+  r.recorder.replaced(r.tab.id, true)
+  r.commit("https://a.test/two")
+  r.end_of(r.nav - 1, false)
+  r.end_ok
+  r.timers.advance(HOLD_MS + 1)
+  expect(r.urls == ["https://a.test/two"], "a failed first page: #{r.urls}")
+  # The end of the first never comes: it is written when the wait runs out.
+  r = Rig.new
+  r.commit("https://a.test/one")
+  r.timers.advance(500)
+  r.recorder.replaced(r.tab.id, true)
+  r.timers.advance(DONE_WAIT_MS)
+  expect(r.urls == ["https://a.test/one"], "an end that never came: #{r.urls}")
+  puts "a click inside the hold keeps the page whose end has not come"
+end
+
+# Page c (navigation 1) committed and, before its end came, page d (navigation 2) did: sent on by
+# the user, which keeps c's visit waiting, or by c itself, which drops it.
+def c_then_d(user : Bool) : Rig
+  r = Rig.new
+  r.commit("https://a.test/c")
+  r.timers.advance(100)
+  r.recorder.replaced(r.tab.id, user)
+  r.commit("https://a.test/d")
+  r
+end
+
+def late_ends : Nil
+  # c sent the browser on, so its visit is gone: its late bad end leaves d.
+  r = c_then_d(false)
+  r.end_of(1, false)
+  r.end_of(2, true)
+  r.timers.advance(HOLD_MS + 1)
+  expect(r.urls == ["https://a.test/d"], "a late bad end of c: #{r.urls}")
+  # Its late good end is not d's: d waits for its own, and a bad one drops it.
+  r = c_then_d(false)
+  r.end_of(1, true)
+  r.timers.advance(HOLD_MS + 1)
+  expect(r.urls.empty?, "a late good end of c counted for d: #{r.urls}")
+  r.end_of(2, false)
+  r.timers.advance(DONE_WAIT_MS)
+  expect(r.urls.empty?, "d's own bad end wrote #{r.urls}")
+
+  # The user moved on, so both wait: c's good end is c's, and d is written after its own.
+  r = c_then_d(true)
+  r.end_of(1, true)
+  r.timers.advance(HOLD_MS + 1)
+  expect(r.urls == ["https://a.test/c"], "a good end of c with d waiting: #{r.urls}")
+  r.end_of(2, true)
+  expect(r.urls == ["https://a.test/c", "https://a.test/d"], "d's own good end: #{r.urls}")
+  # d's bad end comes first: d is dropped and c still waits for its own.
+  r = c_then_d(true)
+  r.end_of(2, false)
+  r.end_of(1, true)
+  r.timers.advance(DONE_WAIT_MS)
+  expect(r.urls == ["https://a.test/c"], "a bad end of d with c waiting: #{r.urls}")
+  puts "an end counts only for the visit of its own navigation, however late"
+end
+
+def gate : Nil
+  r = Rig.new
+  r.commit("https://a.test/early")
+  r.end_ok
+  r.tab.opened_by = AgentTag.new(1, "Helper")
+  r.timers.advance(HOLD_MS + 1)
+  expect(r.store.visits.empty?, "a tab that became an agent's wrote #{r.urls}")
+  # A visit made while the tab was the user's, taken after it changed.
+  r = Rig.new
+  v = r.tab.visit_for_history("https://a.test/late", r.timers.now, nil)
+  expect(!v.nil?, "no visit")
+  r.tab.opened_by = AgentTag.new(1, "Helper")
+  r.recorder.take(v.as(Visit), r.nav)
+  r.end_ok
+  r.recorder.flush
+  r.timers.advance(DONE_WAIT_MS)
+  expect(r.store.visits.empty?, "an agent's tab's visit was taken: #{r.urls}")
+  puts "a visit of a tab that became an agent's is dropped, taken or written"
+end
+
+def slash : Nil
+  r = Rig.new
+  r.commit("https://a.test/b/", "https://a.test/b")
+  r.end_ok
+  r.timers.advance(HOLD_MS + 1)
+  expect(r.store.visits.size == 1 && r.store.visits[0].from.nil?, "a slash made a redirect: #{r.store.visits.map { |w| w.from }}")
+  r = Rig.new
+  r.commit("https://a.test/c")
+  r.end_ok
+  r.timers.advance(1500)
+  r.recorder.replaced(r.tab.id, false)
+  r.commit("https://a.test/c/")
+  r.end_ok
+  r.timers.advance(HOLD_MS + 1)
+  expect(r.store.visits.size == 1 && r.store.visits[0].from.nil?, "a slash after a client redirect made a from: #{r.store.visits.map { |w| w.from }}")
+  puts "an address that differs by a trailing slash is not a redirect"
+end
+
+def long_titles : Nil
+  big = "x" * 900
+  r = Rig.new
+  r.commit("https://a.test/t")
+  r.recorder.retitled(r.tab.id, big)
+  r.end_ok
+  r.timers.advance(HOLD_MS + 1)
+  expect(r.store.visits[0].title.size == 512, "a held title of #{r.store.visits[0].title.size} characters")
+  r.recorder.retitled(r.tab.id, "y" + big)
+  expect(r.store.titles.size == 1 && r.store.titles[0][1].size == 512, "a later title of #{r.store.titles.map { |t| t[1].size }}")
+  puts "titles are cut to 512 characters, held or later"
+end
+
+plain_commit
+codes
+dropped
+redirects
+client_redirects
+never_ends
+bursts
+transitions
+refused
+titles
+closing
+lost_clicks
+late_ends
+gate
+slash
+long_titles
+puts "recorder ok"

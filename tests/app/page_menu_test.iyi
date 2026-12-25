@@ -1,0 +1,423 @@
+# goodnet's page menu, opened for a page's context menu on a real window. A link lists its new tab, new window,
+# private window, save and copy rows; a selection its copy, link, select all and search rows, the search cut to 32
+# characters, and "Go to" when it is an address; an editable field its spelling suggestions, undo, cut, copy,
+# paste, paste as plain text, select all and emoji; a page its back, forward, reload, save, print, bookmark rows;
+# an email link, a PDF and goodnet's own links have theirs; a web page ends with "Hide this part", but not for text, a PDF or goodnet's own. WebView2's other extras (Edge's share and the like)
+# never show. The page's words cannot turn or fill goodnet's own (plain_words), whatever it puts in a selection,
+# and no row is wider than ROW_W_MAX. At the corners of the screen the menu stays on it, at 100 % and 200 %. A row WebView2 runs answers its command id; a row goodnet runs answers none and runs (a background tab
+# for a link, the search in a tab, a bookmark). Inspect shows only with the developer_tools setting on, and never
+# on a goodnet page. The menu opens with the first row highlighted from the keyboard, answers none when closed
+# without a choice, opens nothing with no rows, and draws at all three motion levels, after which the loop idles.
+# Prints `page_menu ok` and exits 0, or the reason and 1.
+
+@[Unsafe("sends window messages and reads window state through the Win32 API")]
+module tests/app/page_menu_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/json::{Any}
+import std/process::{Process}
+import std/random::{Random}
+import github.com/tuntii/kilim/kilim/win32::*
+import github.com/tuntii/kilim/kilim/popup::{Popup}
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import github.com/tuntii/kilim/kilim/animation::{Motion, MotionLevel}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/frame/page_menu::{PageMenu, ROW_W_MAX, plain_words, search_label, selected_address}
+import src/frame/palette::{ThemeChoice}
+import src/nav/text_link::{text_link}
+import src/search/engines::{search_url}
+import src/tabs/tab::{Tab}
+import src/web/page_context::{PageContext, MenuItem}
+import src/web/shim::{spelling}
+
+@[Link("user32")]
+lib LibMenuTest
+  fun GetWindowRect(hwnd : Void*, rect : LibWin::RectI*) : Int32
+end
+
+LINK = "https://gn.test/target"
+PAGE = "https://gn.test/page"
+TEXT = "A very long selected text that goes past the limit"
+
+def fail(why : String) : NoReturn
+  puts "page_menu FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def now_ms : Int64
+  LibWin.GetTickCount64.unsafe_to_i64
+end
+
+# Steps the loop for ms milliseconds.
+def settle(bw : BrowserWindow, ms : Int64) : Nil
+  start = now_ms
+  while now_ms - start < ms
+    bw.window.step
+    sleep(10)
+  end
+end
+
+# Steps the loop until cond holds, up to 30 s.
+def pump(bw : BrowserWindow, what : String, &cond : -> Bool) : Nil
+  start = now_ms
+  until cond.call
+    fail("still waiting for #{what} after 30 s") if now_ms - start > 30000
+    bw.window.step
+    sleep(10)
+  end
+end
+
+def item(name : String, label : String, id : Int32, enabled : Bool = true, kind : Int32 = 0, children : Array(MenuItem) = [] of MenuItem) : MenuItem
+  MenuItem.new(name, label, "", id, enabled, false, kind, children)
+end
+
+def separator : MenuItem
+  item("other", "", -1, true, 3)
+end
+
+# What WebView2 lists for a link: goodnet's rows among Edge's share and the rest.
+def link_items : Array(MenuItem)
+  [item("openLinkInNewWindow", "Open link in new &window", 50101), separator,
+   item("saveLinkAs", "Save lin&k as", 50103), item("copyLinkLocation", "C&opy link", 50104), separator,
+   item("moreTools", "More too&ls", 52890, true, 4, [item("share", "&Share", 50460)]), separator,
+   item("inspectElement", "I&nspect", 50162)]
+end
+
+def link_context : PageContext
+  PageContext.new(0, 40, 40, false, false, PAGE, PAGE, LINK, "go", nil, nil, link_items)
+end
+
+def selection_context(text : String) : PageContext
+  items = [item("copy", "&Copy", 50201), item("copyLinkToHighlight", "Copy link to highlight", 50202), separator,
+           item("selectAll", "Select &all", 50203), item("emoji", "&Emoji", 50204)]
+  PageContext.new(2, 40, 40, false, false, PAGE, PAGE, nil, nil, nil, text, items)
+end
+
+def editable_context : PageContext
+  items = [item("spellCheckSuggestion", "&Helo", 61001), separator,
+           item("undo", "&Undo", 51000), item("redo", "&Redo", 51007, false), item("cut", "Cu&t", 51001), item("copy", "&Copy", 51002),
+           item("paste", "&Paste", 51003), item("pasteAndMatchStyle", "P&aste as plain text", 51004),
+           item("selectAll", "Select &all", 51005), item("emoji", "&Emoji", 51006)]
+  PageContext.new(0, 40, 40, false, true, PAGE, PAGE, nil, nil, nil, nil, items)
+end
+
+def page_context(page : String, items : Array(MenuItem)) : PageContext
+  PageContext.new(0, 40, 40, false, false, page, page, nil, nil, nil, nil, items)
+end
+
+def page_items : Array(MenuItem)
+  [item("back", "&Back", 50301), item("forward", "&Forward", 50302, false), item("reload", "&Reload", 50303),
+   separator, item("saveAs", "Save &as", 50304), item("print", "&Print", 50305), separator,
+   item("inspectElement", "I&nspect", 50306), item("share", "&Share", 50307)]
+end
+
+# Opens the page menu of the window's tab for ctx; the answers it gets go to answers.
+def open_page(bw : BrowserWindow, ctx : PageContext, answers : Array(Int32), by_key : Bool = false) : Popup
+  # A menu still fading out is a popup of the window: the next one waits for it.
+  pump(bw, "the last menu to close") { Popup.current(bw.window).nil? }
+  answer = ->(c : Int32) { answers << c; nil }
+  bw.open_page_menu(bw.active_tab, 40, 40, by_key, ctx, answer)
+  p = Popup.current(bw.window)
+  fail("the page menu did not open") unless p
+  p.window.step
+  p
+end
+
+def shown_rows : Array(String)
+  m = PageMenu.shown
+  fail("no page menu shown") unless m
+  m.rows.map { |r| r.label }
+end
+
+def choose(label : String) : Nil
+  m = PageMenu.shown
+  fail("no page menu shown for #{label}") unless m
+  r = m.row(label)
+  fail("no #{label} row") unless r
+  r.choose
+end
+
+# The rows, with "Tell me what is new here" before the QR code and "Hide this part" at the end where the tab has a page: no server
+# answers for these addresses, so some of its loads fail meanwhile. page_menu_live_test has them on a page that is there.
+def hides(bw : BrowserWindow, rows : Array(String)) : Array(String)
+  tab = bw.active_tab
+  if (at = rows.index("Show QR code")) && bw.pages.news_here?(tab)
+    rows = rows.first(at) + ["Tell me what is new here"] + rows[at, rows.size - at]
+  end
+  tab.hideable? ? rows + ["Hide this part"] : rows
+end
+
+def main : Int32
+  # The key messages sent see no modifier held, whatever the user holds meanwhile.
+  HeldKeys.fake = [] of Int32
+  dir = File.join(Dir.tempdir, "goodnet-test-#{Random.rand(1_000_000_000)}")
+  app = GoodnetApp.new(dir, ThemeChoice::Light, -> { false })
+  bw = app.open
+  pump(bw, "the page") { !bw.page.nil? && !bw.placed.nil? }
+  pump(bw, "layout") { bw.title_bar.app_button.bounds.w > 0 }
+  pump(bw, "the placeholder") { !bw.active_tab.settling && bw.new_tab_page.search.focused }
+
+  # A link: the four rows, in order, with no WebView2 extras; the copy row answers its command, once.
+  answers = [] of Int32
+  p = open_page(bw, link_context, answers)
+  expect(p.highlighted.nil?, "a menu opened by a click highlights a row")
+  labels = shown_rows
+  want = ["Open link in new tab", "Open beside", "Peek", "Open link in new window", "Open link in private window", "Save link as", "Copy link address"]
+  expect(labels == want, "the link rows are #{labels}, want #{want}")
+  choose("Copy link address")
+  expect(answers == [50104], "copying the link answered #{answers}, want 50104")
+  expect(PageMenu.shown.nil?, "the menu stayed open after its row was chosen")
+  puts "link: #{labels.join(", ")}; copy answered 50104"
+
+  # A new tab for the link: a background tab right of the page's tab, the menu answers none.
+  before = bw.tabs.tabs.size
+  active = bw.active_tab.id
+  answers = [] of Int32
+  open_page(bw, link_context, answers)
+  choose("Open link in new tab")
+  expect(answers == [0], "the new tab answered #{answers}, want none")
+  expect(bw.tabs.tabs.size == before + 1, "the link made #{bw.tabs.tabs.size - before} tabs")
+  expect(bw.active_tab.id == active, "the link's tab took the focus")
+  made = bw.tabs.tabs.find { |t| t.url == LINK }
+  expect(!made.nil?, "no tab holds the link's address")
+  expect(made.as(Tab).title == "go", "the link's tab is titled #{made.as(Tab).title}, want the link text")
+  puts "new tab: a background tab for the link, titled by its text, the menu answered none"
+
+  # A selection: copy, select all and the search row, whose text is cut to 32 characters.
+  search_text = TEXT[0, 31] + "…"
+  answers = [] of Int32
+  open_page(bw, selection_context(TEXT), answers)
+  labels = shown_rows
+  want = ["Copy", "Copy link to this text", "Select all", "Search the web for \"#{search_text}\""]
+  expect(labels == want, "the selection rows are #{labels}, want #{want}")
+  short = text_link("https://gn.test/a", "one-two\n  three, four")
+  expect(short == "https://gn.test/a#:~:text=one%2Dtwo%20three%2C%20four", "the link to a short text is #{short}")
+  long = text_link("https://gn.test/a#part", "1 2 3 4 5 6 7 8 9")
+  expect(long == "https://gn.test/a#part:~:text=1%202%203%204,6%207%208%209", "the link to a long text is #{long}")
+  before = bw.tabs.tabs.size
+  choose("Search the web for \"#{search_text}\"")
+  expect(answers == [0], "the search answered #{answers}, want none")
+  expect(bw.tabs.tabs.size == before + 1 && bw.active_tab.url == search_url(app.engine, TEXT), "the search did not open its address in a tab")
+  # The search tab navigates on its own, which closes a menu of its page: let that start before the next menu.
+  settle(bw, 1500_i64)
+  puts "selection: #{labels.join(" | ")}; the search opened in a tab"
+
+  # An editable field: the spelling suggestion first, then cut, copy, paste, paste as plain text and select all.
+  answers = [] of Int32
+  open_page(bw, editable_context, answers)
+  labels = shown_rows
+  want = ["Helo", "Undo", "Cut", "Copy", "Paste", "Paste as plain text", "Select all", "Emoji"]
+  expect(labels == want, "the editable rows are #{labels}, want #{want}")
+  choose("Paste as plain text")
+  expect(answers == [51004], "paste as plain text answered #{answers}, want 51004")
+  puts "editable: #{labels.join(" | ")}; paste as plain text answered 51004"
+
+  # An email link: only its address can be taken.
+  answers = [] of Int32
+  open_page(bw, PageContext.new(0, 40, 40, false, false, PAGE, PAGE, "mailto:a@b.test", "a", nil, nil, link_items), answers)
+  expect(shown_rows == hides(bw, ["Copy email address"]), "an email link lists #{shown_rows}")
+  PageMenu.shown.as(PageMenu).close
+
+  # A web page's link to one of goodnet's pages opens nothing; goodnet's own does.
+  open_page(bw, PageContext.new(0, 40, 40, false, false, PAGE, PAGE, "goodnet://settings", "s", nil, nil, link_items), answers)
+  expect(shown_rows == hides(bw, ["Copy link address"]), "a web page's link to goodnet lists #{shown_rows}")
+  PageMenu.shown.as(PageMenu).close
+  open_page(bw, PageContext.new(0, 40, 40, false, false, "goodnet://history", "goodnet://history", "goodnet://settings", "s", nil, nil, link_items), answers)
+  expect(shown_rows == ["Open link in new tab", "Copy link address"], "goodnet's link lists #{shown_rows}")
+  PageMenu.shown.as(PageMenu).close
+
+  # A PDF: its viewer's rows, by the label the engine gives them, and the page's.
+  bw.active_tab.committed = "https://gn.test/a.pdf"
+  viewer = "chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/edge_pdf/index.html"
+  pdf_items = [item("other", "&Save", 50370), item("print", "&Print", 35003), separator, item("other", "Ro&tate clockwise", 50142), item("inspectElement", "I&nspect", 50162)]
+  open_page(bw, PageContext.new(0, 40, 40, false, false, viewer, "https://gn.test/a.pdf", nil, nil, nil, nil, pdf_items), answers)
+  labels = shown_rows
+  expect(labels == ["Back", "Forward", "Reload", "Save", "Rotate clockwise", "Print", "Bookmark this page", "Show QR code"], "a PDF lists #{labels}")
+  answers.clear
+  choose("Rotate clockwise")
+  expect(answers == [50142], "turning the PDF answered #{answers}")
+  bw.active_tab.committed = ""
+  puts "email, goodnet and PDF rows; #{labels.join(" | ")}"
+
+  # A misspelled word the engine gives no words for: Windows is asked, and no empty row shows.
+  bare = [item("spellcheck", "", 41000), item("spellcheck", "", 41001), separator, item("cut", "Cu&t", 51001)]
+  open_page(bw, PageContext.new(2, 40, 40, false, true, PAGE, PAGE, nil, nil, nil, "wrold", bare), answers)
+  labels = shown_rows
+  expect(!labels.any? { |l| l.empty? }, "an empty row shows: #{labels}")
+  expect(labels[0, spelling("wrold", 4).size] == spelling("wrold", 4), "the words offered are #{labels}")
+  PageMenu.shown.as(PageMenu).close
+  puts "misspelled: #{labels.join(" | ")}"
+
+  # The page's words stay between the quotes of the search row.
+  evil = "a\u202E\u2066b\u200B\r\nc\u2028d\te\u{E0041}"
+  expect(plain_words(evil) == "ab c d e", "plain words of a hostile text are #{plain_words(evil).inspect}")
+  expect(plain_words("  \u3164\u200F ") == "", "a text of nothing is #{plain_words("  \u3164\u200F ").inspect}")
+  expect(plain_words("Z" + "\u0301" * 40).size == 3, "a tower of marks keeps #{plain_words("Z" + "\u0301" * 40).size} characters")
+  many = "ü" * 40
+  expect(search_label(many) == "Search the web for \"#{"ü" * 31}…\"", "40 letters of two bytes give #{search_label(many)}")
+  family = "👩‍👩‍👧‍👦"
+  expect(search_label(family) == "Search the web for \"#{family}\"", "an emoji of a family gives #{search_label(family)}")
+  open_page(bw, selection_context("\u200B\u202E "), answers)
+  expect(!shown_rows.any? { |l| l.starts_with?("Search") }, "a selection of nothing can be searched: #{shown_rows}")
+  PageMenu.shown.as(PageMenu).close
+  open_page(bw, selection_context("\uFDFD" * 40), answers)
+  row = PageMenu.shown.as(PageMenu).rows.last
+  expect(row.bounds.w <= ROW_W_MAX && row.shown.starts_with?("Search the web for \"") && row.shown.ends_with?("…\""), "a very wide text makes a row of #{row.bounds.w} units: #{row.shown}")
+  PageMenu.shown.as(PageMenu).close
+  puts "the page's words: plain, whole letters, never wider than #{ROW_W_MAX}"
+
+  # A selected address.
+  {"example.com" => "https://example.com", "https://a.test/x?y=1." => "https://a.test/x?y=1", " www.iyi.dev/a_b) " => "https://www.iyi.dev/a_b"}.each do |text, to|
+    expect(selected_address(text) == to, "#{text} gives #{selected_address(text)}")
+  end
+  ["e.g.", "3.14", "file.txt", "two words.com", "me@example.com", "https://bank.com@evil.com/", "javascript:alert(1)", "goodnet://settings", "file:///C:/x", "раypal.com", ".com", "a..com"].each do |text|
+    expect(selected_address(text).nil?, "#{text} is taken for the address #{selected_address(text)}")
+  end
+  before = bw.tabs.tabs.size
+  open_page(bw, selection_context("gn.test/page or"), answers)
+  expect(!shown_rows.any? { |l| l.starts_with?("Go to") }, "two words can be gone to")
+  PageMenu.shown.as(PageMenu).close
+  open_page(bw, selection_context("www.example.com/page"), answers)
+  choose("Go to www.example.com")
+  expect(bw.tabs.tabs.size == before + 1 && bw.active_tab.url == "https://www.example.com/page", "Go to opened #{bw.active_tab.url}")
+  bw.close_tab(bw.active_tab.id)
+  settle(bw, 300_i64)
+  puts "go to: a selected address opens"
+
+  # At the corners of the screen the whole menu stays on it.
+  o = LibWin::Point.new
+  LibWin.ClientToScreen(bw.window.handle, pointerof(o))
+  box = LibWin::RectI.new
+  [1_f32, 2_f32].each do |scale|
+    dpi = (96 * scale).to_u32
+    LibMenuTest.GetWindowRect(bw.window.handle, pointerof(box))
+    LibWin.SendMessageW(bw.window.handle, WM_DPICHANGED, (dpi | (dpi << 16)).to_u64, pointerof(box).address.unsafe_to_i64)
+    expect(bw.window.density == scale, "the window is at #{bw.window.density}, want #{scale}")
+    w = (700 * scale).to_i
+    h = (420 * scale).to_i
+    Popup.work_area = {o.x, o.y, o.x + w, o.y + h}
+    whole = 0
+    [{1, 1}, {w - 2, 1}, {1, h - 2}, {w - 2, h - 2}, {w // 2, h // 2}, {w // 2, h + 40}].each do |at|
+      pump(bw, "the last menu to close") { Popup.current(bw.window).nil? }
+      bw.open_page_menu(bw.active_tab, at[0], at[1], false, page_context(PAGE, page_items), ->(c : Int32) { nil })
+      p = Popup.current(bw.window).as(Popup)
+      pump(bw, "the menu to rest") { !bw.window.animating? && !p.window.animating? }
+      r = LibWin::RectI.new
+      LibMenuTest.GetWindowRect(p.window.handle, pointerof(r))
+      expect(r.left >= o.x && r.top >= o.y && r.right <= o.x + w && r.bottom <= o.y + h, "at #{at} the menu is at #{r.left - o.x},#{r.top - o.y} to #{r.right - o.x},#{r.bottom - o.y} of #{w} x #{h}")
+      # The screen is taller than the menu, so all of it shows, wherever it was opened.
+      whole = r.bottom - r.top if whole == 0
+      expect(r.bottom - r.top == whole, "at #{at} the menu is cut to #{r.bottom - r.top} of its #{whole} pixels")
+      expect(!(r.left - o.x < at[0] && at[0] < r.right - o.x && r.top - o.y < at[1] && at[1] < r.bottom - o.y), "at #{at} the menu covers the pointer")
+      p.close("test")
+    end
+  end
+  Popup.work_area = nil
+  LibWin.SendMessageW(bw.window.handle, WM_DPICHANGED, (96_u32 | (96_u32 << 16)).to_u64, pointerof(box).address.unsafe_to_i64)
+  puts "corners: the menu stays on the screen and off the pointer"
+
+  # The menu goes with its page: one that opens a tab over itself, or a key that shows another, leaves no menu behind.
+  mine = bw.active_tab
+  left = [] of Int32
+  open_page(bw, page_context(PAGE, page_items), left)
+  bw.new_tab("https://gn.test/other")
+  expect(bw.active_tab != mine && PageMenu.shown.nil?, "the menu of a page stands over another tab")
+  expect(left == [0], "the menu of a page that went answered #{left}, want one none")
+  bw.close_tab(bw.active_tab.id, false)
+  bw.activate(mine.id)
+  puts "another tab: the page's menu is gone, answered none"
+
+  # A page: navigation, save and print, bookmark; Inspect only when the setting is on, and never on goodnet's pages.
+  answers = [] of Int32
+  open_page(bw, page_context(PAGE, page_items), answers)
+  labels = shown_rows
+  expect(labels == hides(bw, ["Back", "Forward", "Reload", "Save page as", "Print", "Bookmark this page", "Show QR code", "View page source"]), "the page rows are #{labels}")
+  PageMenu.shown.as(PageMenu).close
+  expect(answers == [0], "a menu closed without a choice answered #{answers}, want one none")
+
+  app.settings.save_values({"developer_tools" => Any.new(true)})
+  answers = [] of Int32
+  open_page(bw, page_context(PAGE, page_items), answers)
+  labels = shown_rows
+  expect(labels.last == "Inspect", "with the setting on the last row is #{labels.last}")
+  choose("Inspect")
+  expect(answers == [50306], "Inspect answered #{answers}, want 50306")
+  answers = [] of Int32
+  open_page(bw, page_context("goodnet://newtab", page_items), answers)
+  labels = shown_rows
+  expect(!labels.includes?("Save page as") && !labels.includes?("Inspect") && labels.includes?("Print"), "a goodnet page lists #{labels}")
+  PageMenu.shown.as(PageMenu).close
+  app.settings.save_values({"developer_tools" => Any.new(false)})
+  puts "page: #{labels.join(" | ")}; Inspect with the setting, not on goodnet pages"
+
+  # Nothing to list: no menu, and the answer is none.
+  answers = [] of Int32
+  bw.open_page_menu(bw.active_tab, 40, 40, false, page_context("goodnet://newtab", [] of MenuItem), ->(c : Int32) { answers << c; nil })
+  expect(PageMenu.shown.nil? && answers == [0], "an empty page opened a menu or answered #{answers}")
+
+  # A picture can be looked for, unless it has no address of its own; what a video shows now can be saved and copied.
+  picture = [item("saveImageAs", "Sa&ve image as", 50401), item("copyImage", "Cop&y image", 50402), item("copyImageLocation", "Copy i&mage link", 50403), separator]
+  open_page(bw, PageContext.new(1, 40, 40, false, false, PAGE, PAGE, nil, nil, "https://gn.test/a.png", nil, picture), answers)
+  labels = shown_rows
+  expect(labels == hides(bw, ["Open image in new tab", "Save image as", "Copy image", "Copy image address", "Search Google for this image"]), "a picture lists #{labels}")
+  PageMenu.shown.as(PageMenu).close
+  open_page(bw, PageContext.new(1, 40, 40, false, false, PAGE, PAGE, nil, nil, "data:image/png;base64,AAAA", nil, picture), answers)
+  expect(!shown_rows.includes?("Search Google for this image"), "a picture with no address can be looked for: #{shown_rows}")
+  PageMenu.shown.as(PageMenu).close
+  video = [item("loop", "&Loop", 50501), separator, item("saveMediaAs", "Save video as", 50502), item("other", "Save video &frame as…", 50503), item("copyLink", "C&opy link", 50504), item("other", "Cop&y video frame", 50505), separator]
+  answers = [] of Int32
+  open_page(bw, PageContext.new(4, 40, 40, false, false, PAGE, PAGE, nil, nil, "blob:https://gn.test/1", nil, video), answers)
+  labels = shown_rows
+  expect(labels == hides(bw, ["Loop", "Save video as", "Copy video address", "Save video frame as", "Copy video frame"]), "a video lists #{labels}")
+  choose("Copy video frame")
+  expect(answers == [50505], "Copy video frame answered #{answers}")
+  puts "picture and video: #{labels.join(" | ")}"
+
+  # The page's source comes in a tab of its own.
+  bw.active_tab.committed = PAGE
+  open_page(bw, page_context(PAGE, page_items), answers)
+  choose("View page source")
+  expect(bw.active_tab.url == "view-source:" + PAGE, "View page source opened #{bw.active_tab.url}")
+  settle(bw, 1500_i64)
+
+  # From the keyboard the first row is highlighted.
+  answers = [] of Int32
+  p = open_page(bw, link_context, answers, true)
+  expect(!p.highlighted.nil?, "the keyboard's menu highlights no row")
+  PageMenu.shown.as(PageMenu).close
+  expect(answers == [0], "the keyboard menu closed with #{answers}")
+
+  # Drawn at each motion level; the loop idles once the menu is gone.
+  [MotionLevel::Full, MotionLevel::Reduced, MotionLevel::Off].each do |level|
+    Motion.level = level
+    answers = [] of Int32
+    p = open_page(bw, link_context, answers)
+    pump(bw, "the menu at #{level}") { !bw.window.animating? }
+    expect(Popup.current(bw.window) != nil, "the menu is not shown at #{level}")
+    PageMenu.shown.as(PageMenu).close
+    pump(bw, "the menu to close at #{level}") { !bw.window.animating? && Popup.current(bw.window).nil? }
+    expect(answers == [0], "the menu at #{level} answered #{answers}")
+  end
+  Motion.level = MotionLevel::Full
+  puts "motion: drawn at Full, Reduced and Off; the loop idles after each"
+
+  LibWin.PostMessageW(bw.window.handle, 0x0010_u32, 0_u64, 0_i64)
+  app.run
+  tries = 0
+  while Dir.exists?(dir) && tries < 40
+    Process.run("cmd.exe", ["/c", "rd", "/s", "/q", dir])
+    sleep(250) if Dir.exists?(dir)
+    tries += 1
+  end
+  puts "temp folder left behind: #{dir}" if Dir.exists?(dir)
+  puts "page_menu ok"
+  0
+end
+
+exit main

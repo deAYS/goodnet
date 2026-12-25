@@ -1,0 +1,377 @@
+# A tab moving from one window to another keeps its page (a real browser, pages served as
+# https://gn.test/):
+# - move_tab puts the tab in the other window's list at the index, with the same id and the
+#   same view, not reloaded (a script variable, the document's time origin and the count of
+#   navigations are the same), parented to the new window's page frame and placed at its page
+#   rect, shown exactly when it is active; its title, address, zoom, sound, favicon count,
+#   audible and history flags are the same, the address box of the new window shows the
+#   typed draft, a tab shared with an agent is still shared and found by it in the new
+#   window, and it has no opener; the events are Detached, Attached and Activated, never
+#   Removed or Created; the closed stack does not grow; the window it left shows its
+#   successor; its page's events reach only the new window.
+# - 20 moves in a row there and back leave the page, the script variable and the number of
+#   views as they were.
+# - The last tab of a window moving out closes that window with no question, the page alive.
+# - A pinned tab lands among the pinned ones; a tab without a view moves and gets its view in
+#   the new window; a held dialog, a tab being left, a popup window of the tab, an agent's
+#   tab and a crashed tab are refused with nothing changed and the dialog still answerable;
+#   a private tab is refused by a normal window and the reverse and moves between private
+#   windows, staying private.
+# Prints the time to show the moved tab, then `tab_move ok` and exits 0, or the reason and 1.
+
+@[Unsafe("counts the child windows of the test's own page frames through the Win32 API")]
+module tests/app/tab_move_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/random::{Random}
+import github.com/tuntii/kilim/kilim/event::{TextInput}
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import src/agent/agent_session::{AgentSession}
+import src/agent/environment::{AgentEnvironment}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import github.com/tuntii/kilim/kilim/clock::{Clock}
+import src/app/native::{tick_ms}
+import src/frame/palette::{ThemeChoice}
+import src/tabs/tab::{Tab, AgentTag, MutedReason}
+import src/tabs/tab_events::{TabEvents, TabEventKind}
+import src/web/web_view::{WebView}
+import tests/support/page_click::{PageClick}
+import tests/support/private_rig::{Rig, A_URL, B_URL, HOST}
+
+M_URL = HOST + "m.html"
+POP_URL = HOST + "pop.html"
+GW_CHILD = 5_u32
+GW_HWNDNEXT = 2_u32
+
+COVER = "<style>html,body{margin:0;height:100%}button{position:fixed;left:0;top:0;width:100%;height:100%;display:block}</style>"
+
+@[Link("user32")]
+lib LibMove
+  fun GetWindow(hwnd : Void*, cmd : UInt32) : Void*
+end
+
+def fail(why : String) : NoReturn
+  Rig.fail(why)
+end
+
+def expect(ok : Bool, what : String) : Nil
+  Rig.expect(ok, what)
+end
+
+def page_of(t : Tab) : WebView
+  Rig.page_of(t)
+end
+
+# How many windows are children of the window.
+def children(h : Void*) : Int32
+  n = 0
+  c = LibMove.GetWindow(h, GW_CHILD)
+  while c.address != 0
+    n += 1
+    c = LibMove.GetWindow(c, GW_HWNDNEXT)
+  end
+  n
+end
+
+def frame_children(bw : BrowserWindow) : Int32
+  if f = bw.pages.frame_handle
+    return children(f.ptr)
+  end
+  0
+end
+
+def ask(bw : BrowserWindow, t : Tab, js : String) : String
+  Rig.ask(bw, t, js, "an answer to #{js}")
+end
+
+def views(a : BrowserWindow, b : BrowserWindow) : Int32
+  a.pages.view_count + b.pages.view_count
+end
+
+# A window with the page loaded in its first tab.
+def opened(app : GoodnetApp, url : String, title : String) : BrowserWindow
+  w = app.open(url)
+  Rig.loaded(w, w.active_tab, title)
+  w
+end
+
+# A tab with a loaded page, not shown.
+def second(w : BrowserWindow, url : String, title : String) : Tab
+  t = w.new_tab(url, active: true)
+  Rig.loaded(w, t, title)
+  t
+end
+
+def log_events(log : Array(String), tab : Tab) : Int32
+  TabEvents.listen do |e|
+    if e.tab_id == tab.id
+      other = e.other_window_id
+      log << "#{e.kind}:#{e.window_id}:#{other ? other.to_s : "-"}"
+    end
+    nil
+  end
+end
+
+def moving(app : GoodnetApp, a : BrowserWindow, b : BrowserWindow, troot : String) : Nil
+  t0 = a.active_tab
+  Rig.ask(a, t0, "window.__marker = 7", "the marker")
+  t1 = second(a, B_URL, "b")
+  a.activate(t0.id)
+  t2 = second(b, B_URL, "b")
+  b.activate(b.tabs.tabs[0].id)
+  Rig.settle(b, 200)
+  p0 = page_of(t0)
+  started = p0.started
+  origin = ask(a, t0, "performance.timeOrigin")
+  t0.zoom_percent = 125
+  t0.audible = true
+  t0.set_history(true, false)
+  t0.favicon_epoch = 3
+  # The text is typed in the old window's box, so the tab takes it as a draft.
+  a.window.ui.focus(a.address_box)
+  a.address_box.select_all
+  a.window.inject TextInput.new("typed")
+  expect(a.address_text == "typed", "the old box shows #{a.address_text.inspect}")
+  agent = AgentSession.new("Helper", -> { app.normal_windows }, AgentEnvironment.new(troot))
+  expect(agent.share(t0) && agent.find_tab(t0.id) == t0, "the tab was not shared")
+  t0.opener_id = t1.id
+  t0.muted = MutedReason::User
+  title = t0.title
+  url = t0.url
+  before_a = frame_children(a)
+  before_b = frame_children(b)
+  closed_a = a.closed_count
+  log = [] of String
+  listener = log_events(log, t0)
+  other_log = [] of String
+  other_listener = TabEvents.listen do |e|
+    other_log << "#{e.kind}:#{e.tab_id}:#{e.window_id}" if e.kind == TabEventKind::Activated && e.window_id == a.id
+    nil
+  end
+
+  start = Clock.now_ms
+  expect(app.move_tab(t0, a, b, 1), "move_tab was refused")
+  took = (Clock.now_ms - start).round(1)
+  expect(b.tabs.index_of(t0.id) == 1 && b.tabs.size == 3, "the tab is at #{b.tabs.index_of(t0.id)} of #{b.tabs.size} in the new window")
+  expect(a.tabs.find(t0.id).nil? && a.tabs.size == 1, "the old window still has the tab")
+  expect(t0.window_id == b.id, "the tab belongs to window #{t0.window_id}")
+  expect(t0.page == p0 && page_of(t0) == p0, "the tab has another view")
+  expect(t0.opener_id.nil?, "the opener stayed")
+  expect(t0.title == title && t0.url == url && t0.zoom_percent == 125 && t0.muted == MutedReason::User, "the tab's state changed: #{t0.title} #{t0.url} #{t0.zoom_percent}")
+  expect(b.address_text == "typed", "the new window's box shows #{b.address_text.inspect}, not the draft")
+  expect(t0.audible && t0.can_back && !t0.can_forward && t0.favicon_epoch == 3, "the tab's flags changed: audible #{t0.audible} back #{t0.can_back} forward #{t0.can_forward} icon #{t0.favicon_epoch}")
+  expect(t0.shared_with?(agent.id) && agent.find_tab(t0.id) == t0 && agent.holds?(t0), "the shared tab is not the agent's to see in the new window")
+  expect(b.active_tab == t0 && a.active_tab == t1, "the active tabs are #{b.active_tab.id} and #{a.active_tab.id}")
+  expect(p0.visible? && !page_of(t2).visible?, "visible: moved #{p0.visible?}, the one it covers #{page_of(t2).visible?}")
+  expect(frame_children(a) < before_a && frame_children(b) > before_b, "the view is not in the new frame: #{before_a}->#{frame_children(a)}, #{before_b}->#{frame_children(b)}")
+  d = b.window.density
+  r = b.placed
+  fail("no page rect in the new window") unless r
+  w = ask(b, t0, "Math.round(innerWidth * devicePixelRatio)")
+  h = ask(b, t0, "Math.round(innerHeight * devicePixelRatio)")
+  expect((w.to_i - r[2]).abs <= 2 && (h.to_i - r[3]).abs <= 2, "the page is #{w} x #{h}, its place #{r[2]} x #{r[3]}")
+  expect(ask(b, t0, "window.__marker") == "7", "the script variable is gone: the page reloaded")
+  expect(ask(b, t0, "performance.timeOrigin") == origin, "the document's time origin changed")
+  expect(p0.started == started, "navigations started: #{started} then #{p0.started}")
+  expect(log == ["Detached:#{a.id}:#{b.id}", "Attached:#{b.id}:#{a.id}", "Activated:#{b.id}:-"], "the events are #{log}")
+  expect(a.closed_count == closed_a, "the move put a tab on the closed stack")
+  expect(other_log == ["Activated:#{t1.id}:#{a.id}"], "the old window activated #{other_log}")
+  TabEvents.unlisten(listener)
+  TabEvents.unlisten(other_listener)
+  agent.unshare(t0)
+  agent.abandon
+  puts "tab_move: the moved tab is shown in #{took} ms (budget 50 ms, asserted at 500 ms)"
+  expect(took < 500, "the move took #{took} ms")
+
+  # What the page does afterwards reaches the new window only.
+  seen = [] of String
+  after = TabEvents.listen do |e|
+    seen << "#{e.kind}:#{e.window_id}" if e.tab_id == t0.id && e.kind == TabEventKind::Updated
+    nil
+  end
+  Rig.ask(b, t0, "document.title = 'moved'; 1", "a new title")
+  Rig.pump(b, "the new title") { t0.title == "moved" }
+  expect(seen.size > 0 && seen.all? { |s| s == "Updated:#{b.id}" }, "the page's events reached #{seen}")
+  expect(a.title_bar.tabs.tab_for(t0.id).nil? && !b.title_bar.tabs.tab_for(t0.id).nil?, "the strips show the tab wrongly")
+  TabEvents.unlisten(after)
+  t0.title = "m"
+  puts "moved: same view, same document, parented and placed in the new window, events in order"
+end
+
+def round_trips(app : GoodnetApp, a : BrowserWindow, b : BrowserWindow, t : Tab) : Nil
+  count = views(a, b)
+  from = b
+  to = a
+  20.times do
+    expect(app.move_tab(t, from, to, 0), "a move in a row was refused")
+    from, to = to, from
+    # Windows keep at least one other tab.
+    expect(t.window_id == from.id, "the tab is in window #{t.window_id}, want #{from.id}")
+  end
+  expect(views(a, b) == count, "views: #{count} then #{views(a, b)}")
+  expect(ask(from, t, "window.__marker") == "7", "the script variable is gone after 20 moves")
+  seen = [] of String
+  l = TabEvents.listen do |e|
+    seen << "#{e.window_id}" if e.tab_id == t.id && e.kind == TabEventKind::Updated
+    nil
+  end
+  Rig.ask(from, t, "document.title = 'again'; 1", "a title")
+  Rig.pump(from, "the title") { t.title == "again" }
+  expect(seen.size > 0 && seen.all? { |s| s == from.id.to_s }, "events of the page after 20 moves reached #{seen} not only #{from.id}")
+  TabEvents.unlisten(l)
+  expect(from.tabs.find(t.id) == t && to.tabs.find(t.id).nil?, "the tab is in both lists or none")
+  t.title = "m"
+  puts "round trips: 20 moves keep the page, the variable and the number of views"
+end
+
+def pinned_and_sleeping(app : GoodnetApp, a : BrowserWindow, b : BrowserWindow) : Nil
+  pin = b.tabs.tabs[0]
+  pin.pinned = true
+  moved = a.new_tab(B_URL, active: false)
+  # A tab that was never shown has no view: it moves as a record.
+  expect(moved.page.nil? && moved.creating.nil?, "the tab has a view")
+  expect(app.move_tab(moved, a, b, 5), "a tab without a view was refused")
+  expect(b.tabs.index_of(moved.id) == b.tabs.size - 1, "an unpinned tab at 5 is at #{b.tabs.index_of(moved.id)} of #{b.tabs.size}")
+  Rig.pump(b, "the moved tab's view in the new window") { !moved.page.nil? && moved.title == "b" && !moved.loading }
+  expect(!page_of(moved).private?, "the view is private")
+  expect(b.active_tab == moved && page_of(moved).visible?, "the moved tab is not shown")
+  pinned = a.new_tab(B_URL, active: false)
+  pinned.pinned = true
+  expect(app.move_tab(pinned, a, b, 9), "a pinned tab was refused")
+  expect(b.tabs.index_of(pinned.id) == b.tabs.pinned_count - 1 && pinned.pinned, "a pinned tab at 9 landed at #{b.tabs.index_of(pinned.id)} with #{b.tabs.pinned_count} pinned")
+  # Its view is being made in the new window: it moves again once that is ready.
+  expect(!app.move_tab(pinned, b, a, 0), "a tab whose view is being made moved")
+  Rig.pump(b, "the pinned tab's view") { !pinned.page.nil? && pinned.title == "b" && !pinned.loading }
+  expect(app.move_tab(pinned, b, a, 0) && a.tabs.index_of(pinned.id) == 0, "the pinned tab did not go back to the front")
+  pinned.pinned = false
+  pin.pinned = false
+  puts "pinned and asleep: a pinned tab lands among the pinned, a tab without a view gets one in the new window"
+end
+
+def refused(app : GoodnetApp, a : BrowserWindow, b : BrowserWindow) : Nil
+  t = a.new_tab(B_URL, active: true)
+  Rig.loaded(a, t, "b")
+  index = a.tabs.index_of(t.id)
+  bsize = b.tabs.size
+  active = a.active_tab
+  steady = -> (what : String) {
+    expect(a.tabs.index_of(t.id) == index && a.tabs.find(t.id) == t && t.window_id == a.id, "#{what}: the tab left its window")
+    expect(b.tabs.size == bsize && b.tabs.find(t.id).nil?, "#{what}: the other window took it")
+    expect(a.active_tab == active, "#{what}: the active tab changed")
+    nil
+  }
+
+  # A held confirm: the page is frozen, the dialog is still the user's to answer.
+  Rig.ask(a, t, "setTimeout(function () { confirm('stay?') }, 0); 1", "a confirm")
+  Rig.pump(a, "the dialog") { !t.dialogs.empty? }
+  expect(!app.move_tab(t, a, b, 0), "a tab with a held dialog moved")
+  steady.call("a held dialog")
+  expect(t.dialogs.size == 1, "the dialog is gone")
+  t.dialogs[0].answer(false)
+  Rig.pump(a, "the dialog answered") { t.dialogs.empty? }
+  Rig.ask(a, t, "1", "the page answers after the dialog")
+
+  # Being left.
+  t.leaving = true
+  expect(!app.move_tab(t, a, b, 0), "a tab being left moved")
+  steady.call("leaving")
+  t.leaving = false
+
+  # An agent's tab and a crashed one.
+  t.opened_by = AgentTag.new(1, "agent")
+  expect(!app.move_tab(t, a, b, 0), "an agent's tab moved")
+  steady.call("agent")
+  t.opened_by = nil
+  t.crashed = true
+  expect(!app.move_tab(t, a, b, 0), "a crashed tab moved")
+  steady.call("crashed")
+  t.crashed = false
+
+  # A popup window of the tab.
+  pop = a.new_tab(POP_URL, active: true)
+  Rig.loaded(a, pop, "pop")
+  PageClick.click_until(a, pop, "left", "the click that opens a popup") { a.popups.size > 0 }
+  Rig.pump(a, "the popup window") { a.popups.size > 0 }
+  expect(!a.movable?(pop) && !app.move_tab(pop, a, b, 0), "a tab with a popup window moved")
+  expect(a.tabs.find(pop.id) == pop, "the tab left with its popup open")
+  a.popups.each { |p| p.close }
+  Rig.pump(a, "the popup closed") { a.popups.empty? }
+  a.close_tab(pop.id, false)
+  a.activate(active.id)
+  puts "refused: a held dialog, a tab being left, an agent's tab, a crashed tab and a tab with a popup window stay"
+  a.close_tab(t.id, false)
+end
+
+def lone(app : GoodnetApp, b : BrowserWindow) : Nil
+  c = opened(app, M_URL, "m")
+  tab = c.active_tab
+  Rig.ask(c, tab, "window.__marker = 7", "the marker")
+  count = app.window_count
+  expect(app.move_tab(tab, c, b, 0), "the only tab was refused")
+  Rig.pump(b, "the empty window to close") { c.window.closed? && app.window_count == count - 1 }
+  expect(ask(b, tab, "window.__marker") == "7", "the page died with its old window")
+  expect(b.tabs.index_of(tab.id) == 0 && b.active_tab == tab, "the tab is at #{b.tabs.index_of(tab.id)}")
+  b.close_tab(tab.id, false)
+  puts "lone: the last tab leaves, its window closes without a question, the page lives"
+end
+
+def private_tabs(app : GoodnetApp, a : BrowserWindow) : Nil
+  p1 = app.open_private(B_URL)
+  fail("no private window") unless p1
+  Rig.pump(a, "the private window's page") { !p1.active_tab.page.nil? && p1.active_tab.title == "b" && !p1.active_tab.loading }
+  p1.new_tab(A_URL, active: true)
+  Rig.pump(a, "the second private tab") { p1.active_tab.title == "a" && !p1.active_tab.loading }
+  moving_tab = p1.active_tab
+  keep = p1.tabs.tabs[0]
+  expect(!app.move_tab(moving_tab, p1, a, 0), "a private tab went to a normal window")
+  expect(p1.tabs.find(moving_tab.id) == moving_tab && a.tabs.find(moving_tab.id).nil?, "a refused private tab moved")
+  normal = a.active_tab
+  expect(!app.move_tab(normal, a, p1, 0), "a normal tab went to a private window")
+  expect(a.tabs.find(normal.id) == normal, "a refused normal tab left")
+  p2 = app.open_private(B_URL)
+  fail("no second private window") unless p2
+  Rig.pump(a, "the second private window") { !p2.active_tab.page.nil? && p2.active_tab.title == "b" && !p2.active_tab.loading }
+  expect(app.move_tab(moving_tab, p1, p2, 1), "a private tab was refused by a private window")
+  expect(p2.tabs.index_of(moving_tab.id) == 1 && moving_tab.private? && page_of(moving_tab).private?, "the moved private tab is not private")
+  expect(p2.active_tab == moving_tab && p1.active_tab == keep, "the active private tabs are wrong")
+  expect(ask(p2, moving_tab, "document.title") == "\"a\"", "the private page reloaded or changed")
+  puts "private: a private tab only goes to a private window and stays private"
+  p1.close_window
+  p2.close_window
+  Rig.pump(a, "the private windows to close") { app.private_windows.empty? }
+end
+
+def main : Int32
+  Rig.name = "tab_move"
+  HeldKeys.fake = [] of Int32
+  dir = Rig.pages_folder
+  pages = File.join(dir, "pages")
+  File.write(File.join(pages, "m.html"), "<!doctype html><title>m</title>")
+  File.write(File.join(pages, "pop.html"), "<!doctype html><title>pop</title>" + COVER + "<button onclick=\"window.open('b.html', '', 'width=500,height=600')\">open</button>")
+  troot = File.join(dir, "temp")
+  Dir.mkdir_p(troot)
+  app = GoodnetApp.new(File.join(dir, "data"), ThemeChoice::Light, -> { false }, agent_root: troot, private_root: troot)
+  a = opened(app, M_URL, "m")
+  b = opened(app, B_URL, "b")
+  Rig.settle(b, 300)
+
+  moving(app, a, b, troot)
+  m = b.tabs.tabs[1]
+  round_trips(app, a, b, m)
+  pinned_and_sleeping(app, a, b)
+  refused(app, a, b)
+  lone(app, b)
+  private_tabs(app, a)
+
+  b.window.after(20000) { Rig.fail("the windows did not close"); nil }
+  app.quit
+  app.run
+  HeldKeys.fake = nil
+  Rig.remove(dir)
+  puts "tab_move ok"
+  0
+end
+
+exit main

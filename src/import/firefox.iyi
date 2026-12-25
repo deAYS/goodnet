@@ -1,0 +1,169 @@
+# Firefox's profiles and history. profiles.ini (read as bytes; a UTF-8 byte order mark is dropped, and CRLF or LF
+# both end a line) names each profile's folder. Only places.sqlite of a profile is ever copied and read, through the
+# fixed statements of the shim. Visit times are Firefox's: microseconds since 1970, turned into milliseconds with
+# integer division. A visit before 1970 is skipped. Visit type 2 is a typed address; the others are links. Bookmarks
+# are not read here: they come from the HTML file Firefox exports.
+module src/import/firefox
+
+import std/dir::{Dir}
+import std/file::{File}
+import src/import/copy::{ImportCopy}
+import src/import/profiles::{ProfileEntry, ProfileState}
+import src/import/sqlite_read::{read_rows, ReadStatus, FIREFOX_COUNTS, FIREFOX_VISITS_TYPED}
+import src/import/chromium::{ChromiumCounts, ChromiumPage, ChromiumVisit, ChromiumStatus}
+
+# The browser's name in source labels ("Firefox, abc.default-release").
+pub FIREFOX = "Firefox"
+# The file that lists the profiles, in the Firefox folder.
+pub PROFILES_INI = "profiles.ini"
+# The one file of a profile that an import reads.
+pub PLACES_FILE = "places.sqlite"
+# A profiles.ini bigger than this is refused.
+pub INI_MAX_BYTES = 1048576_i64
+# Firefox's visit type for an address typed in the bar.
+TYPED_VISIT = 2_i64
+UTF8_BOM = "\u{FEFF}"
+
+# One [Profile] section of profiles.ini: its Path, whether that Path is relative to the Firefox folder, and
+# whether it is the default (Default=1).
+pub struct IniProfile
+  getter path : String
+  getter relative : Bool
+  getter default : Bool
+
+  def initialize(@path : String, @relative : Bool, @default : Bool)
+  end
+end
+
+class IniSection
+  property profile : Bool = false
+  property path : String = ""
+  property relative : Bool = false
+  property default : Bool = false
+end
+
+# The [Profile...] sections of text, in file order. Other sections (Install..., General) are skipped, and so is a
+# section with no Path.
+pub def ini_profiles(text : String) : Array(IniProfile)
+  body = text
+  body = body[3, body.bytesize - 3] if body.starts_with?(UTF8_BOM)
+  sections = [] of IniSection
+  current = IniSection.new
+  sections << current
+  body.split('\n').each do |raw|
+    line = raw.strip
+    next if line.empty? || line.starts_with?(";") || line.starts_with?("#")
+    if line.starts_with?("[") && line.ends_with?("]")
+      current = IniSection.new
+      name = line[1, line.bytesize - 2]
+      current.profile = name.starts_with?("Profile")
+      sections << current
+      next
+    end
+    eq = line.index('=')
+    next if eq.nil?
+    key = line[0, eq].strip
+    value = line[eq + 1, line.bytesize - eq - 1].strip
+    case key
+    when "Path"      then current.path = value
+    when "IsRelative" then current.relative = value == "1"
+    when "Default"   then current.default = value == "1"
+    end
+  end
+  found = [] of IniProfile
+  sections.each do |s|
+    next unless s.profile && !s.path.empty?
+    found << IniProfile.new(s.path, s.relative, s.default)
+  end
+  found
+end
+
+# The last part of a profile's Path, which is its folder's name ("Profiles/abc.default" is "abc.default").
+def leaf(path : String) : String
+  parts = path.split('\\')
+  last = parts.empty? ? path : parts.last
+  pieces = last.split('/')
+  pieces.empty? ? "" : pieces.last
+end
+
+# The state of a profile's folder: missing, a folder with no places.sqlite (no history), or one that has it.
+def profile_state(dir : String) : ProfileState
+  return ProfileState::Missing unless Dir.exists?(dir)
+  File.file?(File.join(dir, PLACES_FILE)) ? ProfileState::Found : ProfileState::NoHistory
+end
+
+pub class FirefoxListing
+  # The profiles in order: the default first, then the rest in profiles.ini's order.
+  getter profiles : Array(ProfileEntry)
+  # The folder name of the profile with Default=1, or "" when none has it.
+  getter default : String
+
+  def initialize(@profiles : Array(ProfileEntry), @default : String)
+  end
+end
+
+# The profiles of the Firefox folder root. A missing or oversized profiles.ini gives none. Nothing under root is
+# opened but profiles.ini; each profile is looked at by its folder and its places.sqlite name only.
+pub def firefox_profiles(root : String) : FirefoxListing
+  ini = File.join(root, PROFILES_INI)
+  info = File.info?(ini)
+  return FirefoxListing.new([] of ProfileEntry, "") if info.nil? || !info.type.file? || info.size > INI_MAX_BYTES
+  raw = File.read?(ini)
+  return FirefoxListing.new([] of ProfileEntry, "") unless raw.is_a?(String)
+  default_folder = ""
+  list = [] of ProfileEntry
+  ini_profiles(raw).each do |p|
+    folder = leaf(p.path)
+    next if folder.empty?
+    dir = p.relative ? File.join(root, p.path) : p.path
+    default_folder = folder if p.default && default_folder.empty?
+    list << ProfileEntry.new(FIREFOX, folder, profile_state(dir), File.join(dir, PLACES_FILE))
+  end
+  first = list.select { |e| e.folder == default_folder }
+  rest = list.reject { |e| e.folder == default_folder }
+  FirefoxListing.new(first + rest, default_folder)
+end
+
+# The counts of the copy of places.sqlite: its places and visits. Not a places file: Refused.
+pub def firefox_counts(copy : ImportCopy) : ChromiumCounts
+  reply = read_rows(copy, FIREFOX_COUNTS, 0_i64, 1)
+  return ChromiumCounts.new(ChromiumStatus::Missing, 0_i64, 0_i64) if reply.status == ReadStatus::Missing
+  row = reply.rows.empty? ? nil : reply.rows[0]
+  return ChromiumCounts.new(ChromiumStatus::Refused, 0_i64, 0_i64) if reply.status != ReadStatus::Ok || row.nil? || row.size < 2
+  places = row[0].to_i64?
+  visits = row[1].to_i64?
+  return ChromiumCounts.new(ChromiumStatus::Refused, 0_i64, 0_i64) if places.nil? || visits.nil?
+  ChromiumCounts.new(ChromiumStatus::Ok, places, visits)
+end
+
+# The visits of the copy with an id above after, at most limit (the shim caps it at 1000). The page has the
+# Chromium reader's shape, so the import writes both the same way.
+pub def firefox_page(copy : ImportCopy, after : Int64, limit : Int32) : ChromiumPage
+  reply = read_rows(copy, FIREFOX_VISITS_TYPED, after, limit)
+  return ChromiumPage.new(ChromiumStatus::Missing, [] of ChromiumVisit, 0, after) if reply.status == ReadStatus::Missing
+  return ChromiumPage.new(ChromiumStatus::Refused, [] of ChromiumVisit, 0, after) if reply.status != ReadStatus::Ok
+  kept = [] of ChromiumVisit
+  last = after
+  reply.rows.each do |row|
+    next if row.size < 5
+    id = row[0].to_i64?
+    next if id.nil?
+    last = id if id > last
+    if visit = firefox_visit_of(id, row)
+      kept << visit
+    end
+  end
+  ChromiumPage.new(ChromiumStatus::Ok, kept, reply.rows.size, last)
+end
+
+# The visit of a row (id, visit_date in microseconds, url, title, visit type), or nil for one that is skipped: a
+# date before 1970, a date that is not a number, or an empty address.
+pub def firefox_visit_of(id : Int64, row : Array(String)) : ChromiumVisit?
+  micros = row[1].to_i64?
+  return nil if micros.nil?
+  return nil if micros < 0_i64
+  return nil if row[2].empty?
+  kind = row[4].to_i64?
+  return nil if kind.nil?
+  ChromiumVisit.new(id, micros // 1000_i64, kind == TYPED_VISIT, row[2], row[3])
+end

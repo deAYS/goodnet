@@ -1,0 +1,142 @@
+# A page's permission request through WebView2 and the shim: a page on a mapped host asks for notifications
+# (Notification.requestPermission). The request arrives once as a held permission with its origin; denying it
+# resolves the page's promise as "denied", and the same host asking again gets the stored answer with no
+# request. A second host allowed gets "granted". Nothing is answered by the test's own clock: every wait is a
+# page event or a deadline. Prints `permission_request ok` and exits 0, or the reason and 1.
+
+@[Unsafe("closes the test window with WM_CLOSE through kilim's win32 binding, as the web view test does")]
+module tests/web/permission_request_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/process::{Process}
+import std/random::{Random}
+import github.com/tuntii/kilim
+import github.com/tuntii/kilim/kilim/win32::*
+import src/permissions/request::{PagePermission}
+import src/web/web_view::{WebEnv, WebView}
+import src/web/shim::{hwnd_of}
+
+DENY_HOST = "https://perm.test/index.html"
+ALLOW_HOST = "https://allow.test/index.html"
+PAGE = "<!doctype html><title>start</title><script>Notification.requestPermission().then(function (r) { document.title = 'answer-' + r; });</script>"
+DEADLINE_MS = 30000
+
+def fail(why : String) : NoReturn
+  puts "permission_request FAIL: #{why}"
+  exit 1
+end
+
+class PermissionTest
+  @env : WebEnv?
+  @view : WebView?
+  @requests : Array(PagePermission)
+  @timer : Int32
+  @stage : Int32
+  @dir : String
+  @win : Kilim::Window::Window
+
+  def initialize(@win : Kilim::Window::Window, @dir : String)
+    @env = nil
+    @view = nil
+    @requests = [] of PagePermission
+    @stage = 0
+    @timer = -1
+  end
+
+  def start : Nil
+    @timer = @win.after(DEADLINE_MS) { fail("the permission steps did not finish within #{DEADLINE_MS // 1000} s (stage #{@stage})"); nil }
+    WebEnv.create(@dir) do |env, err|
+      fail("WebEnv.create failed: #{err}") unless env
+      @env = env
+      WebView.create(env, hwnd_of(@win)) do |v|
+        fail("WebView.create gave no view") unless v
+        @view = v
+        w, h = client_size
+        v.place(0, 0, w, h)
+        v.on_permission { |p| asked(p); nil }
+        v.on_title { |t| title_seen(t); nil }
+        @stage = 1
+        v.navigate(DENY_HOST)
+        nil
+      end
+      nil
+    end
+  end
+
+  def client_size : Tuple(Int32, Int32)
+    {300, 200}
+  end
+
+  def view : WebView
+    v = @view
+    fail("no view") unless v
+    v
+  end
+
+  # A request the page made: the origin is the host it asked from; the first one is denied, and an
+  # answer to a request of the other host is allowed.
+  def asked(p : PagePermission) : Nil
+    fail("the kind is #{p.kind}, not notifications (4)") unless p.kind == 4
+    @requests << p
+    if p.origin.includes?("perm.test")
+      fail("the origin is #{p.origin}") unless p.origin.includes?("https://perm.test")
+      view.answer_permission(p.id, false)
+    elsif p.origin.includes?("allow.test")
+      view.answer_permission(p.id, true)
+    else
+      fail("an unexpected origin #{p.origin}")
+    end
+  end
+
+  def title_seen(t : String) : Nil
+    if @stage == 1 && t == "answer-denied"
+      puts "denied: the page's promise resolved as denied, one request"
+      @stage = 2
+      view.navigate(DENY_HOST)
+    elsif @stage == 2 && t == "answer-denied"
+      fail("a stored answer raised #{@requests.size} requests, not one") unless @requests.size == 1
+      puts "stored: the second visit got its answer with no request"
+      @stage = 3
+      view.navigate(ALLOW_HOST)
+    elsif @stage == 3 && t == "answer-granted"
+      fail("the allowed host raised no request") unless @requests.size == 2
+      puts "allowed: the page's promise resolved as granted"
+      @stage = 4
+      finish
+    end
+  end
+
+  def finish : Nil
+    @win.cancel_timer(@timer)
+    view.close
+    @env.as(WebEnv).release
+    remove_dir(0)
+  end
+
+  def remove_dir(tries : Int32) : Nil
+    Process.run("cmd.exe", ["/c", "rd", "/s", "/q", @dir])
+    if !Dir.exists?(@dir) || tries > 20
+      puts "temp folder left behind: #{@dir}" if Dir.exists?(@dir)
+      puts "permission_request ok"
+      LibWin.PostMessageW(@win.handle, WM_CLOSE, 0_u64, 0_i64)
+      return
+    end
+    @win.after(250) { remove_dir(tries + 1); nil }
+  end
+end
+
+def main : Int32
+  dir = File.join(Dir.tempdir, "goodnet-test-#{Random.rand(1_000_000_000)}")
+  pages = File.join(dir, "pages")
+  Dir.mkdir_p(pages)
+  File.write(File.join(pages, "index.html"), PAGE)
+  WebView.map_host("perm.test", pages)
+  WebView.map_host("allow.test", pages)
+  win = Kilim.window("permission_request_test", 300, 200, Kilim.column)
+  PermissionTest.new(win, dir).start
+  win.run
+  0
+end
+
+exit main

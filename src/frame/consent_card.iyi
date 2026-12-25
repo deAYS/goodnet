@@ -1,0 +1,389 @@
+# The card an AI agent's first action brings up: who is asking, as goodnet read it from
+# Windows (the program that started the agent's connection, its path and who signed it),
+# the name the agent gives itself, and three answers: Allow, Always allow this program
+# (kept in memory by path and signer; only offered for a signed program outside the user's
+# writable folders that is not an interpreter) and Deny. It is a kept popup near the top
+# of the page area. Deny is highlighted first; Tab and the arrows move between the
+# buttons, Enter chooses the highlighted one and Escape denies, the keys the window hands
+# it. A press on a button in the first 400 ms after the card opens is ignored, so one
+# aimed at something under it is not an answer. Only Escape and Deny deny: another popup
+# taking its place, or the window being minimised, closes the card without an answer and
+# it is shown again when it can be. Nothing an agent asks runs before Allow.
+#
+# A box, unticked, says "Also allow local addresses (localhost and your network)": the agent's
+# tabs may go to this computer and the user's network for this session only if the user ticks
+# it before answering. It is the first stop of the keyboard's Tab; Space or a click ticks it,
+# and Enter on it ticks it too (it never answers the card).
+#
+# The program shown is what Windows says about the process that started the relay. A
+# program already running as the same user can still make itself look like another (it
+# chooses the relay's parent): that is out of scope, it can do what the user can anyway.
+
+module src/frame/consent_card
+
+import github.com/tuntii/kilim/kilim/event::*
+import github.com/tuntii/kilim/kilim/geom::{Rect, Size}
+import github.com/tuntii/kilim/kilim/canvas::{Canvas}
+import github.com/tuntii/kilim/kilim/theme::{Theme}
+import github.com/tuntii/kilim/kilim/widget::{Widget, Context}
+import github.com/tuntii/kilim/kilim/popup::{Popup}
+import github.com/tuntii/kilim/kilim/wrap::{wrap}
+import src/agent/mcp::{Session, Choice}
+import src/agent/program::{Program, clean, NOT_SIGNED, INTERPRETER_TEXT, CLOSED_TEXT}
+import src/app/browser_window::{BrowserWindow, CardKeys}
+import src/app/native::{tick_ms}
+import src/frame/dialog_card::{CardButton, CARD_TOP, place_buttons}
+import src/frame/palette::{Palette}
+
+pub CONSENT_W = 340_f32
+PAD = 16_f32
+HEAD_GAP = 8_f32
+PARA_GAP = 6_f32
+TEXT_GAP = 12_f32
+BUTTON_H = 32_f32
+BUTTON_GAP = 8_f32
+BUTTON_PAD = 16_f32
+CHECK_GAP = 10_f32
+CHECK_BOX = 16_f32
+CHECK_TEXT_GAP = 8_f32
+pub CONSENT_HEAD = "Let this AI agent use goodnet?"
+pub ALLOW_TEXT = "Allow"
+pub ALWAYS_TEXT = "Always allow this program"
+pub DENY_TEXT = "Deny"
+pub LOCAL_TEXT = "Also allow local addresses (localhost and your network)"
+pub UNKNOWN_PROGRAM = "goodnet could not tell which program started this agent."
+# Presses on the card's buttons are ignored this long after it opens (milliseconds).
+pub CLICK_DELAY_MS = 400_i64
+
+# The tick box of the card.
+pub class CardCheck < Widget
+  getter label : String
+  property checked : Bool = false
+
+  def initialize(@label : String, @palette : -> Palette, @ready : -> Bool, @changed : Bool -> Nil)
+  end
+
+  pub def toggle : Nil
+    @checked = !@checked
+    invalidate
+    @changed.call(@checked)
+  end
+
+  pub def focusable? : Bool
+    true
+  end
+
+  def text_width : Float32
+    CONSENT_W - 2 - 2 * PAD - CHECK_BOX - CHECK_TEXT_GAP
+  end
+
+  pub def label_lines(c : Canvas) : Array(String)
+    chars = [] of Char
+    @label.each_char { |ch| chars << ch }
+    wrap(c, @label, text_width).map do |l|
+      String.build { |s| (l.start...l.stop).each { |i| s << chars[i] } }
+    end
+  end
+
+  pub def preferred(c : Canvas) : Size
+    h = label_lines(c).size * c.line_height
+    Size.new(CONSENT_W - 2 - 2 * PAD, h > CHECK_BOX ? h : CHECK_BOX)
+  end
+
+  pub def handle(e : Event, ui : Context) : Bool
+    case e
+    when MouseDown
+      return false unless e.button.left?
+      self.pressed = true
+      invalidate
+      true
+    when MouseUp
+      return false unless pressed
+      self.pressed = false
+      invalidate
+      toggle if bounds.contains?(e.x, e.y) && @ready.call
+      true
+    when KeyDown
+      return false unless e.key.space?
+      toggle unless e.repeat
+      true
+    else
+      false
+    end
+  end
+
+  pub def focus_changed : Nil
+    invalidate
+  end
+
+  pub def draw(c : Canvas) : Nil
+    p = @palette.call
+    t = Theme.current
+    b = bounds
+    box = Rect.new(b.x, b.y + ((c.line_height - CHECK_BOX) / 2).round, CHECK_BOX, CHECK_BOX)
+    if @checked
+      c.fill_round_rect(box, 4_f32, p.primary)
+      c.stroke_round_rect(box, 4_f32, p.line)
+      c.line(box.x + 3, box.y + 8, box.x + 6, box.y + 11, p.on_primary)
+      c.line(box.x + 6, box.y + 11, box.x + 13, box.y + 4, p.on_primary)
+    else
+      c.fill_round_rect(box, 4_f32, p.field)
+      c.stroke_round_rect(box, 4_f32, p.muted)
+    end
+    c.stroke_round_rect(b.inset(-2_f32), 6_f32, t.focus_ring) if focused
+    y = b.y
+    label_lines(c).each do |l|
+      c.text(b.x + CHECK_BOX + CHECK_TEXT_GAP, y, l, p.text)
+      y += c.line_height
+    end
+  end
+
+  @palette : -> Palette
+  @ready : -> Bool
+  @changed : Bool -> Nil
+end
+
+pub class ConsentCard < Widget
+  # The card opened last, for tests.
+  @@shown : ConsentCard? = nil
+  @@clock : Proc(Int64) = -> { tick_ms }
+
+  getter session : Session
+  getter paragraphs : Array(String)
+  getter allow : CardButton
+  # The tick box for local addresses.
+  getter local : CardCheck
+  # Nil when the program may not be always allowed: unknown, unsigned, in a folder the
+  # user can write to, an interpreter, or no longer there.
+  getter always : CardButton?
+  getter deny : CardButton
+  getter popup : Popup?
+  # What runs when the popup went without an answer; the app shows the card again.
+  property on_interrupted : Proc(Nil)? = nil
+  @answered : Bool = false
+  @opened : Int64 = 0_i64
+
+  # The time in milliseconds the card measures its delay by; tests replace it.
+  pub def self.clock=(f : Proc(Int64)) : Nil
+    @@clock = f
+  end
+
+  # Opens the card over the page area of the window. choose gets the answer once.
+  pub def self.open(window : BrowserWindow, s : Session, choose : Choice -> Nil) : ConsentCard
+    palette = -> { window.title_bar.palette }
+    card = ConsentCard.new(s, palette, choose)
+    card.opened_now
+    area = window.page_area
+    w = CONSENT_W
+    anchor = Rect.new(area.x + ((area.w - w) / 2).round, area.y + CARD_TOP, w, 0_f32)
+    p = Popup.open(window.window, card, anchor, keep: true)
+    card.popup = p
+    @@shown = card
+    keys = CardKeys.new(
+      p,
+      -> { p.open? && Popup.current(window.window) == p },
+      -> { card.choose_highlighted },
+      -> { card.finish(Choice::Deny) },
+      ->(forward : Bool) { card.move(forward) },
+      -> { card.space })
+    window.card_keys = keys
+    p.on_closed do
+      @@shown = nil if @@shown == card
+      window.card_keys = nil if window.card_keys == keys
+      card.closed
+      nil
+    end
+    window.guard_popup(p)
+    # Deny first: an Enter meant for something else is not an Allow.
+    p.window.ui.focus(card.deny)
+    window.take_card_focus
+    card
+  end
+
+  pub def self.shown : ConsentCard?
+    @@shown
+  end
+
+  # The lines the card says for a session.
+  pub def self.lines(s : Session) : Array(String)
+    list = [] of String
+    list << "\"#{s.name}\" wants to open tabs and read and use pages in goodnet."
+    if p = s.program
+      list << "Started by: #{clean(p.file_name, 260)}"
+      list << clean(p.path, 1000)
+      list << "Publisher: #{p.publisher}"
+      list << CLOSED_TEXT if p.closed
+      list << INTERPRETER_TEXT if p.interpreter?
+    else
+      list << UNKNOWN_PROGRAM
+    end
+    list << "The name above is what the agent calls itself."
+    list
+  end
+
+  def initialize(@session : Session, @palette : -> Palette, @choose : Choice -> Nil)
+    @paragraphs = ConsentCard.lines(@session)
+    @popup = nil
+    @allow = CardButton.new(ALLOW_TEXT, true, @palette, -> { pressed(Choice::Allow) })
+    @deny = CardButton.new(DENY_TEXT, false, @palette, -> { pressed(Choice::Deny) })
+    @local = CardCheck.new(LOCAL_TEXT, @palette, -> { ready? }, ->(on : Bool) { @session.allow_local = on; nil })
+    @always = nil
+    if (p = @session.program) && p.always_offered?
+      @always = CardButton.new(ALWAYS_TEXT, false, @palette, -> { pressed(Choice::Always) })
+    end
+    parts.each { |w| w.parent = self }
+  end
+
+  pub def popup=(p : Popup) : Nil
+    @popup = p
+  end
+
+  def opened_now : Nil
+    @opened = @@clock.call
+  end
+
+  pub def answered? : Bool
+    @answered
+  end
+
+  # Whether the card takes presses on its buttons yet.
+  pub def ready? : Bool
+    @@clock.call - @opened >= CLICK_DELAY_MS
+  end
+
+  # A press on a button: an answer, unless the card has only just opened.
+  def pressed(c : Choice) : Nil
+    finish(c) if ready?
+  end
+
+  # Enter: the answer of the highlighted button, Deny when none is. As a press, a key lets an agent in only once the
+  # card has been up a moment: one typed for the page as the card came must not.
+  pub def choose_highlighted : Nil
+    h = nil
+    if p = @popup
+      h = p.highlighted
+    end
+    if h && h == @local
+      @local.toggle if ready?
+    elsif h && h == @allow
+      pressed(Choice::Allow)
+    elsif (a = @always) && h && h == a
+      pressed(Choice::Always)
+    else
+      finish(Choice::Deny)
+    end
+  end
+
+  # Space: ticks the box when it is highlighted, else chooses as Enter does.
+  pub def space : Nil
+    h = nil
+    if p = @popup
+      h = p.highlighted
+    end
+    if h && h == @local
+      @local.toggle if ready?
+    else
+      choose_highlighted
+    end
+  end
+
+  # Tab and the arrows: the highlight goes to the next button, or the one before.
+  pub def move(forward : Bool) : Nil
+    if p = @popup
+      p.key(KeyDown.new(forward ? Key::Down : Key::Up, Mods.new)) if p.open?
+    end
+  end
+
+  # The popup went. Without an answer it is not a Deny: the app shows the card again.
+  def closed : Nil
+    return if @answered
+    if f = @on_interrupted
+      f.call
+    else
+      finish(Choice::Deny)
+    end
+  end
+
+  # Gives the answer, once, and closes the card.
+  pub def finish(c : Choice) : Nil
+    return if @answered
+    @answered = true
+    @choose.call(c)
+    if p = @popup
+      p.close("consent card") if p.open?
+    end
+  end
+
+  def parts : Array(Widget)
+    list = [@local, @deny, @allow] of Widget
+    if a = @always
+      list << a
+    end
+    list
+  end
+
+  pub def children : Array(Widget)
+    parts
+  end
+
+  pub def lines(c : Canvas) : Array(Array(String))
+    @paragraphs.map do |text|
+      chars = [] of Char
+      text.each_char { |ch| chars << ch }
+      wrap(c, text, CONSENT_W - 2 - 2 * PAD).map do |l|
+        String.build { |s| (l.start...l.stop).each { |i| s << chars[i] } }
+      end
+    end
+  end
+
+  def text_height(c : Canvas) : Float32
+    lh = c.line_height
+    h = 0_f32
+    lines(c).each_with_index { |p, i| h += p.size * lh + (i > 0 ? PARA_GAP : 0_f32) }
+    h
+  end
+
+  pub def preferred(c : Canvas) : Size
+    lh = c.line_height
+    rows = @always ? 2 : 1
+    buttons = rows * BUTTON_H + (rows - 1) * BUTTON_GAP
+    Size.new(CONSENT_W - 2, PAD + lh + HEAD_GAP + text_height(c) + TEXT_GAP + @local.preferred(c).h + CHECK_GAP + buttons + PAD)
+  end
+
+  pub def layout(r : Rect, c : Canvas) : Nil
+    super
+    y = r.y + r.h - PAD - BUTTON_H
+    rows = @always ? 2 : 1
+    top = y - (rows - 1) * (BUTTON_H + BUTTON_GAP) - CHECK_GAP - @local.preferred(c).h
+    @local.place(Rect.new(r.x + PAD, top, CONSENT_W - 2 - 2 * PAD, @local.preferred(c).h), c)
+    right = r.x + r.w - PAD
+    if a = @always
+      place_buttons(c, [a], right, y)
+      y -= BUTTON_H + BUTTON_GAP
+    end
+    place_buttons(c, [@deny, @allow], right, y)
+  end
+
+  pub def draw(c : Canvas) : Nil
+    p = @palette.call
+    b = bounds
+    lh = c.line_height
+    # The popup window gives the card its rounded corners and its edge.
+    c.fill_rect(b, p.menu)
+    x = b.x + PAD
+    y = b.y + PAD
+    c.text(x, y, CONSENT_HEAD, p.text, true)
+    y += lh + HEAD_GAP
+    lines(c).each_with_index do |para, i|
+      y += PARA_GAP if i > 0
+      para.each do |l|
+        c.text(x, y, l, i == lines(c).size - 1 ? p.muted : p.text)
+        y += lh
+      end
+    end
+    parts.each { |w| w.draw(c) }
+  end
+
+  @palette : -> Palette
+  @choose : Choice -> Nil
+end

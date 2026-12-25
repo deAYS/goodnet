@@ -1,0 +1,197 @@
+# A minimal reader of the zip archive inside a verified package. It reads the central directory and
+# refuses anything that could leave the folder or pass the caps: encrypted entries, methods other
+# than stored (0) and deflate (8), links, zip64 values (and the zip64 locator), names that are not
+# printable ASCII, that are absolute, have a drive letter, a `..`, a `$`, a `~` before digits, or a
+# reserved device name, names that differ only in case, and paths too long for the folder. Every
+# local header must match its central entry. It reads bytes only, and never copies the archive: the
+# offsets are into the verified bytes, from the archive's start at `base`.
+
+module src/extensions/zip_reader
+
+pub MAX_FILES = 5000_i64
+pub MAX_TOTAL = 104_857_600_i64
+pub MAX_FILE = 20_971_520_i64
+pub MAX_PATH = 240_i64
+
+BAD_NAME_BYTES = [58_u8, 60_u8, 62_u8, 34_u8, 124_u8, 63_u8, 42_u8, 36_u8]
+RESERVED_NAMES = ["con", "prn", "aux", "nul", "conin$", "conout$", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9", "com¹", "com²", "com³", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9", "lpt¹", "lpt²", "lpt³"]
+
+# One entry of the central directory. data_at is where its packed bytes start in the verified bytes.
+pub class ArchiveEntry
+  getter name : String
+  getter method : Int32
+  getter crc : UInt32
+  getter packed : Int64
+  getter size : Int64
+  getter data_at : Int64
+  getter directory : Bool
+
+  def initialize(@name : String, @method : Int32, @crc : UInt32, @packed : Int64, @size : Int64, @data_at : Int64, @directory : Bool)
+  end
+end
+
+# The entries of the archive that starts at base in z, in its central directory order, or nil when
+# the archive is refused. dest is the folder the entries go into: a name that would make a path
+# longer than MAX_PATH with it is refused.
+pub def read_entries(z : String, dest : String, base : Int64 = 0_i64) : Array(ArchiveEntry)?
+  return nil if base < 0_i64 || base > z.bytesize.to_i64
+  eocd = end_record(z, base)
+  return nil if eocd < 0_i64
+  return nil if zip_u32(z, base, eocd - 20_i64) == 0x07064b50_i64
+  return nil unless zip_u16(z, base, eocd + 4_i64) == 0_i64 && zip_u16(z, base, eocd + 6_i64) == 0_i64
+  count = zip_u16(z, base, eocd + 10_i64)
+  return nil if count == 0xFFFF_i64
+  cd_size = zip_u32(z, base, eocd + 12_i64)
+  cd_at = zip_u32(z, base, eocd + 16_i64)
+  return nil if cd_size == 0xFFFFFFFF_i64 || cd_at == 0xFFFFFFFF_i64
+  return nil if count < 0_i64 || count > MAX_FILES || cd_size < 0_i64 || cd_at < 0_i64
+  cd_end = cd_at + cd_size
+  return nil if cd_end > eocd
+  entries = [] of ArchiveEntry
+  seen = {} of String => Bool
+  declared = 0_i64
+  at = cd_at
+  i = 0_i64
+  while i < count
+    return nil if at + 46_i64 > cd_end || zip_u32(z, base, at) != 0x02014b50_i64
+    flags = zip_u16(z, base, at + 8_i64)
+    method = zip_u16(z, base, at + 10_i64)
+    crc = zip_u32(z, base, at + 16_i64)
+    packed = zip_u32(z, base, at + 20_i64)
+    size = zip_u32(z, base, at + 24_i64)
+    name_len = zip_u16(z, base, at + 28_i64)
+    extra_len = zip_u16(z, base, at + 30_i64)
+    comment_len = zip_u16(z, base, at + 32_i64)
+    attr = zip_u32(z, base, at + 38_i64)
+    local = zip_u32(z, base, at + 42_i64)
+    name_at = at + 46_i64
+    return nil if name_at + name_len > cd_end
+    name = z[(base + name_at).to_i32, name_len.to_i32]
+    at = name_at + name_len + extra_len + comment_len
+    return nil if (flags & 1_i64) != 0_i64
+    return nil unless method == 0_i64 || method == 8_i64
+    return nil if ((attr >> 16) & 0xF000_i64) == 0xA000_i64
+    return nil if packed == 0xFFFFFFFF_i64 || size == 0xFFFFFFFF_i64 || local < 0_i64
+    declared += size
+    return nil if declared > MAX_TOTAL
+    directory = name.ends_with?("/")
+    return nil if !directory && size > MAX_FILE
+    return nil unless safe_name?(name)
+    return nil if dest.bytesize.to_i64 + 1_i64 + name.bytesize.to_i64 > MAX_PATH
+    key = duplicate_key(name)
+    return nil if seen[key]?
+    seen[key] = true
+    data_at = local_data(z, base, local, packed, cd_at, flags, method, name)
+    return nil if data_at < 0_i64
+    entries << ArchiveEntry.new(name, method.to_i32, crc.to_u32, packed, size, data_at, directory)
+    i += 1
+  end
+  return nil unless at == cd_end
+  entries
+end
+
+# True for a name that stays inside the folder it is unpacked into. A folder name ends with one '/'.
+# Only printable ASCII is allowed.
+pub def safe_name?(name : String) : Bool
+  return false if name.bytesize == 0 || name.bytesize > 512
+  return false if name.starts_with?("/") || name.starts_with?("\\")
+  i = 0
+  while i < name.bytesize
+    c = name.byte_at(i)
+    return false if c < 32_u8 || c > 126_u8 || BAD_NAME_BYTES.includes?(c)
+    i += 1
+  end
+  body = name.ends_with?("/") ? name[0, name.bytesize - 1] : name
+  return false if body.bytesize == 0
+  parts = body.split('/')
+  k = 0
+  while k < parts.size
+    subs = parts[k].split('\\')
+    return false if subs.size == 0
+    j = 0
+    while j < subs.size
+      return false unless safe_component?(subs[j])
+      j += 1
+    end
+    k += 1
+  end
+  true
+end
+
+def safe_component?(part : String) : Bool
+  return false if part.bytesize == 0 || part == "." || part == ".."
+  return false if part.ends_with?(".") || part.ends_with?(" ")
+  return false if tilde_digit?(part)
+  stem = part.split('.')[0].downcase
+  !RESERVED_NAMES.includes?(stem)
+end
+
+# True when a '~' is followed by a digit anywhere in the component (the 8.3 short-name form).
+def tilde_digit?(part : String) : Bool
+  i = 0
+  while i + 1 < part.bytesize
+    return true if part.byte_at(i) == 126_u8 && part.byte_at(i + 1) >= 48_u8 && part.byte_at(i + 1) <= 57_u8
+    i += 1
+  end
+  false
+end
+
+# The name compared as Windows compares names: case blind, with '/' and '\' the same, no trailing '/'.
+pub def duplicate_key(name : String) : String
+  key = name.downcase.split('\\').join("/")
+  key = key[0, key.bytesize - 1] if key.ends_with?("/")
+  key
+end
+
+# Where the packed bytes of an entry start, as an offset into z, or -1 when its local header is not
+# there, does not match the central entry (flags, method, name length and name), or its data runs
+# past limit (the start of the central directory, relative to base).
+def local_data(z : String, base : Int64, local : Int64, packed : Int64, limit : Int64, flags : Int64, method : Int64, name : String) : Int64
+  return -1_i64 if local + 30_i64 > limit || zip_u32(z, base, local) != 0x04034b50_i64
+  return -1_i64 unless zip_u16(z, base, local + 6_i64) == flags && zip_u16(z, base, local + 8_i64) == method
+  name_len = zip_u16(z, base, local + 26_i64)
+  return -1_i64 unless name_len == name.bytesize.to_i64
+  return -1_i64 unless same_bytes?(z, base + local + 30_i64, name)
+  start = local + 30_i64 + name_len + zip_u16(z, base, local + 28_i64)
+  return -1_i64 if start + packed > limit
+  base + start
+end
+
+# True when the bytes of z at at (absolute) are the bytes of text.
+def same_bytes?(z : String, at : Int64, text : String) : Bool
+  return false if at < 0_i64 || at + text.bytesize.to_i64 > z.bytesize.to_i64
+  i = 0
+  while i < text.bytesize
+    return false unless z.byte_at((at + i.to_i64).to_i32) == text.byte_at(i)
+    i += 1
+  end
+  true
+end
+
+# The offset (relative to base) of the end-of-central-directory record: the last one whose comment
+# length runs to the end of the archive. -1 when there is none.
+def end_record(z : String, base : Int64) : Int64
+  n = z.bytesize.to_i64 - base
+  return -1_i64 if n < 22_i64
+  low = n - 22_i64 - 65535_i64
+  low = 0_i64 if low < 0_i64
+  at = n - 22_i64
+  while at >= low
+    return at if zip_u32(z, base, at) == 0x06054b50_i64 && zip_u16(z, base, at + 20_i64) == n - at - 22_i64
+    at -= 1_i64
+  end
+  -1_i64
+end
+
+# A little-endian field at base + at, or -1 when it is past the end of the archive.
+def zip_u16(z : String, base : Int64, at : Int64) : Int64
+  return -1_i64 if at < 0_i64 || at + 2_i64 > z.bytesize.to_i64 - base
+  i = (base + at).to_i32
+  z.byte_at(i).to_i64 | (z.byte_at(i + 1).to_i64 << 8)
+end
+
+def zip_u32(z : String, base : Int64, at : Int64) : Int64
+  return -1_i64 if at < 0_i64 || at + 4_i64 > z.bytesize.to_i64 - base
+  i = (base + at).to_i32
+  z.byte_at(i).to_i64 | (z.byte_at(i + 1).to_i64 << 8) | (z.byte_at(i + 2).to_i64 << 16) | (z.byte_at(i + 3).to_i64 << 24)
+end

@@ -1,0 +1,394 @@
+# A window's tabs in strip order, pinned ones first, and which of them is active. Every
+# change to the list, and to a tab in it, is emitted as a tab event. Two tabs can be a pair, shown side by side: they are
+# next to each other here, the left one first, both pinned or neither, and move as one. A place is what the strip has an
+# entry for: a tab, or a pair.
+
+module src/tabs/tab_list
+
+import src/app/native::{tick_ms}
+import src/tabs/tab::{Tab, TabPair}
+import src/tabs/tab_events::{TabEvent, TabEventKind, TabEvents, TabField}
+
+pub class TabList
+  getter window_id : Int32
+  getter tabs : Array(Tab)
+  getter active : Tab?
+  # The opener of each tab that left the list while tabs opened from it stay: they still count as opened from its opener.
+  @gone : Hash(Int32, Int32) = {} of Int32 => Int32
+
+  def initialize(@window_id : Int32)
+    @tabs = [] of Tab
+    @active = nil
+  end
+
+  pub def size : Int32
+    @tabs.size
+  end
+
+  pub def pinned_count : Int32
+    @tabs.count { |t| t.pinned }
+  end
+
+  pub def find(id : Int32) : Tab?
+    @tabs.find { |t| t.id == id }
+  end
+
+  # The tab's index from 0, or -1 when it is not in the list.
+  pub def index_of(id : Int32) : Int32
+    i = 0
+    while i < @tabs.size
+      return i if @tabs[i].id == id
+      i += 1
+    end
+    -1
+  end
+
+  # Whether the tab's page is in view: the active one, and the other half of its pair.
+  pub def shown?(tab : Tab) : Bool
+    a = @active
+    return false if a.nil?
+    a == tab || a.mate == tab
+  end
+
+  def paired? : Bool
+    @tabs.any? { |t| !t.pair.nil? }
+  end
+
+  # What the strip shows, in its order: every tab that stands alone, and of a pair the half used last.
+  pub def places : Array(Tab)
+    return @tabs unless paired?
+    out = [] of Tab
+    @tabs.each do |t|
+      if p = t.pair
+        out << p.front if p.left == t
+      else
+        out << t
+      end
+    end
+    out
+  end
+
+  pub def place_count : Int32
+    places.size
+  end
+
+  # The place of the tab in the strip, from 0, or -1.
+  pub def place_of(id : Int32) : Int32
+    places.each_with_index do |t, i|
+      return i if t.id == id
+      if m = t.mate
+        return i if m.id == id
+      end
+    end
+    -1
+  end
+
+  # The index in `tabs` at which the place n begins.
+  pub def index_at(n : Int32) : Int32
+    first_of(places, n)
+  end
+
+  def first_of(list : Array(Tab), n : Int32) : Int32
+    i = 0
+    list.each_with_index { |t, k| i += t.pair.nil? ? 1 : 2 if k < n }
+    i
+  end
+
+  # Whether the two may be shown side by side: both are here and stand alone, and no agent opened one of them.
+  pub def pairable?(a : Tab, b : Tab) : Bool
+    return false if a == b || !@tabs.includes?(a) || !@tabs.includes?(b)
+    a.pair.nil? && b.pair.nil? && !a.agent_tab? && !b.agent_tab?
+  end
+
+  # Makes one place of two tabs: `joins` goes to that side of `stays`, where that one stands, and is pinned as it is.
+  # nil, with nothing done, when they may not.
+  pub def pair(stays : Tab, joins : Tab, on_right : Bool, share : Float32 = 0.5_f32) : TabPair?
+    return nil unless pairable?(stays, joins)
+    joins.pinned = stays.pinned
+    from = index_of(joins.id)
+    @tabs.delete_at(from)
+    to = index_of(stays.id) + (on_right ? 1 : 0)
+    @tabs.insert(to, joins)
+    moved(joins, from) unless to == from
+    p = TabPair.new(on_right ? stays : joins, on_right ? joins : stays, @active == joins ? joins : stays, share)
+    stays.pair = p
+    joins.pair = p
+    joins.tell_pair
+    stays.tell_pair
+    p
+  end
+
+  # The tab's pair ends: its two tabs stand alone, next to each other.
+  pub def part(tab : Tab) : Nil
+    p = tab.pair
+    return unless p
+    p.left.pair = nil
+    p.right.pair = nil
+    p.left.tell_pair
+    p.right.tell_pair
+  end
+
+  # Something of the tab's pair is another, as the share of its halves.
+  pub def tell_pair(tab : Tab) : Nil
+    tab.tell_pair if tab.pair
+  end
+
+  pub def includes?(tab : Tab) : Bool
+    @tabs.includes?(tab)
+  end
+
+  def group_of(tab : Tab) : Array(Tab)
+    p = tab.pair
+    p ? [p.left, p.right] : [tab]
+  end
+
+  def moved(tab : Tab, from : Int32) : Nil
+    TabEvents.emit(TabEvent.new(TabEventKind::Moved, tab.id, @window_id, index_of(tab.id), from_index: from, private: tab.private?))
+  end
+
+  # The index i, or the next one where a tab at i would stand between the halves of a pair.
+  def beside_pairs(i : Int32) : Int32
+    return i if i <= 0 || i >= @tabs.size
+    p = @tabs[i].pair
+    !p.nil? && p == @tabs[i - 1].pair ? i + 1 : i
+  end
+
+  # Puts a tab, or the two of a pair, at the index i of the list without them, kept to its run.
+  def move_group(group : Array(Tab), i : Int32) : Nil
+    was = group.map { |t| index_of(t.id) }
+    group.each { |t| @tabs.delete(t) }
+    i = beside_pairs(clamp(group[0], i < 0 ? 0 : i, @tabs.size))
+    group.each_with_index { |t, k| @tabs.insert(i + k, t) }
+    group.each_with_index { |t, k| moved(t, was[k]) unless was[k] == i + k }
+  end
+
+  # Moves the tab, with the other half of its pair, to the place n of the strip, kept within the pinned ones or after them.
+  pub def move_place(id : Int32, n : Int32) : Nil
+    tab = find(id)
+    return unless tab
+    return move(id, n) unless paired?
+    group = group_of(tab)
+    move_group(group, first_of(places.reject { |t| group.includes?(t) }, n))
+  end
+
+  # Puts the tab at the index (-1: the end), kept within the pinned tabs for a pinned
+  # one and after them for another.
+  pub def add(tab : Tab, at : Int32 = -1) : Tab
+    i = at < 0 || at > @tabs.size ? @tabs.size : at
+    i = beside_pairs(clamp(tab, i, @tabs.size))
+    @tabs.insert(i, tab)
+    tab.on_change = ->(t : Tab, f : TabField) { changed(t, f); nil }
+    TabEvents.emit(TabEvent.new(TabEventKind::Created, tab.id, @window_id, i, private: tab.private?))
+    tab
+  end
+
+  # Takes the tab out of the list; nil when it is not there. The other half of its pair stays, alone.
+  pub def remove(id : Int32, window_closing : Bool = false) : Tab?
+    i = index_of(id)
+    return nil if i < 0
+    part(@tabs[i])
+    tab = @tabs.delete_at(i)
+    tab.on_change = nil
+    remember_opener(tab)
+    @active = nil if @active == tab
+    TabEvents.emit(TabEvent.new(TabEventKind::Removed, tab.id, @window_id, -1, from_index: i, window_closing: window_closing, private: tab.private?))
+    tab
+  end
+
+  # Takes the tab out of the list for another window, which is told with it: the tab keeps
+  # its page and its callbacks, which the next window wires again. Nil when it is not there. The other half of its pair
+  # stays, alone.
+  pub def detach(id : Int32, to_window : Int32) : Tab?
+    i = index_of(id)
+    return nil if i < 0
+    part(@tabs[i])
+    tab = @tabs.delete_at(i)
+    tab.on_change = nil
+    remember_opener(tab)
+    @active = nil if @active == tab
+    TabEvents.emit(TabEvent.new(TabEventKind::Detached, tab.id, @window_id, -1, from_index: i, other_window_id: to_window, private: tab.private?))
+    tab
+  end
+
+  # Puts a tab that came from another window at the index (-1: the end), kept within the
+  # pinned tabs or after them. It leaves its opener behind.
+  pub def attach(tab : Tab, at : Int32 = -1, from_window : Int32 = 0) : Tab
+    i = at < 0 || at > @tabs.size ? @tabs.size : at
+    i = beside_pairs(clamp(tab, i, @tabs.size))
+    tab.move_to(@window_id)
+    tab.opener_id = nil
+    tab.return_to = nil
+    @tabs.insert(i, tab)
+    tab.on_change = ->(t : Tab, f : TabField) { changed(t, f); nil }
+    TabEvents.emit(TabEvent.new(TabEventKind::Attached, tab.id, @window_id, i, other_window_id: from_window, private: tab.private?))
+    tab
+  end
+
+  # Moves the tab, with the other half of its pair, to the index, kept within the pinned tabs or after them.
+  pub def move(id : Int32, to : Int32) : Nil
+    from = index_of(id)
+    return if from < 0
+    tab = @tabs[from]
+    return move_group(group_of(tab), to) if paired?
+    i = clamp(tab, to < 0 ? 0 : to, @tabs.size - 1)
+    return if i == from
+    @tabs.delete_at(from)
+    @tabs.insert(i, tab)
+    TabEvents.emit(TabEvent.new(TabEventKind::Moved, tab.id, @window_id, i, from_index: from, private: tab.private?))
+  end
+
+  # opened: the tab is shown as it opens, and goes back to its opener when it closes
+  # before another tab is shown. closing: the tab is shown because the one before it
+  # closed, which does not count as the user switching.
+  pub def activate(id : Int32, opened : Bool = false, closing : Bool = false) : Nil
+    tab = find(id)
+    return unless tab
+    previous = @active
+    return if previous == tab
+    tab.last_used = tick_ms
+    # A tab opened from the active one keeps that one's way back too.
+    reset = !closing && !(opened && previous && tab.opener_id == previous.id)
+    @tabs.each { |t| t.return_to = nil } if reset
+    tab.return_to = tab.opener_id if opened
+    if p = tab.pair
+      p.front = tab
+    end
+    @active = tab
+    previous_id = previous ? previous.id : nil
+    TabEvents.emit(TabEvent.new(TabEventKind::Activated, tab.id, @window_id, index_of(id), previous_id: previous_id, private: tab.private?))
+  end
+
+  # The tab the user was on last before this one, the other half of its pair left out. An unloaded one, which would be
+  # loaded for nothing, only when all are; with none used yet, the one that closing this one would show. nil for the only
+  # tab.
+  pub def used_before(tab : Tab) : Tab?
+    used = @tabs.select { |t| t != tab && t != tab.mate && t.last_used > 0 }
+    awake = used.reject { |t| t.asleep }
+    best = nil
+    (awake.empty? ? used : awake).each { |t| best = t if best.nil? || t.last_used >= best.last_used }
+    best || successor(tab.id, true)
+  end
+
+  # Where a tab opened by the opener's page goes: right of the opener, after the
+  # tabs it opened that follow it; the end when the opener is not in the list.
+  pub def child_index(opener : Tab) : Int32
+    i = index_of(opener.id)
+    return @tabs.size if i < 0
+    i += 1
+    if p = opener.pair
+      i += 1 if p.left == opener
+    end
+    while i < @tabs.size && @tabs[i].opener_id == opener.id
+      i += 1
+    end
+    i
+  end
+
+  # The tabs opened from this one, and those opened from them, in strip order. Pinned ones are not among them, what was
+  # opened from a pinned one is; nor is the other half of its pair.
+  pub def opened_from(tab : Tab) : Array(Tab)
+    @tabs.select { |t| t != tab && t != tab.mate && !t.pinned && opened_from?(t, tab.id) }
+  end
+
+  def opened_from?(tab : Tab, id : Int32) : Bool
+    o = tab.opener_id
+    steps = 0
+    while o && steps < 1000
+      return true if o == id
+      above = find(o)
+      o = above ? above.opener_id : @gone[o]?
+      steps += 1
+    end
+    false
+  end
+
+  # The nearest tab still here that this one was opened from, itself or through tabs that have closed.
+  pub def opener_of(tab : Tab) : Int32?
+    o = tab.opener_id
+    steps = 0
+    while o && find(o).nil? && steps < 1000
+      o = @gone[o]?
+      steps += 1
+    end
+    o
+  end
+
+  def remember_opener(tab : Tab) : Nil
+    return if tab.opener_id.nil? && @gone.empty?
+    if o = tab.opener_id
+      @gone[tab.id] = o
+    end
+    # What nothing here leads to any more is forgotten.
+    used = {} of Int32 => Bool
+    @tabs.each do |t|
+      o = t.opener_id
+      while o && !used.has_key?(o)
+        used[o] = true
+        above = find(o)
+        o = above ? above.opener_id : @gone[o]?
+      end
+    end
+    @gone = @gone.select { |k, _v| used.has_key?(k) }
+  end
+
+  # The tab shown when the tab closes: its opener if it returns there, else its right
+  # neighbour, else its left one; nil for the only tab or one not in the list. For half of a pair it is the other half,
+  # unless the whole of it closes.
+  pub def successor(id : Int32, whole : Bool = false) : Tab?
+    i = index_of(id)
+    return nil if i < 0
+    mate = @tabs[i].mate
+    return mate if mate && !whole
+    if back = @tabs[i].return_to
+      opener = find(back)
+      return opener if opener && back != id && opener != mate
+    end
+    if paired?
+      all = places
+      n = place_of(id)
+      return all[n + 1] if n + 1 < all.size
+      return n > 0 ? all[n - 1] : nil
+    end
+    return @tabs[i + 1] if i + 1 < @tabs.size
+    return @tabs[i - 1] if i > 0
+    nil
+  end
+
+  # The index i (at most last) kept where the tab may stand: within the pinned run for a
+  # pinned tab, after it for another.
+  def clamp(tab : Tab, i : Int32, last : Int32) : Int32
+    pinned = pinned_count
+    pinned -= 1 if tab.pinned && @tabs.includes?(tab)
+    if tab.pinned
+      i > pinned ? pinned : i
+    else
+      i = pinned if i < pinned
+      i > last ? last : i
+    end
+  end
+
+  # A tab pinned goes to the end of the pinned run, one unpinned to the start of the
+  # others; the move comes after the update. The other half of its pair goes with it.
+  def changed(tab : Tab, f : TabField) : Nil
+    TabEvents.emit(TabEvent.new(TabEventKind::Updated, tab.id, @window_id, index_of(tab.id), field: f, private: tab.private?))
+    return unless f == TabField::Pinned
+    if other = tab.mate
+      # The one told last moves them both.
+      unless other.pinned == tab.pinned
+        other.pinned = tab.pinned
+        return
+      end
+      group = group_of(tab)
+      move_group(group, @tabs.count { |t| t.pinned && !group.includes?(t) })
+      return
+    end
+    # A listener may have moved or removed it.
+    from = index_of(tab.id)
+    return if from < 0
+    @tabs.delete_at(from)
+    to = pinned_count
+    @tabs.insert(to, tab)
+    return if to == from
+    TabEvents.emit(TabEvent.new(TabEventKind::Moved, tab.id, @window_id, to, from_index: from, private: tab.private?))
+  end
+end

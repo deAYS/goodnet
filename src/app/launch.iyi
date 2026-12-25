@@ -1,0 +1,205 @@
+# What a start of goodnet is asked to open, and what a second start sends to the one that
+# is running. Both sides treat an address as untrusted text: it must be one plain http
+# or https address of a sane size, and the receiver also limits how many messages it takes.
+# Nothing here touches Windows.
+
+module src/app/launch
+
+import src/search/engines::{Engine}
+import src/suggest/address_rules::{classify}
+import src/nav/url_parts::{web_url?}
+import src/nav/url_input::{drive_path?}
+
+# The most bytes of a message, and of one address in it.
+pub MESSAGE_CAP = 4096
+pub URL_LIMIT = 4000
+# The first word of a message: "GN" and the version of the layout. The flag says the
+# sender may bring the window to the front.
+pub MAGIC = 0x474E0001_u64
+pub FLAG_FRONT = 0x10000_u64
+
+# Schemes that are never opened from a command line, whatever follows them.
+REFUSED_SCHEMES = ["javascript", "data", "file", "about", "blob", "goodnet", "vbscript", "view-source", "mailto", "filesystem", "chrome-extension"]
+
+# The address a start was asked to open (nil: none), the text it was typed as (what a second
+# start hands over: the running goodnet makes the address from it with its own engine) and
+# whether an argument was given and refused. A refused start is still a start: the window
+# comes to the front.
+pub struct LaunchRequest
+  getter url : String?
+  getter refused : Bool
+  # Windows started goodnet again after an update or restart: the session comes back whole.
+  getter restart : Bool
+  getter text : String?
+
+  # An address given without its text is its own text.
+  def initialize(@url : String?, @refused : Bool = false, @restart : Bool = false, text : String? = nil)
+    @text = text || @url
+  end
+end
+
+# The word Windows gives goodnet when it restarts it.
+pub RESTART_ARGUMENT = "--restart"
+
+# The word the uninstaller gives goodnet: it removes goodnet's default-browser keys and exits, starting nothing.
+pub UNREGISTER_ARGUMENT = "--unregister-default"
+
+# Whether the command line is the uninstaller's call: the word alone. With anything else beside it, the word is an
+# ordinary argument (a flag, refused like any other), and goodnet starts as a normal start.
+pub def unregister_request?(args : Array(String)) : Bool
+  args.size == 1 && args[0] == UNREGISTER_ARGUMENT
+end
+
+# What the receiver gets from a message: the text the second start was given (nil: only
+# bring the window up) and whether bringing it to the front is allowed. The text is not yet
+# an address: the running goodnet makes one from it with its own search engine.
+pub struct Forward
+  getter text : String?
+  getter may_front : Bool
+
+  def initialize(@text : String?, @may_front : Bool = false)
+  end
+end
+
+def control_chars?(text : String) : Bool
+  text.chars.any? do |c|
+    o = c.ord
+    o < 0x20 || (o >= 0x7F && o <= 0x9F)
+  end
+end
+
+# A path on another computer (\\server\share). Opening it can send the Windows login there, so it is never opened.
+def network_path?(text : String) : Bool
+  text.starts_with?("\\\\")
+end
+
+pub def refused_scheme?(text : String) : Bool
+  colon = text.index(':')
+  return false unless colon && colon > 0
+  REFUSED_SCHEMES.includes?(text[0, colon].downcase)
+end
+
+# Whether typed text may be opened or searched at all: not a flag, a path or a scheme
+# goodnet does not open, no quote mark (a command line would be broken by one), and no control
+# character or too long.
+pub def launchable?(typed : String) : Bool
+  return false if typed.empty? || typed.bytesize > URL_LIMIT || control_chars?(typed) || typed.includes?("\"")
+  !(typed.starts_with?("-") || network_path?(typed) || refused_scheme?(typed))
+end
+
+# The address the typed text opens: an http or https address as it is, a drive path (C:\... or C:/...) as the file
+# address the address box gives it (programs and risky types are refused there), anything else a search with
+# `search` (an engine's template), as typed in the address box. nil when the result is not a plain web address or a
+# file address of a sane size.
+pub def launch_url(typed : String, search : String) : String?
+  url = classify(typed, ->(host : String) { false }, Engine.new("", search, "")).url
+  return nil if url.nil?
+  return nil if url.bytesize > URL_LIMIT || control_chars?(url)
+  return url if web_url?(url)
+  return url if drive_path?(typed) && url.starts_with?("file:///")
+  nil
+end
+
+# The first argument decides: none, an empty one, a refused one or an address. Only an
+# http or https address survives; anything else that is not a flag, a path or a scheme
+# goodnet does not open becomes a search, as typed in the address box.
+pub def parse_launch(args : Array(String), search : String) : LaunchRequest
+  restart = args.includes?(RESTART_ARGUMENT)
+  rest = args.reject { |a| a == RESTART_ARGUMENT }
+  first = rest[0]?
+  return LaunchRequest.new(nil, false, restart) if first.nil? || first.empty?
+  return LaunchRequest.new(nil, true, restart) if first.bytesize > URL_LIMIT || control_chars?(first)
+  typed = first.strip
+  return LaunchRequest.new(nil, false, restart) if typed.empty?
+  return LaunchRequest.new(nil, true, restart) unless launchable?(typed)
+  url = launch_url(typed, search)
+  return LaunchRequest.new(nil, true, restart) if url.nil?
+  LaunchRequest.new(url, false, restart, typed)
+end
+
+# What a second start hands over: a restart by Windows is not the user asking for an
+# address, so only the running goodnet's window comes up.
+pub def forwarded(req : LaunchRequest) : LaunchRequest
+  req.restart ? LaunchRequest.new(nil, req.refused) : req
+end
+
+# The message for a text and the permission to come to the front: the first word
+# (the flag included) and the text as UTF-8 bytes, none for no text.
+pub def encode(text : String?, may_front : Bool) : Tuple(UInt64, Array(UInt8))
+  word = may_front ? (MAGIC | FLAG_FRONT) : MAGIC
+  bytes = text ? text.bytes : [] of UInt8
+  {word, bytes}
+end
+
+# Whether the bytes are well-formed UTF-8: no overlong form, no surrogate, nothing past
+# U+10FFFF, no cut-off sequence.
+def utf8_valid?(b : Array(UInt8)) : Bool
+  i = 0
+  n = b.size
+  while i < n
+    c = b[i].to_i32
+    need = 0
+    lo = 0x80
+    hi = 0xBF
+    if c < 0x80
+      need = 0
+    elsif c >= 0xC2 && c <= 0xDF
+      need = 1
+    elsif c >= 0xE0 && c <= 0xEF
+      need = 2
+      lo = 0xA0 if c == 0xE0
+      hi = 0x9F if c == 0xED
+    elsif c >= 0xF0 && c <= 0xF4
+      need = 3
+      lo = 0x90 if c == 0xF0
+      hi = 0x8F if c == 0xF4
+    else
+      return false
+    end
+    if need > 0
+      return false if i + need >= n
+      second = b[i + 1].to_i32
+      return false if second < lo || second > hi
+      k = 2
+      while k <= need
+        t = b[i + k].to_i32
+        return false if t < 0x80 || t > 0xBF
+        k += 1
+      end
+    end
+    i += need + 1
+  end
+  true
+end
+
+# What a message says, or nil when it is anything but ours and well-formed: a wrong first
+# word or version, too many bytes, bytes that are not UTF-8, a NUL or other control
+# character, or text that may not be opened (a flag, a path, a scheme goodnet does not
+# open). No bytes is a valid message that only asks for the window.
+pub def decode(data : UInt64, bytes : Array(UInt8)) : Forward?
+  return nil unless (data & ~FLAG_FRONT) == MAGIC
+  front = (data & FLAG_FRONT) != 0_u64
+  return nil if bytes.size > MESSAGE_CAP
+  return Forward.new(nil, front) if bytes.empty?
+  return nil if bytes.size > URL_LIMIT
+  return nil unless utf8_valid?(bytes)
+  text = String.new(bytes)
+  return nil unless launchable?(text)
+  Forward.new(text, front)
+end
+
+# At most `max` messages in any span of `per_ms`; the rest are dropped.
+pub class RateLimit
+  @stamps : Array(Int64) = [] of Int64
+
+  def initialize(@max : Int32 = 5, @per_ms : Int64 = 10_000_i64)
+  end
+
+  pub def allow?(now_ms : Int64) : Bool
+    # A clock that went back keeps what it had: those stamps count as just made.
+    @stamps = @stamps.select { |t| t > now_ms || now_ms - t < @per_ms }
+    return false if @stamps.size >= @max
+    @stamps << now_ms
+    true
+  end
+end

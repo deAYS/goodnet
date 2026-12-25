@@ -1,0 +1,265 @@
+# The Extensions section's handlers: the list of installed extensions, a watch that tells the page when the list
+# may have changed, the enable and pin switches, a removal (the page asks first), a check (all, or one), the options
+# page and an add from a Store link or an ID. The browser keeps the extensions; this module asks it through the
+# ports the browser attaches, the same calls the extensions menu makes, and answers with data or a refusal code.
+# Nothing here touches a window or a file. A private window reads the list and changes nothing.
+
+module src/content/extensions_page
+
+import std/json::{Any}
+import src/content/answer::{Answer}
+import src/extensions/ids::{valid_id?}
+import src/extensions/store_link::{id_of_entry, BAD_ENTRY_LINE}
+import src/extensions/ext_list::{letter_of}
+
+# What an add answers when its install shows at the top of a window.
+pub ADD_STARTED_LINE = "The install shows at the top of the window."
+# What an add answers when no window has the settings page to show its install in.
+pub ADD_NO_WINDOW_LINE = "Open settings in a window to add an extension."
+# The most bytes of icons a list carries: a reply is at most 256 KB. The rows past it have their letter.
+ICON_ROOM = 180000
+
+# One installed extension as the section shows it: its ID, name and version, whether it is on and pinned, its state
+# line with its memory, its warning line (nil for none), whether it has an options page, and its icon as a data address
+# (nil for none).
+pub class ExtensionRow
+  getter id : String
+  getter name : String
+  getter version : String
+  getter enabled : Bool
+  getter pinned : Bool
+  getter state : String
+  getter note : String?
+  getter options : Bool
+  getter icon : String?
+
+  def initialize(@id : String, @name : String, @version : String, @enabled : Bool, @pinned : Bool, @state : String, @note : String?, @options : Bool, @icon : String? = nil)
+  end
+end
+
+# The browser's side of the section. Each port is one call on its extensions host; a port that is not attached
+# answers as unavailable. list gives the rows (the memory is read first, so it comes later); enable and remove
+# answer later, once; the others answer at once.
+pub class ExtensionPorts
+  getter list : Proc(Proc(Array(ExtensionRow), Nil), Nil)
+  getter enable : Proc(String, Bool, Proc(Bool, Nil), Nil)
+  getter remove : Proc(String, Proc(Bool, Nil), Nil)
+  getter pin : Proc(String, Bool, Bool)
+  # The ID (empty for all) and who gets the line of the result, once the check is over. False when it cannot be made.
+  getter check : Proc(String, Proc(String, Nil), Bool)
+  getter options : Proc(String, Bool)
+  getter add : Proc(String, Bool)
+
+  def initialize(@list : Proc(Proc(Array(ExtensionRow), Nil), Nil), @enable : Proc(String, Bool, Proc(Bool, Nil), Nil), @remove : Proc(String, Proc(Bool, Nil), Nil), @pin : Proc(String, Bool, Bool), @check : Proc(String, Proc(String, Nil), Bool), @options : Proc(String, Bool), @add : Proc(String, Bool))
+  end
+end
+
+pub class ExtensionsPage
+  @@ports : ExtensionPorts? = nil
+  # The pages that watch the list, by their view. Each gets a push when the list may have changed.
+  @@watchers : Hash(String, Proc(String, Nil)) = {} of String => Proc(String, Nil)
+
+  pub def self.attach(ports : ExtensionPorts?) : Nil
+    @@ports = ports
+    nil
+  end
+
+  # extensions.list: every installed extension in name order, with its state line and warning line.
+  pub def self.list(h : Hash(String, Any), private_view : Bool, done : Proc(Answer, Nil)) : Nil
+    ports = @@ports
+    if ports.nil?
+      done.call(Answer.refused("unavailable"))
+      return nil
+    end
+    ports.list.call(->(rows : Array(ExtensionRow)) { done.call(Answer.done(list_data(rows, private_view))); nil })
+    nil
+  end
+
+  # extensions.watch: the page is pushed when the list may have changed, and asks for the list again then.
+  pub def self.watch(done : Proc(Answer, Nil), push : Proc(String, Nil), view : String) : Nil
+    @@watchers[view] = push unless view.empty?
+    done.call(Answer.done(Any.new({} of String => Any)))
+    nil
+  end
+
+  # The view is gone or its document changed: its watch is let go.
+  pub def self.drop_view(view : String) : Nil
+    @@watchers.delete(view)
+    nil
+  end
+
+  # Told by the browser when the list may have changed (an install, a switch, a removal, a pin, an update).
+  pub def self.changed : Nil
+    text = "{\"id\":0,\"ok\":true,\"push\":\"extensions\",\"data\":{}}"
+    @@watchers.values.each { |p| p.call(text) }
+    nil
+  end
+
+  # extensions.enable: turns one extension on or off; answers once the browser has done it.
+  pub def self.enable(h : Hash(String, Any), private_view : Bool, done : Proc(Answer, Nil)) : Nil
+    if private_view
+      done.call(Answer.refused("private"))
+      return nil
+    end
+    id = id_field(h)
+    ports = @@ports
+    if id.nil? || ports.nil?
+      done.call(Answer.refused(id.nil? ? "id" : "unavailable"))
+      return nil
+    end
+    ports.enable.call(id.as(String), flag_of(h, "on"), ->(ok : Bool) { done.call(ok ? Answer.done(Any.new({} of String => Any)) : Answer.refused("failed")); nil })
+    nil
+  end
+
+  # extensions.remove: removes one extension, once the page has asked first; answers once it is gone.
+  pub def self.remove(h : Hash(String, Any), private_view : Bool, done : Proc(Answer, Nil)) : Nil
+    if private_view
+      done.call(Answer.refused("private"))
+      return nil
+    end
+    id = id_field(h)
+    ports = @@ports
+    if id.nil? || ports.nil?
+      done.call(Answer.refused(id.nil? ? "id" : "unavailable"))
+      return nil
+    end
+    ports.remove.call(id.as(String), ->(ok : Bool) { done.call(ok ? Answer.done(Any.new({} of String => Any)) : Answer.refused("failed")); nil })
+    nil
+  end
+
+  # extensions.pin: pins or unpins one extension.
+  pub def self.pin(h : Hash(String, Any), private_view : Bool) : Answer
+    return Answer.refused("private") if private_view
+    id = id_field(h)
+    ports = @@ports
+    return Answer.refused("id") if id.nil?
+    return Answer.refused("unavailable") if ports.nil?
+    return Answer.refused("pin") unless ports.pin.call(id.as(String), flag_of(h, "on"))
+    Answer.done(Any.new({} of String => Any))
+  end
+
+  # extensions.check: checks every extension when no ID is given, else the one; answers once the check is over, with
+  # the line of its result. Refused when nothing can be checked.
+  pub def self.check(h : Hash(String, Any), private_view : Bool, done : Proc(Answer, Nil)) : Nil
+    if private_view
+      done.call(Answer.refused("private"))
+      return nil
+    end
+    id = h["item"]?.nil? ? "" : id_field(h)
+    ports = @@ports
+    if id.nil? || ports.nil?
+      done.call(Answer.refused(id.nil? ? "id" : "unavailable"))
+      return nil
+    end
+    started = ports.check.call(id.as(String), ->(line : String) {
+      data = {} of String => Any
+      data["line"] = Any.new(line)
+      done.call(Answer.done(Any.new(data)))
+      nil
+    })
+    done.call(Answer.refused("busy")) unless started
+    nil
+  end
+
+  # extensions.options: opens the extension's options page in a tab of the settings window.
+  pub def self.options(h : Hash(String, Any), private_view : Bool) : Answer
+    return Answer.refused("private") if private_view
+    id = id_field(h)
+    ports = @@ports
+    return Answer.refused("id") if id.nil?
+    return Answer.refused("unavailable") if ports.nil?
+    return Answer.refused("options") unless ports.options.call(id.as(String))
+    Answer.done(Any.new({} of String => Any))
+  end
+
+  # extensions.add: a Store link or an ID is answered as the install bar answers it. A valid one starts the install in
+  # the window that shows settings; anything else is refused with the same line the add card gives.
+  pub def self.add(h : Hash(String, Any), private_view : Bool) : Answer
+    return Answer.refused("private") if private_view
+    entry = text_of(h, "entry")
+    return Answer.refused("entry") if entry.nil?
+    data = {} of String => Any
+    id = id_of_entry(entry.as(String))
+    if id.nil?
+      data["started"] = Any.new(false)
+      data["line"] = Any.new(BAD_ENTRY_LINE)
+      return Answer.done(Any.new(data))
+    end
+    start_install(id.as(String), false)
+  end
+
+  # Starts the install of one ID in the window that shows settings, as an add of a valid entry does. A private window
+  # starts none.
+  pub def self.start_install(id : String, private_view : Bool) : Answer
+    return Answer.refused("private") if private_view
+    data = {} of String => Any
+    ports = @@ports
+    started = ports.nil? ? false : ports.add.call(id)
+    data["started"] = Any.new(started)
+    data["line"] = Any.new(started ? ADD_STARTED_LINE : ADD_NO_WINDOW_LINE)
+    Answer.done(Any.new(data))
+  end
+
+  # The row of the installed extension with this ID, or nil when it is not installed (or no ports are attached).
+  pub def self.find(id : String, done : Proc(ExtensionRow?, Nil)) : Nil
+    ports = @@ports
+    if ports.nil?
+      done.call(nil)
+      return nil
+    end
+    ports.list.call(->(rows : Array(ExtensionRow)) { done.call(rows.find { |r| r.id == id }); nil })
+    nil
+  end
+
+  # The list the page draws: its rows, and whether the window is private (its controls are read-only then).
+  def self.list_data(rows : Array(ExtensionRow), private_view : Bool) : Any
+    wrapped = {} of String => Any
+    left = ICON_ROOM
+    wrapped["items"] = Any.new(rows.map { |r|
+      icon = r.icon
+      icon = nil if icon && icon.bytesize > left
+      left -= icon.bytesize if icon
+      row_data(r, icon)
+    })
+    wrapped["private_window"] = Any.new(private_view)
+    Any.new(wrapped)
+  end
+
+  # The version and the memory: "Version 2026.1 · 41 MB of memory". The switch says whether it is on.
+  def self.detail_of(r : ExtensionRow) : String
+    memory = r.state.split(" · ").last
+    "Version #{r.version} · #{memory.ends_with?(" MB") ? "#{memory} of memory" : memory}"
+  end
+
+  def self.row_data(r : ExtensionRow, icon : String?) : Any
+    row = {} of String => Any
+    row["id"] = Any.new(r.id)
+    row["name"] = Any.new(r.name)
+    row["version"] = Any.new(r.version)
+    row["letter"] = Any.new(letter_of(r.name))
+    row["enabled"] = Any.new(r.enabled)
+    row["pinned"] = Any.new(r.pinned)
+    row["detail"] = Any.new(detail_of(r))
+    row["icon"] = Any.new(icon)
+    row["note"] = Any.new(r.note)
+    row["options"] = Any.new(r.options)
+    Any.new(row)
+  end
+
+  # The extension a message names, by its ID, when that is a valid ID.
+  def self.id_field(h : Hash(String, Any)) : String?
+    s = text_of(h, "item")
+    return nil if s.nil?
+    valid_id?(s.as(String)) ? s : nil
+  end
+
+  def self.text_of(h : Hash(String, Any), key : String) : String?
+    v = h[key]?
+    v ? v.as_s? : nil
+  end
+
+  def self.flag_of(h : Hash(String, Any), key : String) : Bool
+    v = h[key]?
+    v ? (v.as_bool? || false) : false
+  end
+end

@@ -1,0 +1,223 @@
+# The dialogs of a popup window's page, and its say before the window closes. Pages are served from
+# a temporary folder as https://gn.test/ (no network); clicks are DevTools mouse events.
+# - A confirm shows the card over the popup's page, not in the opener's window: Enter answers yes and
+#   Escape no. A prompt takes typed text. A permission card gives way to a dialog and comes back.
+# - A popup whose page holds something unsaved is not closed over it: the close button and Ctrl+W show
+#   the Leave card, Stay keeps the window and its page as they were, Leave closes it. A second close
+#   while the card is up asks nothing twice.
+# - Closing the browser window asks the pages of its popups too: Stay keeps both windows, Leave
+#   closes both. A popup with nothing to lose closes at once.
+# - The page's own window.close() closes the popup.
+# Prints `popup_dialogs ok` and exits 0, or the reason and 1.
+
+@[Unsafe("sends window messages to the test's own windows through the Win32 API")]
+module tests/app/popup_dialogs_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/process::{Process}
+import std/random::{Random}
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import github.com/tuntii/kilim/kilim/win32::*
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/app/native::{tick_ms}
+import src/app/popup_window::{PopupWindow}
+import src/app/shortcuts::{Command}
+import src/frame/dialog_card::{DialogCard}
+import src/frame/palette::{ThemeChoice}
+import src/tabs/page_dialogs::{DialogKind}
+import src/tabs/tab::{Tab}
+import src/web/web_view::{WebView}
+import tests/support/page_click::{PageClick}
+
+HOST = "https://gn.test/"
+OPENER = HOST + "opener.html"
+VK_RETURN_T = 0x0D
+VK_ESCAPE_T = 0x1B
+COVER = "<style>html,body{margin:0;height:100%}button{position:fixed;left:0;top:0;width:100%;height:100%;display:block}</style>"
+
+PAGES = [
+  {"opener.html", "<!doctype html><title>opener</title>" + COVER + "<button onclick=\"window.open('popup.html', '', 'width=420,height=300')\">x</button>"},
+  {"popup.html", "<!doctype html><title>popup</title>" + COVER + "<button>x</button><script>window.draft = 'a letter'; function later(f) { setTimeout(() => { document.title = String(f()) }, 0) } function unsaved() { addEventListener('beforeunload', e => { e.preventDefault(); e.returnValue = '' }) }</script>"},
+  {"plain.html", "<!doctype html><title>plain</title>"},
+]
+
+def fail(why : String) : NoReturn
+  puts "popup_dialogs FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def pump(bw : BrowserWindow, what : String, &cond : -> Bool) : Nil
+  start = tick_ms
+  until cond.call
+    fail("still waiting for #{what} after 30 s") if tick_ms - start > 30000
+    bw.window.step
+    sleep(10)
+  end
+end
+
+def settle(bw : BrowserWindow, ms : Int32) : Nil
+  start = tick_ms
+  while tick_ms - start < ms
+    bw.window.step
+    sleep(10)
+  end
+end
+
+def loaded(bw : BrowserWindow, t : Tab, title : String) : Nil
+  pump(bw, "tab #{t.id} titled #{title}") { t.title == title && !t.loading && t.last_nav_ok == true }
+end
+
+def run(t : Tab, js : String) : Nil
+  if p = t.page
+    p.run_script(js) { |_r| nil }
+  end
+end
+
+# A popup window of the window's active tab, its page loaded and clicked, as a page the user works in.
+def popup_of(bw : BrowserWindow) : PopupWindow
+  a = bw.active_tab
+  a.opened_at.clear
+  bw.router.opened_at.clear
+  before = bw.popups.size
+  PageClick.click_until(bw, a, "left", "a popup window") { bw.popups.size > before }
+  pump(bw, "a popup window") { bw.popups.size > before }
+  pw = bw.popups[bw.popups.size - 1].as(PopupWindow)
+  loaded(bw, pw.tab, "popup")
+  PageClick.click(bw, pw.tab)
+  pw
+end
+
+def card_of(bw : BrowserWindow, pw : PopupWindow, what : String) : DialogCard
+  pump(bw, what) { !pw.dialog.nil? }
+  card = pw.dialog
+  fail(what) unless card
+  expect(bw.dialog_card.nil?, "#{what}: the opener shows a card too")
+  card
+end
+
+def key(pw : PopupWindow, vk : Int32) : Nil
+  LibWin.SendMessageW(pw.window.handle, WM_KEYDOWN, vk.to_u64, 1_i64)
+end
+
+def press_close(w : Void*) : Nil
+  LibWin.SendMessageW(w, WM_CLOSE, 0_u64, 0_i64)
+end
+
+def answers(bw : BrowserWindow) : Nil
+  pw = popup_of(bw)
+  run(pw.tab, "later(() => 'sent ' + confirm('Send it?'))")
+  card = card_of(bw, pw, "the confirm's card")
+  expect(card.heading == "gn.test says" && card.message == "Send it?", "the card says #{card.heading}: #{card.message}")
+  key(pw, VK_RETURN_T)
+  pump(bw, "yes to the confirm") { pw.tab.title == "sent true" && pw.dialog.nil? }
+  run(pw.tab, "later(() => 'sent again ' + confirm('Send it again?'))")
+  card_of(bw, pw, "the second confirm's card")
+  key(pw, VK_ESCAPE_T)
+  pump(bw, "no to the confirm") { pw.tab.title == "sent again false" }
+  run(pw.tab, "later(() => 'name ' + prompt('Name?', ''))")
+  card_of(bw, pw, "the prompt's card")
+  "Zoë".each_char { |c| LibWin.SendMessageW(pw.window.handle, WM_CHAR, c.ord.to_u64, 1_i64) }
+  key(pw, VK_RETURN_T)
+  pump(bw, "the prompt's text") { pw.tab.title == "name Zoë" }
+  puts "a popup's confirm and prompt have their card, and the keys answer it"
+
+  run(pw.tab, "navigator.geolocation.getCurrentPosition(() => {}, () => {})")
+  pump(bw, "the permission card") { !pw.permission.nil? }
+  # From an own timer: the page has the permission request open meanwhile.
+  run(pw.tab, "later(() => 'over ' + confirm('Over it?'))")
+  card = card_of(bw, pw, "a dialog over the permission card")
+  expect(pw.permission.nil?, "both cards are up")
+  card.cancel
+  pump(bw, "the permission card to come back") { !pw.permission.nil? && pw.dialog.nil? }
+  run(pw.tab, "window.close()")
+  pump(bw, "window.close() in a popup") { pw.closed? }
+  puts "a dialog goes before the permission card, which comes back; the page may close itself"
+end
+
+def keeps_work(bw : BrowserWindow) : Nil
+  pw = popup_of(bw)
+  run(pw.tab, "unsaved()")
+  settle(bw, 200)
+  press_close(pw.window.handle)
+  card = card_of(bw, pw, "the Leave card after the close button")
+  expect(card.dialog.kind == DialogKind::Leave && !pw.closed?, "the card asks #{card.dialog.kind}, closed #{pw.closed?}")
+  press_close(pw.window.handle)
+  settle(bw, 300)
+  expect(pw.dialog == card && pw.tab.dialogs.size == 1, "a second close asked again: #{pw.tab.dialogs.size} dialogs")
+  card.cancel
+  pump(bw, "the card to go") { pw.dialog.nil? }
+  settle(bw, 500)
+  expect(!pw.closed?, "Stay closed the popup")
+  run(pw.tab, "document.title = draft")
+  pump(bw, "the page as it was") { pw.tab.title == "a letter" }
+  pw.command(Command::CloseTab)
+  card = card_of(bw, pw, "the Leave card after Ctrl+W")
+  card.accept
+  pump(bw, "Leave to close the popup") { pw.closed? }
+  puts "a popup is not closed over unsaved work: Stay keeps it, Leave closes it"
+end
+
+def asked_with_window(app : GoodnetApp, bw : BrowserWindow) : Nil
+  w = app.open(OPENER)
+  loaded(w, w.active_tab, "opener")
+  pw = popup_of(w)
+  run(pw.tab, "unsaved()")
+  settle(bw, 200)
+  press_close(w.window.handle)
+  card = card_of(w, pw, "the popup's Leave card as its browser window closes")
+  expect(!w.window.closed?, "the browser window closed over the popup's unsaved work")
+  card.cancel
+  settle(bw, 700)
+  expect(!w.window.closed? && !pw.closed?, "Stay: the window closed #{w.window.closed?}, the popup #{pw.closed?}")
+  press_close(w.window.handle)
+  card = card_of(w, pw, "the popup's Leave card at the second close")
+  card.accept
+  pump(bw, "both windows to close") { w.window.closed? && pw.closed? }
+  puts "closing the browser window asks the popup's page: Stay keeps both, Leave closes both"
+
+  w = app.open(OPENER)
+  loaded(w, w.active_tab, "opener")
+  pw = popup_of(w)
+  start = tick_ms
+  press_close(w.window.handle)
+  pump(bw, "a window whose popup has nothing to lose") { w.window.closed? && pw.closed? }
+  expect(tick_ms - start < 3000, "it took #{tick_ms - start} ms")
+  puts "a popup with nothing to lose closes with its window at once"
+end
+
+def main : Int32
+  HeldKeys.fake = [] of Int32
+  dir = File.join(Dir.tempdir, "goodnet-test-#{Random.rand(1_000_000_000)}")
+  pages = File.join(dir, "pages")
+  Dir.mkdir_p(pages)
+  PAGES.each { |p| File.write(File.join(pages, p[0]), p[1]) }
+  WebView.map_host("gn.test", pages)
+  app = GoodnetApp.new(File.join(dir, "data"), ThemeChoice::Dark, -> { false })
+  bw = app.open(OPENER)
+  a = bw.active_tab
+  loaded(bw, a, "opener")
+
+  answers(bw)
+  keeps_work(bw)
+  asked_with_window(app, bw)
+
+  bw.window.after(15000) { fail("the window did not close"); nil }
+  bw.close_tab(a.id)
+  app.run
+  tries = 0
+  while Dir.exists?(dir) && tries < 40
+    Process.run("cmd.exe", ["/c", "rd", "/s", "/q", dir])
+    sleep(250) if Dir.exists?(dir)
+    tries += 1
+  end
+  puts "popup_dialogs ok"
+  0
+end
+
+exit main

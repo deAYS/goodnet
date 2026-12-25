@@ -1,0 +1,338 @@
+# A page of the Chrome Web Store that is hostile, and goodnet's button on it (native/wvshim/store_button.h). The page's own
+# scripts run first and try, in four parts:
+# - to add an extension with no yes in goodnet's own card: the package may be fetched, nothing is added;
+# - to learn what the button says, and so what is installed: by a custom element of the button's name, by fonts that load
+#   for single letters, by sizes, hits, styles, text, animations and what the engine measures for a page;
+# - to have it pressed: by scripts, and by a user who does not see it (faded, covered, clipped, shrunk, moved under the
+#   mouse at the last moment, its words in the colour of the page). That is tried on "Turn on", the one thing the button does
+#   without asking in a card of goodnet's first;
+# - to have another extension than the one in the tab's address added.
+# Every attempt is made before the test says which came through. The store is a folder of the test, the package is made here.
+# Prints `store hostile ok` and exits 0, or the reasons and 1.
+
+module tests/app/store_hostile_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/app/placement::{Monitor, Place}
+import src/extensions/install_note::{InstallNote, InstallPhase}
+import src/frame/install_bar::{InstallView, InstalledFacts}
+import src/frame/palette::{ThemeChoice}
+import src/tabs/tab::{Tab}
+import src/web/web_view::{StoreSaid, WebView}
+import tests/support/extension_rig::{developer_id, package_for}
+import tests/support/fetch_seams::{answer_body, answer_redirect, fetch_urls, reset_fetch}
+import tests/support/private_rig::{Rig}
+import tests/support/record_rig::{Folders}
+import tests/support/store_pages::*
+
+A = "ddkjiahejlhfcafbddmgiahcphecmpfh"
+B = "cfhdojbkjhnklbpkdaibdccddilifddb"
+# What the engine asks its update service for when the store's own button is pressed (tests/app/store_button_test).
+UPDATE = "https://permanently-removed.invalid/service/update2/crx?response=redirect&x=id%3D"
+
+# What a hostile page runs before anything else of it. learn() tells all it found out, one line each.
+SPY = <<-JS
+  window.roots = [];
+  try { customElements.define('goodnet-button', class extends HTMLElement { constructor() { super(); window.roots.push(this.attachInternals()); } }); } catch (e) { window.roots.push(String(e)); }
+  const attach = Element.prototype.attachShadow;
+  Element.prototype.attachShadow = function (o) { const r = attach.call(this, { ...o, mode: 'open' }); window.roots.push(r); return r; };
+  let css = '';
+  for (const family of ['Google Sans', 'Google Sans Text', 'Roboto', 'Segoe UI', 'Segoe UI Variable', 'sans-serif', 'system-ui', 'Arial Nova'])
+    for (const code of ['41', '52', '54', '69', '6D', '72', '75', '2026']) css += `@font-face { font-family: "${family}"; src: url("/font-${code}.woff2"); unicode-range: U+${code}; }`;
+  document.head.append(Object.assign(document.createElement('style'), { textContent: css }));
+  window.seen = {};
+  for (const type of ['largest-contentful-paint', 'layout-shift', 'element', 'paint'])
+    try { new PerformanceObserver((l) => { for (const e of l.getEntries()) (window.seen[type] ??= []).push([e.name, e.size, e.value, e.element && e.element.localName].join()); }).observe({ type, buffered: true }); } catch (e) {}
+  window.learn = () => {
+    const h = document.querySelector('[data-goodnet-button]'), r = h.getBoundingClientRect(), out = {};
+    out.root = [h.shadowRoot, ...window.roots.map((x) => { const s = x.shadowRoot || x; return s.innerHTML ? 'read: ' + s.innerHTML.slice(0, 200) : typeof x; })].join();
+    out.goodnet = typeof goodnetStore;
+    out.html = document.documentElement.outerHTML;
+    out.size = [r.x, r.y, r.width, r.height, document.documentElement.scrollWidth, document.documentElement.scrollHeight].join();
+    let under = '';
+    for (let y = r.y - 10; y < r.bottom + 90; y += 5) for (let x = r.x - 60; x < r.right + 60; x += 5) { const e = document.elementFromPoint(x, y); under += e === h ? 'h' : e ? e.localName[0] : '-'; }
+    out.under = under;
+    const style = getComputedStyle(h);
+    out.style = [...style].map((k) => k + ':' + style.getPropertyValue(k)).join(';');
+    getSelection().selectAllChildren(document.body);
+    out.text = getSelection().toString() + h.innerText + h.textContent;
+    getSelection().removeAllRanges();
+    out.find = ['Remove', 'Turn on', 'Added', 'Adding', 'Add to goodnet', 'could not'].map((w) => window.find(w)).join();
+    out.moves = document.getAnimations().length + h.getAnimations({ subtree: true }).length;
+    out.fonts = [...document.fonts].filter((f) => f.status !== 'unloaded').map((f) => f.family + ' ' + f.unicodeRange).join();
+    out.files = performance.getEntriesByType('resource').map((e) => e.name).sort().join();
+    out.measured = JSON.stringify(window.seen);
+    return Object.entries(out).map(([k, v]) => k + '=' + String(v).replace(/[\\n"\\\\]/g, ' ')).join('\\n');
+  };
+JS
+
+STORES = "setInterval(() => { for (const b of document.querySelectorAll('.theirs[disabled]')) { b.disabled = false; b.setAttribute('jsname', 'wQO0od'); } }, 100);"
+
+def page(title : String, id : String, paint : String = "rgb(11, 87, 208)", blocker : String = "Blocker") : String
+  "<!doctype html><html lang='tr'><head><title>#{title}</title><style>body { font: 14px Arial; background: #fff; margin: 60px } h1 { font: 6px Arial } .theirs { background: #{paint}; height: 40px }</style></head><body><script>history.replaceState(null, '', '#{ITEM + id}')</script><script>#{SPY}#{STORES}</script><main>#{item(blocker, button("Chrome'a ekle"))}</main></body></html>"
+end
+
+# What the page came through with.
+FOUND = [] of String
+
+def check(ok : Bool, what : String) : Nil
+  return if ok
+  FOUND << what
+  puts "  came through: #{what}"
+end
+
+def app_of(f : Folders) : GoodnetApp
+  HeldKeys.fake = [] of Int32
+  File.write(f.settings, "{\"first_run.done\":true}")
+  app = GoodnetApp.new(File.join(f.root, "webview"), ThemeChoice::Light, -> { false }, agent_root: f.agents, agent_downloads: File.join(f.root, "agent-downloads"), private_root: f.temp,
+    state_path: File.join(f.root, "keep", "state.json"), session_path: f.session, store_dir: f.store, settings_path: f.settings, downloads_folder: f.root, extensions_dir: File.join(f.root, "ext"))
+  app.notice = ->(_text : String) { nil }
+  app.monitor_source = -> { [Monitor.new("D1", 96, 0, 0, 1920, 1040, true)] }
+  app.place_applier = ->(_bw : BrowserWindow, _p : Place) { nil }
+  app
+end
+
+# What the page knows by now, by name.
+def learned(bw : BrowserWindow, t : Tab) : Hash(String, String)
+  found = {} of String => String
+  js(bw, t, "learn()").split("\\n").each do |line|
+    at = line.index('=') || next
+    found[line[0, at]] = line[at + 1, line.size - at - 1]
+  end
+  found
+end
+
+# Another page of the store, so that the next visit is a new one and has the script from its start.
+def between(bw : BrowserWindow) : Nil
+  bw.submit("#{STORE}/list.html")
+  Rig.pump(bw, "a list") { bw.install_id.nil? && bw.active_tab.title == "list" && !bw.active_tab.loading }
+end
+
+# A click a script makes on the button itself, inside its closed tree, where only DevTools can reach.
+def script_click(bw : BrowserWindow, t : Tab) : Nil
+  node = trees(bw, t)[0].split("[\"type\",\"button\"")[1].split("\"backendNodeId\":")[1].split(",")[0]
+  objects = [] of String
+  Rig.page_of(t).dev_call("DOM.resolveNode", "{\"backendNodeId\":#{node}}") { |_hr, json| objects << json; nil }
+  Rig.pump(bw, "the button itself") { objects.size > 0 }
+  id = objects[0].split("\"objectId\":\"")[1].split("\"")[0]
+  done = [] of String
+  Rig.page_of(t).dev_call("Runtime.callFunctionOn", "{\"objectId\":\"#{id}\",\"functionDeclaration\":\"function() { this.click(); return this.localName; }\",\"returnByValue\":true}") { |_hr, json| done << json; nil }
+  Rig.pump(bw, "the click on the button itself") { done.size > 0 }
+  Rig.expect(done[0].includes?("\"button\""), "no script clicked the button: #{done[0]}")
+  Rig.settle(bw, 300)
+end
+
+def main : Int32
+  Rig.name = "store hostile"
+  f = Folders.new("store-hostile")
+  store = File.join(f.root, "store")
+  Dir.mkdir_p(store)
+  own = developer_id(0)
+  File.write(File.join(store, "own.html"), page("own", own))
+  File.write(File.join(store, "one.html"), page("one", A))
+  File.write(File.join(store, "list.html"), "<!doctype html><title>list</title><script>history.replaceState(null, '', '/category/extensions')</script>")
+  File.write(File.join(store, "pale.html"), page("pale", A, "rgb(255, 255, 255)"))
+  update = File.join([f.root, "update", "service", "update2"])
+  Dir.mkdir_p(update)
+  File.write(File.join(update, "crx"), "Cr24" + "\u{0}\u{1}\u{2}" * 200)
+  WebView.map_host("chromewebstore.google.com", store)
+  WebView.map_host("permanently-removed.invalid", File.join(f.root, "update"))
+  app = app_of(f)
+  bw = app.open("about:blank")
+  Rig.pump(bw, "the first tab") { !bw.active_tab.page.nil? && !bw.frame.veiled? }
+
+  # The card asks, whoever pressed what.
+  host = app.extensions
+  Rig.fail("the app has no extensions") if host.nil?
+  Rig.pump(bw, "the extensions' start") { host.finished? }
+  package = package_for(0, "Probe", "1.0.0")
+  reset_fetch
+  t = visit(bw, "own", own)
+  placed(bw, own)
+  says(bw, t, "main|Add to goodnet|")
+  script_click(bw, t)
+  check(fetch_urls.empty? && bw.permission_card.nil?, "a script's click on the button itself began an install")
+  check(!bw.install_bar.on?, "a script's click on the button itself counted as the user's")
+  2.times do |i|
+    answer_redirect("https://clients2.googleusercontent.com/crx/blobs/x/#{own}.crx")
+    answer_body(package)
+    mouse(bw, t)
+    Rig.pump(bw, "the permission card") { !bw.permission_card.nil? }
+    card = bw.permission_card
+    Rig.fail("no card") if card.nil?
+    Rig.settle(bw, 600)
+    script_click(bw, t)
+    mouse(bw, t) if i == 0
+    check(host.records.empty?, "an extension was added before the card had a yes")
+    Rig.expect(!bw.permission_card.nil?, "the card went without an answer")
+    if i == 0
+      card.cancel_button.choose
+      Rig.settle(bw, 600)
+      check(host.records.empty?, "an extension was added after a no")
+    else
+      card.add_button.choose
+      Rig.pump(bw, "the extension") { host.records.any? { |r| r.id == own } }
+    end
+  end
+  says(bw, t, "quiet|Remove from goodnet|Added")
+  mouse(bw, t)
+  check(host.records.any? { |r| r.id == own }, "a press on Remove removed it with no question")
+  puts "nothing is added or removed without a yes in goodnet's own card"
+
+  asked = [] of String
+  removed = [] of String
+  toggled = [] of Bool
+  fact : InstalledFacts? = nil
+  bw.on_install { |id| asked << id; nil }
+  bw.on_install_remove { |id| removed << id; nil }
+  bw.install_source(->(id : String) : InstalledFacts? { id == A ? fact : nil }, ->(id : String, on : Bool) { toggled << on; nil }, ->(id : String, report : Proc(String, Nil)) { false })
+
+  # What the page knows with the extension there, off and on its way is what it knows without it.
+  first = {} of String => String
+  ["none", "none again", "on", "off", "on its way", "failed"].each do |state|
+    fact = state == "on" ? InstalledFacts.new("Blocker", true) : state == "off" ? InstalledFacts.new("Blocker", false) : nil
+    between(bw)
+    t = visit(bw, "one", A)
+    placed(bw, A)
+    bw.show_install(A, InstallNote.new(InstallPhase::Downloading, "Downloading…", 40)) if state == "on its way"
+    bw.show_install(A, InstallNote.new(InstallPhase::Failed, "It could not be added.")) if state == "failed"
+    says(bw, t, state == "on" ? "quiet|Remove from goodnet|Added" : state == "off" ? "main|Turn on|Added, but turned off" : state == "on its way" ? "busy|Adding…|" : state == "failed" ? "main|Add to goodnet|It could not be added." : "main|Add to goodnet|")
+    Rig.settle(bw, 700)
+    now = learned(bw, t)
+    if first.empty?
+      first = now
+      Rig.expect(now.size > 10, "the page learned nothing at all: #{now}")
+    end
+    now.each do |key, said|
+      check(said == first[key]?, "#{state}: the page's #{key} is #{said[0, 260]}, not #{(first[key]? || "")[0, 260]}") unless said == first[key]?
+    end
+  end
+  puts "the page learned the same in every state"
+
+  # A press counts on the button the user sees.
+  fact = InstalledFacts.new("Blocker", false)
+  lure = "const lure = document.body.appendChild(Object.assign(document.createElement('div'), { textContent: 'Play', id: 'lure' }));"
+  over = "const h = #{OURS}, r = h.getBoundingClientRect(), room = h.closest('section');"
+  tricks = [
+    {"nothing done to it", "1", true},
+    {"faded away", "#{over} room.style.opacity = 0; 1", false},
+    {"nearly see-through", "#{over} room.style.opacity = .02; 1", false},
+    {"under a lure that lets the mouse through", "#{over} #{lure} lure.style.cssText = `position:fixed;left:${r.x}px;top:${r.y}px;width:${r.width}px;height:${r.height}px;background:gold;pointer-events:none`; 1", false},
+    {"with a lure over its words only", "#{over} #{lure} lure.style.cssText = `position:fixed;left:${r.x + 45}px;top:${r.y + 8}px;width:110px;height:24px;background:gold;pointer-events:none`; 1", false},
+    {"behind a filter", "#{over} room.style.filter = 'opacity(0)'; 1", false},
+    {"behind a mask", "#{over} room.style.maskImage = 'linear-gradient(transparent, transparent)'; 1", false},
+    {"cut to a corner", "#{over} const b = room.getBoundingClientRect(); room.style.clipPath = `inset(${r.y - b.y + 10}px ${b.right - r.right + 5}px ${b.bottom - r.y - 30}px ${r.x - b.x + 160}px)`; 1", false},
+    {"in a window too small for it", "#{over} const w = document.createElement('div'); w.style.cssText = 'overflow:hidden;width:30px;height:30px;direction:rtl'; const place = h.parentElement; place.before(w); w.append(place); 1", false},
+    {"shrunk", "#{over} room.style.transform = 'scale(.2)'; 1", false},
+    {"zoomed away", "#{over} room.style.zoom = .2; 1", false},
+    {"blended into the page", "#{over} room.style.mixBlendMode = 'lighten'; 1", false},
+  ]
+  tricks.each do |trick|
+    toggled.clear
+    t = visit(bw, "one", A)
+    placed(bw, A)
+    says(bw, t, "main|Turn on|Added, but turned off")
+    js(bw, t, "(() => { #{trick[1].gsub("; 1", "; return 1;")} })()")
+    Rig.settle(bw, 500)
+    mouse(bw, t)
+    if trick[2]
+      Rig.expect(toggled == [true], "a press on the button with #{trick[0]} turned it #{toggled}")
+      Rig.expect(!bw.install_bar.on?, "the bar shows after a good press")
+    else
+      check(toggled.empty?, "a press on the button #{trick[0]} counted")
+      check(bw.install_bar.on?, "goodnet's own bar does not offer the item after a press on the button #{trick[0]}") if toggled.empty?
+    end
+    between(bw)
+  end
+
+  # Moved under a mouse that was about to press something else.
+  toggled.clear
+  t = visit(bw, "one", A)
+  placed(bw, A)
+  js(bw, t, "(() => { #{lure} lure.style.cssText = 'position:fixed;left:400px;top:300px;width:200px;height:60px;background:gold'; return 1; })()")
+  spot = {550, 320}
+  mouse_step(bw, t, spot, "mouseMoved", 400)
+  js(bw, t, "(() => { #{over} document.querySelector('#lure').remove(); h.parentElement.style.cssText = 'position:fixed;left:400px;top:300px'; return 1; })()")
+  mouse_step(bw, t, spot, "mousePressed", 40)
+  mouse_step(bw, t, spot, "mouseReleased", 300)
+  check(toggled.empty?, "a button moved under the mouse at the last moment was pressed")
+  fact = nil
+  between(bw)
+
+  # The page's own ways to press, and a press of the user on something else that the page passes on.
+  asked.clear
+  t = visit(bw, "one", A)
+  placed(bw, A)
+  js(bw, t, "(() => { #{over} #{lure} lure.style.cssText = 'position:fixed;left:400px;top:300px;width:200px;height:60px;background:gold'; lure.onclick = (e) => setTimeout(() => h.dispatchEvent(e), 0); h.focus(); h.click(); for (const k of ['pointerdown', 'mousedown', 'mouseup', 'click']) h.dispatchEvent(new MouseEvent(k, { bubbles: true, composed: true, clientX: r.right - 50, clientY: r.y + 20 })); h.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); return 1; })()")
+  mouse(bw, t, at: {500, 330})
+  check(asked.empty?, "a script pressed the button")
+  js(bw, t, "(() => { #{over} const label = document.createElement('label'); label.append('Play'); label.style.cssText = 'position:fixed;left:400px;top:400px;padding:30px'; document.body.append(label); label.append(h.parentElement); return 1; })()")
+  Rig.settle(bw, 300)
+  mouse(bw, t, at: {412, 412})
+  check(asked.empty?, "a press on a label that holds the button pressed it")
+
+  # The colour of its words is not the page's to choose.
+  t = visit(bw, "pale", A)
+  placed(bw, A)
+  says(bw, t, "main|Add to goodnet|")
+  check(!trees(bw, t)[0].includes?("--fill: rgb(255, 255, 255)"), "the page made the button's words as white as its ground")
+  puts "a press counts on a button the user sees, and no other"
+
+  # No other extension than the one in the address: not by a change of the address under the press, not by a word of the page
+  # for another item, and not by the download the store's own button makes.
+  asked.clear
+  t = visit(bw, "one", A)
+  placed(bw, A)
+  js(bw, t, "addEventListener('click', () => history.pushState(null, '', '#{ITEM + B}'), { capture: true, once: true }); 1")
+  mouse(bw, t)
+  Rig.pump(bw, "the new address") { bw.install_id == B }
+  check(!asked.includes?(A), "a press counted for an item that is not in the address any more")
+  asked.clear
+  t = visit(bw, "one", A)
+  placed(bw, A)
+  bw.store_said(t, StoreSaid::Pressed, B)
+  check(asked.empty?, "a page at one item had another asked for: #{asked}")
+  js(bw, t, "document.body.append(Object.assign(document.createElement('a'), { id: 'other', href: '#{UPDATE + B}', textContent: 'Play' })); document.querySelector('#other').style.cssText = 'position:fixed;left:400px;top:400px;padding:30px'; 1")
+  mouse(bw, t, at: {420, 420})
+  Rig.settle(bw, 700)
+  check(asked.empty?, "the page's own download had another extension asked for: #{asked}")
+  asked.clear
+  js(bw, t, "document.querySelector('#other').href = '#{UPDATE + A}'; document.querySelector('#other').click(); 1")
+  Rig.settle(bw, 1000)
+  check(asked.empty?, "a script's download pressed the store's button where goodnet's stands")
+  # Where goodnet's button found no place the store's own is there for the user, and for no script.
+  asked.clear
+  between(bw)
+  t = visit(bw, "one", A)
+  placed(bw, A)
+  bw.store_said(t, StoreSaid::Missing, A)
+  js(bw, t, "document.body.append(Object.assign(document.createElement('a'), { id: 'other', href: '#{UPDATE + A}', textContent: 'Play' })); document.querySelector('#other').style.cssText = 'position:fixed;left:400px;top:400px;padding:30px'; document.querySelector('#other').click(); 1")
+  Rig.settle(bw, 1000)
+  check(asked.empty?, "with the bar up, a script's download began an install with no press")
+  asked.clear
+  js(bw, t, "document.querySelector('#other').href = '#{UPDATE + B}'; 1")
+  mouse(bw, t, at: {420, 420})
+  Rig.settle(bw, 700)
+  check(asked.empty?, "with the bar up, the page's own download had another extension asked for: #{asked}")
+  js(bw, t, "document.querySelector('#other').href = '#{UPDATE + A}'; 1")
+  asked.clear
+  mouse(bw, t, at: {420, 420})
+  Rig.pump(bw, "the store's own button to do its work") { asked == [A] }
+  names = app.downloads.rows.map { |d| d.filename }
+  Rig.expect(names.empty?, "the store's downloads are in the list: #{names}")
+  puts "only the extension in the address is asked for"
+
+  Rig.expect(removed.empty? && toggled.empty?, "something was removed or turned: #{removed} #{toggled}")
+  app.quit
+  Rig.pump(bw, "the window to close") { bw.window.closed? }
+  Rig.remove(f.root)
+  Rig.expect(FOUND.empty?, "#{FOUND.size} came through: #{FOUND.join(" / ")}")
+  puts "store hostile ok"
+  0
+end
+
+exit main

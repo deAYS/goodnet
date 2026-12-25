@@ -1,0 +1,380 @@
+# The turning globe behind the new tab page: its lines as points turned by yaw and pitch,
+# and the rules for when it moves. It draws nothing; the new tab page draws its points.
+
+module src/frame/globe
+
+import std/math::{Math}
+import github.com/tuntii/kilim/kilim/animation::{MotionLevel}
+import github.com/tuntii/kilim/kilim/clock::{Clock}
+import github.com/tuntii/kilim/kilim/timers::{Mover}
+
+# Spin: turns and leans. Lean: leans, does not turn. Still: drawn once, at rest. None: not drawn.
+pub enum GlobeMode
+  Spin
+  Lean
+  Still
+  None
+end
+
+pub PI32 = Math::PI.to_f32
+pub MERIDIANS = 12
+pub MERIDIAN_STEPS = 48
+pub PARALLELS_EACH_SIDE = 2
+pub PARALLEL_STEPS = 72
+pub SMILE_STEPS = 40
+pub SPIN_RATE = 0.12_f32
+YAW_LEAN = 0.55_f32
+PITCH_LEAN = 0.35_f32
+PITCH_REST = 0.18_f32
+SMILE_SPAN = 0.50_f32
+SMILE_WIDEN = 0.16_f32
+SMILE_LAT = -0.58_f32
+SMILE_DIP = 0.12_f32
+# Per second, the share of the gap left after 1 s: the turn eases to 0.2 % of it, the smile to 0.05 %.
+TURN_LEFT = 0.002_f32
+SMILE_LEFT = 0.0005_f32
+# A value this close to its target is the target.
+SETTLED = 0.0001_f32
+# The longest step taken at once, in seconds: a stall does not jump the globe.
+MAX_STEP = 0.05_f32
+# The idle time after which the spin stops (the lean goes on), in milliseconds.
+IDLE_MS = 10000_i64
+
+# A point of the sphere after the turn: x right, y up, z towards the viewer (front when above 0).
+# The point on the unit sphere, turned by yaw about y, then pitch about x.
+pub def rotate(lat : Float32, lon : Float32, yaw : Float32, pitch : Float32) : {Float32, Float32, Float32}
+  cl = Math.cos(lat)
+  x = cl * Math.sin(lon)
+  y = Math.sin(lat)
+  z = cl * Math.cos(lon)
+  cy = Math.cos(yaw)
+  sy = Math.sin(yaw)
+  x1 = x * cy + z * sy
+  z1 = -x * sy + z * cy
+  cp = Math.cos(pitch)
+  sp = Math.sin(pitch)
+  y2 = y * cp - z1 * sp
+  z2 = y * sp + z1 * cp
+  {x1, y2, z2}
+end
+
+# The longitude of meridian m (0 to MERIDIANS - 1) at a spin.
+pub def meridian_lon(m : Int32, spin : Float32) : Float32
+  m.to_f32 * PI32 / 6_f32 + spin
+end
+
+# The latitude of parallel p (-PARALLELS_EACH_SIDE to PARALLELS_EACH_SIDE).
+pub def parallel_lat(p : Int32) : Float32
+  p.to_f32 * PI32 / 7_f32
+end
+
+# The meridian at longitude lon: MERIDIAN_STEPS + 1 points from the south pole to the north.
+pub def meridian(lon : Float32, yaw : Float32, pitch : Float32) : Array({Float32, Float32, Float32})
+  pts = [] of {Float32, Float32, Float32}
+  k = 0
+  while k <= MERIDIAN_STEPS
+    lat = -PI32 / 2_f32 + k.to_f32 * PI32 / MERIDIAN_STEPS.to_f32
+    pts << rotate(lat, lon, yaw, pitch)
+    k += 1
+  end
+  pts
+end
+
+# The parallel at latitude lat: PARALLEL_STEPS + 1 points all the way round.
+pub def parallel(lat : Float32, yaw : Float32, pitch : Float32) : Array({Float32, Float32, Float32})
+  pts = [] of {Float32, Float32, Float32}
+  k = 0
+  while k <= PARALLEL_STEPS
+    lon = k.to_f32 * PI32 * 2_f32 / PARALLEL_STEPS.to_f32
+    pts << rotate(lat, lon, yaw, pitch)
+    k += 1
+  end
+  pts
+end
+
+# The smile: SMILE_STEPS + 1 points across the front, dipping further with smile (0 to 1). It does not spin.
+pub def smile_points(smile : Float32, yaw : Float32, pitch : Float32) : Array({Float32, Float32, Float32})
+  span = SMILE_SPAN + SMILE_WIDEN * smile
+  pts = [] of {Float32, Float32, Float32}
+  k = 0
+  while k <= SMILE_STEPS
+    t = k.to_f32 / SMILE_STEPS.to_f32
+    lat = SMILE_LAT - SMILE_DIP * Math.sin(t * PI32) * (1_f32 + 0.5_f32 * smile)
+    lon = -span + t * 2_f32 * span
+    pts << rotate(lat, lon, yaw, pitch)
+    k += 1
+  end
+  pts
+end
+
+# The mode a window's globe is in. Off-focus, hidden or minimised windows draw it still; high contrast
+# draws none; a remote session, battery saver or Animation Off stand it still; Reduced leans without spin.
+pub def globe_mode(focused : Bool, shown : Bool, minimized : Bool, contrast : Bool, level : MotionLevel, remote : Bool, saver : Bool) : GlobeMode
+  return GlobeMode::None if contrast
+  return GlobeMode::Still unless focused && shown && !minimized
+  return GlobeMode::Still if remote || saver || level.off?
+  level.full? ? GlobeMode::Spin : GlobeMode::Lean
+end
+
+# A spinning globe that has had no pointer or key input for IDLE_MS only leans.
+pub def after_idle(mode : GlobeMode, idle_ms : Int64) : GlobeMode
+  return GlobeMode::Lean if mode == GlobeMode::Spin && idle_ms >= IDLE_MS
+  mode
+end
+
+# The globe's state: the turn, the lean toward the pointer, the spin and the smile, eased toward their
+# targets each step. Times are in milliseconds (tick_ms).
+pub class Globe
+  getter mode : GlobeMode = GlobeMode::Still
+  getter yaw : Float32 = 0_f32
+  getter pitch : Float32 = PITCH_REST
+  getter spin : Float32 = 0_f32
+  getter smile : Float32 = 0_f32
+  # The pointer on the page, -1 to 1 each way; 0, 0 when it is away.
+  getter aim_x : Float32 = 0_f32
+  getter aim_y : Float32 = 0_f32
+  # 1 while the search box has the focus, else 0.
+  getter smile_aim : Float32 = 0_f32
+  @last : Int64 = -1_i64
+  @input : Int64 = 0_i64
+
+  # Sets the mode. Still and None are drawn at rest at once, with no easing.
+  def mode=(m : GlobeMode) : Nil
+    @mode = m
+    if m == GlobeMode::Still || m == GlobeMode::None
+      @yaw = 0_f32
+      @pitch = PITCH_REST
+      @smile = @smile_aim
+      @last = -1_i64
+    end
+  end
+
+  # The mode after the idle time at now: a spin without input for IDLE_MS is a lean.
+  def effective(now : Int64) : GlobeMode
+    after_idle(@mode, now - @input)
+  end
+
+  # Whether the globe leans on the pointer (the modes that move at all).
+  def leaning? : Bool
+    @mode == GlobeMode::Spin || @mode == GlobeMode::Lean
+  end
+
+  # A pointer position on the page, -1 to 1 each way, at now; the pointer's input resets the idle time.
+  pub def aim(x : Float32, y : Float32, now : Int64) : Nil
+    @aim_x = x
+    @aim_y = y
+    @input = now
+  end
+
+  # A key or click on the page at now: the idle time starts again.
+  pub def touch(now : Int64) : Nil
+    @input = now
+  end
+
+  pub def smile_focus(on : Bool) : Nil
+    @smile_aim = on ? 1_f32 : 0_f32
+    @smile = @smile_aim if @mode == GlobeMode::Still || @mode == GlobeMode::None
+  end
+
+  def target_yaw : Float32
+    leaning? ? @aim_x * YAW_LEAN : 0_f32
+  end
+
+  def target_pitch : Float32
+    leaning? ? -@aim_y * PITCH_LEAN + PITCH_REST : PITCH_REST
+  end
+
+  # Whether the values have reached their targets.
+  pub def settled? : Bool
+    (@yaw - target_yaw).abs < SETTLED && (@pitch - target_pitch).abs < SETTLED && (@smile - @smile_aim).abs < SETTLED
+  end
+
+  # Whether a step at now would move the globe: a spin, or values still on their way.
+  pub def moving?(now : Int64) : Bool
+    return false unless leaning?
+    effective(now) == GlobeMode::Spin || !settled?
+  end
+
+  # One step to now (ms): the spin advances while it spins, and the turn and the smile ease toward
+  # their targets. The first step after a stop takes no time.
+  pub def step(now : Int64) : Nil
+    dt = 0_f32
+    if @last >= 0_i64
+      d = (now - @last).to_f32 / 1000_f32
+      dt = d > MAX_STEP ? MAX_STEP : (d < 0_f32 ? 0_f32 : d)
+    end
+    @last = now
+    return if dt == 0_f32
+    if effective(now) == GlobeMode::Spin
+      @spin += dt * SPIN_RATE
+    end
+    if leaning?
+      turn = 1_f32 - Math.pow(TURN_LEFT, dt)
+      @yaw = ease(@yaw, target_yaw, turn)
+      @pitch = ease(@pitch, target_pitch, turn)
+    end
+    @smile = ease(@smile, @smile_aim, 1_f32 - Math.pow(SMILE_LEFT, dt))
+  end
+
+  def ease(v : Float32, to : Float32, share : Float32) : Float32
+    n = v + (to - v) * share
+    (n - to).abs < SETTLED ? to : n
+  end
+end
+
+# The globe's clock in ms: the animation clock, finer than the tick count, so each display frame's step
+# is its own share of the turn.
+pub def globe_now : Int64
+  Clock.now_ms.to_i64
+end
+
+# The time between two drawn steps: while the globe leans after the pointer, and while it only turns, which is slow
+# (under 2 px a step at the edge of a large globe). Each step redraws the page, so a display of 240 or 320 Hz must not
+# set the pace.
+pub LEAN_STEP_MS = 16.67_f64
+pub TURN_STEP_MS = 33.33_f64
+
+# How much longer than asked the time between two steps may be: a little over the difference between a display's 59.94 Hz
+# and 60 Hz.
+STEP_SLACK = 1.05_f64
+
+# The display frames from one step to the next, so that steps are step_ms apart as nearly as whole frames of
+# period ms allow: evenly spaced frames look smoother than an exact mean rate. Never clearly further apart than step_ms, or
+# a display of 90 or 100 Hz, which shows every second frame then, moves less smoothly than one of 60 Hz.
+pub def frames_between(step_ms : Float64, period : Float64) : Int32
+  return 1 if period <= 0.0_f64
+  n = (step_ms / period).round.to_i32
+  n -= 1 if n.to_f64 * period > step_ms * STEP_SLACK
+  n < 1 ? 1 : n
+end
+
+# The globe's steps, run by the window's loop on its display frames while the globe moves: the block
+# steps the globe to the clock's now and says whether it still moves. slow says whether the globe only turns now.
+# Finishing it ends the steps.
+pub class GlobeFrames < Mover
+  @skipped : Int32 = 0
+
+  def initialize(@slow : -> Bool, @run : Int64 -> Bool)
+    @live = true
+  end
+
+  pub def frame(now : Float64, period : Float64, presented : Bool) : Bool
+    return false unless @live
+    @skipped += 1
+    return true if @skipped < frames_between(@slow.call ? TURN_STEP_MS : LEAN_STEP_MS, period)
+    @skipped = 0
+    @live = @run.call(now.to_i64)
+  end
+
+  pub def finish : Nil
+    @live = false
+  end
+
+  # The page asks for its own repaint at each step; the frames between steps change nothing.
+  pub def repaints_window? : Bool
+    false
+  end
+
+  pub def live? : Bool
+    @live
+  end
+
+  @slow : -> Bool
+  @run : Int64 -> Bool
+  @live : Bool
+end
+
+# The sphere's points for a frame, the same as rotate, meridian and parallel give them: the sines and
+# cosines of the latitudes and of the parallels' longitudes, and the ring's, are taken once; each
+# frame takes the turn's four values once, and a point is then a few multiplications.
+pub class Sphere
+  getter px : Array(Float32) = [] of Float32
+  getter py : Array(Float32) = [] of Float32
+  getter pz : Array(Float32) = [] of Float32
+  getter ring_x : Array(Float32) = [] of Float32
+  getter ring_y : Array(Float32) = [] of Float32
+  @lat_s : Array(Float32) = [] of Float32
+  @lat_c : Array(Float32) = [] of Float32
+  @par_s : Array(Float32) = [] of Float32
+  @par_c : Array(Float32) = [] of Float32
+  @lon_s : Array(Float32) = [] of Float32
+  @lon_c : Array(Float32) = [] of Float32
+  @cy : Float32 = 1_f32
+  @sy : Float32 = 0_f32
+  @cp : Float32 = 1_f32
+  @sp : Float32 = 0_f32
+
+  def initialize(ring_steps : Int32)
+    k = 0
+    while k <= MERIDIAN_STEPS
+      lat = -PI32 / 2_f32 + k.to_f32 * PI32 / MERIDIAN_STEPS.to_f32
+      @lat_s << Math.sin(lat)
+      @lat_c << Math.cos(lat)
+      k += 1
+    end
+    j = -PARALLELS_EACH_SIDE
+    while j <= PARALLELS_EACH_SIDE
+      @par_s << Math.sin(parallel_lat(j))
+      @par_c << Math.cos(parallel_lat(j))
+      j += 1
+    end
+    k = 0
+    while k <= PARALLEL_STEPS
+      lon = k.to_f32 * PI32 * 2_f32 / PARALLEL_STEPS.to_f32
+      @lon_s << Math.sin(lon)
+      @lon_c << Math.cos(lon)
+      @px << 0_f32
+      @py << 0_f32
+      @pz << 0_f32
+      k += 1
+    end
+    s = 0
+    while s <= ring_steps
+      a = s.to_f32 * 2_f32 * PI32 / ring_steps.to_f32
+      @ring_x << Math.cos(a)
+      @ring_y << Math.sin(a)
+      s += 1
+    end
+  end
+
+  # Takes the turn for the frame's yaw and pitch.
+  pub def turn(yaw : Float32, pitch : Float32) : Nil
+    @cy = Math.cos(yaw)
+    @sy = Math.sin(yaw)
+    @cp = Math.cos(pitch)
+    @sp = Math.sin(pitch)
+  end
+
+  # The meridian at longitude lon into px, py and pz (MERIDIAN_STEPS + 1 points, south pole first); returns the count.
+  pub def meridian_points(lon : Float32) : Int32
+    sl = Math.sin(lon)
+    cl = Math.cos(lon)
+    k = 0
+    while k <= MERIDIAN_STEPS
+      c = @lat_c[k]
+      put(k, c * sl, @lat_s[k], c * cl)
+      k += 1
+    end
+    MERIDIAN_STEPS + 1
+  end
+
+  # Parallel j (0 to 2 * PARALLELS_EACH_SIDE, from the southmost) into px, py and pz; returns the count.
+  pub def parallel_points(j : Int32) : Int32
+    c = @par_c[j]
+    s = @par_s[j]
+    k = 0
+    while k <= PARALLEL_STEPS
+      put(k, c * @lon_s[k], s, c * @lon_c[k])
+      k += 1
+    end
+    PARALLEL_STEPS + 1
+  end
+
+  def put(k : Int32, x : Float32, y : Float32, z : Float32) : Nil
+    x1 = x * @cy + z * @sy
+    z1 = -x * @sy + z * @cy
+    @px[k] = x1
+    @py[k] = y * @cp - z1 * @sp
+    @pz[k] = y * @sp + z1 * @cp
+  end
+end

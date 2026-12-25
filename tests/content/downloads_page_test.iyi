@@ -1,0 +1,504 @@
+# The downloads page (goodnet://downloads): its rows through the browser's bridge over a seeded list
+# of downloads, a normal and a private window's rows, the actions by row id (Show in folder reaches
+# the app's action, Open on a risky file or an agent's only warns, Run anyway is ignored within 400 ms
+# and runs after it), a message that names a path, Clear list with its Undo for 10 s, Open Downloads
+# folder, a moved file with Retry, and the pushes of the rows at most four a second on a fake clock.
+# The last part draws the page in a view with a file name that holds an img tag and checks it shows as
+# text. Files are in a temp folder, and nothing is opened, run or shown on the screen. Prints
+# `downloads page ok` and exits 0, or the reason and 1.
+
+module tests/content/downloads_page_test
+
+import github.com/tuntii/kilim
+import std/json::{JSON, Any}
+import std/file::{File}
+import src/app/native::{tick_ms}
+import src/web/shim::{hwnd_of}
+import src/web/web_view::{WebEnv, WebView}
+import src/content/bridge::{Bridge}
+import src/content/answer::{Answer}
+import src/content/downloads_page::{DownloadsPage, WARN_HOLD_MS, PUSH_GAP_MS}
+import std/time::{Time}
+import src/downloads/download_list::{DownloadList, Download, DlState, ShimRow}
+import src/downloads/download_actions::{DownloadActions}
+import tests/support/content_seams::{allow_internal}
+import tests/support/session_rig::{temp_folder, remove_folder}
+import tests/support/store_rig::{wait}
+
+TOKEN = "0123456789abcdef0123456789abcdef"
+SOURCE = "goodnet://downloads/"
+NOW_MS = 1800000000000_i64
+FLAG_PRIVATE = 1
+FLAG_AGENT = 2
+FLAG_MARK_FAILED = 4
+HOSTILE_NAME = "<img src=x onerror=alert(1)>.zip"
+
+# The fake clock, shared by the actions and the bridge.
+CLOCK = [NOW_MS]
+MESSAGE_ID = [0]
+
+def fail(why : String) : NoReturn
+  puts "downloads page FAIL: #{why}"
+  exit 1
+end
+
+# The search box's placeholder fits its text room: the box is empty, and the placeholder is no wider than the room.
+PLACEHOLDER_FITS = "(() => { const q = document.getElementById('q'); const s = getComputedStyle(q); const c = document.createElement('canvas').getContext('2d'); c.font = s.fontWeight + ' ' + s.fontSize + ' ' + s.fontFamily; const room = q.clientWidth - parseFloat(s.paddingLeft) - parseFloat(s.paddingRight); return q.value === '' && q.scrollWidth <= q.clientWidth && c.measureText(q.placeholder).width <= room; })()"
+
+def check(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def row(state : DlState, got : Int64, total : Int64, flags : Int32, name : String, url : String, dir : String, age : Int64 = 1000_i64) : ShimRow
+  ShimRow.new(NOW_MS - age, state == DlState::Complete ? NOW_MS - age + 500_i64 : 0_i64, total, got, state, flags, url, "", File.join(dir, name), "application/octet-stream", 0_i64)
+end
+
+# A bridge with the page's handlers, for a window of the given kind, on the fake clock.
+def bridge_for(private_view : Bool) : Bridge
+  Bridge.standard(-> { CLOCK[0] }, -> { private_view })
+end
+
+# The reply texts of one message: the answer, and any pushes that come with it, in order. view names
+# the view the message comes from (a page's watch is kept under its view and token).
+def ask(bridge : Bridge, body : String, sink : Array(String), view : String = "") : String
+  now = bridge.receive_later(true, "#{SOURCE}\n#{TOKEN}\n#{body}", ->(r : String) { sink << r; nil }, view)
+  return now unless now.nil?
+  sink.empty? ? "" : sink[0]
+end
+
+def request(bridge : Bridge, type : String, extra : String = "", view : String = "") : String
+  MESSAGE_ID[0] += 1
+  ask(bridge, "{\"type\":\"#{type}\",\"id\":#{MESSAGE_ID[0]},\"token\":\"#{TOKEN}\"#{extra}}", [] of String, view)
+end
+
+# The pushes of a sink: the replies that have no id, which carry the rows.
+def pushes_of(sink : Array(String)) : Array(String)
+  sink.select { |p| p.starts_with?("{\"id\":0,\"ok\":true,\"push\":\"downloads\"") }
+end
+
+# The data of an answer that succeeded; fails the test when the answer is a refusal.
+def data_of(reply : String) : Hash(String, Any)
+  doc = JSON.parse?(reply)
+  fail("no answer in #{reply}") if doc.nil?
+  top = doc.as_h?
+  fail("answer is not an object: #{reply}") if top.nil?
+  d = top["data"]?
+  fail("refused: #{reply}") if d.nil?
+  h = d.as_h?
+  fail("data is not an object: #{reply}") if h.nil?
+  h
+end
+
+def code_of(reply : String) : String
+  doc = JSON.parse?(reply)
+  return "" if doc.nil?
+  top = doc.as_h?
+  return "" if top.nil?
+  c = top["code"]?
+  c.nil? ? "" : (c.as_s? || "")
+end
+
+def ok?(reply : String) : Bool
+  reply.includes?("\"ok\":true")
+end
+
+# The rows of a page answer, keyed by name.
+def rows_of(reply : String) : Hash(String, Hash(String, Any))
+  rows = {} of String => Hash(String, Any)
+  rv = data_of(reply)["rows"]?
+  list = rv.nil? ? nil : rv.as_a?
+  fail("no rows in #{reply}") if list.nil?
+  list.each do |r|
+    h = r.as_h?
+    fail("a row is not an object") if h.nil?
+    name = text_field(h, "name")
+    rows[name] = h
+  end
+  rows
+end
+
+def text_field(h : Hash(String, Any), key : String) : String
+  v = h[key]?
+  return "" if v.nil?
+  v.as_s? || ""
+end
+
+def flag_field(h : Hash(String, Any), key : String) : Bool
+  v = h[key]?
+  return false if v.nil?
+  v.as_bool? == true
+end
+
+def int_field(h : Hash(String, Any), key : String) : Int64
+  v = h[key]?
+  return -2_i64 if v.nil?
+  v.as_i64? || -2_i64
+end
+
+def buttons_of(h : Hash(String, Any)) : Array(String)
+  v = h["buttons"]?
+  return [] of String if v.nil?
+  list = v.as_a?
+  return [] of String if list.nil?
+  list.map { |a| a.as_s? || "" }
+end
+
+# Adds the seeded rows: a finished file, a risky one, a moved one, a running one, an agent's file,
+# a private one and one whose name holds an img tag.
+def seed(list : DownloadList, dir : String) : Nil
+  File.write(File.join(dir, "ok.zip"), "x")
+  File.write(File.join(dir, "setup.exe"), "x")
+  File.write(File.join(dir, "agent.txt"), "x")
+  File.write(File.join(dir, "private.zip"), "x")
+  list.apply(1, row(DlState::Complete, 1000_i64, 1000_i64, 0, "ok.zip", "https://site.test/ok.zip", dir))
+  list.apply(2, row(DlState::Complete, 2000_i64, 2000_i64, 0, "setup.exe", "https://site.test/setup.exe", dir, 2000_i64))
+  list.apply(3, row(DlState::Complete, 500_i64, 500_i64, 0, "moved.xlsx", "http://site.test/moved.xlsx", dir, 3000_i64))
+  list.apply(4, row(DlState::InProgress, 250_i64, 1000_i64, 0, "big.zip", "https://site.test/big.zip", dir, 500_i64))
+  list.apply(5, row(DlState::Complete, 10_i64, 10_i64, FLAG_AGENT, "agent.txt", "https://agent.test/agent.txt", dir, 4000_i64))
+  list.apply(6, row(DlState::Complete, 10_i64, 10_i64, FLAG_PRIVATE, "private.zip", "https://site.test/private.zip", dir, 4500_i64))
+  list.apply(7, row(DlState::Complete, 10_i64, 10_i64, 0, HOSTILE_NAME, "https://site.test/hostile.zip", dir, 5000_i64))
+  nil
+end
+
+def id_named(list : DownloadList, name : String) : Int32
+  d = list.rows.find { |x| x.filename == name }
+  fail("no row #{name}") if d.nil?
+  d.id
+end
+
+# The browser's own parts for the bridge tests: recorders in place of the app's actions.
+class Spies
+  getter opened : Array(Int32) = [] of Int32
+  getter ran : Array(Int32) = [] of Int32
+  getter shown : Array(Int32) = [] of Int32
+  getter folders : Int32 = 0
+  getter copied : Array(String) = [] of String
+  getter retried : Array(String) = [] of String
+  getter armed : Array(Int64) = [] of Int64
+
+  def initialize
+  end
+
+  def opened_add(id : Int32) : Bool
+    @opened << id
+    true
+  end
+
+  def ran_add(id : Int32) : Bool
+    @ran << id
+    true
+  end
+
+  def shown_add(id : Int32) : Bool
+    @shown << id
+    true
+  end
+
+  def folder_add : Bool
+    @folders += 1
+    true
+  end
+
+  def copied_add(url : String, from_private : Bool) : Bool
+    @copied << "#{from_private ? "private" : "normal"} #{url}"
+    true
+  end
+
+  def retried_add(url : String, referrer : String) : Bool
+    @retried << url
+    true
+  end
+end
+
+# Runs the timers that are due at now, in the order they were set.
+def run_due(pending : Array(Tuple(Int64, Proc(Nil))), now : Int64) : Nil
+  ready = [] of Tuple(Int64, Proc(Nil))
+  rest = [] of Tuple(Int64, Proc(Nil))
+  pending.each { |t| t[0] <= now ? (ready << t) : (rest << t) }
+  pending.clear
+  rest.each { |t| pending << t }
+  ready.each { |t| t[1].call }
+end
+
+def main : Int32
+  dir = temp_folder("downloads-page")
+  list = DownloadList.new
+  seed(list, dir)
+  spies = Spies.new
+  actions = DownloadActions.new
+  actions.now = -> { CLOCK[0] }
+  actions.open = ->(id : Int32) { spies.opened_add(id) }
+  actions.run_anyway = ->(id : Int32, shown : Int64) { spies.ran_add(id) }
+  actions.show = ->(id : Int32) { spies.shown_add(id) }
+  actions.open_folder = -> { spies.folder_add }
+  actions.copy_link = ->(url : String, from_private : Bool) { spies.copied_add(url, from_private) }
+  list.retrier = ->(url : String, referrer : String) { spies.retried_add(url, referrer) }
+  list.control = ->(handle : Int32, action : Int32) { true }
+  list.on_change { DownloadsPage.changed; nil }
+  list.on_list_change { DownloadsPage.changed; nil }
+  DownloadsPage.attach(list, actions, nil)
+
+  # The rows of the window: the normal rows newest first, the agent's file last, no private row.
+  normal = bridge_for(false)
+  page = rows_of(request(normal, "downloads.page", ""))
+  puts "the page lists #{page.size} rows"
+  check(page.size == 6, "the normal page lists #{page.size} rows, want 6")
+  check(!page.has_key?("private.zip"), "the normal page lists a private row")
+  check(flag_field(page["setup.exe"], "warn"), "a risky file has no warning")
+  check(buttons_of(page["setup.exe"]) == ["show", "run_anyway"], "a risky file's buttons are #{buttons_of(page["setup.exe"])}")
+  check(buttons_of(page["ok.zip"]) == ["open", "show"], "a finished file's buttons are #{buttons_of(page["ok.zip"])}")
+  check(int_field(page["big.zip"], "progress") == 250_i64, "the running file's progress is not 250 per mille")
+  check(text_field(page["big.zip"], "state") == "going", "the running file is #{text_field(page["big.zip"], "state")}")
+  check(buttons_of(page["moved.xlsx"]) == ["retry"], "a moved file's buttons are #{buttons_of(page["moved.xlsx"])}")
+  check(text_field(page["moved.xlsx"], "state") == "moved", "the moved file is #{text_field(page["moved.xlsx"], "state")}")
+  check(flag_field(page["agent.txt"], "agent"), "the agent's file is not in the agents' group")
+  check(!flag_field(page["agent.txt"], "warn"), "the agent's file warns before Open")
+  puts "a page lists the seeded rows, the agents' apart, and a risky file with its warning"
+
+  # The name with an img tag is data, not markup.
+  check(page.has_key?(HOSTILE_NAME), "the img name is not in the reply as text")
+  puts "a file name with an img tag is sent as text"
+
+  # A private window's page shows only the private rows.
+  private_bridge = bridge_for(true)
+  private_rows = rows_of(request(private_bridge, "downloads.page", ""))
+  check(private_rows.size == 1 && private_rows.has_key?("private.zip"), "the private page lists #{private_rows.keys}")
+  check(!request(private_bridge, "downloads.act", ", \"row\":#{id_named(list, "ok.zip")},\"action\":\"show\"").includes?("\"ok\":true"), "a private page acted on a normal row")
+  puts "a private window's page shows only its private rows, and cannot act on a normal row"
+
+  # A search matches names only among the page's rows.
+  found = rows_of(request(normal, "downloads.page", ",\"text\":\"SETUP\""))
+  check(found.size == 1 && found.has_key?("setup.exe"), "the search found #{found.keys}")
+  puts "a search finds the row by its name, without case"
+
+  # Show in folder reaches the app's action with the row's file.
+  reply = request(normal, "downloads.act", ", \"row\":#{id_named(list, "ok.zip")},\"action\":\"show\"")
+  check(ok?(reply), "Show in folder was refused: #{reply}")
+  check(spies.shown == [id_named(list, "ok.zip")], "Show in folder reached the app with #{spies.shown}")
+  puts "Show in folder reaches the app's action for its row"
+
+  # Copy link reaches the app with the row's address and the kind of the window that asked.
+  check(ok?(request(normal, "downloads.act", ", \"row\":#{id_named(list, "ok.zip")},\"action\":\"copy_link\"")), "Copy link was refused")
+  check(ok?(request(private_bridge, "downloads.act", ", \"row\":#{id_named(list, "private.zip")},\"action\":\"copy_link\"")), "a private window's Copy link was refused")
+  check(spies.copied == ["normal https://site.test/ok.zip", "private https://site.test/private.zip"], "Copy link reached the app with #{spies.copied}")
+  puts "Copy link reaches the app's action with the kind of its window"
+
+  # A risky file's Open shows the warning and runs nothing; Run anyway inside the hold is ignored. The
+  # hold runs from the first showing of the warning, which is the first page that lists the row.
+  CLOCK[0] = NOW_MS + 20_000_i64
+  File.write(File.join(dir, "late.exe"), "x")
+  list.apply(8, row(DlState::Complete, 1_i64, 1_i64, 0, "late.exe", "https://site.test/late.exe", dir, 100_i64))
+  shown_late = rows_of(request(normal, "downloads.page", ""))
+  check(flag_field(shown_late["late.exe"], "warn"), "the risky file's warning did not show on the page")
+  late_id = id_named(list, "late.exe")
+  reply = request(normal, "downloads.act", ", \"row\":#{late_id},\"action\":\"open\"")
+  check(ok?(reply) && flag_field(data_of(reply), "warn"), "Open on a risky file gave #{reply}")
+  check(spies.opened.empty?, "Open on a risky file ran the opener")
+  CLOCK[0] = NOW_MS + 20_000_i64 + WARN_HOLD_MS - 1
+  reply = request(normal, "downloads.act", ", \"row\":#{late_id},\"action\":\"run_anyway\"")
+  check(!ok?(reply) && code_of(reply) == "early", "Run anyway inside #{WARN_HOLD_MS} ms gave #{reply}")
+  check(spies.ran.empty?, "Run anyway inside the hold ran the file")
+  CLOCK[0] = NOW_MS + 20_000_i64 + WARN_HOLD_MS
+  reply = request(normal, "downloads.act", ", \"row\":#{late_id},\"action\":\"run_anyway\"")
+  check(ok?(reply), "Run anyway after the hold was refused: #{reply}")
+  check(spies.ran == [late_id], "Run anyway after the hold ran #{spies.ran}")
+  puts "Open on a risky file shows its warning; Run anyway inside 400 ms is ignored and runs after it"
+
+  # An agent's file: Open only warns, Run anyway runs it after the hold.
+  agent_id = id_named(list, "agent.txt")
+  reply = request(normal, "downloads.act", ", \"row\":#{agent_id},\"action\":\"open\"")
+  check(ok?(reply) && flag_field(data_of(reply), "warn"), "Open on an agent's file gave #{reply}")
+  check(!spies.opened.includes?(agent_id), "Open on an agent's file ran the opener")
+  CLOCK[0] += WARN_HOLD_MS
+  check(ok?(request(normal, "downloads.act", ", \"row\":#{agent_id},\"action\":\"run_anyway\"")), "Run anyway on an agent's file was refused")
+  puts "an agent's file warns on Open and runs only after Run anyway"
+
+  # A path field is refused: the schema has no path.
+  reply = request(normal, "downloads.act", ", \"row\":#{id_named(list, "ok.zip")},\"action\":\"show\",\"path\":\"C:/Windows/notepad.exe\"")
+  check(!ok?(reply), "a message naming a path was accepted")
+  check(spies.shown.size == 1, "the path message reached the app")
+  puts "a message that names a path is refused"
+
+  # A moved file's Retry starts its address again.
+  moved_id = id_named(list, "moved.xlsx")
+  check(ok?(request(normal, "downloads.act", ", \"row\":#{moved_id},\"action\":\"retry\"")), "Retry on a moved file was refused")
+  check(spies.retried == ["http://site.test/moved.xlsx"], "Retry started #{spies.retried}")
+  puts "a moved file shows Retry, which starts its address again"
+
+  # Open Downloads folder opens exactly the folder, once.
+  check(ok?(request(normal, "downloads.open_folder")) && spies.folders == 1, "Open Downloads folder did not run once")
+  puts "Open Downloads folder calls its seam once"
+
+  # A row removed from the list goes; the page's answer has no row for it.
+  check(!list.rows.find { |x| x.filename == "ok.zip" }.nil?, "ok.zip is missing before the test removes it")
+  check(ok?(request(normal, "downloads.remove", ", \"rows\":\"#{id_named(list, "ok.zip")}\"")), "Remove from list was refused")
+  check(list.rows.find { |x| x.filename == "ok.zip" }.nil?, "Remove from list kept the row")
+  puts "Remove from list takes the row off the list"
+
+  # Clear list shows its Undo for 10 s; Undo gives the rows back; after 10 s it is refused.
+  CLOCK[0] = NOW_MS + 60_000_i64
+  before = list.rows.size
+  cleared = request(normal, "downloads.clear")
+  check(ok?(cleared), "Clear list was refused")
+  left = rows_of(request(normal, "downloads.page", ""))
+  check(left.size == 1 && left.has_key?("big.zip"), "Clear list left #{left.keys}")
+  CLOCK[0] += 9_000_i64
+  check(ok?(request(normal, "downloads.undo_clear")), "Undo within 10 s was refused")
+  check(list.rows.size == before, "Undo did not give the rows back (#{list.rows.size} of #{before})")
+  check(ok?(request(normal, "downloads.clear")), "the second Clear list was refused")
+  CLOCK[0] += 10_001_i64
+  reply = request(normal, "downloads.undo_clear")
+  check(!ok?(reply) && code_of(reply) == "expired", "Undo after 10 s gave #{reply}")
+  puts "Clear list takes the finished rows; Undo restores them within 10 s and not after"
+
+
+  # The pushes: a change at most every 250 ms, on a fake timer.
+  pending = [] of Tuple(Int64, Proc(Nil))
+  DownloadsPage.attach(list, actions, ->(ms : Int64, fn : Proc(Nil)) { pending << {CLOCK[0] + ms, fn}; nil })
+  pushes = [] of String
+  watcher = bridge_for(false)
+  ask(watcher, "{\"type\":\"downloads.page\",\"id\":900001,\"token\":\"#{TOKEN}\"}", pushes, "w1")
+  start = CLOCK[0]
+  pushes.clear
+  20.times do |i|
+    k = i.to_i64
+    CLOCK[0] = start + k * 50_i64
+    list.apply(4, row(DlState::InProgress, 250_i64 + k * 20_i64, 1000_i64, 0, "big.zip", "https://site.test/big.zip", dir, 500_i64))
+    run_due(pending, CLOCK[0])
+  end
+  got = pushes.select { |p| p.starts_with?("{\"id\":0,\"ok\":true,\"push\":\"downloads\"") }.size
+  run_due(pending, start + 100000_i64)
+  puts "twenty changes in one second made #{got} pushes"
+  check(got >= 3 && got <= 4, "the pushes were #{got} in one second, want 3 or 4 (at most 4 a second)")
+  check(PUSH_GAP_MS == 250_i64, "the push gap is #{PUSH_GAP_MS}")
+  puts "the rows are pushed at most four times a second"
+
+  # While a file is on its way the page is told each second, also when nothing comes; then its line says so.
+  pending.clear
+  DownloadsPage.attach(list, actions, ->(ms : Int64, fn : Proc(Nil)) { pending << {CLOCK[0] + ms, fn}; nil })
+  Download.clock = -> { CLOCK[0] }
+  ask(watcher, "{\"type\":\"downloads.page\",\"id\":900003,\"token\":\"#{TOKEN}\"}", pushes, "w1")
+  start = CLOCK[0]
+  6.times do |i|
+    CLOCK[0] = start + i.to_i64 * 1000_i64
+    list.apply(4, row(DlState::InProgress, 700_i64 + i.to_i64 * 50, 1000_i64, 0, "big.zip", "https://site.test/big.zip", dir, 500_i64)) if i < 3
+    pushes.clear
+    run_due(pending, CLOCK[0])
+    check(pushes_of(pushes).size <= 1, "second #{i} made #{pushes_of(pushes).size} pushes")
+  end
+  check(pushes_of(pushes).size == 1, "a download that stands still is not told of: #{pushes_of(pushes).size} pushes in the last second")
+  list.apply(4, row(DlState::Paused, 800_i64, 1000_i64, 0, "big.zip", "https://site.test/big.zip", dir, 500_i64))
+  run_due(pending, CLOCK[0] + 1000_i64)
+  run_due(pending, CLOCK[0] + 2000_i64)
+  check(pending.empty?, "a paused download keeps #{pending.size} timers")
+  Download.clock = -> { Time.utc.to_unix_ms }
+  puts "a file that stands still is told of each second, and a paused one costs no timer"
+
+  # downloads.unwatch: the page's watch is let go, so a change after it makes no push and sets no timer.
+  pending.clear
+  pushes.clear
+  ask(watcher, "{\"type\":\"downloads.unwatch\",\"id\":900002,\"token\":\"#{TOKEN}\"}", [] of String, "w1")
+  list.apply(4, row(DlState::InProgress, 900_i64, 1000_i64, 0, "big.zip", "https://site.test/big.zip", dir, 500_i64))
+  check(pushes_of(pushes).empty? && pending.empty?, "a change after unwatch made #{pushes_of(pushes).size} pushes and #{pending.size} timers")
+  puts "a page that unwatches gets no pushes and costs no timer"
+
+  # A view whose document changed lets its watches go with it, as unwatch does.
+  gone = [] of String
+  ask(watcher, "{\"type\":\"downloads.page\",\"id\":900004,\"token\":\"#{TOKEN}\"}", gone, "w2")
+  # The look a second later, which a file on its way has while the page is there.
+  pending.clear
+  watcher.view_gone("w2")
+  list.apply(4, row(DlState::InProgress, 950_i64, 1000_i64, 0, "big.zip", "https://site.test/big.zip", dir, 500_i64))
+  check(pushes_of(gone).empty? && pending.empty?, "a watch of a view whose document changed still pushed #{pushes_of(gone).size}")
+  puts "a view's watches end with its document"
+
+  # The clock going back counts the gap from now: the change waits for its timer, and is not pushed at once.
+  throttled = [] of String
+  ask(watcher, "{\"type\":\"downloads.page\",\"id\":900005,\"token\":\"#{TOKEN}\"}", throttled, "w3")
+  pending.clear
+  CLOCK[0] -= 5000_i64
+  list.apply(4, row(DlState::InProgress, 960_i64, 1000_i64, 0, "big.zip", "https://site.test/big.zip", dir, 500_i64))
+  check(pushes_of(throttled).empty? && pending.size == 1, "a change after the clock went back was pushed #{pushes_of(throttled).size} times, with #{pending.size} timers")
+  run_due(pending, CLOCK[0] + PUSH_GAP_MS)
+  check(pushes_of(throttled).size == 1, "the change after the clock went back was not pushed when its timer ran")
+  puts "a clock that went back still spaces the pushes"
+
+  # The page in a view: the row with an img tag in its name shows as text, and no image is drawn.
+  # The view's list: the running file left by the Clear list, and the file whose name holds the img tag.
+  list.apply(9, row(DlState::Complete, 1_i64, 1_i64, 0, HOSTILE_NAME, "https://site.test/hostile2.zip", dir, 100_i64))
+  win = Kilim.window("downloads_page_test", 320, 240, Kilim.column)
+  env_done = [] of WebEnv
+  WebEnv.create(File.join(dir, "normal"), extensions: false, private_mode: false) do |env, err|
+    env_done << env if env
+    nil
+  end
+  check(wait(60000) { !env_done.empty? }, "no environment for the view")
+  views = [] of WebView
+  WebView.create(env_done[0], hwnd_of(win)) do |v|
+    views << v if v
+    nil
+  end
+  check(wait(20000) { !views.empty? }, "no view")
+  v = views[0]
+  titles = [] of String
+  v.on_title { |t| titles << t; nil }
+  allow_internal(v, "goodnet://downloads")
+  check(v.navigate("goodnet://downloads"), "the downloads page did not start")
+  check(wait(20000) { titles.includes?("Downloads") }, "the downloads page did not show: #{titles}")
+  shown_rows = [] of String
+  check(wait(20000) { v.run_script("document.querySelectorAll('.drow').length") { |r| shown_rows << r; nil }; !shown_rows.empty? && shown_rows[-1] == "2" }, "the page drew #{shown_rows}")
+  texts = [] of String
+  v.run_script("(() => { const found = [...document.querySelectorAll('.dn')].some((n) => n.textContent === '<img src=x onerror=alert(1)>.zip'); return found + ':' + document.querySelectorAll('img').length; })()") { |r| texts << r; nil }
+  check(wait(10000) { !texts.empty? }, "the page did not answer the text check")
+  check(texts[0].includes?("true:0"), "the img name is not shown as text, or the page drew an image: #{texts[0]}")
+  puts "a file name with an img tag shows as text on the page"
+
+  # A push changes the row's progress in place: the focused button is the same element, still focused.
+  focus = [] of String
+  v.run_script("(() => { const row = [...document.querySelectorAll('.drow')].find((r) => r.querySelector('.dn').textContent === 'big.zip'); const b = row.querySelector('.btn'); b.dataset.mark = 'kept'; b.focus(); return document.activeElement === b ? 'focused' : 'not'; })()") { |r| focus << r; nil }
+  check(wait(10000) { !focus.empty? }, "the focus script did not answer")
+  check(focus[0] == "\"focused\"", "the button could not be focused: #{focus[0]}")
+  list.apply(4, row(DlState::InProgress, 400_i64, 1000_i64, 0, "big.zip", "https://site.test/big.zip", dir, 500_i64))
+  run_due(pending, CLOCK[0] + 1000_i64)
+  widths = [] of String
+  check(wait(10000) { v.run_script("document.querySelector('.prog > i').style.width") { |r| widths << r; nil }; !widths.empty? && widths[-1] == "\"40%\"" }, "the push did not move the progress bar: #{widths}")
+  kept = [] of String
+  v.run_script("(() => document.activeElement && document.activeElement.dataset.mark === 'kept' ? 'kept' : 'lost')()") { |r| kept << r; nil }
+  check(wait(10000) { !kept.empty? }, "the page did not answer the focus check")
+  check(kept[0] == "\"kept\"", "the push moved the focus off its button: #{kept[0]}")
+  puts "a push keeps the focused button"
+
+  # A reply that would be too long is trimmed to fit: the rows that fit come, and the reply is not refused.
+  300.times do |i|
+    list.apply(1000 + i, row(DlState::Complete, 10_i64, 10_i64, 0, "#{"n" * 1500}-#{i}.zip", "https://site.test/#{i}.zip", dir, 9000_i64 + i))
+  end
+  long = request(normal, "downloads.page", "")
+  check(ok?(long), "a page with long rows was refused: #{code_of(long)}")
+  check(long.bytesize <= 262144, "the reply is #{long.bytesize} bytes, over the reply limit")
+  check(rows_of(long).size < 200 && rows_of(long).size > 0, "the long page lists #{rows_of(long).size} rows")
+  puts "a page of long rows is trimmed to fit (#{rows_of(long).size} rows, #{long.bytesize} bytes)"
+
+  # Without a timer to wait on, a change inside the gap is not pushed at once; the next one after the gap is.
+  DownloadsPage.attach(list, actions, nil)
+  nil_pushes = [] of String
+  ask(watcher, "{\"type\":\"downloads.page\",\"id\":900006,\"token\":\"#{TOKEN}\"}", nil_pushes, "w5")
+  CLOCK[0] += 60_000_i64
+  list.apply(4, row(DlState::InProgress, 970_i64, 1000_i64, 0, "big.zip", "https://site.test/big.zip", dir, 500_i64))
+  check(pushes_of(nil_pushes).size == 1, "a change with no timer made #{pushes_of(nil_pushes).size} pushes at once, want 1")
+  CLOCK[0] += 10_i64
+  list.apply(4, row(DlState::InProgress, 980_i64, 1000_i64, 0, "big.zip", "https://site.test/big.zip", dir, 500_i64))
+  check(pushes_of(nil_pushes).size == 1, "a change inside the gap was pushed without a timer")
+  puts "a change inside the gap waits when there is no timer"
+
+  v.place(0, 0, 650, 720)
+  fit = [] of String
+  v.run_script(PLACEHOLDER_FITS) { |r| fit << r; nil }
+  check(wait(20000) { !fit.empty? } && fit[-1] == "true", "the search placeholder is cut at 650 px: #{fit}")
+  puts "at 650 px the search placeholder fits"
+
+  remove_folder(dir)
+  puts "downloads page ok"
+  0
+end
+
+exit main

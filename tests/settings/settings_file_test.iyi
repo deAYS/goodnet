@@ -1,0 +1,493 @@
+# The settings file: a missing file gives the defaults; keep_history reads 90d, 1y, forever and
+# off; a value that is not one of them, a number, a file that is not JSON or not an object, and
+# a file of 2 MB, a file of brackets and one nested 5000 deep give the default and one problem
+# line each, never a crash; leading blanks are fine; unknown keys are
+# kept for a later write. Prints `settings file ok` and exits 0, or the reason and 1.
+# Also: a file that cannot be moved aside stays where it is (a held copy blocks the move); damaged
+# copies are kept as .bad, .bad1 and .bad2 with no copy written over; a leading UTF-8 byte order
+# mark loads; the download folder must be an absolute path to a folder that exists; agents_access is
+# changed by its card only. Also: the move of the settings from the roaming folder (adopt_from) moves
+# an old file once, never overwrites a file in place, does nothing with no old file, and keeps a damaged one.
+# Also: the keep_history choice in a damaged file goes to a new file (choice_found), and so do those about passwords and
+# forms (flags_found).
+
+@[Unsafe("holds a damaged copy open with CreateFileW to make its move fail")]
+module tests/settings/settings_file_test
+
+import std/file::{File}
+import std/dir::{Dir}
+import std/json::{Any}
+import std/random::{Random}
+import github.com/tuntii/kilim/kilim/win32::{wide}
+import src/session/session_file::{SessionFile}
+import src/settings/schema::{Setting, SettingKind, setting_entries, InstalledFonts, find_setting}
+import src/settings/settings_file::{SettingsFile, KeepHistory, keep_days, SETTINGS_MAX_BYTES}
+import tests/support/session_rig::{temp_folder, remove_folder}
+
+# A file with a value of every kind that the schema has, and its damage cases.
+GOOD = "{\"theme\":\"dark\",\"layout\":\"compact\",\"keep_history\":\"1y\",\"ui_size\":13,\"ask_where_to_save\":true}\n"
+# A file without a choice of how long history is kept: damaged, nothing of it is used again.
+PLAIN = "{\"theme\":\"dark\",\"layout\":\"compact\",\"ui_size\":13,\"ask_where_to_save\":true}\n"
+
+@[Link("kernel32")]
+lib LibHold
+  fun CreateFileW(name : UInt16*, access : Int32, share : Int32, security : Void*, disposition : Int32, flags : Int32, template : Void*) : Void*
+  fun CloseHandle(handle : Void*) : Int32
+end
+
+def fail(why : String) : NoReturn
+  puts "settings file FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def kept(dir : String, name : String, text : String) : SettingsFile
+  path = File.join(dir, name)
+  File.write(path, text)
+  SettingsFile.new(path)
+end
+
+# Holds a file open with no sharing, so it cannot be deleted or moved over; the handle, to be closed.
+def hold(path : String) : Void*
+  h = LibHold.CreateFileW(wide(path).to_unsafe, -2147483648, 0, Pointer(Void).new(0_u64), 3, 128, Pointer(Void).new(0_u64))
+  fail("the test could not hold #{path}") if h.address == 0xFFFFFFFFFFFFFFFF_u64
+  h
+end
+
+# A value for a setting that differs from its default; a card-only setting has none (null). The
+# download folder takes the folder given.
+def sample(s : Setting, folder : String) : Any
+  case s.kind
+  when SettingKind::Choice
+    s.choices.each { |c| return Any.new(c) unless c == s.default.as_s }
+    s.default
+  when SettingKind::Number
+    s.default.as_i64 == s.min ? Any.new(s.max) : Any.new(s.min)
+  when SettingKind::Flag
+    Any.new(!s.default.as_bool)
+  when SettingKind::Text
+    s.key == "downloads_folder" ? Any.new(folder) : Any.new("sample text")
+  when SettingKind::Sites
+    Any.new([Any.new("example.com")])
+  else
+    Any.new(nil)
+  end
+end
+
+# Every key goes into settings.json and comes back the same, and the defaults take them out again.
+def round_trip(dir : String) : Nil
+  # The font setting takes only the installed fonts; one is named here, so its sample is not the default.
+  InstalledFonts.names = ["Sample Font"]
+  folder = File.join(dir, "round folder")
+  Dir.mkdir_p(folder)
+  path = File.join(dir, "round.json")
+  file = SettingsFile.new(path)
+  changes = {} of String => Any
+  setting_entries.each { |s| changes[s.key] = sample(s, folder) unless s.kind == SettingKind::Object || s.kind == SettingKind::List }
+  expect(file.save_values(changes), "the values were not written")
+  fresh = SettingsFile.new(path)
+  setting_entries.each do |s|
+    next if s.kind == SettingKind::Object || s.kind == SettingKind::List
+    got = fresh.value_of(s.key)
+    expect(got == sample(s, folder), "#{s.key} came back as #{got.to_json}")
+    expect(fresh.problems.empty?, "#{s.key} gave problems: #{fresh.problems}")
+  end
+  expect(fresh.read.size == changes.size, "the file holds #{fresh.read.size} keys, not #{changes.size}")
+  defaults = {} of String => Any
+  setting_entries.each { |s| defaults[s.key] = s.default unless s.kind == SettingKind::Object || s.kind == SettingKind::List }
+  expect(file.save_values(defaults), "the defaults were not written")
+  expect(File.read(path).strip == "{}", "the defaults left #{File.read(path)}")
+  expect(!file.save_values({"not_a_setting" => Any.new(true)}), "a key that is not a setting was written")
+  puts "every key round-trips through settings.json"
+end
+
+# A damaged file: the defaults, one line, and the file set aside as .bad.
+def damaged_ok(dir : String, name : String, text : String, what : String) : Nil
+  path = File.join(dir, name)
+  File.write(path, text)
+  s = SettingsFile.new(path)
+  expect(s.keep_history == KeepHistory::Days90, "#{what}: keep_history was not the default")
+  expect(s.problems.size == 1, "#{what}: #{s.problems.size} problem lines")
+  expect(s.value_of("theme").as_s == "system", "#{what}: theme was not the default")
+  expect(File.exists?(path + ".bad") && !File.exists?(path), "#{what}: the file was not set aside")
+end
+
+# A file cut at 20 seeded positions, and flipped structural bytes, give the same result.
+def damaged_files(dir : String) : Nil
+  rng = Random.new(20261217)
+  20.times do |i|
+    cut = 1 + rng.rand(PLAIN.bytesize - 2)
+    damaged_ok(dir, "cut#{i}.json", PLAIN[0, cut], "cut at #{cut}")
+  end
+  puts "a file cut at 20 seeded positions gives the defaults, one line and .bad"
+  damaged_ok(dir, "flip-open.json", "[" + GOOD[1, GOOD.bytesize - 1], "flipped opening brace")
+  damaged_ok(dir, "flip-close.json", PLAIN[0, PLAIN.bytesize - 2] + "x\n", "flipped closing brace")
+  damaged_ok(dir, "flip-colon.json", "{\"theme\";\"dark\",\"layout\":\"compact\"}", "flipped colon")
+  puts "flipped bytes give the same result as a cut file"
+end
+
+# A key this code does not know is kept, and the file holds only the values that differ from the defaults.
+def keeps_and_trims(dir : String) : Nil
+  path = File.join(dir, "keep.json")
+  File.write(path, "{\"later\":{\"a\":[1,2]},\"theme\":\"dark\"}")
+  file = SettingsFile.new(path)
+  changes = {} of String => Any
+  changes["ui_size"] = Any.new(13_i64)
+  expect(file.save_values(changes), "the write failed")
+  after = SettingsFile.new(path).read
+  expect(after.has_key?("later") && after["theme"].as_s == "dark" && after["ui_size"].as_i64 == 13_i64, "an unknown key was lost")
+  puts "an unknown key survives a write"
+
+  only = File.join(dir, "only.json")
+  o = SettingsFile.new(only)
+  both = {} of String => Any
+  both["theme"] = Any.new("dark")
+  both["keep_history"] = Any.new("90d")
+  expect(o.save_values(both), "the write failed")
+  expect(SettingsFile.new(only).read.keys == ["theme"], "a default was written: #{File.read(only)}")
+  back = {} of String => Any
+  back["theme"] = Any.new("system")
+  expect(o.save_values(back), "the write failed")
+  expect(File.read(only).strip == "{}", "a default was not removed: #{File.read(only)}")
+  puts "a value equal to its default is removed, and the file holds only changed values"
+
+  bak = File.join(dir, "bak.json")
+  File.write(bak, "{\"theme\":\"dark\"}\n")
+  b = SettingsFile.new(bak)
+  more = {} of String => Any
+  more["ui_size"] = Any.new(13_i64)
+  expect(b.save_values(more), "the write failed")
+  expect(File.read(bak + ".bak") == "{\"theme\":\"dark\"}\n", "the previous good file was not kept as .bak")
+  puts "the previous good file is kept as .bak"
+end
+
+# A file of an older shape loads unchanged, and a value of the wrong kind is the default with a line.
+def older_shape(dir : String) : Nil
+  path = File.join(dir, "older.json")
+  File.write(path, "{\"keep_history\":\"1y\",\"search_engine\":\"ecosia\",\"custom_search\":{\"name\":\"Mine\",\"template\":\"https://x.test/?q=%s\",\"keyword\":\"mysearch\"}}")
+  old = SettingsFile.new(path)
+  expect(old.keep_history == KeepHistory::Year, "the older keep_history did not load")
+  expect(old.engine_choice.id == "ecosia" && old.problems.empty?, "the older engine did not load: #{old.problems}")
+  expect(old.read.size == 3, "the older keys changed")
+  wrong = File.join(dir, "wrong.json")
+  File.write(wrong, "{\"ui_size\":\"13\"}")
+  w = SettingsFile.new(wrong)
+  expect(w.value_of("ui_size").as_i64 == 15_i64 && w.problems.size == 1, "a text size was not the default with one line")
+  expect(!File.exists?(wrong + ".bad"), "a value problem set the file aside")
+  puts "a file of an older shape loads unchanged, and a value of the wrong kind is the default"
+end
+
+# A damaged file whose move aside fails (the oldest copy is held open) stays where it is: the defaults
+# stand, nothing is written over it, and once the copy is free the next read moves it aside.
+def failed_move_keeps_file(dir : String) : Nil
+  path = File.join(dir, "held.json")
+  damaged_text = "not json at all"
+  File.write(path, damaged_text)
+  File.write(path + ".bad", "old one")
+  File.write(path + ".bad1", "old two")
+  File.write(path + ".bad2", "old three")
+  held = hold(path + ".bad")
+  s = SettingsFile.new(path)
+  expect(s.keep_history == KeepHistory::Days90, "a held copy: keep_history was not the default")
+  expect(File.exists?(path) && File.read(path) == damaged_text, "a failed move deleted or changed settings.json")
+  expect(s.problems.size == 1 && s.problems[0].includes?("left where it is"), "a failed move gave #{s.problems}")
+  changes = {} of String => Any
+  changes["ui_size"] = Any.new(13_i64)
+  expect(!s.save_values(changes), "a change was written while the damaged file could not be moved")
+  expect(File.read(path) == damaged_text, "a refused change changed the damaged file")
+  expect(File.exists?(path + ".bad"), "a held copy was removed")
+  LibHold.CloseHandle(held)
+  expect(SettingsFile.new(path).keep_history == KeepHistory::Days90, "the defaults did not stand after the release")
+  expect(!File.exists?(path), "the damaged file was not moved aside once the copy was free")
+  expect(File.read(path + ".bad") == "old two" && File.read(path + ".bad1") == "old three" && File.read(path + ".bad2") == damaged_text, "the copies after the move were not kept in order")
+  puts "a damaged file that cannot be moved aside stays where it is, and moves once it can"
+end
+
+# The damaged copies: .bad, .bad1, .bad2, the oldest dropped, and an earlier copy never written over.
+def numbered_copies(dir : String) : Nil
+  path = File.join(dir, "copies.json")
+  File.write(path + ".bad", "earlier")
+  damage_once(path, "A")
+  expect(File.read(path + ".bad") == "earlier", "an earlier copy was written over")
+  expect(File.read(path + ".bad1") == "A", "the first damaged file did not take .bad1")
+  damage_once(path, "B")
+  expect(File.read(path + ".bad") == "earlier" && File.read(path + ".bad2") == "B", "the second damaged file did not take .bad2")
+  damage_once(path, "C")
+  expect(File.read(path + ".bad") == "A" && File.read(path + ".bad1") == "B" && File.read(path + ".bad2") == "C", "the oldest copy was not dropped")
+  expect(!File.exists?(path), "the damaged file was not moved aside")
+  puts "damaged copies are kept as .bad, .bad1 and .bad2, and the oldest is dropped"
+end
+
+# Whether the choices are known: not after a file was set aside, also for a SettingsFile made later
+# and after another setting was written; not while the file is held or cannot be moved; known for a
+# missing file, a good one, and one with a single value that cannot be used.
+def unread_choices(dir : String) : Nil
+  path = File.join(dir, "unread.json")
+  expect(!SettingsFile.new(path).unread?, "a file not read yet is unread")
+  damage_once(path, "{\"theme\":\"dark\"")
+  later = SettingsFile.new(path)
+  expect(later.keep_history == KeepHistory::Days90 && later.problems.empty?, "the start after a damaged file: #{later.problems}")
+  expect(later.unread? && !later.blocked?, "a file set aside by an earlier read is not told to a later one")
+  expect(later.save_values({"ui_size" => Any.new(13_i64)}), "a change after the damage was not written")
+  expect(SettingsFile.new(path).unread?, "a change of another setting made the lost choices known")
+
+  busy = File.join(dir, "busy.json")
+  File.write(busy, "{\"keep_history\":\"1y\"}")
+  held = hold(busy)
+  s = SettingsFile.new(busy)
+  s.keep_history
+  expect(s.unread? && s.blocked?, "a held file is not unread")
+  LibHold.CloseHandle(held)
+  expect(s.keep_history == KeepHistory::Year && !s.unread?, "a file let go is still unread")
+
+  none = SettingsFile.new(File.join(dir, "never.json"))
+  none.keep_history
+  odd = kept(dir, "odd.json", "{\"keep_history\":\"1y\",\"ui_size\":\"13\"}")
+  odd.value_of("ui_size")
+  expect(!none.unread? && !odd.unread?, "a missing file, or one bad value, is unread")
+  puts "a start knows that the settings were set aside or held, also from a read before it"
+end
+
+# The user's keep_history in a damaged file is used at once, stands alone in a new settings.json and is
+# there at the next start; words that are not that choice, and two that differ, leave no file.
+def choice_found(dir : String) : Nil
+  path = File.join(dir, "found.json")
+  text = "{\"theme\":\"dark\",\"keep_history\":\"forever\",}"
+  File.write(path, text)
+  s = SettingsFile.new(path)
+  expect(s.keep_history == KeepHistory::Forever && s.problems.size == 1, "a stray comma lost forever: #{s.problems}")
+  expect(s.unread? && s.keep_known?, "a found choice is not known, or the other settings are")
+  expect(File.exists?(path) && File.read(path).strip == "{\"keep_history\":\"forever\"}", "the new file does not hold the choice alone")
+  expect(File.read(path + ".bad") == text, "the damaged file was not kept as it was")
+  after = SettingsFile.new(path)
+  expect(after.keep_history == KeepHistory::Forever && after.problems.empty?, "the next start lost the choice: #{after.problems}")
+
+  # Another read met the damage first, as the program's start does.
+  early = File.join(dir, "found-early.json")
+  File.write(early, "{\"keep_history\":\"off\",}")
+  SettingsFile.new(early).engine_choice
+  later = SettingsFile.new(early)
+  expect(later.keep_history == KeepHistory::Off && later.unread? && later.keep_known?, "a choice found by an earlier read is not known to a later one")
+
+  taken = [
+    {"{\"keep_history\":\"off\",\"theme\":\"da", KeepHistory::Off},
+    {"{\"keep_history\":\"1y\"", KeepHistory::Year},
+    {"{\"keep_history\":\"90d\",}", KeepHistory::Days90},
+    {"\xEF\xBB\xBF{\r\n\t\"keep_history\" : \"off\",\r\n}", KeepHistory::Off},
+    {"{\"keep_history\":\"off\",\"keep_history\":\"off\",}", KeepHistory::Off},
+    {"{\"shortcuts\":[{\"name\":\"\\\"keep_history\\\":\\\"off\\\"\"}],\"keep_history\":\"forever\",}", KeepHistory::Forever},
+  ]
+  taken.each_with_index do |t, i|
+    f = kept(dir, "taken#{i}.json", t[0])
+    expect(f.keep_history == t[1] && f.keep_known? && File.exists?(f.path), "#{t[0]} was not taken")
+  end
+
+  left = [
+    "{\"shortcuts\":[{\"name\":\"\\\"keep_history\\\":\\\"off\\\"\"}],}",
+    "{\"font\":\"\\\"keep_history\\\":\\\"off\\\"\",}",
+    "{\"later\":{\"keep_history\":\"off\"},}",
+    "{\"keep_history\":\"off\",\"keep_history\":\"1y\",}",
+    "{\"keep_history\":\"2y\",}",
+    "{\"keep_history\" \"off\",}",
+    "{\"keep_history\":\"off",
+    "[{\"keep_history\":\"off\"}",
+  ]
+  left.each_with_index do |x, i|
+    f = kept(dir, "left#{i}.json", x)
+    expect(f.keep_history == KeepHistory::Days90 && !f.keep_known? && !File.exists?(f.path), "#{x} was taken")
+  end
+
+  # A folder in place of the .new file makes the write fail.
+  stuck = File.join(dir, "found-stuck.json")
+  Dir.mkdir_p(stuck + ".new")
+  File.write(stuck, "{\"keep_history\":\"off\",}")
+  f = SettingsFile.new(stuck)
+  expect(f.keep_history == KeepHistory::Days90 && f.problems.size == 1 && f.unread? && !f.keep_known?, "a choice that could not be written: #{f.problems}")
+  expect(!File.exists?(stuck) && File.exists?(stuck + ".bad"), "a failed write left the wrong files")
+  puts "the history choice in a damaged file is kept, and nothing that only looks like it"
+end
+
+# The same for "Save passwords" and "Fill in forms": each by itself, a whole true or false alone.
+def flags_found(dir : String) : Nil
+  look = ->(name : String, text : String, passwords : Bool?, forms : Bool?) {
+    path = File.join(dir, name)
+    f = kept(dir, name, text)
+    f.read
+    [{"save_passwords", passwords}, {"fill_forms", forms}].each do |x|
+      expect(f.known?(x[0]) == !x[1].nil?, "#{text}: #{x[0]} is #{f.known?(x[0]) ? "" : "not "}known")
+      # The next start.
+      now = SettingsFile.new(path).value_of(x[0]).as_bool
+      expect(now == (x[1].nil? ? true : x[1]), "#{text}: the next start has #{x[0]} #{now}")
+    end
+  }
+  look.call("both.json", "{\"save_passwords\":false,\"fill_forms\" : false,}", false, false)
+  look.call("one.json", "{\"theme\":\"dark\",\"save_passwords\":false,\"layo", false, nil)
+  look.call("on.json", "{\"fill_forms\":true}}", nil, true)
+  look.call("cut.json", "{\"fill_forms\":true,\"save_passwords\":fals", nil, true)
+  look.call("whole.json", "{\"save_passwords\":false", nil, nil)
+  look.call("text.json", "{\"save_passwords\":\"false\",\"fill_forms\":0,}", nil, nil)
+  look.call("deep.json", "{\"later\":{\"save_passwords\":false},\"fill_forms\":falsehood,}", nil, nil)
+  look.call("two.json", "{\"save_passwords\":false,\"save_passwords\":true,}", nil, nil)
+  path = File.join(dir, "three.json")
+  File.write(path, "{\"keep_history\":\"off\",\"fill_forms\":false,}")
+  s = SettingsFile.new(path)
+  expect(s.keep_history == KeepHistory::Off && s.keep_known? && s.known?("fill_forms") && !s.known?("save_passwords"), "a file with two of the choices: #{s.problems}")
+  puts "the choices about passwords and forms in a damaged file are kept too"
+end
+
+# Writes a damaged file and reads it, so it is moved aside.
+def damage_once(path : String, text : String) : Nil
+  File.write(path, text)
+  SettingsFile.new(path).read
+  nil
+end
+
+# A file that Notepad saved, with its UTF-8 byte order mark, loads as the same file without it.
+def byte_order_mark(dir : String) : Nil
+  path = File.join(dir, "notepad.json")
+  File.write(path, "\xEF\xBB\xBF{\"keep_history\":\"1y\",\"ui_size\":13}\r\n")
+  s = SettingsFile.new(path)
+  expect(s.keep_history == KeepHistory::Year && s.value_of("ui_size").as_i64 == 13_i64, "a file with a byte order mark did not load")
+  expect(s.problems.empty? && File.exists?(path) && !File.exists?(path + ".bad"), "a file with a byte order mark gave #{s.problems}")
+  bom_damaged = kept(dir, "notepad-bad.json", "\xEF\xBB\xBF[1]")
+  expect(bom_damaged.keep_history == KeepHistory::Days90 && bom_damaged.problems.size == 1, "a damaged file with a byte order mark: #{bom_damaged.problems}")
+  puts "a file with a UTF-8 byte order mark loads"
+end
+
+# The download folder: "" for the default, or an absolute path to a folder that exists; anything else
+# is refused and not written.
+def download_folder(dir : String) : Nil
+  folder = File.join(dir, "Downloads Here")
+  Dir.mkdir_p(folder)
+  plain = File.join(dir, "not-a-folder.txt")
+  File.write(plain, "x")
+  file = SettingsFile.new(File.join(dir, "folder.json"))
+  expect(file.accepts?("downloads_folder", Any.new(folder)), "an existing folder was refused")
+  expect(file.accepts?("downloads_folder", Any.new("")), "the default folder was refused")
+  expect(!file.accepts?("downloads_folder", Any.new("Downloads")), "a relative folder was accepted")
+  expect(!file.accepts?("downloads_folder", Any.new(File.join(dir, "missing"))), "a folder that does not exist was accepted")
+  expect(!file.accepts?("downloads_folder", Any.new(plain)), "a file was accepted as a folder")
+  changes = {} of String => Any
+  changes["downloads_folder"] = Any.new("Downloads")
+  expect(!file.save_values(changes) && !File.exists?(file.path), "a relative folder was written")
+  changes["downloads_folder"] = Any.new(folder)
+  expect(file.save_values(changes) && SettingsFile.new(file.path).value_of("downloads_folder").as_s == folder, "an existing folder was not written")
+  puts "the download folder must be an absolute path to a folder that exists"
+end
+
+# The move from the roaming folder (temp folders stand in for %APPDATA% and %LOCALAPPDATA%): an old
+# file with keys is moved once, its .bak too, and the copy is private to the user; a file already
+# in the new place is never overwritten; with no old file nothing happens; a damaged old file stays.
+def roaming_move(dir : String) : Nil
+  old_dir = File.join(dir, "roaming", "goodnet")
+  new_dir = File.join(dir, "local", "goodnet")
+  Dir.mkdir_p(old_dir)
+  Dir.mkdir_p(new_dir)
+  old = File.join(old_dir, "settings.json")
+  path = File.join(new_dir, "settings.json")
+  File.write(old, "{\"keep_history\":\"1y\",\"later\":[1,2],\"shortcuts\":[\"a\"]}")
+  File.write(old + ".bak", "{\"theme\":\"dark\"}")
+  line = SettingsFile.new(path).adopt_from(old)
+  expect(!line.nil? && File.exists?(path), "the old file was not copied: #{line.inspect}")
+  moved = SettingsFile.new(path)
+  expect(moved.keep_history == KeepHistory::Year && moved.read.has_key?("later") && moved.read.has_key?("shortcuts"), "the copy lost keys")
+  expect(!File.exists?(old) && File.exists?(old + ".moved"), "the old file was not renamed to .moved")
+  expect(File.read(old + ".moved").includes?("later"), "the .moved file is not the old one")
+  expect(File.read(path + ".bak") == "{\"theme\":\"dark\"}" && !File.exists?(old + ".bak") && File.exists?(old + ".bak.moved"), "the .bak was not moved")
+  expect(SessionFile.new(path).acl_ok?, "the moved settings are not private to the user")
+  expect(SettingsFile.new(path).adopt_from(old).nil?, "a second move happened")
+  puts "an old roaming file is moved once, with its .bak"
+
+  taken = File.join(dir, "taken", "goodnet")
+  Dir.mkdir_p(taken)
+  there = File.join(taken, "settings.json")
+  File.write(there, "{\"theme\":\"light\"}")
+  again = File.join(dir, "again.json")
+  File.write(again, "{\"keep_history\":\"off\"}")
+  expect(SettingsFile.new(there).adopt_from(again).nil?, "a file already there was moved over")
+  expect(File.read(there) == "{\"theme\":\"light\"}" && File.exists?(again), "a file already there was changed")
+  puts "a settings file already in place is never overwritten"
+
+  expect(SettingsFile.new(File.join(dir, "none", "settings.json")).adopt_from(File.join(dir, "none-old", "settings.json")).nil?, "a move with no old file gave a line")
+  expect(!File.exists?(File.join(dir, "none", "settings.json")), "a move with no old file wrote a file")
+  puts "with no old file nothing happens"
+
+  broken = File.join(dir, "broken.json")
+  File.write(broken, "[1,2,3]")
+  expect(SettingsFile.new(File.join(dir, "broken-new", "settings.json")).adopt_from(broken).nil? && File.exists?(broken), "a damaged old file was moved")
+  puts "a damaged old file is left where it is"
+end
+
+def main : Int32
+  dir = temp_folder("settings")
+  none = SettingsFile.new(File.join(dir, "missing.json"))
+  expect(none.keep_history == KeepHistory::Days90 && none.problems.empty?, "a missing file is not the default without a problem")
+  blank = SettingsFile.new("")
+  expect(blank.keep_history == KeepHistory::Days90 && blank.problems.empty? && blank.read.empty?, "no path is not the default")
+
+  expect(kept(dir, "a.json", "{\"keep_history\":\"1y\"}").keep_history == KeepHistory::Year, "1y")
+  expect(kept(dir, "b.json", "{\"keep_history\":\"90d\"}").keep_history == KeepHistory::Days90, "90d")
+  expect(kept(dir, "c.json", "{\"keep_history\":\"forever\"}").keep_history == KeepHistory::Forever, "forever")
+  expect(kept(dir, "d.json", "{\"keep_history\":\"off\"}").keep_history == KeepHistory::Off, "off")
+  expect(keep_days(KeepHistory::Days90) == 90 && keep_days(KeepHistory::Year) == 365 && keep_days(KeepHistory::Forever) == 0 && keep_days(KeepHistory::Off) == 0, "keep_days")
+  puts "the four choices are read"
+  choice_found(dir)
+  flags_found(dir)
+
+  bad = [
+    {"e.json", "{\"keep_history\":\"2y\"}"},
+    {"f.json", "{\"keep_history\":3}"},
+    {"g.json", "{\"keep_history\":null}"},
+    {"h.json", "{\"keep_history\":"},
+    {"i.json", "[1,2,3]"},
+    {"j.json", "not json at all"},
+  ]
+  bad.each do |b|
+    s = kept(dir, b[0], b[1])
+    k = s.keep_history
+    expect(k == KeepHistory::Days90, "#{b[1]} gave #{k}")
+    expect(s.problems.size == 1, "#{b[1]} gave #{s.problems.size} problem lines: #{s.problems}")
+  end
+  puts "a value or file that cannot be used gives the default and one line"
+
+  big = kept(dir, "k.json", "{\"keep_history\":\"off\",\"pad\":\"" + ("x" * (SETTINGS_MAX_BYTES + 100)) + "\"}")
+  expect(big.keep_history == KeepHistory::Days90 && big.problems.size == 1, "a file over #{SETTINGS_MAX_BYTES} bytes was read")
+  puts "a file of 2 MB is not read"
+
+  deep = kept(dir, "m.json", "[" * 200_000)
+  expect(deep.keep_history == KeepHistory::Days90 && deep.problems.size == 1, "a file of brackets: #{deep.problems}")
+  nested = kept(dir, "n.json", "{\"theme\":\"dark\",\"a\":" + ("{\"a\":" * 5000) + "1" + ("}" * 5000) + "}")
+  expect(nested.keep_history == KeepHistory::Days90 && nested.problems.size >= 1, "a file nested 5000 deep: #{nested.problems}")
+  spaced = kept(dir, "o.json", "  \n{\"keep_history\":\"1y\"}")
+  expect(spaced.keep_history == KeepHistory::Year && spaced.problems.empty?, "a file with leading blanks: #{spaced.problems}")
+  puts "a file that does not start with an object, or nests too deep, gives the default and a line"
+
+  other = kept(dir, "l.json", "{\"keep_history\":\"1y\",\"later\":{\"a\":[1,2]},\"search\":\"x\"}")
+  root = other.read
+  expect(root.has_key?("later") && root.has_key?("search") && root["keep_history"].as_s == "1y", "unknown keys were not kept")
+  expect(other.problems.empty?, "a good file has problems: #{other.problems}")
+  puts "unknown keys are kept"
+
+  folder = SettingsFile.new(dir)
+  expect(folder.keep_history == KeepHistory::Days90 && folder.problems.size == 1, "a folder in place of the file")
+  round_trip(dir)
+  damaged_files(dir)
+  keeps_and_trims(dir)
+  older_shape(dir)
+  failed_move_keeps_file(dir)
+  numbered_copies(dir)
+  unread_choices(dir)
+  byte_order_mark(dir)
+  download_folder(dir)
+  roaming_move(dir)
+  agents = find_setting("agents_access")
+  expect(!agents.nil? && agents.by_card, "agents_access is not changed by its card only")
+  remove_folder(dir)
+  puts "settings file ok"
+  0
+end
+
+exit main

@@ -1,0 +1,367 @@
+# The line of a day on the Rewind page: how many tabs were open at each time as a skyline over the day, the times under it, and
+# the handle at the moment that is shown. A press puts the handle there and a drag takes it along; what lies after the moment is
+# fainter, and so is a time the PC slept. The keys are the page's, which knows the other days.
+
+module src/frame/rewind_line
+
+import std/time::{Location}
+import github.com/tuntii/kilim/kilim/animation::{Tween, Ease, Motion}
+import github.com/tuntii/kilim/kilim/canvas::{Canvas, Color, Font, Shape}
+import github.com/tuntii/kilim/kilim/event::*
+import github.com/tuntii/kilim/kilim/geom::{Rect, Size}
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import github.com/tuntii/kilim/kilim/theme::{Theme}
+import github.com/tuntii/kilim/kilim/widget::{Widget, Context}
+import github.com/tuntii/kilim/kilim/win_window::{WinWindow}
+import src/frame/card_keys::{VK_TAB}
+import src/frame/palette::{Palette}
+import src/frame/ui_size::{UiSize, BASE_PX}
+import src/rewind/rewind_days::{RewindDay, ticks_of, clock_text}
+import src/rewind/rewind_log::{RewindWeek}
+
+# From the top: the end of the handle, the skyline, the base line with the knob on it, the times.
+HANDLE_UP = 8_f32
+BASE_W = 2_f32
+KNOB = 16_f32
+TIMES_GAP = 6_f32
+TIMES_H = 18_f32
+# The size of the times beside a text of 15 px, and the least they have.
+TIMES_SIZE = 12.5_f32
+TIMES_LEAST = 10_f32
+# The lowest a skyline is where a tab was open.
+LEAST_H = 4_f32
+# How far the skyline and the base line go from the ground to the text; and see sky_share.
+SKY_SHADE = 0.15_f32
+FULL_CHANGE = 8
+BASE_SHADE = 0.2_f32
+# Two times under the line stand at least this far apart.
+APART = 72_f32
+# How much of the skyline shows after the moment, and where the PC slept.
+AFTER_SHARE = 0.45_f32
+SLEPT_SHARE = 0.35_f32
+# The handle's way to a moment that was pressed or that a key gave, and the skyline's growth.
+pub HANDLE_MS = 160_f32
+pub GROW_MS = 220_f32
+
+# How high the whole is for a skyline of this height.
+# A size beside a text of 15 px, with the interface's text as it is. Not rounded: a Font of 15 is the interface's own size.
+pub def beside_text(size : Float32) : Float32
+  size * UiSize.px.to_f32 / BASE_PX.to_f32
+end
+
+# What is written small on the page.
+pub def times_font : Font
+  size = beside_text(TIMES_SIZE)
+  Font.new(size < TIMES_LEAST ? TIMES_LEAST : size)
+end
+
+pub def line_height_of(sky : Float32) : Float32
+  HANDLE_UP + sky + KNOB / 2_f32 + TIMES_GAP + TIMES_H
+end
+
+# How high the skyline stands at n tabs, as a share of its room, on a day with from least to most of them: so many of the most.
+# A day whose number hardly changes would be a block with nothing to see in it: one that never changes stands half as high, and
+# where there were always more than half of the most, the changes are drawn over the upper half, all of it from FULL_CHANGE on.
+pub def sky_share(n : Int32, least : Int32, most : Int32) : Float32
+  return 0_f32 if n <= 0 || most <= 0
+  return 0.5_f32 if least == most
+  return n.to_f32 / most.to_f32 if least * 2 <= most || most <= FULL_CHANGE
+  change = (most - least).to_f32
+  full = change / FULL_CHANGE.to_f32
+  full = 1_f32 if full > 1_f32
+  0.5_f32 + 0.5_f32 * full * (n - least).to_f32 / change
+end
+
+pub class RewindLine < Widget
+  @palette : -> Palette
+  @window : -> WinWindow?
+  @week : RewindWeek? = nil
+  @day : RewindDay? = nil
+  # The moment that is shown, and where the handle is drawn on its way there.
+  getter moment : Int64 = 0_i64
+  @drawn : Float64 = 0.0
+  @way : Tween? = nil
+  @grown : Float32 = 1_f32
+  @growth : Tween? = nil
+  # The pointer over the line, for the time it points at; below 0: not over it.
+  @pointer : Float32 = -1_f32
+  # The keyboard is at the line, and not because a press put it there: the ring shows.
+  @ring : Bool = false
+  # The highest number of tabs in each pixel of the line, and what it was made for.
+  @sky : Array(Int32) = [] of Int32
+  @most : Int32 = 0
+  # The fewest, where there were any.
+  @least : Int32 = 0
+  @sky_day : Int64 = -1_i64
+  @sky_till : Int64 = -1_i64
+  # The user moved the handle: the moment, and whether a drag goes on.
+  property on_move : Proc(Int64, Nil) = ->(_moment : Int64) { nil }
+  property on_key : Proc(KeyDown, Bool) = ->(_e : KeyDown) { false }
+
+  def initialize(@palette : -> Palette, @window : -> WinWindow?)
+  end
+
+  pub def day : RewindDay?
+    @day
+  end
+
+  # The day that is shown: its skyline grows out of the line. The same day read anew (not grows) leaves the skyline and the
+  # handle on their way.
+  pub def show(week : RewindWeek, day : RewindDay, moment : Int64, grows : Bool) : Nil
+    @week = week
+    @day = day
+    @sky_day = -1_i64
+    t = @way
+    go(moment, !grows && !t.nil? && t.value < 1_f32)
+    unless grows
+      invalidate
+      return
+    end
+    if old = @growth
+      old.cancel
+      @growth = nil
+    end
+    @grown = 1_f32
+    if w = @window.call
+      @grown = 0_f32
+      @growth = Tween.run(w, 0_f32, 1_f32, GROW_MS, Ease::Out, true) { |v| @grown = v; invalidate; nil }
+    end
+    invalidate
+  end
+
+  # The handle goes to a moment, by itself or at once.
+  pub def go(moment : Int64, glides : Bool) : Nil
+    if t = @way
+      t.cancel
+      @way = nil
+    end
+    @moment = moment
+    from = @drawn
+    if glides && (w = @window.call) && from != moment.to_f64
+      @way = Tween.run(w, 0_f32, 1_f32, HANDLE_MS, Ease::Out, true) do |v|
+        @drawn = from + (moment.to_f64 - from) * v.to_f64
+        invalidate
+        nil
+      end
+    else
+      @drawn = moment.to_f64
+    end
+    invalidate
+  end
+
+  pub def focusable? : Bool
+    !@day.nil?
+  end
+
+  pub def focus_changed : Nil
+    @ring = focused && HeldKeys.down?(VK_TAB)
+    invalidate
+  end
+
+  pub def preferred(c : Canvas) : Size
+    Size.new(0_f32, line_height_of(44_f32))
+  end
+
+  # Where the base line is.
+  def base_y : Float32
+    bounds.y + bounds.h - TIMES_H - TIMES_GAP - KNOB / 2_f32
+  end
+
+  pub def x_of(moment : Float64) : Float32
+    d = @day
+    return bounds.x if d.nil? || d.length <= 0_i64
+    (bounds.x + ((moment - d.from.to_f64) / d.length.to_f64).clamp(0.0, 1.0).to_f32 * bounds.w)
+  end
+
+  # Where the handle is drawn now, for tests.
+  pub def handle_x : Float32
+    x_of(@drawn)
+  end
+
+  pub def moment_at(x : Float32) : Int64
+    d = @day
+    return 0_i64 if d.nil? || bounds.w <= 0_f32
+    share = ((x - bounds.x) / bounds.w).clamp(0_f32, 1_f32).to_f64
+    d.from + (share * d.length.to_f64).round.to_i64
+  end
+
+  # The knob and the ends of the line can be taken a little beside it.
+  pub def hit(x : Float32, y : Float32) : Widget?
+    b = bounds
+    Rect.new(b.x - KNOB, b.y, b.w + 2_f32 * KNOB, b.h).contains?(x, y) ? self : nil
+  end
+
+  pub def pointer_over(x : Float32, y : Float32) : Nil
+    @pointer = x
+    invalidate
+  end
+
+  pub def hovered=(on : Bool) : Nil
+    super(on)
+    @pointer = -1_f32 unless on
+    invalidate
+  end
+
+  pub def handle(e : Event, ui : Context) : Bool
+    case e
+    when MouseDown
+      return false unless e.button.left? && !@day.nil?
+      self.pressed = true
+      ui.focus(self)
+      @ring = false
+      # A press on the knob takes it as it is; beside it the handle comes to the pointer.
+      to(moment_at(e.x), (e.x - handle_x).abs > KNOB / 2_f32) unless (e.x - handle_x).abs <= KNOB / 2_f32 && (e.y - base_y).abs <= KNOB
+      true
+    when MouseMove
+      return false unless pressed
+      @pointer = e.x
+      to(moment_at(e.x), false)
+      true
+    when MouseUp
+      return false unless pressed
+      self.pressed = false
+      invalidate
+      true
+    when KeyDown
+      return false unless @on_key.call(e)
+      @ring = true
+      true
+    else
+      false
+    end
+  end
+
+  def to(moment : Int64, glides : Bool) : Nil
+    return if moment == @moment && @drawn == moment.to_f64
+    # A drag that begins while the handle is on its way takes it from there.
+    go(moment, glides)
+    @on_move.call(moment)
+  end
+
+  # The highest count in each pixel: one walk over the changes of the day.
+  def make_sky(d : RewindDay, w : Int32) : Nil
+    return if @sky_day == d.start && @sky_till == d.till && @sky.size == w
+    @sky_day = d.start
+    @sky_till = d.till
+    @sky = Array(Int32).new(w, 0)
+    @most = 0
+    @least = 0
+    week = @week
+    return if week.nil? || w <= 0 || d.length <= 0_i64
+    count = 0
+    at = 0
+    i = 0
+    while i <= week.steps
+      step = i < week.steps ? week.step(i) : {d.till, 0}
+      stop = step[0] >= d.till ? w - 1 : (((step[0] - d.from).to_f64 / d.length.to_f64) * w.to_f64).floor.to_i
+      if step[0] >= d.from
+        k = at
+        while k <= stop && k < w
+          @sky[k] = count if count > @sky[k]
+          k += 1
+        end
+        at = stop if stop > at
+      end
+      break if step[0] >= d.till
+      count = step[1]
+      @sky[at] = count if step[0] >= d.from && count > @sky[at]
+      i += 1
+    end
+    @sky.each do |n|
+      @most = n if n > @most
+      @least = n if n > 0 && (@least == 0 || n < @least)
+    end
+  end
+
+  # The skyline over the base line, high units at its highest.
+  def skyline(x : Float32, y : Float32, high : Float32) : Shape
+    s = Shape.new
+    s.move_to(x, y)
+    last = -1
+    top = y
+    @sky.each_with_index do |n, i|
+      next if n == last
+      last = n
+      s.line_to(x + i.to_f32, top)
+      top = n == 0 ? y : y - (LEAST_H + (high - LEAST_H) * sky_share(n, @least, @most)) * @grown
+      s.line_to(x + i.to_f32, top)
+    end
+    s.line_to(x + @sky.size.to_f32, top)
+    s.line_to(x + @sky.size.to_f32, y)
+    s.close
+  end
+
+  pub def draw(c : Canvas) : Nil
+    d = @day
+    return if d.nil?
+    p = @palette.call
+    b = bounds
+    y = base_y
+    make_sky(d, b.w.floor.to_i)
+    x = handle_x
+    if @most > 0
+      shape = skyline(b.x, y - BASE_W / 2_f32, b.h - HANDLE_UP - TIMES_H - TIMES_GAP - KNOB / 2_f32)
+      fill = p.contrast? ? p.text : raised(p, SKY_SHADE)
+      c.push_clip(Rect.new(b.x, b.y, x - b.x, b.h))
+      c.fill_shape(shape, fill)
+      c.pop_clip
+      c.push_clip(Rect.new(x, b.y, b.x + b.w - x, b.h))
+      c.fill_shape(shape, Theme.faded(fill, AFTER_SHARE))
+      c.pop_clip
+      draw_naps(c, p, d, b, y)
+    end
+    c.fill_round_rect(Rect.new(b.x, y - BASE_W / 2_f32, b.w, BASE_W), BASE_W / 2_f32, raised(p, BASE_SHADE))
+    draw_times(c, p, d, y)
+    draw_pointer(c, p, b, y, x)
+    hand = p.contrast? ? p.menu_selection : p.brand
+    c.fill_rect(Rect.new(x - 1_f32, b.y, 2_f32, y - b.y), hand)
+    grip = pressed ? KNOB + 4_f32 : (hovered ? KNOB + 2_f32 : KNOB)
+    knob = Rect.new(x - grip / 2_f32, y - grip / 2_f32, grip, grip)
+    c.fill_round_rect(knob, grip / 2_f32, hand)
+    c.stroke_round_rect(knob.inset(-3_f32), grip / 2_f32 + 3_f32, p.theme.focus_ring, 2_f32) if focused && @ring && !pressed
+  end
+
+  # Where the PC slept the skyline is fainter: the ground lies over it.
+  def draw_naps(c : Canvas, p : Palette, d : RewindDay, b : Rect, y : Float32) : Nil
+    week = @week
+    return if week.nil?
+    week.naps.times do |i|
+      nap = week.nap(i)
+      next if nap[1] <= d.from || nap[0] >= d.till
+      x0 = x_of(nap[0].to_f64)
+      x1 = x_of(nap[1].to_f64)
+      c.fill_rect(Rect.new(x0, b.y + HANDLE_UP, x1 - x0, y - b.y - HANDLE_UP), Theme.faded(p.surface, 1_f32 - SLEPT_SHARE)) if x1 - x0 >= 1_f32
+    end
+  end
+
+  def draw_times(c : Canvas, p : Palette, d : RewindDay, y : Float32) : Nil
+    font = times_font
+    top = y + KNOB / 2_f32 + TIMES_GAP
+    ticks_of(d, bounds.w, APART).each do |t|
+      text = clock_text(t[0])
+      w = c.measure(text, font).w
+      x = (bounds.x + t[1] - w / 2_f32).clamp(bounds.x, bounds.x + bounds.w - w)
+      c.text(x.round, top, text, p.muted, font)
+      c.fill_rect(Rect.new((bounds.x + t[1]).round, y + 1_f32, 1_f32, 4_f32), raised(p, BASE_SHADE))
+    end
+  end
+
+  # The time under the pointer, while it is over the line and does not hold the handle.
+  def draw_pointer(c : Canvas, p : Palette, b : Rect, y : Float32, handle : Float32) : Nil
+    return if @pointer < 0_f32 || !hovered || pressed
+    x = @pointer.clamp(b.x, b.x + b.w)
+    return if (x - handle).abs < KNOB
+    c.fill_rect(Rect.new(x.round, b.y + HANDLE_UP, 1_f32, y - b.y - HANDLE_UP), Theme.faded(p.muted, 0.6_f32))
+    font = times_font
+    text = clock_text(moment_at(x))
+    size = c.measure(text, font)
+    box = Rect.new((x - size.w / 2_f32 - 7_f32).clamp(b.x, b.x + b.w - size.w - 14_f32).round, b.y - 14_f32, size.w + 14_f32, 21_f32)
+    c.fill_round_rect(box, 6_f32, raised(p, SKY_SHADE))
+    c.text(box.x + 7_f32, box.y + ((box.h - c.line_height(font)) / 2_f32).round, text, p.text, font)
+  end
+end
+
+# What stands on the page: its ground, which is the new tab's, this far toward the text.
+pub def raised(p : Palette, share : Float32) : Color
+  Theme.mix(p.surface, p.text, share)
+end

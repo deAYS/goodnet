@@ -1,0 +1,592 @@
+# The card that chooses the search engine, opened from "Search engine…" in the command bar: the six
+# engines and Custom as radio rows, and for Custom a name, an https address with one %s and a
+# keyword, checked as they are typed. A kept popup under the ⋯ button that never takes the
+# keyboard; the window hands it the keys and the typed text (BookmarkKeys). Picking an engine
+# applies it everywhere at once and closes the card; Use does the same for the custom one and
+# waits while it has a problem, which is said in words under the fields. Enter on a focused
+# row or button presses it, Escape and a click outside change nothing. A private window shows
+# the engine in use and one line saying it cannot be changed there.
+
+module src/frame/engine_card
+
+import github.com/tuntii/kilim/kilim/geom::{Rect, Size}
+import github.com/tuntii/kilim/kilim/canvas::{Canvas}
+import github.com/tuntii/kilim/kilim/widget::{Widget, Context}
+import github.com/tuntii/kilim/kilim/event::*
+import github.com/tuntii/kilim/kilim/popup::{Popup}
+import src/app/browser_window::{BrowserWindow, BookmarkKeys}
+import src/app/native::{tick_ms}
+import src/app/guests::{Guests}
+import src/frame/bookmark_card::{CardField, CardAction}
+import src/frame/card_keys::{VK_RETURN, VK_ESCAPE, VK_TAB, VK_SPACE, VK_UP, VK_DOWN, edit_key}
+import src/frame/consent_card::{CLICK_DELAY_MS}
+import src/frame/dialog_card::{message_lines}
+import src/frame/palette::{Palette}
+import src/frame/text_fit::{fit_text}
+import src/search/custom_check::{CustomProblem, custom_problem, NAME_MAX, TEMPLATE_MAX}
+import src/search/engines::{Engine, CustomEngine, ENGINES, ENGINE_IDS, CUSTOM_ID}
+
+pub ENGINE_HEADING = "Search engine"
+pub CUSTOM_LABEL = "Custom…"
+pub READ_ONLY_NOTE = "A private window uses the search engine chosen in a normal window and cannot change it."
+pub ENGINE_W = 340_f32
+PAD = 16_f32
+HEAD_GAP = 10_f32
+ROW_H = 30_f32
+ROW_RADIUS = 7_f32
+DOT = 16_f32
+LABEL_W = 62_f32
+COL_GAP = 10_f32
+ROW_GAP = 8_f32
+FIELD_H = 30_f32
+FOOT_GAP = 12_f32
+FOOT_PAD = 14_f32
+BUTTON_GAP = 8_f32
+MESSAGE_LINES = 3
+SAVE_NOTE = "The choice could not be written to settings.json and holds until goodnet ends."
+
+# One engine of the list, with a radio mark at its left and its keyword at its right.
+pub class EngineRow < Widget
+  getter id : String
+  property label : String
+  property hint : String = ""
+  property checked : Bool = false
+  @palette : -> Palette
+  @action : Proc(Nil)
+  @live : Proc(Bool)
+
+  def initialize(@id : String, @label : String, @palette : -> Palette, @live : Proc(Bool), @action : Proc(Nil))
+  end
+
+  pub def focusable? : Bool
+    @live.call
+  end
+
+  pub def focus_changed : Nil
+    invalidate
+  end
+
+  pub def press : Nil
+    @action.call
+  end
+
+  pub def preferred(c : Canvas) : Size
+    Size.new(0_f32, ROW_H)
+  end
+
+  pub def handle(e : Event, ui : Context) : Bool
+    case e
+    when MouseDown
+      return false unless e.button.left?
+      self.pressed = true
+      true
+    when MouseUp
+      return false unless pressed
+      self.pressed = false
+      press if bounds.contains?(e.x, e.y)
+      true
+    when KeyDown
+      return false unless e.key.space?
+      press unless e.repeat
+      true
+    else
+      false
+    end
+  end
+
+  pub def draw(c : Canvas) : Nil
+    p = @palette.call
+    b = bounds
+    c.fill_round_rect(b, ROW_RADIUS, p.theme.row_selected) if (hovered || pressed || focused) && @live.call
+    mid = b.y + (b.h - DOT) / 2
+    mark = Rect.new(b.x + 8, mid, DOT, DOT)
+    ink = @checked ? p.primary : p.muted
+    c.stroke_round_rect(mark, DOT / 2, ink)
+    c.fill_round_rect(mark.inset(4_f32), (DOT - 8_f32) / 2, ink) if @checked
+    tx = b.x + 8 + DOT + 10
+    ty = b.y + ((b.h - c.line_height) / 2).round
+    hw = @hint.empty? ? 0_f32 : c.measure(@hint).w
+    room = b.x + b.w - 10 - hw - 8 - tx
+    c.text(tx, ty, fit_text(c, @label, room, @checked), p.text, @checked)
+    c.text(b.x + b.w - 10 - hw, ty, @hint, p.muted) unless @hint.empty?
+  end
+end
+
+pub class EngineCard < Widget
+  # The card opened last, for tests.
+  @@shown : EngineCard? = nil
+  @@clock : Proc(Int64) = -> { tick_ms }
+
+  getter rows : Array(EngineRow)
+  getter name : CardField
+  getter address : CardField
+  getter keyword : CardField
+  getter cancel_button : CardAction
+  getter use_button : CardAction
+  getter popup : Popup?
+  # The line under the custom fields, "" when there is none.
+  getter message : String = ""
+  # Which field is ringed (0 Name, 1 Address, 2 Keyword), -1 for none. The rings are set as the
+  # card draws: an edit of a field clears its own ring, after this card has looked at it.
+  getter bad_field : Int32 = -1
+  @window : BrowserWindow
+  @palette : -> Palette
+  @read_only : Bool
+  @editing : Bool = false
+  @touched : Array(Bool) = [false, false, false]
+  @problem : Tuple(CustomProblem, String)? = nil
+  @opened : Int64 = 0_i64
+  @settled : Bool = false
+
+  # The time in milliseconds the click guard measures by; tests replace it.
+  pub def self.clock=(f : Proc(Int64)) : Nil
+    @@clock = f
+  end
+
+  pub def self.shown : EngineCard?
+    @@shown
+  end
+
+  # Opens the card under the anchor (window units: the ⋯ button's place); its right edge
+  # follows the anchor's.
+  pub def self.open(window : BrowserWindow, anchor : Rect) : EngineCard
+    card = EngineCard.new(window)
+    card.opened_now
+    at = Rect.new(anchor.x + anchor.w - ENGINE_W, anchor.y, ENGINE_W, anchor.h)
+    p = Popup.open(window.window, card, at, keep: true, theme: window.popup_theme)
+    p.pointer_highlights = false
+    card.popup = p
+    @@shown = card
+    keys = BookmarkKeys.new(
+      p,
+      -> { p.open? && Popup.current(window.window) == p },
+      ->(vk : Int32, shift : Bool, ctrl : Bool, repeat : Bool) { card.key(vk, shift, ctrl, repeat) },
+      ->(s : String) { card.text(s) },
+      ->(note : Bool) { card.cancel; nil },
+      -> { card.ime_caret },
+      -> { card.model_changed })
+    window.bookmark_keys = keys
+    p.on_closed do
+      @@shown = nil if @@shown == card
+      window.bookmark_keys = nil if window.bookmark_keys == keys
+      window.window.ime_caret = nil
+      window.card_closed
+      nil
+    end
+    window.guard_popup(p)
+    window.window.ime_caret = -> { card.ime_caret }
+    card.focus_start
+    card
+  end
+
+  def initialize(@window : BrowserWindow)
+    @popup = nil
+    @read_only = @window.private?
+    palette = -> { @window.title_bar.palette }
+    @palette = palette
+    live = -> { !@read_only }
+    @rows = [] of EngineRow
+    ENGINES.each_with_index do |e, i|
+      id = ENGINE_IDS[i]
+      row = EngineRow.new(id, e.name, palette, live, -> { pick(id) })
+      row.hint = e.keyword
+      @rows << row
+    end
+    @rows << EngineRow.new(CUSTOM_ID, CUSTOM_LABEL, palette, live, -> { pick(CUSTOM_ID) })
+    saved = @window.engine_setting.custom
+    @name = CardField.new(palette, "Name", saved ? saved.name : "", ->(s : String) { edited(0) })
+    @name.max_chars = NAME_MAX
+    @address = CardField.new(palette, "https://example.com/?q=%s", saved ? saved.template : "", ->(s : String) { edited(1) })
+    @address.max_bytes = TEMPLATE_MAX
+    @keyword = CardField.new(palette, "Keyword", saved ? saved.keyword : "", ->(s : String) { edited(2) })
+    @keyword.max_chars = 12
+    @cancel_button = CardAction.new("Cancel", false, palette, -> { ready? }, -> { true }, -> { cancel })
+    @use_button = CardAction.new("Use", true, palette, -> { ready? }, -> { @problem.nil? }, -> { use })
+    refresh_rows
+    @editing = @window.engine_setting.id == CUSTOM_ID && !@read_only
+    check
+    all.each { |w| w.parent = self }
+  end
+
+  pub def popup=(p : Popup) : Nil
+    @popup = p
+  end
+
+  pub def opened_now : Nil
+    @opened = @@clock.call
+  end
+
+  # Whether a press counts yet.
+  pub def ready? : Bool
+    @@clock.call - @opened >= CLICK_DELAY_MS
+  end
+
+  pub def read_only? : Bool
+    @read_only
+  end
+
+  # Whether the fields of the custom engine are showing.
+  pub def editing? : Bool
+    @editing
+  end
+
+  # The engine chosen now, by its name in settings.json.
+  pub def chosen : String
+    @window.engine_setting.id
+  end
+
+  def all : Array(Widget)
+    list = [] of Widget
+    @rows.each { |r| list << r }
+    list << @name << @address << @keyword << @cancel_button << @use_button
+    list
+  end
+
+  # The widgets Tab goes through, and the ones that show.
+  def parts : Array(Widget)
+    list = [] of Widget
+    @rows.each { |r| list << r } unless @read_only
+    if @editing
+      list << @name << @address << @keyword << @cancel_button << @use_button
+    end
+    list
+  end
+
+  pub def children : Array(Widget)
+    list = [] of Widget
+    @rows.each { |r| list << r }
+    if @editing
+      list << @name << @address << @keyword << @cancel_button << @use_button
+    end
+    list
+  end
+
+  def refresh_rows : Nil
+    setting = @window.engine_setting
+    @rows.each { |r| r.checked = r.id == setting.id }
+    if saved = setting.custom
+      custom = @rows.last
+      custom.label = saved.name
+      custom.hint = saved.keyword
+    end
+  end
+
+  # --- the custom engine ---
+
+  # What the fields hold.
+  pub def typed : CustomEngine
+    CustomEngine.new(@name.text.strip, @address.text.strip, @keyword.text.strip)
+  end
+
+  # What is wrong with the engine typed, whether or not the line shows it yet.
+  pub def problem : Tuple(CustomProblem, String)?
+    @problem
+  end
+
+  def owner_of(a : String) : String?
+    b = @window.bookmarks
+    return nil unless b
+    n = b.by_alias(a)
+    n ? (Guests.on? ? "another bookmark" : n.title) : nil
+  end
+
+  def field_of(kind : CustomProblem) : Int32
+    case kind
+    when CustomProblem::Name, CustomProblem::Private then 0
+    when CustomProblem::Keyword then 2
+    else                             1
+    end
+  end
+
+  def edited(i : Int32) : Nil
+    @touched[i] = true
+    check
+    resized
+  end
+
+  # Finds what is wrong with the fields and shows it once the field it is about was typed in.
+  def check : Nil
+    @problem = custom_problem(typed, ->(a : String) { owner_of(a) })
+    @message = ""
+    @bad_field = -1
+    if pr = @problem
+      i = field_of(pr[0])
+      if @touched[i]
+        @message = pr[1]
+        @bad_field = i
+      end
+    elsif @window.engine_setting.save_failed?
+      @message = SAVE_NOTE
+    end
+  end
+
+  # --- choosing ---
+
+  def pick(id : String) : Nil
+    return if @settled || @read_only || !ready?
+    if id == CUSTOM_ID
+      show_custom
+      return
+    end
+    @settled = true
+    @window.choose_engine(id)
+    shut
+  end
+
+  def show_custom : Nil
+    return if @editing
+    @editing = true
+    check
+    resized
+    focus_field(@name)
+    @name.select_all
+  end
+
+  # Uses the engine typed; with a problem it shows it and stays.
+  pub def use : Nil
+    return if @settled || @read_only
+    if @problem
+      @touched = [true, true, true]
+      check
+      resized
+      return
+    end
+    @settled = true
+    if bad = @window.choose_custom(typed)
+      @settled = false
+      @problem = bad
+      @touched[field_of(bad[0])] = true
+      check
+      @message = bad[1]
+      resized
+      return
+    end
+    shut
+  end
+
+  pub def cancel : Nil
+    return if @settled
+    @settled = true
+    shut
+  end
+
+  # The bookmarks changed: an alias may now clash with the keyword, or have stopped to.
+  pub def model_changed : Nil
+    return if @settled
+    check
+    resized
+  end
+
+  def shut : Nil
+    if p = @popup
+      p.close("search engine card closed") if p.open?
+    end
+  end
+
+  def resized : Nil
+    invalidate
+    if p = @popup
+      p.refit if p.open?
+    end
+  end
+
+  # --- keys and text ---
+
+  def focus_field(w : Widget) : Nil
+    p = @popup
+    return unless p
+    p.window.ui.focus(w)
+    invalidate
+    @window.window.text_input_changed
+  end
+
+  # The row of the engine in use has the keys at first.
+  pub def focus_start : Nil
+    return if @read_only
+    row = @rows.find { |r| r.checked } || @rows.first
+    focus_field(row)
+  end
+
+  pub def focused_widget : Widget?
+    p = @popup
+    p ? p.window.ui.focused : nil
+  end
+
+  def text_focused? : Bool
+    focused_widget.is_a?(CardField)
+  end
+
+  def move_focus(forward : Bool) : Nil
+    list = parts
+    return if list.empty?
+    f = focused_widget
+    i = f ? list.index(f) : nil
+    j = i.nil? ? 0 : (i + (forward ? 1 : list.size - 1)) % list.size
+    focus_field(list[j])
+    t = list[j]
+    t.select_all if t.is_a?(CardField)
+  end
+
+  # Up and Down move along the rows.
+  def move_row(down : Bool) : Nil
+    f = focused_widget
+    i = f.is_a?(EngineRow) ? @rows.index(f) : nil
+    return if i.nil?
+    j = down ? i + 1 : i - 1
+    focus_field(@rows[j]) if j >= 0 && j < @rows.size
+  end
+
+  # A key the window hands the card. True if the card took it.
+  pub def key(vk : Int32, shift : Bool, ctrl : Bool, repeat : Bool) : Bool
+    p = @popup
+    return false unless p && p.open?
+    case vk
+    when VK_RETURN
+      unless repeat
+        f = focused_widget
+        if @read_only
+          cancel
+        elsif f.is_a?(EngineRow)
+          f.press
+        elsif f.is_a?(CardAction)
+          f.press
+        else
+          use
+        end
+      end
+      return true
+    when VK_ESCAPE
+      cancel unless repeat
+      return true
+    when VK_TAB
+      move_focus(!shift)
+      return true
+    when VK_SPACE
+      return true if text_focused?
+      f = focused_widget
+      if f.is_a?(EngineRow)
+        f.press unless repeat
+      elsif f.is_a?(CardAction)
+        f.press unless repeat
+      end
+      return true
+    when VK_DOWN
+      move_row(true)
+      return true
+    when VK_UP
+      move_row(false)
+      return true
+    end
+    return false unless text_focused?
+    code = edit_key(vk, shift, ctrl)
+    return false unless code
+    p.window.inject(KeyDown.new(code, Mods.new(shift: shift, primary: ctrl, word: ctrl), repeat))
+    true
+  end
+
+  # Typed text for the field that has the keys. True if one took it.
+  pub def text(s : String) : Bool
+    p = @popup
+    return false unless p
+    p.text(s)
+  end
+
+  pub def ime_caret : Rect?
+    p = @popup
+    return nil unless p && p.open?
+    f = p.window.ui.focused
+    return nil unless f.is_a?(CardField)
+    r = f.caret_rect
+    return nil unless r
+    o = p.origin
+    Rect.new(r.x + o[0] + 1, r.y + o[1] + 1, r.w, r.h)
+  end
+
+  # --- layout ---
+
+  def lines_in(c : Canvas, text : String) : Array(String)
+    return [] of String if text.empty?
+    message_lines(c, text, ENGINE_W - 2 - 2 * PAD, MESSAGE_LINES)
+  end
+
+  def head_h(c : Canvas) : Float32
+    c.line_height
+  end
+
+  def note_lines(c : Canvas) : Array(String)
+    @read_only ? lines_in(c, READ_ONLY_NOTE) : [] of String
+  end
+
+  def message_h(c : Canvas) : Float32
+    n = lines_in(c, @message).size
+    n == 0 ? 0_f32 : n * (c.line_height + 1) + ROW_GAP
+  end
+
+  # Where each part starts, from the card's top: the rows, the fields, the foot, the whole.
+  def plan(c : Canvas) : Array(Float32)
+    rows = PAD + head_h(c) + HEAD_GAP
+    after = rows + @rows.size * ROW_H
+    fields = after + ROW_GAP
+    y = after
+    if @editing
+      y = fields + 3 * (FIELD_H + ROW_GAP) + message_h(c)
+      foot = y + FOOT_GAP - ROW_GAP
+      y = foot + FIELD_H + FOOT_PAD
+    else
+      foot = y
+      y = after + FOOT_PAD
+    end
+    n = note_lines(c).size
+    y += n * (c.line_height + 1) + ROW_GAP if n > 0
+    [rows, fields, foot, y]
+  end
+
+  pub def preferred(c : Canvas) : Size
+    Size.new(ENGINE_W - 2, plan(c)[3])
+  end
+
+  pub def layout(r : Rect, c : Canvas) : Nil
+    super
+    m = plan(c)
+    @rows.each_with_index do |row, i|
+      row.place(Rect.new(r.x + 6, r.y + m[0] + i * ROW_H, r.w - 12, ROW_H), c)
+    end
+    fx = r.x + PAD + LABEL_W + COL_GAP
+    fw = r.x + r.w - PAD - fx
+    if @editing
+      @name.place(Rect.new(fx, r.y + m[1], fw, FIELD_H), c)
+      @address.place(Rect.new(fx, r.y + m[1] + FIELD_H + ROW_GAP, fw, FIELD_H), c)
+      @keyword.place(Rect.new(fx, r.y + m[1] + 2 * (FIELD_H + ROW_GAP), fw, FIELD_H), c)
+      uw = @use_button.preferred(c).w
+      cw = @cancel_button.preferred(c).w
+      @use_button.place(Rect.new(r.x + r.w - PAD - uw, r.y + m[2], uw, FIELD_H), c)
+      @cancel_button.place(Rect.new(r.x + r.w - PAD - uw - BUTTON_GAP - cw, r.y + m[2], cw, FIELD_H), c)
+    end
+  end
+
+  pub def draw(c : Canvas) : Nil
+    p = @palette.call
+    b = bounds
+    lh = c.line_height
+    m = plan(c)
+    c.fill_rect(b, p.menu)
+    [@name, @address, @keyword].each_with_index { |f, i| f.bad = i == @bad_field }
+    c.text(b.x + PAD, b.y + PAD, ENGINE_HEADING, p.text, true)
+    @rows.each { |row| row.draw(c) }
+    if @editing
+      labels = ["Name", "Address", "Keyword"]
+      3.times do |i|
+        c.text(b.x + PAD, b.y + m[1] + i * (FIELD_H + ROW_GAP) + ((FIELD_H - lh) / 2).round, labels[i], p.muted)
+      end
+      [@name, @address, @keyword, @cancel_button, @use_button].each { |w| w.draw(c) }
+      top = b.y + m[1] + 3 * (FIELD_H + ROW_GAP)
+      ink = @problem.nil? ? p.muted : p.warn
+      lines_in(c, @message).each_with_index { |l, i| c.text(b.x + PAD, top + i * (lh + 1), l, ink) }
+    end
+    note = note_lines(c)
+    unless note.empty?
+      top = b.y + m[3] - FOOT_PAD - note.size * (lh + 1)
+      note.each_with_index { |l, i| c.text(b.x + PAD, top + i * (lh + 1), l, p.muted) }
+    end
+  end
+end

@@ -1,0 +1,259 @@
+# WebView2 through wvshim in a kilim window: the runtime reports its version, a page
+# loads and reports its title, a navigation to a host that does not exist reports
+# failure, the page is drawn over kilim's swap chain, a hidden page reads its
+# visibility as hidden and a shown one as visible, and views closed (one while it is
+# still being created) stay silent and are released. Prints `web_view ok` and exits 0,
+# or the reason and 1.
+
+@[Unsafe("reads the test window's pixels through GDI")]
+module tests/web/web_view_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/process::{Process}
+import std/random::{Random}
+import github.com/tuntii/kilim
+import github.com/tuntii/kilim/kilim/win32::*
+import src/web/web_view::{WebEnv, WebView}
+import src/web/shim::{Registry, hwnd_of}
+
+TITLE_URL = "data:text/html,<title>goodnet-ok</title>"
+BAD_URL   = "https://nonexistent.invalid/"
+GREEN_URL = "data:text/html,<style>body{background:rgb(0,255,0)}</style>"
+GREEN     = 0x00FF00_u32
+# Titles itself with its visibility whenever that changes.
+VIS_URL   = "data:text/html,<script>document.addEventListener('visibilitychange',()=>{document.title=document.visibilityState})</script>"
+
+@[Link("user32")]
+lib LibCapture
+  fun PrintWindow(hwnd : Void*, dc : Void*, flags : UInt32) : Int32
+end
+
+@[Link("dwmapi")]
+lib LibCompose
+  fun DwmFlush : Int32
+end
+
+def fail(why : String) : NoReturn
+  puts "web_view FAIL: #{why}"
+  exit 1
+end
+
+def client_size(hwnd : Void*) : Tuple(Int32, Int32)
+  r = LibWin::RectI.new
+  LibWin.GetClientRect(hwnd, pointerof(r))
+  {r.right - r.left, r.bottom - r.top}
+end
+
+# The client area as DWM composes it, child windows included
+# (PW_CLIENTONLY | PW_RENDERFULLCONTENT): the pixel at (x, y) as 0xRRGGBB.
+def screen_pixel(hwnd : Void*, x : Int32, y : Int32) : UInt32
+  w, h = client_size(hwnd)
+  screen = LibWin.GetDC(null)
+  mem = LibWin.CreateCompatibleDC(screen)
+  LibWin.ReleaseDC(null, screen)
+  bmi = LibWin::BitmapInfoHeader.new
+  bmi.size = 40_u32
+  bmi.width = w
+  bmi.height = -h
+  bmi.planes = 1_u16
+  bmi.bit_count = 32_u16
+  bits = null
+  dib = LibWin.CreateDIBSection(mem, pointerof(bmi), 0_u32, pointerof(bits), null, 0_u32)
+  fail("CreateDIBSection") if dib.address == 0
+  old = LibWin.SelectObject(mem, dib)
+  LibCompose.DwmFlush
+  fail("PrintWindow") if LibCapture.PrintWindow(hwnd, mem, 3_u32) == 0
+  p = bits.as(UInt32*)[y * w + x] & 0xFFFFFF_u32
+  LibWin.SelectObject(mem, old)
+  LibWin.DeleteObject(dib)
+  LibWin.DeleteDC(mem)
+  p
+end
+
+def hex(p : UInt32) : String
+  "#" + p.to_s(16).rjust(6, '0')
+end
+
+class WebTest
+  @env : WebEnv?
+  @view : WebView?
+
+  def initialize(@win : Kilim::Window::Window, @dir : String)
+    @env = nil
+    @view = nil
+    @stage = 0
+    @titled = false
+    @loaded = false
+    @title_timer = 0
+    @polls = 0
+    @kilim_pixel = 0_u32
+  end
+
+  def start : Nil
+    @title_timer = @win.after(20000) { fail("no title goodnet-ok and successful navigation within 20 s"); nil }
+    WebEnv.create(@dir) do |env, err|
+      fail("WebEnv.create failed: #{err}") unless env
+      @env = env
+      WebView.create(env, hwnd_of(@win)) do |v|
+        fail("WebView.create gave no view") unless v
+        first_view(v)
+        nil
+      end
+      nil
+    end
+  end
+
+  def view : WebView
+    v = @view
+    fail("no view") unless v
+    v
+  end
+
+  def env : WebEnv
+    e = @env
+    fail("no environment") unless e
+    e
+  end
+
+  def first_view(v : WebView) : Nil
+    @view = v
+    w, h = client_size(@win.handle)
+    # Kilim's own drawing, before the page covers it.
+    @kilim_pixel = screen_pixel(@win.handle, w // 2, h // 2)
+    v.place(0, 0, w, h)
+    v.on_title { |t| title(t); nil }
+    v.on_nav_done { |ok, url, _id| nav_done(ok, url); nil }
+    @stage = 1
+    v.navigate(TITLE_URL)
+  end
+
+  def title(t : String) : Nil
+    fail("on_title(#{t.inspect}) after close") if @stage >= 7
+    if @stage == 5 && t == "hidden"
+      fail("visible? is true after visible = false") if view.visible?
+      @stage = 6
+      view.visible = true
+      fail("visible? is false after visible = true") unless view.visible?
+      return
+    end
+    if @stage == 6 && t == "visible"
+      puts "visibility: hidden after visible = false, visible after visible = true"
+      close_case
+      return
+    end
+    return unless @stage == 1 && t == "goodnet-ok"
+    @titled = true
+    title_case_done
+  end
+
+  def nav_done(ok : Bool, url : String) : Nil
+    # The error page for the missing host may report its failure again.
+    return if @stage >= 3 && !ok && url == BAD_URL
+    case @stage
+    when 1
+      fail("navigation to the title page failed (#{url})") unless ok
+      @loaded = true
+      title_case_done
+    when 2
+      fail("navigation to #{BAD_URL} reported success") if ok
+      puts "bad host: on_nav_done(false, #{url})"
+      @stage = 3
+      view.navigate(GREEN_URL)
+    when 3
+      fail("navigation to the green page failed (#{url})") unless ok
+      @stage = 4
+      poll_green
+    when 5
+      fail("navigation to the visibility page failed") unless ok
+      fail("visible? is false on a new view") unless view.visible?
+      view.visible = false
+    else
+      fail("on_nav_done(#{ok}, #{url}) in stage #{@stage}")
+    end
+  end
+
+  def title_case_done : Nil
+    return unless @titled && @loaded
+    @win.cancel_timer(@title_timer)
+    puts "title: goodnet-ok"
+    @stage = 2
+    view.navigate(BAD_URL)
+  end
+
+  # The page paints a few frames after its navigation completes.
+  def poll_green : Nil
+    w, h = client_size(@win.handle)
+    p = screen_pixel(@win.handle, w // 2, h // 2)
+    if p == GREEN
+      fail("kilim's own pixel was already #{hex(GREEN)}") if @kilim_pixel == GREEN
+      puts "page over kilim: #{hex(p)} at #{w // 2},#{h // 2}, kilim's #{hex(@kilim_pixel)} before"
+      @stage = 5
+      view.navigate(VIS_URL)
+      return
+    end
+    @polls += 1
+    fail("the page centre is #{hex(p)}, expected #{hex(GREEN)}: the WebView2 child is not visible over kilim's drawing") if @polls > 50
+    @win.after(100) { poll_green; nil }
+  end
+
+  def close_case : Nil
+    @stage = 7
+    early = WebView.create(env, hwnd_of(@win)) do |_v|
+      fail("done fired for a view closed before it was ready")
+      nil
+    end
+    early.close
+    fail("closed? is false after close") unless early.closed?
+    v = view
+    v.close
+    fail("closed? is false after close") unless v.closed?
+    v.navigate(TITLE_URL)
+    v.reload
+    v.back
+    v.forward
+    v.place(0, 0, 10, 10)
+    v.parent_moved
+    v.close
+    @win.after(2000) { wait_released(0); nil }
+  end
+
+  # Both views send RELEASED once closed; the registry then holds nothing.
+  def wait_released(tries : Int32) : Nil
+    if Registry.size == 0
+      puts "close: no callback after close, both views released"
+      env.release
+      remove_dir(0)
+      return
+    end
+    fail("#{Registry.size} objects still registered 10 s after close") if tries > 80
+    @win.after(100) { wait_released(tries + 1); nil }
+  end
+
+  # The browser processes let go of the profile folder shortly after the release.
+  def remove_dir(tries : Int32) : Nil
+    Process.run("cmd.exe", ["/c", "rd", "/s", "/q", @dir])
+    if !Dir.exists?(@dir) || tries > 20
+      puts "temp folder left behind: #{@dir}" if Dir.exists?(@dir)
+      LibWin.PostMessageW(@win.handle, WM_CLOSE, 0_u64, 0_i64)
+      return
+    end
+    @win.after(250) { remove_dir(tries + 1); nil }
+  end
+end
+
+def main : Int32
+  version = WebEnv.runtime_version
+  fail("wv_runtime_version found no runtime") unless version
+  fail("runtime version #{version.inspect} does not start with a digit") unless version.size > 0 && version[0].digit?
+  puts "runtime: #{version}"
+  dir = File.join(Dir.tempdir, "goodnet-test-#{Random.rand(1_000_000_000)}")
+  win = Kilim.window("web_view_test", 300, 200, Kilim.column)
+  win.after(60000) { fail("the test did not finish within 60 s"); nil }
+  WebTest.new(win, dir).start
+  win.run
+  puts "web_view ok"
+  0
+end
+
+exit main

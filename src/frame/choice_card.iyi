@@ -1,0 +1,305 @@
+# A card that asks the user one question with a few buttons, in the dialog card's look: a
+# heading, plain paragraphs and a row of buttons, a kept popup near the top of the page
+# area. It is used where an agent needs the user's say: sharing a tab that has password or
+# payment fields, and what to do with an agent's tabs after Stop. The button that is safe
+# to press by accident is highlighted first, Tab and the arrows move, Enter chooses the
+# highlighted button and Escape chooses the safe one; presses on the buttons in the
+# first 400 ms are ignored. Another popup taking its place, or the window being
+# minimised, is the safe answer too.
+
+module src/frame/choice_card
+
+import github.com/tuntii/kilim/kilim/event::{KeyDown, Key, Mods}
+import github.com/tuntii/kilim/kilim/geom::{Rect, Size}
+import github.com/tuntii/kilim/kilim/canvas::{Canvas}
+import github.com/tuntii/kilim/kilim/widget::{Widget}
+import github.com/tuntii/kilim/kilim/popup::{Popup}
+import github.com/tuntii/kilim/kilim/wrap::{wrap}
+import src/app/browser_window::{BrowserWindow, CardKeys}
+import src/app/native::{tick_ms, client_pixels}
+import src/frame/consent_card::{CLICK_DELAY_MS}
+import src/frame/dialog_card::{CardButton, CARD_TOP, message_lines, place_buttons}
+import src/frame/palette::{Palette}
+
+pub CHOICE_W = 340_f32
+PAD = 16_f32
+HEAD_GAP = 8_f32
+PARA_GAP = 6_f32
+TEXT_GAP = 12_f32
+BUTTON_H = 32_f32
+BUTTON_GAP = 8_f32
+# A heading with a name in it (a file, a site, an agent) takes up to this many lines.
+HEAD_LINES = 3
+# The least gap between a card opened above a rect and that rect.
+pub CARD_CLEAR = 12_f32
+# A card in the page's corner stands this far from its edges.
+CORNER_IN = 16_f32
+
+# The size of the window's client area now, in units.
+def client_units(window : BrowserWindow) : Tuple(Float32, Float32)
+  px = client_pixels(window.window)
+  d = window.window.density
+  {px[0].to_f32 / d, px[1].to_f32 / d}
+end
+
+pub class ChoiceCard < Widget
+  # The card opened last, for tests.
+  @@shown : ChoiceCard? = nil
+  @@clock : Proc(Int64) = -> { tick_ms }
+
+  getter heading : String
+  getter paragraphs : Array(String)
+  getter buttons : Array(CardButton)
+  # The index of the button that is safe to press by accident.
+  getter safe : Int32
+  getter popup : Popup?
+  @answered : Bool = false
+  @opened : Int64 = 0_i64
+  # What choose gets when something else closes the card (another popup, a minimised
+  # window); the safe answer unless given.
+  @dismiss : Int32? = nil
+
+  # The time in milliseconds the card measures its delay by; tests replace it.
+  pub def self.clock=(f : Proc(Int64)) : Nil
+    @@clock = f
+  end
+
+  # Opens the card over the page area of the window. choose gets the index of the answer
+  # once; labels[0] is the main button. With above given (a rect of the page area), the card
+  # sits CARD_CLEAR over it when there is room, else below it, and never covers it. corner: it sits in the page area's lower
+  # right corner, away from a page's title and what is in its middle.
+  pub def self.open(window : BrowserWindow, heading : String, paragraphs : Array(String), labels : Array(String), safe : Int32, choose : Int32 -> Nil, dismiss : Int32? = nil, above : Rect? = nil, corner : Bool = false) : ChoiceCard
+    palette = -> { window.title_bar.palette }
+    card = ChoiceCard.new(heading, paragraphs, labels, safe, palette, choose)
+    card.dismiss = dismiss
+    card.opened_now
+    area = window.page_area
+    w = CHOICE_W
+    anchor = Rect.new(area.x + ((area.w - w) / 2).round, area.y + CARD_TOP, w, 0_f32)
+    below = true
+    if a = above
+      anchor = Rect.new(anchor.x, a.y - CARD_CLEAR, w, a.h + CARD_CLEAR)
+      below = false
+    end
+    follow : (-> Rect?)? = nil
+    if corner
+      # Asked for again as the window gets another size, which is before the page area has it: what the area leaves free at the
+      # window's edges stays the same.
+      size = client_units(window)
+      right = size[0] - area.x - area.w + CORNER_IN
+      under = size[1] - area.y - area.h + CORNER_IN
+      anchor = card.corner_of(window, right, under)
+      follow = -> { card.corner_of(window, right, under).as(Rect?) }
+    end
+    p = Popup.open(window.window, card, anchor, below: below, keep: true, anchor_now: follow)
+    card.popup = p
+    @@shown = card
+    keys = CardKeys.new(
+      p,
+      -> { p.open? && Popup.current(window.window) == p },
+      -> { card.choose_highlighted },
+      -> { card.finish(safe) },
+      ->(forward : Bool) { card.move(forward) })
+    window.card_keys = keys
+    p.on_closed do
+      @@shown = nil if @@shown == card
+      window.card_keys = nil if window.card_keys == keys
+      card.closed
+      nil
+    end
+    window.guard_popup(p)
+    p.window.ui.focus(card.buttons[safe])
+    window.take_card_focus
+    card
+  end
+
+  # Where the card sits in the window's lower right corner, so far from its edges.
+  def corner_of(window : BrowserWindow, right : Float32, under : Float32) : Rect
+    size = client_units(window)
+    y = size[1] - under - preferred(window.window.canvas).h - 2
+    Rect.new(size[0] - right - CHOICE_W, y < 0 ? 0_f32 : y, CHOICE_W, 0_f32)
+  end
+
+  pub def self.shown : ChoiceCard?
+    @@shown
+  end
+
+  def initialize(@heading : String, @paragraphs : Array(String), labels : Array(String), @safe : Int32, @palette : -> Palette, @choose : Int32 -> Nil)
+    @popup = nil
+    @buttons = [] of CardButton
+    labels.each_with_index do |label, i|
+      @buttons << CardButton.new(label, i == 0, @palette, -> { pressed(i) })
+    end
+    @buttons.each { |b| b.parent = self }
+  end
+
+  pub def popup=(p : Popup) : Nil
+    @popup = p
+  end
+
+  # Other words while the card is up: it takes the height they need.
+  pub def paragraphs=(said : Array(String)) : Nil
+    return if said == @paragraphs || @answered
+    @paragraphs = said
+    invalidate
+    if p = @popup
+      p.refit if p.open?
+    end
+  end
+
+  pub def dismiss=(i : Int32?) : Nil
+    @dismiss = i
+  end
+
+  def opened_now : Nil
+    @opened = @@clock.call
+  end
+
+  pub def answered? : Bool
+    @answered
+  end
+
+  # Whether the card takes presses on its buttons yet.
+  pub def ready? : Bool
+    @@clock.call - @opened >= CLICK_DELAY_MS
+  end
+
+  def pressed(i : Int32) : Nil
+    finish(i) if ready?
+  end
+
+  # Enter: the answer of the highlighted button, the safe one when none is.
+  # Chooses button i as a press does, once the click guard has passed; for tests of the cards that use it.
+  pub def choose_index(i : Int32) : Nil
+    pressed(i)
+  end
+
+  pub def choose_highlighted : Nil
+    h = nil
+    if p = @popup
+      h = p.highlighted
+    end
+    @buttons.each_with_index do |b, i|
+      if h && h == b
+        # A key typed for the page as the card came must not choose more than the safe answer.
+        i == @safe ? finish(i) : pressed(i)
+        return
+      end
+    end
+    finish(@safe)
+  end
+
+  pub def move(forward : Bool) : Nil
+    if p = @popup
+      p.key(KeyDown.new(forward ? Key::Down : Key::Up, Mods.new)) if p.open?
+    end
+  end
+
+  def closed : Nil
+    finish(@dismiss || @safe)
+  end
+
+  # Gives the answer, once, and closes the card.
+  pub def finish(i : Int32) : Nil
+    return if @answered
+    @answered = true
+    @choose.call(i)
+    if p = @popup
+      p.close("choice card") if p.open?
+    end
+  end
+
+  # In the order they stand in, which Tab follows.
+  pub def children : Array(Widget)
+    in_order.map { |b| b.as(Widget) }
+  end
+
+  # The main button, the first answer, stands last.
+  def in_order : Array(CardButton)
+    @buttons[1, @buttons.size - 1] + [@buttons[0]]
+  end
+
+  pub def lines(c : Canvas) : Array(Array(String))
+    @paragraphs.map do |text|
+      chars = [] of Char
+      text.each_char { |ch| chars << ch }
+      wrap(c, text, CHOICE_W - 2 - 2 * PAD).map do |l|
+        String.build { |s| (l.start...l.stop).each { |i| s << chars[i] } }
+      end
+    end
+  end
+
+  # The heading's lines, drawn in bold.
+  pub def head_lines(c : Canvas) : Array(String)
+    message_lines(c, @heading, CHOICE_W - 2 - 2 * PAD, HEAD_LINES, true)
+  end
+
+  # From the card's top to its first paragraph.
+  def head_height(c : Canvas) : Float32
+    PAD + head_lines(c).size * c.line_height + HEAD_GAP
+  end
+
+  def text_height(c : Canvas) : Float32
+    lh = c.line_height
+    h = 0_f32
+    lines(c).each_with_index { |p, i| h += p.size * lh + (i > 0 ? PARA_GAP : 0_f32) }
+    h
+  end
+
+  # The buttons in rows that fit the card.
+  def rows(c : Canvas) : Array(Array(CardButton))
+    list = [] of Array(CardButton)
+    row = [] of CardButton
+    x = 0_f32
+    room = CHOICE_W - 2 - 2 * PAD
+    in_order.each do |b|
+      w = b.preferred(c).w
+      if !row.empty? && x + w > room
+        list << row
+        row = [] of CardButton
+        x = 0_f32
+      end
+      row << b
+      x += w + BUTTON_GAP
+    end
+    list << row unless row.empty?
+    list
+  end
+
+  pub def preferred(c : Canvas) : Size
+    n = rows(c).size
+    buttons = n * BUTTON_H + (n - 1) * BUTTON_GAP
+    Size.new(CHOICE_W - 2, head_height(c) + text_height(c) + TEXT_GAP + buttons + PAD)
+  end
+
+  pub def layout(r : Rect, c : Canvas) : Nil
+    super
+    y = r.y + head_height(c) + text_height(c) + TEXT_GAP
+    rows(c).each do |row|
+      place_buttons(c, row, r.x + r.w - PAD, y)
+      y += BUTTON_H + BUTTON_GAP
+    end
+  end
+
+  pub def draw(c : Canvas) : Nil
+    p = @palette.call
+    b = bounds
+    lh = c.line_height
+    # The popup window gives the card its rounded corners and its edge.
+    c.fill_rect(b, p.menu)
+    x = b.x + PAD
+    head_lines(c).each_with_index { |l, i| c.text(x, b.y + PAD + i * lh, l, p.text, true) }
+    y = b.y + head_height(c)
+    lines(c).each_with_index do |para, i|
+      y += PARA_GAP if i > 0
+      para.each do |l|
+        c.text(x, y, l, p.text)
+        y += lh
+      end
+    end
+    @buttons.each { |w| w.draw(c) }
+  end
+
+  @palette : -> Palette
+  @choose : Int32 -> Nil
+end

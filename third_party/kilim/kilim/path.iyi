@@ -1,0 +1,455 @@
+# Vector paths: lines, curves and arcs, filled or stroked, anti-aliased.
+#
+#     p = Kilim::Path::Path.new
+#     p.move_to(4, 10).line_to(9, 15).line_to(16, 5)       # a tick
+#     canvas.stroke_path(p, 1.5, color, x, y)
+#
+# A path is drawn the same on every backend: Canvas renders it here, in
+# software, to an image at the device's pixels (16 rows a pixel, exact across
+# it), keeps the image, and draws it. Moved by whole pixels, the same path in
+# the same colour is not rendered again, so icons cost a render once.
+
+module kilim/path
+
+import std/math::{Math}
+import kilim/geom::{Rect}
+
+# How an open stroke ends: flat at the end point, or rounded past it by half
+# the width. Joins are always round.
+pub enum LineCap
+  Butt
+  Round
+end
+
+MOVE  = 0_u8
+LINE  = 1_u8
+QUAD  = 2_u8
+CUBIC = 3_u8
+CLOSE = 4_u8
+
+# How far a flattened curve may stray from the true one, in device pixels.
+TOLERANCE = 0.05_f32
+# Rows sampled in each pixel row.
+SUB = 16
+
+pub class Path
+  @ops = [] of UInt8
+  @args = [] of Float32
+  @key : String? = nil
+  @open = false
+  @cx = 0_f32
+  @cy = 0_f32
+
+  # Nothing to draw: no line, curve or arc yet.
+  pub def empty? : Bool
+    @ops.none? { |o| o == LINE || o == QUAD || o == CUBIC }
+  end
+
+  pub def move_to(x : Float32, y : Float32) : Path
+    add(MOVE, [x, y])
+    @open = true
+    @cx = x
+    @cy = y
+    self
+  end
+
+  # A line from the current point; without one, the point becomes it.
+  pub def line_to(x : Float32, y : Float32) : Path
+    return move_to(x, y) unless @open
+    add(LINE, [x, y])
+    @cx = x
+    @cy = y
+    self
+  end
+
+  # A quadratic curve bending toward (cx, cy).
+  pub def quad_to(cx : Float32, cy : Float32, x : Float32, y : Float32) : Path
+    move_to(@cx, @cy) unless @open
+    add(QUAD, [cx, cy, x, y])
+    @cx = x
+    @cy = y
+    self
+  end
+
+  # A cubic curve with two control points.
+  pub def cubic_to(c1x : Float32, c1y : Float32, c2x : Float32, c2y : Float32, x : Float32, y : Float32) : Path
+    move_to(@cx, @cy) unless @open
+    add(CUBIC, [c1x, c1y, c2x, c2y, x, y])
+    @cx = x
+    @cy = y
+    self
+  end
+
+  # Part of the circle around (cx, cy), from angle `from` to `to` in radians
+  # (0 is +x; growing turns clockwise on screen, y down). A line joins the
+  # current point to its start; without a current point the arc starts there.
+  pub def arc(cx : Float32, cy : Float32, r : Float32, from : Float32, to : Float32) : Path
+    sx = cx + r * Math.cos(from).to_f32
+    sy = cy + r * Math.sin(from).to_f32
+    @open ? line_to(sx, sy) : move_to(sx, sy)
+    sweep = (to - from).to_f64
+    return self if sweep == 0 || r <= 0
+    n = Math.max(1, (sweep.abs / (Math::PI / 2)).ceil.to_i)
+    step = sweep / n
+    # A quarter or less as one cubic: control points k * r along the tangents.
+    k = 4.0 / 3.0 * Math.tan(step / 4)
+    a = from.to_f64
+    n.times do
+      b = a + step
+      ca = Math.cos(a)
+      sa = Math.sin(a)
+      cb = Math.cos(b)
+      sb = Math.sin(b)
+      cubic_to((cx + r * (ca - k * sa)).to_f32, (cy + r * (sa + k * ca)).to_f32,
+        (cx + r * (cb + k * sb)).to_f32, (cy + r * (sb - k * cb)).to_f32,
+        (cx + r * cb).to_f32, (cy + r * sb).to_f32)
+      a = b
+    end
+    self
+  end
+
+  # Ends the subpath with a line back to its start.
+  pub def close : Path
+    return self unless @open
+    add(CLOSE, [] of Float32)
+    @open = false
+    self
+  end
+
+  # The commands as text: equal paths, equal keys.
+  pub def key : String
+    if k = @key
+      return k
+    end
+    k = String.build do |io|
+      i = 0
+      @ops.each do |o|
+        io << o
+        n = arity(o)
+        n.times do |j|
+          io << ',' << @args[i + j]
+        end
+        i += n
+        io << ';'
+      end
+    end
+    @key = k
+    k
+  end
+
+  # The box around every point, control points included.
+  pub def bounds : Rect
+    return Rect.new(0_f32, 0_f32, 0_f32, 0_f32) if @args.empty?
+    x0 = y0 = Float32::MAX
+    x1 = y1 = -Float32::MAX
+    i = 0
+    while i + 1 < @args.size
+      x = @args[i]
+      y = @args[i + 1]
+      x0 = x if x < x0
+      x1 = x if x > x1
+      y0 = y if y < y0
+      y1 = y if y > y1
+      i += 2
+    end
+    Rect.new(x0, y0, x1 - x0, y1 - y0)
+  end
+
+  # The subpaths as points (x, y pairs) at scale device pixels a unit, curves
+  # flattened, each with whether it was closed.
+  pub def flatten(scale : Float32) : Array(Tuple(Array(Float32), Bool))
+    subs = [] of Tuple(Array(Float32), Bool)
+    pts = [] of Float32
+    i = 0
+    px = py = 0_f32
+    sx = sy = 0_f32
+    @ops.each do |o|
+      a = @args
+      case o
+      when MOVE
+        subs << {pts, false} if pts.size >= 4
+        pts = [] of Float32
+        px = a[i] * scale
+        py = a[i + 1] * scale
+        sx = px
+        sy = py
+        pts << px << py
+      when LINE
+        px = a[i] * scale
+        py = a[i + 1] * scale
+        pts << px << py
+      when QUAD
+        cx = a[i] * scale
+        cy = a[i + 1] * scale
+        x = a[i + 2] * scale
+        y = a[i + 3] * scale
+        dd = Math.hypot(px - 2 * cx + x, py - 2 * cy + y)
+        n = pieces(Math.sqrt(dd / (8 * TOLERANCE)))
+        (1..n).each do |k|
+          t = k.to_f32 / n.to_f32
+          u = 1 - t
+          pts << (u * u * px + 2 * u * t * cx + t * t * x) << (u * u * py + 2 * u * t * cy + t * t * y)
+        end
+        px = x
+        py = y
+      when CUBIC
+        c1x = a[i] * scale
+        c1y = a[i + 1] * scale
+        c2x = a[i + 2] * scale
+        c2y = a[i + 3] * scale
+        x = a[i + 4] * scale
+        y = a[i + 5] * scale
+        m = Math.max(Math.hypot(px - 2 * c1x + c2x, py - 2 * c1y + c2y), Math.hypot(c1x - 2 * c2x + x, c1y - 2 * c2y + y))
+        n = pieces(Math.sqrt(0.75 * m / TOLERANCE))
+        (1..n).each do |k|
+          t = k.to_f32 / n.to_f32
+          u = 1 - t
+          b0 = u * u * u
+          b1 = 3 * u * u * t
+          b2 = 3 * u * t * t
+          b3 = t * t * t
+          pts << (b0 * px + b1 * c1x + b2 * c2x + b3 * x) << (b0 * py + b1 * c1y + b2 * c2y + b3 * y)
+        end
+        px = x
+        py = y
+      when CLOSE
+        subs << {pts, true} if pts.size >= 4
+        pts = [] of Float32
+        px = sx
+        py = sy
+        pts << px << py
+      end
+      i += arity(o)
+    end
+    subs << {pts, false} if pts.size >= 4
+    subs
+  end
+
+  # Polygons whose inside is the filled path, at scale.
+  pub def fill_polygons(scale : Float32) : Array(Array(Float32))
+    flatten(scale).map { |(pts, _)| pts }.select { |pts| pts.size >= 6 }
+  end
+
+  # Polygons whose union is the path stroked width units wide, at scale.
+  pub def stroke_polygons(scale : Float32, width : Float32, cap : LineCap = LineCap::Round) : Array(Array(Float32))
+    out_ = [] of Array(Float32)
+    return out_ unless width.finite? && width > 0 && scale.finite? && scale > 0
+    h = width * scale / 2
+    flatten(scale).each do |(raw, closed)|
+      pts = dedupe(raw)
+      n = pts.size // 2
+      if n == 1
+        out_ << circle(pts[0], pts[1], h) if cap.round?
+        next
+      end
+      closed = false if n < 3
+      segs = closed ? n : n - 1
+      segs.times do |k|
+        j = (k + 1) % n
+        out_ << band(pts[2 * k], pts[2 * k + 1], pts[2 * j], pts[2 * j + 1], h)
+      end
+      n.times do |k|
+        ends = !closed && (k == 0 || k == n - 1)
+        if ends
+          out_ << circle(pts[2 * k], pts[2 * k + 1], h) if cap.round?
+        elsif turns?(pts, k, n)
+          out_ << circle(pts[2 * k], pts[2 * k + 1], h)
+        end
+      end
+    end
+    out_
+  end
+
+  def add(op : UInt8, xs : Array(Float32)) : Nil
+    @ops << op
+    xs.each { |v| @args << (v.finite? ? v : 0_f32) }
+    @key = nil
+  end
+
+  def arity(o : UInt8) : Int32
+    case o
+    when MOVE, LINE then 2
+    when QUAD       then 4
+    when CUBIC      then 6
+    else                 0
+    end
+  end
+
+  def pieces(f : Float64) : Int32
+    return 1 unless f.finite?
+    f.ceil.to_i.clamp(1, 256)
+  end
+
+  def dedupe(pts : Array(Float32)) : Array(Float32)
+    out_ = [] of Float32
+    i = 0
+    while i + 1 < pts.size
+      x = pts[i]
+      y = pts[i + 1]
+      unless out_.size >= 2 && (out_[-2] - x).abs < 1e-4 && (out_[-1] - y).abs < 1e-4
+        out_ << x << y
+      end
+      i += 2
+    end
+    if out_.size >= 4 && (out_[0] - out_[-2]).abs < 1e-4 && (out_[1] - out_[-1]).abs < 1e-4
+      out_.pop
+      out_.pop
+    end
+    out_
+  end
+
+  # Does the outline bend at point k by more than a degree or so? A round join
+  # is needed there; along a smooth curve it is not.
+  def turns?(pts : Array(Float32), k : Int32, n : Int32) : Bool
+    i = (k - 1 + n) % n
+    j = (k + 1) % n
+    ax = pts[2 * k] - pts[2 * i]
+    ay = pts[2 * k + 1] - pts[2 * i + 1]
+    bx = pts[2 * j] - pts[2 * k]
+    by = pts[2 * j + 1] - pts[2 * k + 1]
+    la = Math.hypot(ax, ay)
+    lb = Math.hypot(bx, by)
+    return false if la == 0 || lb == 0
+    (ax * bx + ay * by) / (la * lb) < 0.9997
+  end
+
+  # The rectangle h either side of the segment, turning one way.
+  def band(x0 : Float32, y0 : Float32, x1 : Float32, y1 : Float32, h : Float32) : Array(Float32)
+    l = Math.hypot(x1 - x0, y1 - y0)
+    nx = -(y1 - y0) / l * h
+    ny = (x1 - x0) / l * h
+    positive([x0 + nx, y0 + ny, x1 + nx, y1 + ny, x1 - nx, y1 - ny, x0 - nx, y0 - ny])
+  end
+
+  def circle(cx : Float32, cy : Float32, r : Float32) : Array(Float32)
+    n = 8
+    if r > TOLERANCE
+      n = (Math::PI / Math.acos(1 - TOLERANCE / r)).ceil.to_i.clamp(8, 128)
+    end
+    pts = [] of Float32
+    n.times do |k|
+      a = 2 * Math::PI * k.to_f64 / n.to_f64
+      pts << (cx + r * Math.cos(a)).to_f32 << (cy + r * Math.sin(a)).to_f32
+    end
+    pts
+  end
+
+  # The same polygon, turning the way circle's do, so overlaps add up
+  # instead of cancelling under the nonzero rule.
+  def positive(pts : Array(Float32)) : Array(Float32)
+    area = 0_f32
+    n = pts.size // 2
+    n.times do |k|
+      j = (k + 1) % n
+      area += pts[2 * k] * pts[2 * j + 1] - pts[2 * j] * pts[2 * k + 1]
+    end
+    return pts if area >= 0
+    out_ = [] of Float32
+    k = n - 1
+    while k >= 0
+      out_ << pts[2 * k] << pts[2 * k + 1]
+      k -= 1
+    end
+    out_
+  end
+end
+
+# How much of each pixel of a w x h grid the polygons (x, y pairs, in pixels)
+# cover, 0 to 1, row by row: nonzero winding, or even-odd. Exact across a
+# row, SUB samples down it.
+pub def coverage(polys : Array(Array(Float32)), w : Int32, h : Int32, even_odd : Bool) : Array(Float32)
+  cov = Array(Float32).new(Math.max(w, 0) * Math.max(h, 0), 0_f32)
+  return cov if w <= 0 || h <= 0
+  # Edges as {x at y0, y0, y1, dx/dy, direction}; flat ones cross no row.
+  ex = [] of Float32
+  ey0 = [] of Float32
+  ey1 = [] of Float32
+  slope = [] of Float32
+  dir = [] of Int32
+  polys.each do |pts|
+    n = pts.size // 2
+    n.times do |k|
+      j = (k + 1) % n
+      x0 = pts[2 * k]
+      y0 = pts[2 * k + 1]
+      x1 = pts[2 * j]
+      y1 = pts[2 * j + 1]
+      next if y0 == y1 || !(x0.finite? && y0.finite? && x1.finite? && y1.finite?)
+      if y0 < y1
+        ex << x0
+        ey0 << y0
+        ey1 << y1
+        dir << 1
+      else
+        ex << x1
+        ey0 << y1
+        ey1 << y0
+        dir << -1
+      end
+      slope << (x1 - x0) / (y1 - y0)
+    end
+  end
+  xs = [] of Float32
+  ds = [] of Int32
+  row = [] of Int32
+  weight = 1_f32 / SUB.to_f32
+  h.times do |y|
+    row.clear
+    fy = y.to_f32
+    ey0.size.times { |e| row << e if ey0[e] < fy + 1 && ey1[e] > fy }
+    next if row.empty?
+    SUB.times do |s|
+      sy = y.to_f32 + (s.to_f32 + 0.5_f32) / SUB.to_f32
+      xs.clear
+      ds.clear
+      row.each do |e|
+        next unless sy >= ey0[e] && sy < ey1[e]
+        x = ex[e] + (sy - ey0[e]) * slope[e]
+        # Sorted as they come in: a row crosses few edges.
+        k = xs.size
+        xs << x
+        ds << dir[e]
+        while k > 0 && xs[k - 1] > x
+          xs[k] = xs[k - 1]
+          ds[k] = ds[k - 1]
+          k -= 1
+        end
+        xs[k] = x
+        ds[k] = dir[e]
+      end
+      wnd = 0
+      start = 0_f32
+      xs.size.times do |k|
+        was = even_odd ? wnd.odd? : wnd != 0
+        wnd += ds[k]
+        now = even_odd ? wnd.odd? : wnd != 0
+        if now && !was
+          start = xs[k]
+        elsif was && !now
+          span(cov, y * w, w, start, xs[k], weight)
+        end
+      end
+    end
+  end
+  cov.map { |v| v > 1 ? 1_f32 : v }
+end
+
+# Adds weight times how much of each pixel of a row [xa, xb) covers.
+def span(cov : Array(Float32), base : Int32, w : Int32, xa : Float32, xb : Float32, weight : Float32) : Nil
+  xa = xa.clamp(0_f32, w.to_f32)
+  xb = xb.clamp(0_f32, w.to_f32)
+  return if xb <= xa
+  ia = xa.floor.to_i
+  ib = xb.floor.to_i
+  if ia == ib
+    cov[base + ia] += (xb - xa) * weight if ia < w
+    return
+  end
+  cov[base + ia] += (ia.to_f32 + 1 - xa) * weight
+  k = ia + 1
+  while k < ib
+    cov[base + k] += weight
+    k += 1
+  end
+  cov[base + ib] += (xb - ib.to_f32) * weight if ib < w
+end

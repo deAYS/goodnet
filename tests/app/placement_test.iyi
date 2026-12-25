@@ -1,0 +1,198 @@
+# The window placement rules and the file that remembers them, with no window: a place
+# is pulled onto a screen that exists, a new window steps down and right of the last one
+# and wraps at the edge, and the store keeps a place per monitor, survives a damaged
+# file, scales a place for another dpi and never leaves a temporary file. Prints
+# `placement ok` and exits 0, or the reason and 1.
+
+module tests/app/placement_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/process::{Process}
+import std/random::{Random}
+import src/app/placement::{Monitor, Place, PlacementStore, fit, cascade, CASCADE_STEP}
+
+def fail(why : String) : NoReturn
+  puts "placement FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def show(p : Place) : String
+  "#{p.x},#{p.y} #{p.w}x#{p.h}#{p.maximized ? " max" : ""}"
+end
+
+def same(got : Place, want : Place, what : String) : Nil
+  fail("#{what}: got #{show(got)}, want #{show(want)}") unless got == want
+end
+
+def must(p : Place?) : Place
+  fail("no place was remembered") unless p
+  p
+end
+
+def main : Int32
+  one = Monitor.new("\\\\.\\DISPLAY1", 96, 0, 0, 1920, 1040, true)
+  one_big = Monitor.new("\\\\.\\DISPLAY1", 144, 0, 0, 2880, 1560, true)
+  two = Monitor.new("\\\\.\\DISPLAY2", 96, 1920, 0, 1280, 984)
+  expect(one.key == "\\\\.\\DISPLAY1@96", "monitor key is #{one.key}")
+
+  # fit
+  on = Place.new(100, 100, 1000, 700)
+  same(fit(on, [one]), on, "a place on a monitor is left alone")
+  far = fit(Place.new(3000, 100, 1000, 700), [one])
+  expect(far.w == 1000 && far.h == 700, "a pulled place kept its size: #{show(far)}")
+  expect(far.x >= 0 && far.x + far.w <= 1920 && far.y >= 0 && far.y + far.h <= 1040, "x=3000 did not land in the work area: #{show(far)}")
+  huge = fit(Place.new(0, 0, 3000, 2000), [one])
+  expect(huge.w == 1920 && huge.h == 1040, "a 3000x2000 place did not shrink to the work area: #{show(huge)}")
+  up = fit(Place.new(200, -500, 1000, 700), [one])
+  expect(up.y >= 0 && up.y + 42 <= 1040, "y=-500 did not come down: #{show(up)}")
+  expect(fit(Place.new(3000, 100, 800, 600, true), [one]).maximized, "maximized was not kept")
+  next_door = fit(Place.new(2500, 50, 800, 600), [one, two])
+  expect(next_door.x >= 1920 && next_door.x + 800 <= 3200, "a place on the second monitor moved away: #{show(next_door)}")
+  same(fit(on, [] of Monitor), on, "no monitors")
+  snapped = Place.new(-7, 0, 974, 1047)
+  same(fit(snapped, [one]), snapped, "a snapped window's invisible border moved it")
+  puts "fit: on, off, huge, above, maximized, second monitor, snapped"
+
+  # cascade
+  start = Place.new(100, 100, 1000, 700)
+  expect(cascade(start, one).x == 100 + CASCADE_STEP && cascade(start, one).y == 130, "cascade at 96 dpi: #{show(cascade(start, one))}")
+  expect(cascade(start, one_big).x == 145 && cascade(start, one_big).y == 145, "cascade at 144 dpi: #{show(cascade(start, one_big))}")
+  p = start
+  wrapped = false
+  12.times do
+    n = cascade(p, one)
+    expect(n.x >= 0 && n.y >= 0 && n.x + n.w <= 1920 && n.y + n.h <= 1040, "a cascaded place left the work area: #{show(n)}")
+    wrapped = true if n.x == 30 && n.y == 30
+    p = n
+  end
+  expect(wrapped, "twelve cascades never wrapped to the work origin plus a step")
+  scaled = Place.new(0, 0, 1000, 700)
+  p = scaled
+  seen = false
+  40.times do
+    p = cascade(p, one_big)
+    seen = true if p.x == 45 && p.y == 45
+  end
+  expect(seen, "a cascade at 144 dpi did not wrap to the origin plus 45")
+  expect(cascade(Place.new(100, 100, 1000, 700, true), one).maximized, "cascade lost maximized")
+  puts "cascade: steps, wraps, scales"
+
+  dir = File.join(Dir.tempdir, "goodnet-placement-#{Random.rand(1_000_000_000)}")
+  Dir.mkdir_p(dir)
+  path = File.join(dir, "state.json")
+
+  # store: round trip
+  store = PlacementStore.new(path)
+  store.load
+  expect(store.place_for([one], one.key).nil?, "an empty store gave a place")
+  store.remember(one, Place.new(50, 60, 1100, 800, true))
+  expect(store.save, "save failed")
+  expect(Dir.children(dir).none? { |n| n.ends_with?(".tmp") }, "a temporary file stayed after save")
+  again = PlacementStore.new(path)
+  again.load
+  same(must(again.place_for([one], one.key)), Place.new(50, 60, 1100, 800, true), "round trip")
+  expect(again.last_key == one.key, "last key after load is #{again.last_key.inspect}")
+
+  # two monitors, two places
+  store.remember(two, Place.new(2000, 40, 900, 700))
+  expect(store.save, "second save failed")
+  both = PlacementStore.new(path)
+  both.load
+  same(must(both.place_for([one, two], one.key)), Place.new(50, 60, 1100, 800, true), "first monitor's place")
+  same(must(both.place_for([one, two], two.key)), Place.new(2000, 40, 900, 700), "second monitor's place")
+  expect(both.last_key == two.key, "last key is the monitor remembered last")
+
+  # a monitor that is gone gives the last place, fitted to the monitor that is left
+  gone = must(both.place_for([one], two.key))
+  expect(gone.x + gone.w <= 1920 && gone.x >= 0 && gone.w == 900, "a place for a gone monitor was not fitted: #{show(gone)}")
+  expect(must(both.place_for([one], nil)) == gone, "no key did not give the last place")
+
+  # same device, another dpi
+  one_store = PlacementStore.new(path)
+  one_store.remember(one, Place.new(100, 100, 1000, 700))
+  scaled_place = must(one_store.place_for([one_big], one_big.key))
+  expect(scaled_place.w == 1500 && scaled_place.h == 1050, "1000x700 at 96 dpi became #{scaled_place.w}x#{scaled_place.h} at 144 dpi")
+
+  # damage
+  File.write?(path, "{{{")
+  bad = PlacementStore.new(path)
+  bad.load
+  expect(bad.place_for([one], one.key).nil? && bad.last_key.nil?, "a damaged file gave a place")
+  File.write?(path, "{\"last\":\"x\",\"places\":{\"a@96\":{\"x\":1,\"y\":2,\"w\":0,\"h\":5},\"b@96\":3}}")
+  half = PlacementStore.new(path)
+  half.load
+  expect(half.last_key.nil?, "a last key without a place survived")
+  gone_file = PlacementStore.new(File.join(dir, "none.json"))
+  gone_file.load
+  expect(gone_file.place_for([one], nil).nil?, "a missing file gave a place")
+
+  # small places grow to the least size; no more than 32 places are kept
+  File.write?(path, "{\"last\":null,\"places\":{\"tiny@96\":{\"x\":1,\"y\":2,\"w\":10,\"h\":20},\"tiny@192\":{\"x\":1,\"y\":2,\"w\":10,\"h\":20}}}")
+  small = PlacementStore.new(path)
+  small.load
+  same(must(small.place_for([Monitor.new("tiny", 96, 0, 0, 1920, 1040)], "tiny@96")), Place.new(1, 2, 320, 240), "a tiny place at 96 dpi")
+  same(must(small.place_for([Monitor.new("tiny", 192, 0, 0, 3840, 2080)], "tiny@192")), Place.new(1, 2, 640, 480), "a tiny place at 192 dpi")
+  many = String.build do |b|
+    b << "{\"last\":null,\"places\":{"
+    40.times { |i| b << ',' if i > 0; b << "\"d#{i}@96\":{\"x\":0,\"y\":0,\"w\":800,\"h\":600}" }
+    b << "}}"
+  end
+  File.write?(path, many)
+  crowd = PlacementStore.new(path)
+  crowd.load
+  found = 0
+  40.times do |i|
+    mon = Monitor.new("d#{i}", 96, 0, 0, 1920, 1040)
+    found += 1 unless crowd.place_for([mon], mon.key).nil?
+  end
+  expect(found == 32, "#{found} places kept, want 32")
+
+  # a file that is there and cannot be read is left alone; a missing one is made
+  Dir.mkdir_p(File.join(dir, "unreadable.json"))
+  stuck = PlacementStore.new(File.join(dir, "unreadable.json"))
+  stuck.load
+  stuck.remember(one, on)
+  expect(stuck.read_failed? && !stuck.save, "a file that could not be read was written over")
+  expect(!PlacementStore.new(File.join(dir, "none.json")).read_failed?, "a missing file counts as unreadable")
+
+  # a failing path
+  blocked = PlacementStore.new(File.join(path, "inside", "state.json"))
+  blocked.remember(one, on)
+  expect(!blocked.save, "save into a path that cannot exist said true")
+  expect(Dir.children(dir).none? { |n| n.ends_with?(".tmp") }, "a temporary file stayed after a failed save")
+  puts "store: round trip, two monitors, gone monitor, dpi, damage, failure"
+
+  # adapt: a saved place on the monitors that exist now
+  none = PlacementStore.new("")
+  gone = none.adapt([one], "\\\\.\\DISPLAY2@96", Place.new(2000, 100, 1000, 700))
+  expect(gone.x >= 0 && gone.x + gone.w <= 1920 && gone.w == 1000 && gone.h == 700, "a place of a gone monitor stayed off screen: #{show(gone)}")
+  same(none.adapt([one], one.key, on), on, "a place on its own monitor was changed")
+  dense = Monitor.new("\\\\.\\DISPLAY1", 144, 0, 0, 2880, 1560, true)
+  scaled = none.adapt([dense], one.key, Place.new(100, 100, 1000, 700))
+  expect(scaled.w == 1500 && scaled.h == 1050, "1000x700 at 144 dpi is #{show(scaled)}")
+  expect(none.adapt([dense], dense.key, Place.new(100, 100, 1000, 700)).w == 1000, "a place on a monitor of its own dpi was scaled")
+  off = none.adapt([one], one.key, Place.new(-5000, 200, 900, 600))
+  expect(off.x >= 0 && off.w == 900, "x=-5000 stayed off screen: #{show(off)}")
+  big = none.adapt([one], nil, Place.new(0, 0, 4000, 3000))
+  expect(big.w == 1920 && big.h == 1040, "a place larger than the screen did not shrink: #{show(big)}")
+  max = none.adapt([one], "\\\\.\\DISPLAY9@96", Place.new(9000, 0, 900, 600, true))
+  expect(max.maximized && max.x + max.w <= 1920, "maximized was lost or the place stayed off screen: #{show(max)}")
+  same(none.adapt([] of Monitor, nil, on), on, "no monitors changed the place")
+  puts "adapt: gone monitor, dpi, off screen, larger than the screen, maximized"
+
+  tries = 0
+  while Dir.exists?(dir) && tries < 40
+    Process.run("cmd.exe", ["/c", "rd", "/s", "/q", dir])
+    sleep(250) if Dir.exists?(dir)
+    tries += 1
+  end
+  puts "placement ok"
+  0
+end
+
+exit main

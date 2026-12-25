@@ -1,0 +1,400 @@
+# One goodnet per user and session. The first start owns a named mutex and a
+# message-only window; a second start finds the window, sends one checked address with
+# WM_COPYDATA and ends. The receiver takes every message as hostile: it must come from a
+# window of this program's own sender class in a process running the same executable,
+# carry the first word, version and size of ours, hold one valid address, and not
+# arrive too often.
+#
+# What that proves is limited. WM_COPYDATA's first parameter is only a claim by the
+# sender, so a program that runs as the same user can name any window it likes. The check
+# keeps out other programs' mistakes and messages from other executables; it is not a
+# defence against code already running as the user, which can do more than open a tab.
+# Processes of a lower integrity level are kept out by Windows itself (UIPI), and the
+# mutex, the window and the message belong to one user's session.
+
+@[Unsafe("a named mutex, a message-only window and WM_COPYDATA between processes (kernel32, user32)")]
+module src/app/single_instance
+
+import std/env::{ENV}
+import github.com/tuntii/kilim/kilim/win32::{wide, from_wide, WM_APP, ERROR_CLASS_ALREADY_EXISTS}
+import src/app/launch::{Forward, LaunchRequest, RateLimit, MESSAGE_CAP, encode, decode}
+
+@[Link("kernel32")]
+@[Link("user32")]
+lib LibSingle
+  fun CreateMutexW(attributes : Void*, owner : Int32, name : UInt16*) : Void*
+  fun OpenMutexW(access : UInt32, inherit : Int32, name : UInt16*) : Void*
+  fun FindWindowExW(parent : Void*, after : Void*, klass : UInt16*, title : UInt16*) : Void*
+  fun SendMessageTimeoutW(hwnd : Void*, msg : UInt32, wparam : UInt64, lparam : UInt64, flags : UInt32, timeout : UInt32, result : UInt64*) : Int64
+  fun GetWindowThreadProcessId(hwnd : Void*, pid : UInt32*) : UInt32
+  fun GetClassNameW(hwnd : Void*, name : UInt16*, size : Int32) : Int32
+  fun AllowSetForegroundWindow(pid : UInt32) : Int32
+  fun OpenProcess(access : UInt32, inherit : Int32, pid : UInt32) : Void*
+  fun QueryFullProcessImageNameW(process : Void*, flags : Int32, name : UInt16*, size : Int32*) : Int32
+end
+
+# Where the second start's message ends up: this process (First), the running goodnet
+# (Handed), a goodnet that exists and did not answer (Unreachable), or one that answered
+# and refused the message, as one of another version or place does (Refused).
+pub enum Outcome
+  First
+  Handed
+  Unreachable
+  Refused
+end
+
+WM_COPYDATA = 0x004A_u32
+WM_FORWARDED = WM_APP + 1_u32
+SMTO_ABORTIFHUNG = 2_u32
+SEND_TIMEOUT_MS = 2000_u32
+POLL_MS = 25
+ERROR_ALREADY_EXISTS = 183
+ERROR_ACCESS_DENIED = 5
+SYNCHRONIZE = 0x100000_u32
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000_u32
+PATH_CHARS = 1024
+HWND_MESSAGE = 0xFFFFFFFFFFFFFFFD_u64
+CURRENT_PROCESS = 0xFFFFFFFFFFFFFFFF_u64
+# What send_raw answers when Windows refused the access: no point in trying again.
+DENIED = -2_i64
+
+# The name added to the mutex and class names: none in a normal build; a test build
+# takes it from GOODNET_SINGLE (default "test") so it never meets the user's goodnet.
+pub def instance_suffix : String
+  {% if flag?(:goodnet_test) %}
+    ENV["GOODNET_SINGLE"]? || "test"
+  {% else %}
+    ""
+  {% end %}
+end
+
+# How long a second start waits for a goodnet that is still starting; a test build may
+# shorten it with GOODNET_SINGLE_WAIT.
+pub def start_wait_ms : Int32
+  {% if flag?(:goodnet_test) %}
+    if v = ENV["GOODNET_SINGLE_WAIT"]?
+      n = v.to_i?
+      return n if n && n > 0
+    end
+  {% end %}
+  5000
+end
+
+# Whether the "not answering" box is left out (a test build with GOODNET_SINGLE_QUIET=1).
+pub def box_left_out? : Bool
+  {% if flag?(:goodnet_test) %}
+    ENV["GOODNET_SINGLE_QUIET"]? == "1"
+  {% else %}
+    false
+  {% end %}
+end
+
+def full_name(base : String, suffix : String) : String
+  suffix.empty? ? base : "#{base}-#{suffix}"
+end
+
+# Whether a goodnet holds this user's mutex now: the --mcp relay asks before it starts
+# one of its own.
+pub def goodnet_running? : Bool
+  h = LibSingle.OpenMutexW(SYNCHRONIZE, 0, wide(full_name("Local\\goodnet-single", instance_suffix)).to_unsafe)
+  return false if h.address == 0
+  LibWin.CloseHandle(h)
+  true
+end
+
+# The full path of the program running in the process behind the handle, "" when Windows
+# does not say.
+def image_path(process : Void*) : String
+  buf = Pointer(UInt16).malloc(PATH_CHARS.to_u64)
+  size = PATH_CHARS
+  return "" if LibSingle.QueryFullProcessImageNameW(process, 0, buf, pointerof(size)) == 0
+  from_wide(buf, size)
+end
+
+def now_ms : Int64
+  LibWin.GetTickCount64.unsafe_to_i64
+end
+
+# What the message-only window needs, kept apart because its procedure cannot capture.
+class Serving
+  @@handler : Proc(Forward, Nil)? = nil
+  @@limit : RateLimit = RateLimit.new
+  @@queue : Array(Forward) = [] of Forward
+  @@dropped : Proc(Nil)? = nil
+  @@drop_waiting : Bool = false
+  @@trusted : String = ""
+  @@sender_class : String = ""
+
+  pub def self.open(handler : Proc(Forward, Nil), trusted : String, sender_class : String, dropped : Proc(Nil)? = nil) : Nil
+    @@handler = handler
+    @@dropped = dropped
+    @@drop_waiting = false
+    @@limit = RateLimit.new
+    @@queue = [] of Forward
+    @@trusted = trusted
+    @@sender_class = sender_class
+  end
+
+  pub def self.close : Nil
+    @@handler = nil
+    @@dropped = nil
+    @@queue = [] of Forward
+  end
+
+  # Whether the window named as the sender is one of this program's own sender windows,
+  # in a process running the same executable.
+  def self.trusted?(sender : Void*) : Bool
+    return false if sender.address == 0
+    buf = Pointer(UInt16).malloc(128_u64)
+    n = LibSingle.GetClassNameW(sender, buf, 128)
+    return false if n <= 0
+    klass = from_wide(buf, n)
+    return false unless klass == @@sender_class
+    pid = 0_u32
+    return false if LibSingle.GetWindowThreadProcessId(sender, pointerof(pid)) == 0_u32 || pid == 0_u32
+    h = LibSingle.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+    return false if h.address == 0
+    path = image_path(h)
+    LibWin.CloseHandle(h)
+    !path.empty? && path.downcase == @@trusted.downcase
+  end
+
+  # WM_COPYDATA: 1 when the message was taken (or dropped for coming too often), 0 when it
+  # was refused. An accepted one waits for the application's own turn, so the sender is
+  # released at once.
+  pub def self.received(hwnd : Void*, sender : UInt64, lp : Int64) : Int64
+    return 0_i64 if @@handler.nil?
+    return 0_i64 unless trusted?(Pointer(Void).new(sender))
+    cds = Pointer(UInt8).new(lp.unsafe_to_u64)
+    return 0_i64 if cds.address == 0
+    data = cds.as(UInt64*).value
+    size = (cds + 8).as(UInt32*).value
+    return 0_i64 if size > MESSAGE_CAP.to_u32
+    bytes = [] of UInt8
+    if size > 0_u32
+      src = (cds + 16).as(Void**).value.as(UInt8*)
+      return 0_i64 if src.address == 0
+      k = 0
+      while k < size.to_i32
+        bytes << src[k]
+        k += 1
+      end
+    end
+    f = decode(data, bytes)
+    return 0_i64 if f.nil?
+    unless @@limit.allow?(now_ms)
+      # Dropped for coming too often: the user is told once per turn, not the address.
+      @@drop_waiting = true
+      LibWin.PostMessageW(hwnd, WM_FORWARDED, 0_u64, 0_i64)
+      return 1_i64
+    end
+    @@queue << f
+    LibWin.PostMessageW(hwnd, WM_FORWARDED, 0_u64, 0_i64)
+    1_i64
+  end
+
+  pub def self.deliver : Nil
+    queued = @@queue
+    @@queue = [] of Forward
+    h = @@handler
+    return if h.nil?
+    queued.each { |f| h.call(f) }
+    if @@drop_waiting
+      @@drop_waiting = false
+      if d = @@dropped
+        d.call
+      end
+    end
+  end
+end
+
+# The window class both sides use, made once per name for the process.
+def register(name : String) : Bool
+  inst = LibWin.GetModuleHandleW(Pointer(UInt16).new(0_u64))
+  wc = LibWin::WndClassExW.new
+  wc.cb_size = sizeof(LibWin::WndClassExW).to_u32
+  wc.wnd_proc = ->(hwnd : Void*, msg : UInt32, wp : UInt64, lp : Int64) do
+    if msg == WM_COPYDATA
+      Serving.received(hwnd, wp, lp)
+    elsif msg == WM_FORWARDED
+      Serving.deliver
+      0_i64
+    else
+      LibWin.DefWindowProcW(hwnd, msg, wp, lp)
+    end
+  end
+  wc.instance = inst
+  wc.class_name = wide(name).to_unsafe
+  LibWin.RegisterClassExW(pointerof(wc)) != 0 || LibWin.GetLastError == ERROR_CLASS_ALREADY_EXISTS
+end
+
+def make_message_window(klass : String) : Void*
+  return Pointer(Void).new(0_u64) unless register(klass)
+  inst = LibWin.GetModuleHandleW(Pointer(UInt16).new(0_u64))
+  LibWin.CreateWindowExW(0_u32, wide(klass).to_unsafe, wide("").to_unsafe, 0_u32, 0, 0, 0, 0,
+    Pointer(Void).new(HWND_MESSAGE), Pointer(Void).new(0_u64), inst, Pointer(Void).new(0_u64))
+end
+
+enum Sent
+  Handed
+  NoWindow
+  Failed
+  Refused
+  Denied
+end
+
+pub class SingleInstance
+  # The executable the receiver accepts messages from; its own when nil. A test that
+  # starts goodnet.exe from a test program sets it.
+  property trusted_path : String? = nil
+  # What waits between two tries; tests replace it to act during the wait.
+  property waiter : Proc(Int32, Nil) = ->(ms : Int32) { sleep(ms); nil }
+  getter suffix : String
+
+  @mutex : Void* = Pointer(Void).new(0_u64)
+  @window : Void* = Pointer(Void).new(0_u64)
+
+  def initialize(@suffix : String = "")
+  end
+
+  def mutex_name : String
+    full_name("Local\\goodnet-single", @suffix)
+  end
+
+  def class_name : String
+    full_name("goodnet.single", @suffix)
+  end
+
+  def sender_class : String
+    class_name + ".from"
+  end
+
+  # Takes the mutex, or hands the request to the goodnet that holds it. While the mutex
+  # exists and its window does not yet, it polls (every 25 ms for up to wait_ms), asking
+  # for the mutex again each time: a first start that died lets this one become first.
+  pub def begin(req : LaunchRequest, may_front : Bool, wait_ms : Int32 = 5000) : Outcome
+    f = Forward.new(req.text, may_front)
+    t0 = now_ms
+    while true
+      h = LibSingle.CreateMutexW(Pointer(Void).new(0_u64), 0, wide(mutex_name).to_unsafe)
+      return Outcome::Unreachable if h.address == 0
+      if LibWin.GetLastError != ERROR_ALREADY_EXISTS
+        @mutex = h
+        return Outcome::First
+      end
+      LibWin.CloseHandle(h)
+      case send(f)
+      when Sent::Handed
+        return Outcome::Handed
+      when Sent::Refused
+        return Outcome::Refused
+      when Sent::Denied
+        return Outcome::Unreachable
+      end
+      return Outcome::Unreachable if now_ms - t0 >= wait_ms.to_i64
+      @waiter.call(POLL_MS)
+    end
+    Outcome::Unreachable
+  end
+
+  # Makes the message-only window the second starts find; false when it cannot. dropped
+  # runs when messages were dropped for coming too often.
+  pub def serve(dropped : Proc(Nil)? = nil, &handler : Forward -> Nil) : Bool
+    return true if @window.address != 0
+    own = trusted_path || image_path(Pointer(Void).new(CURRENT_PROCESS))
+    return false if own.empty?
+    return false unless register(sender_class)
+    Serving.open(handler, own, sender_class, dropped)
+    @window = make_message_window(class_name)
+    if @window.address == 0
+      Serving.close
+      return false
+    end
+    true
+  end
+
+  # Sends the message to the window of the goodnet that serves, polling until wait_ms.
+  pub def forward(f : Forward, wait_ms : Int32) : Outcome
+    t0 = now_ms
+    while true
+      case send(f)
+      when Sent::Handed
+        return Outcome::Handed
+      when Sent::Refused
+        return Outcome::Refused
+      when Sent::Denied
+        return Outcome::Unreachable
+      end
+      return Outcome::Unreachable if now_ms - t0 >= wait_ms.to_i64
+      @waiter.call(POLL_MS)
+    end
+    Outcome::Unreachable
+  end
+
+  # Ends serving and gives the mutex up.
+  pub def stop : Nil
+    if @window.address != 0
+      LibWin.DestroyWindow(@window)
+      @window = Pointer(Void).new(0_u64)
+      Serving.close
+    end
+    if @mutex.address != 0
+      LibWin.CloseHandle(@mutex)
+      @mutex = Pointer(Void).new(0_u64)
+    end
+    nil
+  end
+
+  def send(f : Forward) : Sent
+    target = LibSingle.FindWindowExW(Pointer(Void).new(HWND_MESSAGE), Pointer(Void).new(0_u64), wide(class_name).to_unsafe, Pointer(UInt16).new(0_u64))
+    return Sent::NoWindow if target.address == 0
+    # The running goodnet may take the front only when this program may give it away.
+    front = false
+    if f.may_front
+      pid = 0_u32
+      LibSingle.GetWindowThreadProcessId(target, pointerof(pid))
+      front = pid != 0_u32 && LibSingle.AllowSetForegroundWindow(pid) != 0
+    end
+    word, bytes = encode(f.text, front)
+    result = send_raw(word, bytes)
+    return Sent::Denied if result == DENIED
+    return Sent::Failed if result < 0_i64
+    result == 0_i64 ? Sent::Refused : Sent::Handed
+  end
+
+  # The message exactly as given, from a window of this program's sender class (or the
+  # window named by `sender`, which the receiver should refuse if it is not one). The
+  # receiver's answer (1 taken, 0 refused), -1 when there is no window or the send failed,
+  # or -2 when Windows denied the access. Second starts go through here; tests use it to send what no second start would.
+  pub def send_raw(word : UInt64, bytes : Array(UInt8), sender : UInt64? = nil) : Int64
+    target = LibSingle.FindWindowExW(Pointer(Void).new(HWND_MESSAGE), Pointer(Void).new(0_u64), wide(class_name).to_unsafe, Pointer(UInt16).new(0_u64))
+    return -1_i64 if target.address == 0
+    own = Pointer(Void).new(0_u64)
+    from = sender
+    if from.nil?
+      return -1_i64 unless register(sender_class)
+      own = make_message_window(sender_class)
+      return -1_i64 if own.address == 0
+      from = own.address
+    end
+    cds = Pointer(UInt8).malloc(24_u64)
+    k = 0
+    while k < 24
+      cds[k] = 0_u8
+      k += 1
+    end
+    cds.as(UInt64*).value = word
+    (cds + 8).as(UInt32*).value = bytes.size.to_u32
+    (cds + 16).as(Void**).value = bytes.to_unsafe.as(Void*)
+    result = 0_u64
+    ok = LibSingle.SendMessageTimeoutW(target, WM_COPYDATA, from, cds.address, SMTO_ABORTIFHUNG, SEND_TIMEOUT_MS, pointerof(result))
+    err = LibWin.GetLastError
+    LibWin.DestroyWindow(own) if own.address != 0
+    if ok == 0_i64
+      # A goodnet of a higher integrity level cannot be reached at all: waiting does not help.
+      return DENIED if err == ERROR_ACCESS_DENIED
+      return -1_i64
+    end
+    result == 0_u64 ? 0_i64 : 1_i64
+  end
+end

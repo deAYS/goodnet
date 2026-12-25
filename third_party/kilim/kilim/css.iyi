@@ -1,0 +1,2348 @@
+# kilim's style language: a CSS subset, parsed once into typed values and rules.
+# Nothing here panics on any input: errors are StyleError values with a line and
+# a column, numbers are bounded, nesting is limited.
+
+module kilim/css
+
+import std/float
+import std/text
+import std/math::{Math}
+import kilim/canvas::{Color}
+import kilim/gradient::{Gradient, Stop}
+
+# The largest number a value can hold; anything beyond is clamped to it.
+pub NUM_MAX = 100000_f32
+# How deep calls (calc, mix, var, ...) may nest.
+MAX_DEPTH = 32
+# How many operators one value may chain (calc's + - * /, min's and max's commas):
+# evaluating a chain recurses once per term.
+MAX_TERMS = 1000
+# How many selectors one rule may have once nested lists are multiplied out
+# (`a, b` under `c, d` is four): each level would otherwise double them.
+MAX_SELECTORS = 1000
+
+# A mistake in a stylesheet, where it starts.
+pub class StyleError
+  getter line : Int32
+  getter col : Int32
+  getter message : String
+
+  def initialize(@line : Int32, @col : Int32, @message : String)
+  end
+
+  pub def to_s : String
+    "line #{@line}, col #{@col}: #{@message}"
+  end
+end
+
+# The variables a value is resolved against: numbers and colours by name (without "--").
+pub class Vars
+  def initialize(@nums : Hash(String, Float32) = {} of String => Float32, @colors : Hash(String, Color) = {} of String => Color)
+  end
+
+  pub def num(name : String) : Float32?
+    @nums[name]?
+  end
+
+  pub def color(name : String) : Color?
+    @colors[name]?
+  end
+
+  # A variable that holds a gradient (background takes it).
+  pub def gradient(name : String) : Gradient?
+    @gradients[name]?
+  end
+
+  pub def set_num(name : String, v : Float32) : Nil
+    @colors.delete(name)
+    @gradients.delete(name)
+    @nums[name] = v
+  end
+
+  pub def set_color(name : String, v : Color) : Nil
+    @nums.delete(name)
+    @gradients.delete(name)
+    @colors[name] = v
+  end
+
+  pub def set_gradient(name : String, g : Gradient) : Nil
+    @nums.delete(name)
+    @colors.delete(name)
+    @gradients[name] = g
+  end
+
+  # A part rule's widget(<property>) reads these: the part's widget's resolved values.
+  pub def widget_value(p : Prop) : (Color | Float32)?
+    (w = @widget) ? w[p]? : nil
+  end
+
+  pub def widget=(w : Hash(Prop, Color | Float32)?) : Nil
+    @widget = w
+  end
+
+  @nums : Hash(String, Float32)
+  @colors : Hash(String, Color)
+  @gradients = {} of String => Gradient
+  @widget : Hash(Prop, Color | Float32)? = nil
+end
+
+# The variables the palette defines (see Styler) and the ones the default sheet
+# derives from them: a sheet may use these without defining them.
+pub PALETTE_VARS = ["bg", "fg", "muted", "border", "accent", "on-accent", "button-bg", "button-hover",
+                    "button-pressed", "focus-ring", "scrollbar", "popup-bg", "row-selected", "row-hover",
+                    "selection", "scrim", "radius"]
+pub DEFAULT_VARS = ["pill", "half-radius", "accent-hover", "accent-pressed", "disabled", "disabled-bg", "disabled-border",
+                    "invalid"]
+# CSS colour names kilim does not have: a bare one gets a hint in its error.
+CSS_COLOUR_NAMES = ["red", "green", "blue", "yellow", "orange", "purple", "pink", "brown", "gray", "grey",
+                    "cyan", "magenta", "aqua", "fuchsia", "lime", "maroon", "navy", "olive", "silver", "teal"]
+
+# Words a value means by themselves: never variable names.
+@[SafeReach("set before the first parallel task starts, then only read")]
+pub KEYWORDS = ["black", "white", "transparent", "normal", "bold", "darker", "lighter", "none"]
+
+# What a literal is, so a property can refuse the wrong kind when the sheet is parsed.
+pub KIND_ANY = 0
+pub KIND_NUM = 1
+pub KIND_COLOR = 2
+pub KIND_IDENT = 3
+
+# A parsed value. number/color give nil when it is the other kind or cannot be worked acc.
+pub abstract class Expr
+  pub abstract def number(v : Vars, depth : Int32 = 0) : Float32?
+  pub abstract def color(v : Vars, depth : Int32 = 0) : Color?
+
+  pub def kind : Int32
+    KIND_ANY
+  end
+
+  # The widget() in this value, if any.
+  pub def widget_expr : WidgetExpr?
+    nil
+  end
+end
+
+pub class NumExpr < Expr
+  getter value : Float32
+
+  def initialize(@value : Float32)
+  end
+
+  pub def number(v : Vars, depth : Int32 = 0) : Float32?
+    @value
+  end
+
+  pub def color(v : Vars, depth : Int32 = 0) : Color?
+    nil
+  end
+
+  pub def kind : Int32
+    KIND_NUM
+  end
+end
+
+# A duration in milliseconds (`150ms`, `0.2s`), only in transition.
+pub class DurExpr < NumExpr
+end
+
+# widget(<property>): in a part's rule, that property's value on the part's widget.
+pub class WidgetExpr < Expr
+  getter property : Prop
+  getter line : Int32
+  getter col : Int32
+
+  def initialize(@property : Prop, @colour : Bool, @line : Int32, @col : Int32)
+  end
+
+  pub def kind : Int32
+    @colour ? KIND_COLOR : KIND_NUM
+  end
+
+  pub def widget_expr : WidgetExpr?
+    self
+  end
+
+  pub def number(v : Vars, depth : Int32 = 0) : Float32?
+    x = v.widget_value(@property)
+    x.is_a?(Float32) ? x : nil
+  end
+
+  pub def color(v : Vars, depth : Int32 = 0) : Color?
+    x = v.widget_value(@property)
+    x.is_a?(Color) ? x : nil
+  end
+end
+
+pub class ColorExpr < Expr
+  getter value : Color
+
+  def initialize(@value : Color)
+  end
+
+  pub def number(v : Vars, depth : Int32 = 0) : Float32?
+    nil
+  end
+
+  pub def color(v : Vars, depth : Int32 = 0) : Color?
+    @value
+  end
+
+  pub def kind : Int32
+    KIND_COLOR
+  end
+end
+
+# A bare word (`bold`, `normal`): the property that takes it reads `name`.
+pub class IdentExpr < Expr
+  getter name : String
+
+  def initialize(@name : String)
+  end
+
+  pub def number(v : Vars, depth : Int32 = 0) : Float32?
+    nil
+  end
+
+  pub def color(v : Vars, depth : Int32 = 0) : Color?
+    nil
+  end
+
+  pub def kind : Int32
+    KIND_IDENT
+  end
+end
+
+pub class VarExpr < Expr
+  getter name : String
+  getter fallback : Expr?
+
+  def initialize(@name : String, @fallback : Expr?)
+  end
+
+  pub def widget_expr : WidgetExpr?
+    (f = @fallback) ? f.widget_expr : nil
+  end
+
+  pub def number(v : Vars, depth : Int32 = 0) : Float32?
+    if n = v.num(@name)
+      return n
+    end
+    return nil if v.color(@name)
+    if f = @fallback
+      return f.number(v, depth + 1)
+    end
+    nil
+  end
+
+  pub def color(v : Vars, depth : Int32 = 0) : Color?
+    if c = v.color(@name)
+      return c
+    end
+    return nil if v.num(@name)
+    if f = @fallback
+      return f.color(v, depth + 1)
+    end
+    nil
+  end
+end
+
+pub class MixExpr < Expr
+  pub def widget_expr : WidgetExpr?
+    @a.widget_expr || @b.widget_expr || @t.widget_expr
+  end
+
+  def initialize(@a : Expr, @b : Expr, @t : Expr)
+  end
+
+  pub def number(v : Vars, depth : Int32 = 0) : Float32?
+    nil
+  end
+
+  pub def color(v : Vars, depth : Int32 = 0) : Color?
+    a = @a.color(v, depth + 1)
+    b = @b.color(v, depth + 1)
+    t = @t.number(v, depth + 1)
+    return nil if a.nil? || b.nil? || t.nil?
+    a.mix(b, t)
+  end
+
+  @a : Expr
+  @b : Expr
+  @t : Expr
+end
+
+# linear-gradient(<angle>deg, <colour> [<pos>%], ...): only background takes it.
+pub class GradientExpr < Expr
+  # Degrees; 180 when left out.
+  getter angle : Float32
+  # Each colour and its position as a fraction; nil: spread between its neighbours.
+  getter stops : Array(Tuple(Expr, Float32?))
+
+  def initialize(@angle : Float32, @stops : Array(Tuple(Expr, Float32?)))
+  end
+
+  pub def number(v : Vars, depth : Int32 = 0) : Float32?
+    nil
+  end
+
+  # A gradient is not one colour.
+  pub def color(v : Vars, depth : Int32 = 0) : Color?
+    nil
+  end
+
+  pub def kind : Int32
+    KIND_COLOR
+  end
+
+  pub def widget_expr : WidgetExpr?
+    @stops.each do |s|
+      if w = s[0].widget_expr
+        return w
+      end
+    end
+    nil
+  end
+
+  # The gradient with every colour resolved; nil if one does not resolve. Stops with
+  # no position are spread as CSS spreads them: the first at 0, the last at 1, the
+  # ones between evenly between their placed neighbours.
+  pub def gradient(v : Vars) : Gradient?
+    n = @stops.size
+    pos = Array(Float32?).new(n) { |i| @stops[i][1] }
+    pos[0] = 0_f32 if pos[0].nil?
+    pos[n - 1] = 1_f32 if pos[n - 1].nil?
+    i = 0
+    while i < n
+      if pos[i].nil?
+        a = i - 1
+        b = i
+        while pos[b].nil?
+          b += 1
+        end
+        pa = pos[a] || 0_f32
+        pb = pos[b] || 1_f32
+        j = i
+        while j < b
+          pos[j] = pa + (pb - pa) * (j - a).to_f32 / (b - a).to_f32
+          j += 1
+        end
+        i = b
+      end
+      i += 1
+    end
+    out_stops = [] of Stop
+    @stops.each_with_index do |s, idx|
+      c = s[0].color(v, 1)
+      return nil if c.nil?
+      out_stops << Stop.new(c, pos[idx] || 0_f32)
+    end
+    Gradient.new(@angle, out_stops)
+  end
+end
+
+# A calc() operation: + - * /, or '<' for min and '>' for max.
+pub class CalcExpr < Expr
+  pub def widget_expr : WidgetExpr?
+    @a.widget_expr || @b.widget_expr
+  end
+
+  def initialize(@op : Char, @a : Expr, @b : Expr)
+  end
+
+  pub def number(v : Vars, depth : Int32 = 0) : Float32?
+    a = @a.number(v, depth + 1)
+    b = @b.number(v, depth + 1)
+    return nil if a.nil? || b.nil?
+    r = case @op
+        when '+' then a.to_f64 + b.to_f64
+        when '-' then a.to_f64 - b.to_f64
+        when '*' then a.to_f64 * b.to_f64
+        when '/'
+          return nil if b == 0
+          a.to_f64 / b.to_f64
+        when '<' then a < b ? a.to_f64 : b.to_f64
+        else          a > b ? a.to_f64 : b.to_f64
+        end
+    clamp_num(r)
+  end
+
+  pub def color(v : Vars, depth : Int32 = 0) : Color?
+    nil
+  end
+
+  @op : Char
+  @a : Expr
+  @b : Expr
+end
+
+# A Float64 as a value: nil for NaN, clamped to ±NUM_MAX.
+pub def clamp_num(r : Float64) : Float32?
+  return nil if r != r
+  return NUM_MAX if r > NUM_MAX.to_f64
+  return -NUM_MAX if r < -NUM_MAX.to_f64
+  r.to_f32
+end
+
+# Walks a stylesheet's characters, keeping line and column. The first error sticks:
+# after it, every parse function returns a placeholder and callers stop at `failed?`.
+pub class Scanner
+  getter error : StyleError?
+
+  def initialize(text : String, @line : Int32 = 1, @col : Int32 = 1)
+    @chars = [] of Char
+    text.each_char { |c| @chars << c }
+    @i = 0
+    @terms = 0
+    @fn = "calc"
+    @var_uses = [] of Tuple(String, Int32, Int32, String)
+    @easy = false
+    @percent_ok = false
+    @in_transition = false
+    @deg_ok = false
+  end
+
+  # Fails if a declaration reads widget() and a selector has no part (nil: inline).
+  def widget_only_in_parts(sels : Array(Selector)?, decls : Array(Decl)) : Nil
+    return unless sels.nil? || sels.any? { |x| x.part.nil? }
+    decls.each do |d|
+      d.values.each do |v|
+        if w = v.widget_expr
+          fail(w.line, w.col, "widget() goes only in a part's rule")
+          return
+        end
+      end
+    end
+  end
+
+  # A variable cannot read a widget: it has none.
+  def no_widget_in_variable(v : Expr) : Nil
+    if w = v.widget_expr
+      fail(w.line, w.col, "widget() goes only in a part's rule")
+    end
+  end
+
+  # Parsing the values of a property that takes bare words (transition, text-align,
+  # cursor): names stay words, and transition's durations are allowed.
+  pub def in_transition=(v : Bool) : Nil
+    @in_transition = v
+  end
+
+  # In the easy form a line ends a declaration: skip_space stops before a newline.
+  pub def easy=(v : Bool) : Nil
+    @easy = v
+  end
+
+  pub def easy? : Bool
+    @easy
+  end
+
+  # At a newline that ends something (easy form only).
+  pub def eol? : Bool
+    @easy && peek == '\n'
+  end
+
+  # var() without a fallback and bare names: name, line, column and the name as written
+  # ('--x' or 'x'); a sheet checks them against what it knows.
+  pub def var_uses : Array(Tuple(String, Int32, Int32, String))
+    @var_uses
+  end
+
+  pub def failed? : Bool
+    !@error.nil?
+  end
+
+  pub def eof? : Bool
+    @i >= @chars.size
+  end
+
+  pub def peek(k : Int32 = 0) : Char
+    j = @i + k
+    j < @chars.size ? @chars[j] : '\0'
+  end
+
+  pub def line : Int32
+    @line
+  end
+
+  # How many characters have been read.
+  pub def pos : Int32
+    @i
+  end
+
+  pub def col : Int32
+    @col
+  end
+
+  pub def advance : Char
+    return '\0' if eof?
+    c = @chars[@i]
+    @i += 1
+    if c == '\n'
+      @line += 1
+      @col = 1
+    else
+      @col += 1
+    end
+    c
+  end
+
+  # Records the first error, at (line, col).
+  pub def fail(line : Int32, col : Int32, msg : String) : Nil
+    @error = StyleError.new(line, col, msg) if @error.nil?
+    # Stop scanning: everything after the first error is noise.
+    @i = @chars.size
+  end
+
+  pub def fail(msg : String) : Nil
+    fail(@line, @col, msg)
+  end
+
+  # Skips spaces, line breaks and /* comments */.
+  pub def skip_space : Nil
+    loop do
+      c = peek
+      if c == ' ' || c == '\t' || c == '\r' || (c == '\n' && !@easy)
+        advance
+      elsif c == '/' && peek(1) == '/'
+        # To the end of the line; the newline itself is left for the line's owner.
+        until eof? || peek == '\n'
+          advance
+        end
+      elsif c == '/' && peek(1) == '*'
+        l = @line
+        k = @col
+        advance
+        advance
+        until eof? || (peek == '*' && peek(1) == '/')
+          advance
+        end
+        if eof?
+          fail(l, k, "comment not closed")
+          return
+        end
+        advance
+        advance
+      else
+        return
+      end
+    end
+  end
+
+  pub def ident_char?(c : Char) : Bool
+    c.ascii_letter? || c.ascii_number? || c == '-' || c == '_' || c.ord > 127
+  end
+
+  # A name: letters, digits, '-', '_' and anything beyond ASCII.
+  pub def ident : String
+    String.build do |b|
+      while !eof? && ident_char?(peek)
+        b << advance
+      end
+    end
+  end
+
+  # One value: a number, a colour, a word or a function call, then any number of
+  # `darker P%` / `lighter P%`.
+  pub def value(depth : Int32 = 0) : Expr
+    return placeholder if failed?
+    @terms = 0 if depth == 0
+    e = atom(depth)
+    loop do
+      return e if failed?
+      skip_space
+      dark = word_ahead?("darker")
+      break unless dark || word_ahead?("lighter")
+      w = dark ? "darker" : "lighter"
+      w.size.times { advance }
+      skip_space
+      l = @line
+      k = @col
+      c = peek
+      unless c.ascii_number? || c == '.'
+        fail(l, k, "#{w} takes a percentage")
+        return placeholder
+      end
+      outer = @percent_ok
+      @percent_ok = true
+      t = number(l, k)
+      @percent_ok = outer
+      return placeholder if failed?
+      unless @chars[@i - 1] == '%'
+        fail(l, k, "#{w} takes a percentage")
+        return placeholder
+      end
+      chained
+      e = MixExpr.new(e, ColorExpr.new(dark ? Color.new(0_u8, 0_u8, 0_u8) : Color.new(255_u8, 255_u8, 255_u8)), t)
+    end
+    e
+  end
+
+  # Is the word w next, as a whole word?
+  def word_ahead?(w : String) : Bool
+    j = 0
+    w.each_char do |c|
+      return false unless peek(j) == c
+      j += 1
+    end
+    !ident_char?(peek(j))
+  end
+
+  def atom(depth : Int32) : Expr
+    if depth > MAX_DEPTH
+      fail("too deeply nested")
+      return placeholder
+    end
+    skip_space
+    l = @line
+    k = @col
+    c = peek
+    if c == '#'
+      return hex(l, k)
+    end
+    if c.ascii_number? || c == '.' || ((c == '-' || c == '+') && (peek(1).ascii_number? || peek(1) == '.'))
+      return number(l, k)
+    end
+    unless ident_char?(c) && c != '-' || (c == '-' && peek(1) == '-')
+      fail(l, k, eof? ? "a value is missing" : c == '\n' ? "a value goes on one line" : "unexpected '#{c}'")
+      return placeholder
+    end
+    name = ident
+    if peek == '('
+      advance
+      outer = @percent_ok
+      @percent_ok = false
+      e = call(name.downcase, l, k, depth)
+      @percent_ok = outer
+      return e
+    end
+    case name.downcase
+    when "transparent" then ColorExpr.new(Color.new(0_u8, 0_u8, 0_u8, 0_u8))
+    when "white"       then ColorExpr.new(Color.new(255_u8, 255_u8, 255_u8))
+    when "black"       then ColorExpr.new(Color.new(0_u8, 0_u8, 0_u8))
+    when "normal", "bold", "none" then IdentExpr.new(name.downcase)
+    when "darker", "lighter"
+      fail(l, k, "#{name.downcase} goes after a colour")
+      placeholder
+    else
+      # Where words are values (transition's properties, cursor names), not variables.
+      return IdentExpr.new(name.downcase) if @in_transition
+      # A bare name is a variable: `brand` is var(--brand).
+      @var_uses << {name, l, k, name}
+      VarExpr.new(name, nil)
+    end
+  end
+
+  def placeholder : Expr
+    NumExpr.new(0_f32)
+  end
+
+  def hex(l : Int32, k : Int32) : Expr
+    advance
+    digits = [] of Int32
+    while !eof? && ident_char?(peek)
+      d = hex_digit(advance)
+      digits << d
+    end
+    if digits.any? { |d| d < 0 } || !(digits.size == 3 || digits.size == 4 || digits.size == 6 || digits.size == 8)
+      fail(l, k, "bad colour '#{source(l, k)}'")
+      return placeholder
+    end
+    if digits.size <= 4
+      digits = digits.flat_map { |d| [d, d] }
+    end
+    ch = ->(i : Int32) { (digits[i] * 16 + digits[i + 1]).to_u8 }
+    a = digits.size == 8 ? ch.call(6) : 255_u8
+    ColorExpr.new(Color.new(ch.call(0), ch.call(2), ch.call(4), a))
+  end
+
+  def hex_digit(c : Char) : Int32
+    o = c.ord
+    case o
+    when 48..57  then o - 48
+    when 97..102 then o - 87
+    when 65..70  then o - 55
+    else              -1
+    end
+  end
+
+  # The text from (l, k) to here, for messages (the error is reported where it began).
+  def source(l : Int32, k : Int32) : String
+    # Columns count characters on one line; a value never spans lines.
+    n = @col - k
+    n = 0 if n < 0 || l != @line
+    String.build do |b|
+      j = @i - n
+      while j < @i
+        b << @chars[j]
+        j += 1
+      end
+    end
+  end
+
+  # Digits with an optional '.', exponent and unit (px). Built in Float64 with the
+  # digits and the exponent bounded, so no input overflows.
+  def number(l : Int32, k : Int32) : Expr
+    neg = false
+    if peek == '-' || peek == '+'
+      neg = advance == '-'
+    end
+    m = 0_f64
+    exp = 0
+    digits = 0
+    while peek.ascii_number?
+      d = advance.ord - 48
+      if digits < 15
+        m = m * 10 + d
+        digits += 1 if m > 0
+      else
+        exp += 1 if exp < 1000
+      end
+    end
+    if peek == '.'
+      advance
+      while peek.ascii_number?
+        d = advance.ord - 48
+        if digits < 15
+          m = m * 10 + d
+          digits += 1 if m > 0
+          exp -= 1 if exp > -1000
+        end
+      end
+    end
+    if (peek == 'e' || peek == 'E') && (peek(1).ascii_number? || ((peek(1) == '-' || peek(1) == '+') && peek(2).ascii_number?))
+      advance
+      eneg = false
+      if peek == '-' || peek == '+'
+        eneg = advance == '-'
+      end
+      e = 0
+      while peek.ascii_number?
+        d = advance.ord - 48
+        e = e * 10 + d if e < 1000
+      end
+      exp += eneg ? -e : e
+    end
+    pct = false
+    if peek == '%'
+      unless @percent_ok
+        fail(l, k, "% goes only after darker, lighter or in mix()")
+        return placeholder
+      end
+      advance
+      pct = true
+    end
+    unit = pct ? "" : ident
+    u = unit.downcase
+    dur = u == "ms" || u == "s"
+    if dur && !@in_transition
+      fail(l, k, "#{u} goes only in transition")
+      return placeholder
+    end
+    unless unit.empty? || u == "px" || dur || (u == "deg" && @deg_ok)
+      fail(l, k, "unknown unit '#{unit}'")
+      return placeholder
+    end
+    # m has at most 15 digits; past ±20 powers of ten the result is 0 or clamped anyway.
+    exp = 20 if exp > 20
+    exp = -20 if exp < -20
+    p = 1_f64
+    exp.abs.times { p *= 10 }
+    r = exp < 0 ? m / p : m * p
+    r = r / 100 if pct
+    if dur
+      ms = u == "s" ? r * 1000 : r
+      return DurExpr.new(clamp_num(neg ? -ms : ms) || 0_f32)
+    end
+    NumExpr.new(clamp_num(neg ? -r : r) || 0_f32)
+  end
+
+  def call(name : String, l : Int32, k : Int32, depth : Int32) : Expr
+    case name
+    when "rgb", "rgba" then rgb(name, l, k, depth)
+    when "var"         then var(l, k, depth)
+    when "widget"      then widget_call(l, k)
+    when "mix"
+      a = arg(depth)
+      comma(l, k, "mix() takes two colours and a number")
+      b = arg(depth)
+      comma(l, k, "mix() takes two colours and a number")
+      @percent_ok = true
+      t = arg(depth)
+      @percent_ok = false
+      close(l, k, "mix() takes two colours and a number")
+      MixExpr.new(a, b, t)
+    when "linear-gradient" then linear_gradient(l, k, depth)
+    when "calc"
+      outer = @fn
+      @fn = name
+      e = sum(depth + 1)
+      @fn = outer
+      close(l, k, "calc() is not closed")
+      e
+    when "min", "max"
+      outer = @fn
+      @fn = name
+      op = name == "min" ? '<' : '>'
+      e = sum(depth + 1)
+      while !failed? && (skip_space; peek == ',')
+        advance
+        chained
+        e = CalcExpr.new(op, e, sum(depth + 1))
+      end
+      @fn = outer
+      close(l, k, "#{name}() is not closed")
+      e
+    else
+      fail(l, k, "unknown function '#{name}()'")
+      placeholder
+    end
+  end
+
+  # linear-gradient([<angle>deg,] <colour> [<pos>%], <colour> [<pos>%], ...): 2 to 8 stops.
+  def linear_gradient(l : Int32, k : Int32, depth : Int32) : Expr
+    msg = "linear-gradient() takes an angle and 2 to 8 colours"
+    angle = 180_f32
+    skip_space
+    c = peek
+    if c.ascii_number? || c == '.' || ((c == '-' || c == '+') && (peek(1).ascii_number? || peek(1) == '.'))
+      al = @line
+      ak = @col
+      @deg_ok = true
+      a = number(al, ak)
+      @deg_ok = false
+      return placeholder if failed?
+      unless @i >= 3 && @chars[@i - 3].downcase == 'd' && @chars[@i - 2].downcase == 'e' && @chars[@i - 1].downcase == 'g'
+        fail(al, ak, "a gradient's angle is in deg")
+        return placeholder
+      end
+      angle = a.number(Vars.new) || 180_f32
+      comma(l, k, msg)
+    end
+    stops = [] of Tuple(Expr, Float32?)
+    loop do
+      return placeholder if failed?
+      col = arg(depth)
+      return placeholder if failed?
+      pos = nil
+      skip_space
+      if peek.ascii_number? || peek == '.'
+        pl = @line
+        pk = @col
+        outer = @percent_ok
+        @percent_ok = true
+        p = number(pl, pk)
+        @percent_ok = outer
+        return placeholder if failed?
+        unless @chars[@i - 1] == '%'
+          fail(pl, pk, msg)
+          return placeholder
+        end
+        pos = p.number(Vars.new)
+      end
+      stops << {col, pos}
+      skip_space
+      break unless peek == ','
+      advance
+    end
+    close(l, k, msg)
+    return placeholder if failed?
+    if stops.size < 2 || stops.size > 8
+      fail(l, k, msg)
+      return placeholder
+    end
+    GradientExpr.new(angle, stops)
+  end
+
+  def widget_call(l : Int32, k : Int32) : Expr
+    skip_space
+    pl = line
+    pk = col
+    name = ident
+    prop = PROPS[name]?
+    unless prop
+      fail(pl, pk, name.empty? ? "widget() takes a property" : "unknown property '#{name}'")
+      return placeholder
+    end
+    unless WIDGET_READABLE.includes?(prop)
+      fail(pl, pk, "widget() cannot read '#{name}'")
+      return placeholder
+    end
+    close(l, k, "widget() takes a property")
+    WidgetExpr.new(prop, COLOUR_PROPS.includes?(prop), l, k)
+  end
+
+  def arg(depth : Int32) : Expr
+    value(depth + 1)
+  end
+
+  def comma(l : Int32, k : Int32, msg : String) : Nil
+    return if failed?
+    skip_space
+    if peek == ','
+      advance
+    else
+      fail(l, k, msg)
+    end
+  end
+
+  def close(l : Int32, k : Int32, msg : String) : Nil
+    return if failed?
+    skip_space
+    if peek == ')'
+      advance
+    else
+      fail(l, k, msg)
+    end
+  end
+
+  # rgb(r, g, b) / rgba(r, g, b, a): plain numbers, channels clamped to 0-255, a to 0-1.
+  def rgb(name : String, l : Int32, k : Int32, depth : Int32) : Expr
+    n = [] of Float32
+    loop do
+      skip_space
+      break if peek == ')' || failed? || eof?
+      v = value(depth + 1)
+      break if failed?
+      unless v.is_a?(NumExpr)
+        fail(l, k, "#{name}() takes 3 numbers")
+        return placeholder
+      end
+      n << v.value
+      skip_space
+      advance if peek == ','
+    end
+    return placeholder if failed?
+    unless peek == ')' && (n.size == 3 || n.size == 4)
+      fail(l, k, "#{name}() takes 3 numbers")
+      return placeholder
+    end
+    advance
+    ch = ->(x : Float32) { x.clamp(0_f32, 255_f32).round.to_u8 }
+    a = n.size == 4 ? (n[3].clamp(0_f32, 1_f32) * 255).round.to_u8 : 255_u8
+    ColorExpr.new(Color.new(ch.call(n[0]), ch.call(n[1]), ch.call(n[2]), a))
+  end
+
+  # var(--name) or var(--name, fallback).
+  def var(l : Int32, k : Int32, depth : Int32) : Expr
+    skip_space
+    unless peek == '-' && peek(1) == '-'
+      fail(l, k, "var() takes a --name")
+      return placeholder
+    end
+    advance
+    advance
+    name = ident
+    if name.empty?
+      fail(l, k, "var() takes a --name")
+      return placeholder
+    end
+    skip_space
+    fb = nil
+    if peek == ','
+      advance
+      fb = value(depth + 1)
+    end
+    close(l, k, "var() is not closed")
+    @var_uses << {name, l, k, "--#{name}"} if fb.nil?
+    VarExpr.new(name, fb)
+  end
+
+  # calc grammar: sum = product (('+' | '-') product)*, product = unit (('*' | '/') unit)*.
+  # One more operator in this value's chains.
+  def chained : Nil
+    @terms += 1
+    fail("too many values in #{@fn}()") if @terms > MAX_TERMS
+  end
+
+  def sum(depth : Int32) : Expr
+    e = product(depth)
+    loop do
+      return e if failed?
+      skip_space
+      c = peek
+      break unless c == '+' || c == '-'
+      advance
+      chained
+      e = CalcExpr.new(c, e, product(depth))
+    end
+    e
+  end
+
+  def product(depth : Int32) : Expr
+    e = term(depth)
+    loop do
+      return e if failed?
+      skip_space
+      c = peek
+      break unless c == '*' || c == '/'
+      advance
+      chained
+      e = CalcExpr.new(c, e, term(depth))
+    end
+    e
+  end
+
+  def term(depth : Int32) : Expr
+    return placeholder if failed?
+    if depth > MAX_DEPTH
+      fail("too deeply nested")
+      return placeholder
+    end
+    skip_space
+    if peek == '('
+      l = @line
+      k = @col
+      advance
+      e = sum(depth + 1)
+      close(l, k, "a bracket is not closed")
+      return e
+    end
+    value(depth)
+  end
+end
+
+# Space-separated values, as written after a property's colon.
+pub def parse_value(text : String, line : Int32, col : Int32) : Array(Expr) | StyleError
+  s = Scanner.new(text, line, col)
+  acc = [] of Expr
+  loop do
+    s.skip_space
+    break if s.eof? || s.failed?
+    acc << s.value
+  end
+  if e = s.error
+    return e
+  end
+  return StyleError.new(line, col, "a value is missing") if acc.empty?
+  acc
+end
+
+# ---- Rules ----
+
+# What a declaration sets.
+pub enum Prop
+  Background
+  Color
+  BorderColor
+  Radius
+  Padding
+  Gap
+  FontSize
+  FontWeight
+  Height
+  MinWidth
+  AccentColor
+  MutedColor
+  BorderWidth
+  Border
+  Shadow
+  Transition
+  Width
+  LetterSpacing
+  LineHeight
+  TextAlign
+  Cursor
+  Opacity
+end
+
+# The properties whose values are bare words.
+@[SafeReach("set before the first parallel task starts, then only read")]
+pub WORD_PROPS = ["transition", "text-align", "cursor"]
+
+# The words text-align and cursor take, in the order of their values.
+@[SafeReach("set before the first parallel task starts, then only read")]
+pub TEXT_ALIGNS = ["left", "center", "right"]
+@[SafeReach("set before the first parallel task starts, then only read")]
+pub CURSORS = ["default", "pointer", "text", "crosshair", "move", "not-allowed", "ew-resize", "ns-resize"]
+
+# What widget() can read: a widget's colours and single numbers.
+@[SafeReach("set before the first parallel task starts, then only read")]
+pub WIDGET_READABLE = [Prop::Background, Prop::Color, Prop::BorderColor, Prop::AccentColor, Prop::MutedColor,
+                       Prop::Radius, Prop::Gap, Prop::FontSize, Prop::Height, Prop::MinWidth, Prop::BorderWidth, Prop::Width,
+                       Prop::LetterSpacing, Prop::LineHeight]
+
+# The properties that take a colour.
+@[SafeReach("set before the first parallel task starts, then only read")]
+pub COLOUR_PROPS = [Prop::Background, Prop::Color, Prop::BorderColor, Prop::AccentColor, Prop::MutedColor]
+
+# Property names, aliases included.
+@[SafeReach("set before the first parallel task starts, then only read")]
+pub PROPS = {
+  "background" => Prop::Background, "background-color" => Prop::Background, "color" => Prop::Color,
+  "border-color" => Prop::BorderColor, "radius" => Prop::Radius, "border-radius" => Prop::Radius,
+  "padding" => Prop::Padding, "gap" => Prop::Gap, "font-size" => Prop::FontSize, "font-weight" => Prop::FontWeight,
+  "height" => Prop::Height, "min-width" => Prop::MinWidth, "accent-color" => Prop::AccentColor,
+  "muted-color" => Prop::MutedColor, "border-width" => Prop::BorderWidth, "border" => Prop::Border,
+  "shadow" => Prop::Shadow, "box-shadow" => Prop::Shadow, "transition" => Prop::Transition,
+  "width" => Prop::Width, "letter-spacing" => Prop::LetterSpacing, "line-height" => Prop::LineHeight,
+  "text-align" => Prop::TextAlign, "cursor" => Prop::Cursor, "opacity" => Prop::Opacity,
+}
+
+# The parts each widget type has (`slider::thumb`); the rest have none.
+@[SafeReach("set before the first parallel task starts, then only read")]
+pub PARTS = {
+  "slider" => ["track", "fill", "thumb"], "toggle" => ["track", "knob"], "checkbox" => ["box", "mark"],
+  "radio-group" => ["option", "dot"], "progress-bar" => ["track", "fill"],
+  "tabs" => ["tab", "indicator", "divider"], "scroll" => ["scrollbar"],
+  "text-area" => ["scrollbar", "selection", "caret"], "textbox" => ["selection", "caret"],
+  "number" => ["selection", "caret", "arrow", "mark"], "color-field" => ["selection", "caret", "mark", "swatch"],
+  "color-picker" => ["plane", "bar", "thumb"],
+  "list-view" => ["row", "header"], "dropdown" => ["arrow"], "dropdown-list" => ["scrollbar"],
+  "menu" => ["scrollbar"], "menu-item" => ["mark", "shortcut"], "split-divider" => ["line", "grip"],
+  "markdown" => ["h1", "h2", "h3", "code", "link", "quote", "marker", "box", "rule", "selection"],
+}
+
+# A part some widget type has.
+def any_part?(name : String) : Bool
+  PARTS.any? { |_, ps| ps.includes?(name) }
+end
+
+# What transition can animate, as written: background, color, border-color, accent-color, opacity.
+TRANSITIONS = ["all", "background", "background-color", "color", "border-color", "accent-color", "opacity"]
+
+# The types a selector may name; an app adds its own widgets' through `types`.
+@[SafeReach("set before the first parallel task starts, then only read")]
+pub KNOWN_TYPES = ["button", "label", "checkbox", "toggle", "radio-group", "textbox", "number", "text-area", "dropdown",
+                   "dropdown-list", "dropdown-option", "slider", "progress-bar", "list-view", "scroll", "row",
+                   "column", "panel", "tabs", "image", "dialog", "menu", "menu-item", "menu-separator", "markdown",
+                   "split", "split-divider", "form", "color-field", "color-picker"]
+
+# State bits a compound selector can ask for.
+pub HOVER = 1_u8
+pub ACTIVE = 2_u8
+pub FOCUS = 4_u8
+pub CHECKED = 8_u8
+pub SELECTED = 16_u8
+pub DISABLED = 32_u8
+pub INVALID = 64_u8
+
+# One declaration. Padding always holds four values (top right bottom left), and so do
+# border-width, border-color and radius (top-left top-right bottom-right bottom-left) unless they give
+# one; font-weight holds a number (400 regular, 700 bold).
+pub class Decl
+  getter prop : Prop
+  getter values : Array(Expr)
+
+  def initialize(@prop : Prop, @values : Array(Expr))
+  end
+end
+
+# `button.primary#save:hover`: each part optional, nil type for `*` or none.
+pub class Compound
+  getter type : String?
+  getter id : String?
+  getter classes : Array(String)
+  getter states : UInt8
+  # `::part` and the states written after it.
+  getter part : String?
+  getter part_states : UInt8
+
+  def initialize(@type : String?, @id : String?, @classes : Array(String), @states : UInt8, @part : String? = nil, @part_states : UInt8 = 0_u8)
+  end
+end
+
+# Compounds left to right, joined by ' ' (descendant) or '>' (child).
+pub class Selector
+  getter parts : Array(Compound)
+  getter joins : Array(Char)
+  getter specificity : Int32
+
+  def initialize(@parts : Array(Compound), @joins : Array(Char))
+    ids = 0
+    cls = 0
+    types = 0
+    @parts.each do |p|
+      ids += 1 unless p.id.nil?
+      cls += p.classes.size + bits(p.states) + bits(p.part_states)
+      types += 1 unless p.type.nil?
+      types += 1 unless p.part.nil?
+    end
+    @specificity = Math.min(ids, 99) * 10000 + Math.min(cls, 99) * 100 + Math.min(types, 99)
+  end
+
+  # The part this selector styles, if any: always on its last compound.
+  pub def part : String?
+    @parts[@parts.size - 1].part
+  end
+
+  pub def part_states : UInt8
+    @parts[@parts.size - 1].part_states
+  end
+
+  def bits(s : UInt8) : Int32
+    n = 0
+    v = s
+    while v > 0
+      n += 1 if v & 1_u8 == 1_u8
+      v >>= 1
+    end
+    n
+  end
+end
+
+# A selector with its declarations. scheme: 0 any palette, 1 light only, 2 dark only.
+pub class Rule
+  getter selector : Selector
+  getter decls : Array(Decl)
+  getter order : Int32
+  getter scheme : UInt8
+
+  def initialize(@selector : Selector, @decls : Array(Decl), @order : Int32, @scheme : UInt8)
+  end
+end
+
+# `--name: value` from a :root block (name without the dashes).
+pub class VarDecl
+  getter name : String
+  getter value : Expr
+  getter scheme : UInt8
+  getter order : Int32
+
+  def initialize(@name : String, @value : Expr, @scheme : UInt8, @order : Int32)
+  end
+end
+
+pub class Stylesheet
+  getter rules : Array(Rule)
+  getter vars : Array(VarDecl)
+
+  def initialize(@rules : Array(Rule), @vars : Array(VarDecl))
+  end
+
+  pub def self.empty : Stylesheet
+    Stylesheet.new([] of Rule, [] of VarDecl)
+  end
+
+  # The sheet, or its first error. `types` names the app's own widget types.
+  pub def self.parse(text : String, types : Array(String) = [] of String) : Stylesheet | StyleError
+    p = SheetParser.new(text, types)
+    p.sheet
+    if e = p.error
+      return e
+    end
+    # A variable nobody defines is a typo: the palette's, the default sheet's and this
+    # sheet's own are known (one used before its :root is fine).
+    own = p.vars.map { |d| d.name }
+    p.var_uses.each do |u|
+      n = u[0]
+      next if own.includes?(n) || PALETTE_VARS.includes?(n) || DEFAULT_VARS.includes?(n)
+      hint = u[3] == n && CSS_COLOUR_NAMES.includes?(n.downcase) ? ": write colours as #rrggbb or rgb()" : ""
+      return StyleError.new(u[1], u[2], "unknown variable '#{u[3]}'#{hint}")
+    end
+    Stylesheet.new(p.rules, p.vars)
+  end
+end
+
+# Declarations without braces, as in a widget's `style:`: separated by ';' or lines,
+# the ':' optional. Variables are not checked (the app's sheet may define them).
+pub def parse_inline(text : String) : Array(Decl) | StyleError
+  p = SheetParser.new(text, [] of String)
+  p.easy = true
+  d = p.inline_decls
+  p.widget_only_in_parts(nil, d) unless p.error
+  if e = p.error
+    return e
+  end
+  d
+end
+
+class SheetParser < Scanner
+  getter rules : Array(Rule) = [] of Rule
+  getter vars : Array(VarDecl) = [] of VarDecl
+
+  def initialize(text : String, @types : Array(String))
+    super(text)
+    @order = 0
+  end
+
+  # ---- The sheet, line by line ----
+  # Each line holds an easy item (a selector opening an indented block, `name = value`,
+  # `@light`/`@dark` opening one) or CSS rules with braces, parsed with newlines off.
+
+  pub def sheet : Nil
+    self.easy = true
+    items(-1, 0_u8)
+  end
+
+  # Items on the lines indented deeper than `header` (-1: the top level).
+  def items(header : Int32, scheme : UInt8) : Nil
+    blk = -1
+    loop do
+      return if failed?
+      ind = peek_indent(@i)
+      return if ind < 0 || ind <= header
+      skip_blank_lines
+      n = indent
+      skip_space
+      if eol? || eof?
+        advance
+        next
+      end
+      if header >= 0
+        return unless indent_ok
+        blk = n if blk < 0
+        if n != blk
+          fail(line, col, "inconsistent indentation")
+          return
+        end
+      end
+      loop do
+        braced = item(n, scheme)
+        return if failed?
+        break unless braced
+        skip_space
+        if eol? || eof?
+          advance
+          break
+        end
+      end
+    end
+  end
+
+  # One item at indent n; true when it ended with '}' (more may follow on the line).
+  def item(n : Int32, scheme : UInt8) : Bool
+    c = peek
+    if c == '@'
+      return at_item(n, scheme)
+    end
+    if c == '}'
+      fail("unexpected '}'")
+      return false
+    end
+    if var_ahead?
+      var_line(scheme)
+      return false
+    end
+    unless brace_on_line? || (child_follows?(n) && !ends_with_child?)
+      # No '{' on the line and nothing indented under it: CSS whose selector or brace
+      # goes on to later lines (`#side` then `label { ... }` is `#side label`).
+      self.easy = false
+      rule(scheme)
+      self.easy = true
+      return true
+    end
+    rule_item(n, scheme, nil)
+  end
+
+  def at_item(n : Int32, scheme : UInt8) : Bool
+    l = line
+    k = col
+    advance
+    name = ident
+    unless name == "light" || name == "dark"
+      fail(l, k, "unknown rule '@#{name}'")
+      return false
+    end
+    if scheme != 0_u8
+      fail(l, k, "@light and @dark do not nest")
+      return false
+    end
+    sc = name == "light" ? 1_u8 : 2_u8
+    skip_space
+    if peek == '{' || ((eol? || eof?) && brace_next?)
+      skip_space_all
+      advance
+      self.easy = false
+      rules_until(sc, true)
+      self.easy = true
+      return true
+    end
+    unless eol? || eof?
+      fail("unexpected '#{peek}'")
+      return false
+    end
+    unless child_follows?(n)
+      fail(l, k, "nothing is indented under @#{name}")
+      return false
+    end
+    advance
+    items(n, sc)
+    false
+  end
+
+  # `name = value` next on this line?
+  def var_ahead? : Bool
+    c = peek
+    return false unless c.ascii_letter? || c == '_' || c.ord > 127
+    j = 0
+    while ident_char?(peek(j))
+      j += 1
+    end
+    while peek(j) == ' ' || peek(j) == '\t'
+      j += 1
+    end
+    peek(j) == '='
+  end
+
+  def var_line(scheme : UInt8) : Nil
+    l = line
+    k = col
+    name = ident
+    if KEYWORDS.includes?(name.downcase)
+      fail(l, k, "'#{name}' is a keyword")
+      return
+    end
+    skip_space
+    advance
+    values = line_values
+    return if failed?
+    if values.size != 1
+      fail(l, k, values.empty? ? "a value is missing" : "a variable takes one value")
+      return
+    end
+    no_widget_in_variable(values[0])
+    return if failed?
+    @vars << VarDecl.new(name, values[0], scheme, @order)
+    end_line
+  end
+
+  # A selector list, then its CSS block or its indented block. With parents, each
+  # selector nests in each parent: `:state` adds to the parent's last part, `> x` is a
+  # child, anything else a descendant.
+  def rule_item(n : Int32, scheme : UInt8, parents : Array(Selector)?) : Bool
+    sels = [] of Selector
+    root = false
+    loop do
+      l = line
+      k = col
+      lead = ' '
+      merge = false
+      if parents
+        if peek == '>'
+          advance
+          skip_space
+          lead = '>'
+        elsif peek == ':'
+          merge = true
+        end
+      end
+      sel, is_root = selector
+      return false if failed?
+      if is_root
+        unless parents.nil?
+          fail(l, k, ":root goes at the top")
+          return false
+        end
+        if sels.size > 0 || root
+          fail(l, k, ":root stands alone")
+          return false
+        end
+        root = true
+      else
+        if root
+          fail(l, k, ":root stands alone")
+          return false
+        end
+        if s = sel
+          if ps = parents
+            ps.each do |p|
+              if j = nest(p, s, lead, merge, l, k)
+                sels << j
+              end
+            end
+            return false if failed?
+            if sels.size > MAX_SELECTORS
+              fail(l, k, "too many selectors")
+              return false
+            end
+          else
+            sels << s
+          end
+        end
+      end
+      skip_space
+      if peek == ','
+        advance
+        skip_space_all
+        next
+      end
+      break
+    end
+    if peek == '{' || ((eol? || eof?) && brace_next?)
+      skip_space_all
+      advance
+      css_block(root, scheme, sels)
+      return true
+    end
+    unless eol? || eof?
+      fail("unexpected '#{peek}'")
+      return false
+    end
+    advance
+    block(n, scheme, sels, root)
+    false
+  end
+
+  def nest(p : Selector, s : Selector, lead : Char, merge : Bool, l : Int32, k : Int32) : Selector?
+    last = p.parts[p.parts.size - 1]
+    if merge
+      first = s.parts[0]
+      if !last.id.nil? && !first.id.nil?
+        fail(l, k, "one id per part")
+        return nil
+      end
+      if last.part && first.part
+        fail(l, k, "one part per selector")
+        return nil
+      end
+      m = if lp = last.part
+            # Under `::part`, a state line is the part's state.
+            Compound.new(last.type, last.id || first.id, last.classes + first.classes, last.states,
+              lp, last.part_states | first.states | first.part_states)
+          else
+            Compound.new(last.type, last.id || first.id, last.classes + first.classes, last.states | first.states,
+              first.part, first.part_states)
+          end
+      if (pt = m.part) && (t = m.type) && !((ps = PARTS[t]?) && ps.includes?(pt))
+        fail(l, k, "'#{t}' has no part '#{pt}'")
+        return nil
+      end
+      if s.parts.size > 1 && m.part
+        fail(l, k, "a part ends a selector")
+        return nil
+      end
+      parts = p.parts[0...(p.parts.size - 1)] + [m] + s.parts[1..]
+      return Selector.new(parts, p.joins + s.joins)
+    end
+    unless last.part.nil?
+      fail(l, k, "a part ends a selector")
+      return nil
+    end
+    Selector.new(p.parts + s.parts, p.joins + [lead] + s.joins)
+  end
+
+  def css_block(root : Bool, scheme : UInt8, sels : Array(Selector)) : Nil
+    self.easy = false
+    if root
+      decls_until(true, true, scheme)
+    else
+      decls = decls_until(false, true, scheme)
+      unless failed?
+        widget_only_in_parts(sels, decls)
+        sels.each { |s| @rules << Rule.new(s, decls, @order, scheme) } unless failed?
+        @order += 1 if @order < 2147483647
+      end
+    end
+    self.easy = true
+  end
+
+  # The lines indented under a selector at indent n: declarations and nested rules.
+  # The selector's own rule is ordered before the nested ones.
+  def block(n : Int32, scheme : UInt8, sels : Array(Selector), root : Bool) : Nil
+    @nesting += 1
+    if @nesting > MAX_DEPTH
+      fail("too deeply nested")
+      return
+    end
+    block_lines(n, scheme, sels, root)
+    @nesting -= 1
+  end
+
+  def block_lines(n : Int32, scheme : UInt8, sels : Array(Selector), root : Bool) : Nil
+    order = @order
+    @order += 1 if @order < 2147483647
+    decls = [] of Decl
+    blk = -1
+    loop do
+      break if failed?
+      ind = peek_indent(@i)
+      break if ind < 0 || ind <= n
+      skip_blank_lines
+      m = indent
+      skip_space
+      if eol? || eof?
+        advance
+        next
+      end
+      break unless indent_ok
+      blk = m if blk < 0
+      if m != blk
+        fail(line, col, "inconsistent indentation")
+        break
+      end
+      c = peek
+      if root
+        decl_line(true, scheme, decls)
+      elsif c == '@'
+        fail("@light and @dark go at the top")
+      elsif c == ':' || c == '>' || c == '.' || c == '#' || c == '*' || brace_on_line? || (child_follows?(m) && !prop_ahead?)
+        loop do
+          braced = rule_item(m, scheme, sels)
+          break if failed? || !braced
+          skip_space
+          if eol? || eof?
+            advance
+            break
+          end
+        end
+      elsif var_ahead?
+        fail("variables go at the top or in @light/@dark")
+      else
+        decl_line(false, scheme, decls)
+      end
+    end
+    return if failed? || root || decls.empty?
+    widget_only_in_parts(sels, decls)
+    return if failed?
+    sels.each { |s| @rules << Rule.new(s, decls, order, scheme) }
+  end
+
+  # Declarations on one line, separated by ';', the ':' optional.
+  def decl_line(root : Bool, scheme : UInt8, into : Array(Decl)) : Nil
+    loop do
+      skip_space
+      return if failed?
+      break if eol? || eof?
+      if peek == ';'
+        advance
+        next
+      end
+      l = line
+      k = col
+      st = pos
+      c = peek
+      var = c == '-' && peek(1) == '-'
+      if var
+        advance
+        advance
+      end
+      name = ident
+      if name.empty?
+        fail("unexpected '#{c}'")
+        return
+      end
+      if !var && (KNOWN_TYPES.includes?(name) || @types.includes?(name))
+        fail(l, k, "'#{line_text(st)}' has no indented block")
+        return
+      end
+      if var && !root
+        fail(l, k, "variables go at the top or in @light/@dark")
+        return
+      end
+      if !var && root
+        fail(l, k, ":root holds only variables")
+        return
+      end
+      skip_space
+      advance if peek == ':'
+      self.in_transition = !var && WORD_PROPS.includes?(name)
+      values = line_values
+      self.in_transition = false
+      return if failed?
+      if values.empty?
+        fail(l, k, "a value is missing")
+        return
+      end
+      if var
+        if values.size != 1
+          fail(l, k, "a variable takes one value")
+          return
+        end
+        no_widget_in_variable(values[0])
+        return if failed?
+        @vars << VarDecl.new(name, values[0], scheme, @order)
+        next
+      end
+      prop = PROPS[name]?
+      if prop.nil?
+        fail(l, k, "unknown property '#{name}'")
+        return
+      end
+      if d = decl(prop, name, values, l, k)
+        into << d
+      end
+    end
+    advance
+  end
+
+  # A widget's `style:` text.
+  pub def inline_decls : Array(Decl)
+    acc = [] of Decl
+    loop do
+      skip_space
+      return acc if failed? || eof?
+      if eol?
+        advance
+        next
+      end
+      decl_line(false, 0_u8, acc)
+    end
+  end
+
+  # Values up to the end of the line, a ';' or a '}'.
+  def line_values : Array(Expr)
+    values = [] of Expr
+    loop do
+      skip_space
+      break if failed? || eof? || eol? || peek == ';' || peek == '}'
+      if @in_transition && peek == ','
+        advance
+        values << IdentExpr.new(",")
+        next
+      end
+      values << value
+    end
+    values
+  end
+
+  # Nothing but a ';' may follow on the line.
+  def end_line : Nil
+    skip_space
+    if peek == ';'
+      advance
+      skip_space
+    end
+    unless eol? || eof?
+      fail("unexpected '#{peek}'")
+      return
+    end
+    advance
+  end
+
+  def skip_space_all : Nil
+    e = easy?
+    self.easy = false
+    skip_space
+    self.easy = e
+  end
+
+  # Reads a line's indent (spaces or tabs), noting whether it mixes them or differs
+  # from the sheet's first indent; indent_ok reports that once the line has content.
+  def indent : Int32
+    n = 0
+    first = ' '
+    mixed = false
+    while peek == ' ' || peek == '\t'
+      c = advance
+      first = c if n == 0
+      mixed = true if c != first
+      n += 1
+    end
+    @indent_mixed = mixed
+    @indent_first = n > 0 ? first : '\0'
+    n
+  end
+
+  # Called once the line has content, in a block: its indent may not mix tabs and
+  # spaces, and every block line indents with the same character.
+  def indent_ok : Bool
+    f = @indent_first
+    if @indent_mixed || (f != '\0' && @indent_char != '\0' && f != @indent_char)
+      fail(line, col, "tabs and spaces are mixed")
+      return false
+    end
+    @indent_char = f if @indent_char == '\0'
+    true
+  end
+
+  # The indent of the next line with content, from j (a line start); -1 at the end.
+  # Blank lines and lines holding only a // comment do not count.
+  def peek_indent(from : Int32) : Int32
+    j = from
+    loop do
+      n = 0
+      while j + n < @chars.size && (@chars[j + n] == ' ' || @chars[j + n] == '\t')
+        n += 1
+      end
+      k = j + n
+      # A /* */ comment with nothing after it on its last line is blank too.
+      while k + 1 < @chars.size && @chars[k] == '/' && @chars[k + 1] == '*'
+        e = k + 2
+        while e + 1 < @chars.size && !(@chars[e] == '*' && @chars[e + 1] == '/')
+          e += 1
+        end
+        if e + 1 >= @chars.size
+          # Not closed: the line is content, and the parser reports it.
+          @content_at = j
+          return n
+        end
+        k = e + 2
+        while k < @chars.size && (@chars[k] == ' ' || @chars[k] == '\t')
+          k += 1
+        end
+      end
+      return -1 if k >= @chars.size
+      c = @chars[k]
+      unless c == '\n' || c == '\r' || (c == '/' && k + 1 < @chars.size && @chars[k + 1] == '/')
+        @content_at = j
+        return n
+      end
+      while k < @chars.size && @chars[k] != '\n'
+        k += 1
+      end
+      return -1 if k >= @chars.size
+      j = k + 1
+    end
+  end
+
+  # Does the line start with a property name (so a deeper line below is a mistake)?
+  def prop_ahead? : Bool
+    j = 0
+    b = String.build do |sb|
+      while ident_char?(peek(j))
+        sb << peek(j)
+        j += 1
+      end
+    end
+    PROPS.has_key?(b)
+  end
+
+  # Moves to the line peek_indent last found, past the blank ones before it: each
+  # blank line is read once, not once per peek.
+  def skip_blank_lines : Nil
+    while @i < @content_at && !eof?
+      advance
+    end
+  end
+
+  # Is the next line with content indented deeper than m?
+  def child_follows?(m : Int32) : Bool
+    j = @i
+    while j < @chars.size && @chars[j] != '\n'
+      j += 1
+    end
+    return false if j >= @chars.size
+    peek_indent(j + 1) > m
+  end
+
+  # The line from st to its end or a // comment, trimmed (for messages).
+  def line_text(st : Int32) : String
+    j = st
+    String.build do |b|
+      while j < @chars.size && @chars[j] != '\n' && !(@chars[j] == '/' && j + 1 < @chars.size && @chars[j + 1] == '/')
+        b << @chars[j]
+        j += 1
+      end
+    end.strip
+  end
+
+  # Does this line end with '>' (a CSS selector going on below)?
+  def ends_with_child? : Bool
+    j = @i
+    last = ' '
+    while j < @chars.size && @chars[j] != '\n'
+      break if @chars[j] == '/' && j + 1 < @chars.size && @chars[j + 1] == '/'
+      c = @chars[j]
+      last = c unless c == ' ' || c == '\t' || c == '\r'
+      j += 1
+    end
+    last == '>'
+  end
+
+  # Does this line hold a '{' (a CSS block) before any // comment?
+  def brace_on_line? : Bool
+    j = @i
+    while j < @chars.size && @chars[j] != '\n'
+      return true if @chars[j] == '{'
+      return false if @chars[j] == '/' && j + 1 < @chars.size && @chars[j + 1] == '/'
+      j += 1
+    end
+    false
+  end
+
+  # Is the next thing past spaces, newlines and // comments a '{'?
+  def brace_next? : Bool
+    j = @i
+    loop do
+      return false if j >= @chars.size
+      c = @chars[j]
+      if c == ' ' || c == '\t' || c == '\r' || c == '\n'
+        j += 1
+      elsif c == '/' && j + 1 < @chars.size && @chars[j + 1] == '/'
+        while j < @chars.size && @chars[j] != '\n'
+          j += 1
+        end
+      else
+        return c == '{'
+      end
+    end
+  end
+
+  # Rules up to the end, or up to the '}' closing an @light/@dark block.
+  def rules_until(scheme : UInt8, closing : Bool) : Nil
+    loop do
+      skip_space
+      return if failed?
+      if eof?
+        fail("'}' is missing") if closing
+        return
+      end
+      c = peek
+      if c == '}'
+        unless closing
+          fail("unexpected '}'")
+          return
+        end
+        advance
+        return
+      end
+      if c == '@'
+        at_rule(scheme)
+      else
+        rule(scheme)
+      end
+    end
+  end
+
+  def at_rule(scheme : UInt8) : Nil
+    l = line
+    k = col
+    advance
+    name = ident
+    unless name == "light" || name == "dark"
+      fail(l, k, "unknown rule '@#{name}'")
+      return
+    end
+    if scheme != 0_u8
+      fail(l, k, "@light and @dark do not nest")
+      return
+    end
+    skip_space
+    unless peek == '{'
+      fail("'{' is missing")
+      return
+    end
+    advance
+    rules_until(name == "light" ? 1_u8 : 2_u8, true)
+  end
+
+  def rule(scheme : UInt8) : Nil
+    sels = [] of Selector
+    root = false
+    loop do
+      l = line
+      k = col
+      sel, is_root = selector
+      return if failed?
+      if is_root
+        if sels.size > 0 || root
+          fail(l, k, ":root stands alone")
+          return
+        end
+        root = true
+      else
+        if root
+          fail(l, k, ":root stands alone")
+          return
+        end
+        if s = sel
+          sels << s
+        end
+      end
+      skip_space
+      if peek == ','
+        advance
+        next
+      end
+      break
+    end
+    unless peek == '{'
+      fail(eof? ? "'{' is missing" : "unexpected '#{peek}'")
+      return
+    end
+    advance
+    if root
+      decls_until(true, true, scheme)
+      return
+    end
+    decls = decls_until(false, true, scheme)
+    return if failed?
+    widget_only_in_parts(sels, decls)
+    return if failed?
+    sels.each { |s| @rules << Rule.new(s, decls, @order, scheme) }
+    @order += 1 if @order < 2147483647
+  end
+
+  # One selector; true for a lone `:root`.
+  def selector : Tuple(Selector?, Bool)
+    parts = [] of Compound
+    joins = [] of Char
+    root = false
+    loop do
+      before = pos
+      skip_space
+      spaced = pos != before
+      return {nil, false} if failed?
+      c = peek
+      break if c == '{' || c == ',' || eof? || eol?
+      join = ' '
+      if c == '>'
+        if parts.empty?
+          fail("a selector is missing")
+          return {nil, false}
+        end
+        advance
+        skip_space
+        if peek == '{' || peek == ',' || peek == '>' || eof? || eol?
+          fail("a selector is missing after '>'")
+          return {nil, false}
+        end
+        join = '>'
+      elsif !parts.empty? && !spaced
+        fail("unexpected '#{c}'")
+        return {nil, false}
+      end
+      comp, is_root = compound
+      return {nil, false} if failed?
+      if is_root
+        root = true
+        next
+      end
+      if cp = comp
+        joins << join unless parts.empty?
+        parts << cp
+      end
+    end
+    if root
+      unless parts.empty?
+        fail(":root stands alone")
+        return {nil, false}
+      end
+      return {nil, true}
+    end
+    if parts.empty?
+      fail("a selector is missing")
+      return {nil, false}
+    end
+    if parts[0...(parts.size - 1)].any? { |x| !x.part.nil? }
+      fail("a part ends a selector")
+      return {nil, false}
+    end
+    {Selector.new(parts, joins), false}
+  end
+
+  def compound : Tuple(Compound?, Bool)
+    l = line
+    k = col
+    type = nil
+    id = nil
+    classes = [] of String
+    states = 0_u8
+    root = false
+    part = nil
+    pstates = 0_u8
+    c = peek
+    if c == '*'
+      advance
+    elsif c.ascii_letter? || c.ord > 127
+      name = ident
+      unless KNOWN_TYPES.includes?(name) || @types.includes?(name)
+        fail(l, k, "unknown type '#{name}'")
+        return {nil, false}
+      end
+      type = name
+    elsif !(c == '.' || c == '#' || c == ':')
+      fail("unexpected '#{c}'")
+      return {nil, false}
+    end
+    loop do
+      c = peek
+      if c == '.' || c == '#'
+        advance
+        name = ident
+        if name.empty?
+          fail(c == '.' ? "a class name is missing" : "an id is missing")
+          return {nil, false}
+        end
+        if c == '.'
+          classes << name
+        elsif id.nil?
+          id = name
+        else
+          fail("one id per part")
+          return {nil, false}
+        end
+      elsif c == ':' && peek(1) == ':'
+        pl = line
+        pk = col
+        advance
+        advance
+        name = ident
+        unless part.nil?
+          fail(pl, pk, "one part per selector")
+          return {nil, false}
+        end
+        if t = type
+          unless (ps = PARTS[t]?) && ps.includes?(name)
+            fail(pl, pk, "'#{t}' has no part '#{name}'")
+            return {nil, false}
+          end
+        elsif !any_part?(name)
+          fail(pl, pk, "no widget has a part '#{name}'")
+          return {nil, false}
+        end
+        part = name
+      elsif c == ':'
+        pl = line
+        pk = col
+        advance
+        name = ident
+        bit = case name
+              when "hover"    then HOVER
+              when "active"   then ACTIVE
+              when "focus"    then FOCUS
+              when "checked"  then CHECKED
+              when "selected" then SELECTED
+              when "disabled" then DISABLED
+              when "invalid"  then INVALID
+              else                 0_u8
+              end
+        if bit != 0_u8
+          # Written after `::part`, a state is the part's own.
+          if part
+            pstates |= bit
+          else
+            states |= bit
+          end
+        elsif name == "root" && part.nil?
+          root = true
+        else
+          fail(pl, pk, "unknown state ':#{name}'")
+          return {nil, false}
+        end
+      else
+        break
+      end
+    end
+    if root
+      unless type.nil? && id.nil? && classes.empty? && states == 0_u8
+        fail(l, k, ":root stands alone")
+        return {nil, false}
+      end
+      return {nil, true}
+    end
+    {Compound.new(type, id, classes, states, part, pstates), false}
+  end
+
+  # Declarations up to '}' (a block) or the end (inline). In :root only variables.
+  def decls_until(root : Bool, block : Bool, scheme : UInt8) : Array(Decl)
+    acc = [] of Decl
+    loop do
+      skip_space
+      return acc if failed?
+      if eof?
+        fail("'}' is missing") if block
+        return acc
+      end
+      c = peek
+      if c == '}'
+        if block
+          advance
+        else
+          fail("unexpected '}'")
+        end
+        return acc
+      end
+      if c == ';'
+        advance
+        next
+      end
+      l = line
+      k = col
+      var = c == '-' && peek(1) == '-'
+      if var
+        advance
+        advance
+      end
+      name = ident
+      if name.empty?
+        fail("unexpected '#{c}'")
+        return acc
+      end
+      if var && !root
+        fail(l, k, "variables go in :root")
+        return acc
+      end
+      if !var && root
+        fail(l, k, ":root holds only variables")
+        return acc
+      end
+      skip_space
+      unless peek == ':'
+        fail("':' is missing")
+        return acc
+      end
+      advance
+      values = [] of Expr
+      self.in_transition = !var && WORD_PROPS.includes?(name)
+      loop do
+        skip_space
+        break if failed? || eof? || peek == ';' || peek == '}'
+        if @in_transition && peek == ','
+          advance
+          values << IdentExpr.new(",")
+          next
+        end
+        values << value
+      end
+      self.in_transition = false
+      return acc if failed?
+      if values.empty?
+        fail(l, k, "a value is missing")
+        return acc
+      end
+      if var
+        if values.size != 1
+          fail(l, k, "a variable takes one value")
+          return acc
+        end
+        no_widget_in_variable(values[0])
+        return acc if failed?
+        @vars << VarDecl.new(name, values[0], scheme, @order)
+        next
+      end
+      prop = PROPS[name]?
+      if prop.nil?
+        fail(l, k, "unknown property '#{name}'")
+        return acc
+      end
+      if d = decl(prop, name, values, l, k)
+        acc << d
+      end
+    end
+  end
+
+  # `150ms`, `background 0.2s, color 100ms` or `none`, stored as pairs: a property
+  # name ("all" for none given) and a duration.
+  def transition(values : Array(Expr), l : Int32, k : Int32) : Decl?
+    v = values[0]
+    return Decl.new(Prop::Transition, values) if values.size == 1 && v.is_a?(IdentExpr) && v.name == "none"
+    acc = [] of Expr
+    group = [] of Expr
+    i = 0
+    while i <= values.size
+      e = i < values.size ? values[i] : nil
+      if e.nil? || (e.is_a?(IdentExpr) && e.name == ",")
+        d = group.size > 0 ? group[group.size - 1] : nil
+        unless d.is_a?(DurExpr) && group.size <= 2
+          fail(l, k, "transition takes a duration (150ms, 0.2s)")
+          return nil
+        end
+        name = "all"
+        if group.size == 2
+          p = group[0]
+          unless p.is_a?(IdentExpr) && TRANSITIONS.includes?(p.name)
+            fail(l, k, "transition animates background, color, border-color, accent-color or opacity")
+            return nil
+          end
+          name = p.name
+        end
+        acc << IdentExpr.new(name)
+        acc << d
+        group = [] of Expr
+      else
+        group << e
+      end
+      i += 1
+    end
+    Decl.new(Prop::Transition, acc)
+  end
+
+  # Checks a declaration's values and puts them in their stored form.
+  def decl(prop : Prop, name : String, values : Array(Expr), l : Int32, k : Int32) : Decl?
+    if values.any?(&.is_a?(GradientExpr)) && !(prop == Prop::Background && values.size == 1)
+      fail(l, k, "only background takes a gradient")
+      return nil
+    end
+    if prop == Prop::LineHeight && values.size == 1 && (n = values[0]).is_a?(NumExpr) && n.value < 0
+      fail(l, k, "line-height takes a number of 0 or more")
+      return nil
+    end
+    if prop == Prop::Opacity && values.size == 1 && (n = values[0]).is_a?(NumExpr) && !(0 <= n.value <= 1)
+      fail(l, k, "opacity takes a number from 0 to 1")
+      return nil
+    end
+    case prop
+    when Prop::Padding
+      if !(values.size == 1 || values.size == 2 || values.size == 4) || values.any? { |v| v.kind == KIND_COLOR || v.kind == KIND_IDENT }
+        fail(l, k, "padding takes 1, 2 or 4 numbers")
+        return nil
+      end
+      v = values
+      v = [v[0], v[0], v[0], v[0]] if v.size == 1
+      v = [v[0], v[1], v[0], v[1]] if v.size == 2
+      Decl.new(prop, v)
+    when Prop::Radius, Prop::BorderWidth, Prop::BorderColor
+      colour = prop == Prop::BorderColor
+      if values.any? { |v| v.kind == (colour ? KIND_NUM : KIND_COLOR) || v.kind == KIND_IDENT }
+        fail(l, k, "#{name} takes #{colour ? "a colour" : "a number"}")
+        return nil
+      end
+      unless values.size == 1 || values.size == 2 || values.size == 4
+        fail(l, k, "#{name} takes 1, 2 or 4 #{colour ? "colours" : "numbers"}")
+        return nil
+      end
+      v = values
+      v = [v[0], v[1], v[0], v[1]] if v.size == 2
+      Decl.new(prop, v)
+    when Prop::Border
+      a = values[0]
+      b = values.size == 2 ? values[1] : a
+      if values.size == 2 && (a.kind == KIND_COLOR || b.kind == KIND_NUM)
+        a, b = b, a
+      end
+      if values.size != 2 || a.kind == KIND_COLOR || a.kind == KIND_IDENT || b.kind == KIND_NUM || b.kind == KIND_IDENT
+        fail(l, k, "border takes a width and a colour")
+        return nil
+      end
+      Decl.new(prop, [a, b] of Expr)
+    when Prop::Shadow
+      v = values[0]
+      return Decl.new(prop, values) if values.size == 1 && v.is_a?(IdentExpr) && v.name == "none"
+      n = values.size
+      ok = (n == 4 || n == 5) && values[n - 1].kind != KIND_NUM && values[n - 1].kind != KIND_IDENT
+      (n - 1).times { |i| ok = false if values[i].kind == KIND_COLOR || values[i].kind == KIND_IDENT } if ok
+      unless ok
+        fail(l, k, "shadow takes x y blur [spread] colour, or none")
+        return nil
+      end
+      v = values
+      v = [v[0], v[1], v[2], NumExpr.new(0_f32), v[3]] of Expr if n == 4
+      Decl.new(prop, v)
+    when Prop::Transition
+      transition(values, l, k)
+    when Prop::TextAlign, Prop::Cursor
+      v = values[0]
+      words = prop == Prop::TextAlign ? TEXT_ALIGNS : CURSORS
+      unless values.size == 1 && v.is_a?(IdentExpr) && words.includes?(v.name)
+        fail(l, k, prop == Prop::TextAlign ? "text-align takes left, center or right" : "cursor takes #{words[0, words.size - 1].join(", ")} or #{words[words.size - 1]}")
+        return nil
+      end
+      Decl.new(prop, values)
+    when Prop::FontWeight
+      v = values[0]
+      if values.size == 1 && v.is_a?(IdentExpr) && (v.name == "normal" || v.name == "bold")
+        return Decl.new(prop, [NumExpr.new(v.name == "bold" ? 700_f32 : 400_f32)] of Expr)
+      end
+      if values.size != 1 || v.kind == KIND_COLOR || v.kind == KIND_IDENT
+        fail(l, k, "font-weight takes normal, bold or a number")
+        return nil
+      end
+      Decl.new(prop, values)
+    else
+      if values.size != 1
+        fail(l, k, "#{name} takes one value")
+        return nil
+      end
+      colour = COLOUR_PROPS.includes?(prop)
+      kind = values[0].kind
+      if colour && (kind == KIND_NUM || kind == KIND_IDENT)
+        fail(l, k, "#{name} takes a colour")
+        return nil
+      end
+      if !colour && (kind == KIND_COLOR || kind == KIND_IDENT)
+        fail(l, k, "#{name} takes a number")
+        return nil
+      end
+      Decl.new(prop, values)
+    end
+  end
+
+  @types : Array(String)
+  @order : Int32
+  @indent_char : Char = '\0'
+  @indent_mixed : Bool = false
+  @indent_first : Char = '\0'
+  @content_at : Int32 = 0
+  @nesting : Int32 = 0
+end

@@ -1,0 +1,128 @@
+# Extensions and private windows in this version: the private environment has the
+# extension flag off and refuses an add, a list and a remove (an enable is an add); a private view of a page
+# that the normal profile's extension marks is not marked; a private window opens no extension popup; and an
+# allowance kept in the index for a private window is still refused after a restart. Runs with the engine's
+# data in a temp folder and a local page served as gn.test (no network, no real input). Prints
+# `extension private ok` and exits 0, or the reason and 1.
+
+module tests/extensions/private_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import github.com/tuntii/kilim
+import github.com/tuntii/kilim/kilim/geom::{Rect}
+import src/web/shim::{hwnd_of}
+import src/web/web_view::{WebEnv, WebView}
+import src/app/browser_window::{BrowserWindow}
+import src/tabs/tab_events::{WindowKind}
+import src/extensions/rules::{RunWindow, RunPage, ExtensionRules}
+import src/extensions/store::{ExtensionStore}
+import src/extensions/index::{ExtRecord}
+import tests/support/extension_rig::{make_env, developer_id, E_INVALIDARG}
+import tests/support/mark_extension::{package_marked, unpacked_marked, add_folder, loaded, mark_of, run, MARKED, UNMARKED}
+import tests/support/record_rig::{files_holding}
+import tests/support/session_rig::{temp_folder, remove_folder}
+import tests/support/store_rig::{expect, wait}
+
+PAGE = "https://gn.test/page.html"
+NO_SUCH_ID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+def new_view(win : Kilim::Window::Window, env : WebEnv) : WebView
+  views = [] of WebView
+  WebView.create(env, hwnd_of(win)) do |v|
+    views << v if v
+    nil
+  end
+  expect(wait(20000) { !views.empty? }, "no view")
+  views[0]
+end
+
+# The engine's answers to an add, a list and a remove on an environment that takes no extensions.
+def refusals(env : WebEnv, folder : String) : Array(Int32)
+  codes = [] of Int32
+  env.add_extension(folder) do |id, hr|
+    codes << hr
+    nil
+  end
+  env.list_extensions do |found, hr|
+    codes << hr
+    nil
+  end
+  env.remove_extension(NO_SUCH_ID) do |hr|
+    codes << hr
+    nil
+  end
+  expect(wait(20000) { codes.size == 3 }, "the refusals did not all answer: #{codes}")
+  codes
+end
+
+def main : Int32
+  win = Kilim.window("extension_private_test", 900, 700, Kilim.column)
+  dir = temp_folder("ext-private")
+  pages = File.join(dir, "pages")
+  Dir.mkdir_p(pages)
+  File.write(File.join(pages, "page.html"), "<!doctype html><title>page</title><p>page</p>")
+  WebView.map_host("gn.test", pages)
+
+  normal = make_env(File.join(dir, "normal"), true)
+  private_env = make_env(File.join(dir, "private"), false, false, true)
+
+  # The flags: the normal environment runs extensions (1); the private one is private (4) and runs none.
+  expect(normal.test_flags == 1, "the normal environment's flags are #{normal.test_flags}, not 1")
+  expect(private_env.test_flags == 4, "the private environment's flags are #{private_env.test_flags}, not 4")
+  puts "the private environment has the extension flag off"
+
+  # Nothing is added, listed or removed in it, and the engine says why.
+  codes = refusals(private_env, unpacked_marked(dir, "refused"))
+  expect(codes.all? { |c| c == E_INVALIDARG }, "the private environment answered #{codes}, not all refused")
+  puts "the private environment refuses an add, a list and a remove"
+
+  # The normal profile's extension marks a page in the normal window; the same page in a private view is not marked.
+  id = add_folder(normal, unpacked_marked(dir, "mark"))
+  normal_view = new_view(win, normal)
+  expect(normal_view.navigate(PAGE), "the normal page did not start")
+  loaded(normal_view, "the normal page")
+  expect(mark_of(normal_view) == MARKED, "the normal profile's extension did not mark the page")
+
+  private_view = new_view(win, private_env)
+  expect(private_view.navigate(PAGE), "the private page did not start")
+  loaded(private_view, "the private page")
+  expect(mark_of(private_view) == UNMARKED, "the extension marked the page in a private window")
+  # The private profile's folder holds no trace of the normal profile's extension.
+  holding = files_holding(File.join(dir, "private"), id)
+  expect(holding.empty?, "the private profile holds the extension's ID in #{holding}")
+  expect(run(private_view, "getComputedStyle(document.documentElement).backgroundColor") == run(normal_view, "getComputedStyle(document.documentElement).backgroundColor"), "the private page's colours differ from the normal page's without the extension")
+  puts "a private window's page keeps its colours; the normal profile's extension does not reach it"
+
+  # A private window opens no extension popup, whatever the address.
+  pv = BrowserWindow.new(nil, WindowKind::Private)
+  pv.show(false)
+  pv.toggle_extension_popup(normal, "chrome-extension://#{id}/popup.html", Rect.new(10_f32, 10_f32, 20_f32, 20_f32))
+  expect(pv.extension_popup.nil?, "a private window opened an extension popup")
+  pv.shut_down
+  puts "a private window opens no extension popup"
+
+  # The allowance for a private window, kept in the index, is refused after a restart: the rule decides, not the file.
+  store_root = File.join(dir, "extensions")
+  made = ExtensionStore.new(store_root).install_bytes(package_marked(0, "Mark", "1.0.0"), developer_id(0))
+  expect(made.is_a?(ExtRecord), "the test package is refused: #{made}")
+  index_path = File.join(store_root, "index.json")
+  text = File.read(index_path)
+  allowed = text.gsub("\"allow_private\":false", "\"allow_private\":true")
+  expect(allowed != text, "the index does not hold the private allowance as written")
+  File.write(index_path, allowed)
+  restarted = ExtensionStore.new(store_root).find(developer_id(0))
+  expect(restarted.is_a?(ExtRecord) && restarted.as(ExtRecord).allow_private, "the allowance did not survive a restart")
+  expect(!ExtensionRules.may_run?(RunWindow::Private, RunPage::Web, true), "an allowed extension runs in a private window")
+  puts "the private switch stays off through a restart"
+
+  private_view.close
+  normal_view.close
+  private_env.release
+  normal.release
+  remove_folder(dir)
+  puts "extension private ok"
+  0
+end
+
+exit main

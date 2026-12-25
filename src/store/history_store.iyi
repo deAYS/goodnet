@@ -1,0 +1,663 @@
+# The iyi face of the history log in the shim (store_native.iyi, native/wvshim/store.cpp): it
+# sends numbered requests and gets the answers back from the message loop of the thread that
+# opened it. It never holds the store; rows are copied out of what the shim kept.
+
+module src/store/history_store
+
+import std/dir::{Dir}
+import std/time::{Time}
+import src/session/url_filter::{without_secrets, title_without_secrets}
+import src/store/store_native::{EVENT_OPENED, EVENT_ROWS, EVENT_DONE, EVENT_NOTE, EVENT_DOWNLOADS, EVENT_VISITS, store_visits, store_remove_visit, store_downloads, COMPACT_TRIM, COMPACT_DROP_ADDRESSES, COMPACT_CLEAR, COMPACT_CLEAN, COMPACT_CLEAR_DOWNLOADS, store_open, store_download, store_clear_counts, store_visit, store_title, store_query, store_take, store_forget, store_remove, store_compact, store_idle, store_keep, store_close, store_stats, store_import, store_import_end, store_import_counts, peek_u16, peek_u32, peek_i64, peek_f64, peek_text}
+
+# Chrome's core transition values.
+pub enum Transition
+  Link = 0
+  Typed = 1
+  Bookmark = 2
+  Generated = 5
+  Reload = 8
+  Keyword = 9
+end
+
+pub enum VisitSource
+  Browsed = 1
+  Imported = 2
+end
+
+pub enum QueryMode
+  Suggest = 0
+  Recent = 1
+  # Every address by frecency, for the new tab's shortcuts; the text is ignored.
+  Top = 2
+  # The newest matches of a text, by last visit, at most 100 (the history page's search).
+  Search = 3
+end
+
+pub enum OpenResult
+  Ok
+  New
+  TornTail
+  BadRecord
+  BadHeader
+  NotPrivate
+  Locked
+end
+
+pub struct HistoryRow
+  getter id : Int64
+  getter url : String
+  getter title : String
+  getter match_group : Int32
+  getter frecency : Float64
+  getter visits : Int32
+  getter typed : Int32
+  getter host_visits : Int32
+  getter last_visit_ms : Int64
+
+  def initialize(@id : Int64, @url : String, @title : String, @match_group : Int32, @frecency : Float64, @visits : Int32, @typed : Int32, @host_visits : Int32, @last_visit_ms : Int64)
+  end
+end
+
+# A page of visits gets at most this many rows.
+pub VISIT_PAGE_MAX = 100
+# A history search gets at most this many rows.
+pub SEARCH_MAX = 100
+
+# The answer to a removal of one visit: removed, not removed (not found, or the store failed), or
+# not removed because its place is from an older epoch of the file (the page reloads and asks again).
+pub REMOVE_FAILED = 0_i32
+pub REMOVE_DONE = 1_i32
+pub REMOVE_STALE = 2_i32
+
+# One visit: offset is its place in the log, which is its id (the page sends it back to remove it);
+# time is in seconds.
+pub struct VisitRow
+  getter offset : Int64
+  getter time : Int64
+  getter transition : Int32
+  getter url : String
+  getter title : String
+
+  def initialize(@offset : Int64, @time : Int64, @transition : Int32, @url : String, @title : String)
+  end
+end
+
+# The frecency of an address the caller asked about, 0 for one the store does not know.
+pub struct Frecency
+  getter url : String
+  getter value : Float64
+  getter host_visits : Int32
+
+  def initialize(@url : String, @value : Float64, @host_visits : Int32)
+  end
+end
+
+pub struct StoreStats
+  getter urls : Int32
+  getter visits : Int32
+  getter downloads : Int32
+  getter compactions : Int32
+  getter file_bytes : Int64
+  # Of the whole process.
+  getter private_bytes : Int64
+  # The memory the store itself holds.
+  getter store_bytes : Int64
+  getter open_us : Int32
+  getter compaction_us : Int32
+  # The parts of the open: mapping the file, replaying it, the address hash, the indexes.
+  getter read_us : Int32
+  getter replay_us : Int32
+  getter table_us : Int32
+  getter index_us : Int32
+  # Queries a newer one stopped while they ran.
+  getter stopped_queries : Int32
+  # Indexes rebuilt since the open.
+  getter index_builds : Int32
+
+  def initialize(@urls : Int32, @visits : Int32, @downloads : Int32, @compactions : Int32, @file_bytes : Int64, @private_bytes : Int64, @store_bytes : Int64, @open_us : Int32, @compaction_us : Int32, @read_us : Int32, @replay_us : Int32, @table_us : Int32, @index_us : Int32, @stopped_queries : Int32, @index_builds : Int32)
+  end
+end
+
+# The most of an address's text the shim keeps.
+pub MAX_URL_BYTES = 8192
+pub MAX_TITLE_UNITS = 512
+
+# A download row as the log holds it: its id and its bytes, which start with the time the download
+# began, as i64 ms.
+pub class StoredDownload
+  getter id : Int32
+  getter row : Array(UInt8)
+
+  def initialize(@id : Int32, @row : Array(UInt8))
+  end
+end
+
+pub class HistoryStore
+  @folder : String
+  @started : Bool = false
+  @result : OpenResult? = nil
+  @next : Int32 = 0
+  @latest : Int32 = 0
+  @queries : Hash(Int32, Proc(Int32, Array(HistoryRow), Array(Frecency), Nil)) = {} of Int32 => Proc(Int32, Array(HistoryRow), Array(Frecency), Nil)
+  # The searches of the history pages, which the address box's queries do not replace.
+  @searches : Hash(Int32, Proc(Int32, Array(HistoryRow), Array(Frecency), Nil)) = {} of Int32 => Proc(Int32, Array(HistoryRow), Array(Frecency), Nil)
+  @pending : Hash(Int32, Proc(Int32, Nil)) = {} of Int32 => Proc(Int32, Nil)
+  @download_reads : Hash(Int32, Proc(Array(StoredDownload), Nil)) = {} of Int32 => Proc(Array(StoredDownload), Nil)
+  @visit_reads : Hash(Int32, Proc(Array(VisitRow), Int32, Nil)) = {} of Int32 => Proc(Array(VisitRow), Int32, Nil)
+  @on_open : Proc(OpenResult, Nil)? = nil
+  # Told once when the store has opened (true) or cannot be (false); see after_open.
+  @after_open : Array(Proc(Bool, Nil)) = [] of Proc(Bool, Nil)
+  # The requests of clears, whose counts are read when they end.
+  @clear_requests : Array(Int32) = [] of Int32
+  @clear_counts : Array(Int32) = [0, 0, 0]
+  @on_note : Proc(Int32, Nil)? = nil
+  # Told the address of every visit written, so what remembers a removal can forget it.
+  @on_visit : Array(Tuple(Int32, Proc(String, Nil))) = [] of Tuple(Int32, Proc(String, Nil))
+  @next_listener : Int32 = 1
+  # The time the queries are asked at; tests replace it.
+  property clock : Proc(Int64) = -> { Time.utc.to_unix_ms }
+
+  # With "" the store is never opened and queries answer empty at once.
+  def initialize(@folder : String)
+  end
+
+  pub def folder : String
+    @folder
+  end
+
+  # Starts the shim's worker; what it found comes later through on_open. Does nothing twice,
+  # or with no folder.
+  pub def open : Nil
+    return if @started || @folder.empty?
+    hr = store_open(@folder) { |kind, request, value| event(kind, request, value) }
+    @started = hr == 0
+    release_waiters(false) unless @started
+    nil
+  end
+
+  # Runs fn once the store has opened, at once if it has: true when the store is there, false
+  # when it never will be (no folder, or the shim would not start it). Called from the message
+  # loop either way, or at once.
+  pub def after_open(&fn : Bool -> Nil) : Nil
+    if @folder.empty?
+      fn.call(false)
+    elsif !@result.nil?
+      fn.call(true)
+    else
+      @after_open << fn
+    end
+  end
+
+  def release_waiters(open : Bool) : Nil
+    list = @after_open
+    @after_open = [] of Proc(Bool, Nil)
+    list.each { |f| f.call(open) }
+  end
+
+  pub def started? : Bool
+    @started
+  end
+
+  # The worker has opened the store (or given up and runs in memory).
+  pub def open? : Bool
+    !@result.nil?
+  end
+
+  pub def result : OpenResult?
+    @result
+  end
+
+  # Nothing is kept on disk this run: the folder could not be made private, or the file is
+  # locked or cannot be written.
+  pub def memory_only? : Bool
+    r = @result
+    r == OpenResult::NotPrivate || r == OpenResult::Locked
+  end
+
+  # The folder is there and only the user can use it, so other files may go in it.
+  pub def folder_ok? : Bool
+    r = @result
+    return false if r.nil? || r == OpenResult::NotPrivate
+    Dir.exists?(@folder)
+  end
+
+  pub def on_open(&fn : OpenResult -> Nil) : Nil
+    @on_open = fn
+  end
+
+  pub def on_note(&fn : Int32 -> Nil) : Nil
+    @on_note = fn
+  end
+
+  pub def on_visit(&fn : String -> Nil) : Int32
+    id = @next_listener
+    @next_listener += 1
+    @on_visit << {id, fn}
+    id
+  end
+
+  # Ends on_visit by its id. (Two procs are never equal in iyi, so the block itself finds nothing.)
+  pub def off_visit(id : Int32) : Nil
+    @on_visit = @on_visit.reject { |l| l[0] == id }
+  end
+
+  # How many are told of a visit, for the tests.
+  pub def visit_listener_count : Int32
+    @on_visit.size
+  end
+
+  pub def visit(url : String, title : String, at_ms : Int64, how : Transition, source : VisitSource = VisitSource::Browsed, from : String? = nil) : Nil
+    return unless @started
+    store_visit(url, title, at_ms, how.value, source.value, from)
+    @on_visit.each { |l| l[1].call(url) }
+    nil
+  end
+
+  # Adds an imported visit to the batch that import_end ends. key_text names the visit in its source (the key is
+  # made from it in the shim, and a visit whose key is in the log is skipped); label is the source, "Chrome, Default". Another
+  # browser may have kept what goodnet does not keep of an address.
+  pub def import_visit(url : String, title : String, at_ms : Int64, how : Transition, label : String, key_text : String) : Nil
+    return unless @started
+    store_import(without_secrets(url), title_without_secrets(title), at_ms, how.value, label, key_text)
+    nil
+  end
+
+  # Ends the batch: done runs from the message loop once it is written, with the visits added and skipped
+  # (0 and 0 when the store is not running).
+  pub def import_end(&done : Int32, Int32 -> Nil) : Nil
+    unless @started
+      done.call(0, 0)
+      return
+    end
+    @next += 1
+    id = @next
+    @pending[id] = ->(code : Int32) do
+      c = store_import_counts(id)
+      if c.nil?
+        done.call(0, 0)
+      else
+        done.call(c[0], c[1])
+      end
+      nil
+    end
+    store_import_end(id)
+    nil
+  end
+
+  pub def retitle(url : String, title : String) : Nil
+    return unless @started
+    store_title(url, title)
+    nil
+  end
+
+  # Asks for rows; done runs once, from the message loop, only if this is still the newest
+  # request when the answer comes (a Search is always answered, and does not end another request). Returns the request's number. Before open, or with no
+  # folder, done runs at once with nothing.
+  pub def query(text : String, mode : QueryMode, extra : Array(String), &done : Int32, Array(HistoryRow), Array(Frecency) -> Nil) : Int32
+    @next += 1
+    id = @next
+    search = mode == QueryMode::Search
+    @latest = id unless search
+    unless @started
+      done.call(id, [] of HistoryRow, [] of Frecency)
+      return id
+    end
+    if search
+      @searches[id] = done
+    else
+      @queries.clear
+      @queries[id] = done
+    end
+    store_query(id, text, mode.value, @clock.call, extra.first(64).join("\n"))
+    id
+  end
+
+  # The number of the newest request; the answer of any other is dropped.
+  pub def latest : Int32
+    @latest
+  end
+
+  # The newest visits, at most limit (VISIT_PAGE_MAX); done runs from the message loop with them and
+  # the file's epoch (the places are good for that epoch only), at once with none and epoch 0 when
+  # the store is not running. False, with nothing asked, for a limit out of range.
+  pub def visits(limit : Int32, &done : Array(VisitRow), Int32 -> Nil) : Bool
+    ask_visits(false, 0_i64, 0_i64, limit, done)
+  end
+
+  # The visits below a cursor: the ones before the visit at (time, offset), in the same order. The
+  # caller checks the epoch against the one the cursor came from.
+  pub def visits_after(time : Int64, offset : Int64, limit : Int32, &done : Array(VisitRow), Int32 -> Nil) : Bool
+    ask_visits(true, time, offset, limit, done)
+  end
+
+  def ask_visits(has : Bool, time : Int64, offset : Int64, limit : Int32, done : Proc(Array(VisitRow), Int32, Nil)) : Bool
+    return false if limit < 1 || limit > VISIT_PAGE_MAX
+    unless @started
+      done.call([] of VisitRow, 0)
+      return true
+    end
+    @next += 1
+    id = @next
+    @visit_reads[id] = done
+    if store_visits(id, has, time, offset, limit) != 0
+      @visit_reads.delete(id)
+      done.call([] of VisitRow, 0)
+    end
+    true
+  end
+
+  # Removes one visit, named by its offset (from visits), when it is a visit of url at time (in
+  # seconds). done says whether it was removed; the file is rewritten and its backups go.
+  pub def remove_visit(offset : Int64, url : String, time : Int64, &done : Bool -> Nil) : Nil
+    remove_visit_at(offset, url, time, 0_i32) { |code| done.call(code == REMOVE_DONE); nil }
+  end
+
+  # The same, with the epoch the offset came from (0: not checked). done gets REMOVE_DONE,
+  # REMOVE_FAILED, or REMOVE_STALE when the file was rewritten since that epoch.
+  pub def remove_visit_at(offset : Int64, url : String, time : Int64, epoch : Int32, &done : Int32 -> Nil) : Nil
+    forgets(url)
+    unless @started
+      done.call(REMOVE_FAILED)
+      return
+    end
+    @next += 1
+    id = @next
+    @pending[id] = ->(code : Int32) { removed if code == REMOVE_DONE; done.call(code); nil }
+    if store_remove_visit(id, offset, url, time, epoch) != 0
+      @pending.delete(id)
+      done.call(REMOVE_FAILED)
+    end
+    nil
+  end
+
+  # Removes an address and its visits for good: the file is rewritten and its backups go.
+  # done says whether that worked.
+  pub def remove(url : String, &done : Bool -> Nil) : Nil
+    forgets(url)
+    unless @started
+      done.call(false)
+      return
+    end
+    @next += 1
+    @pending[@next] = ->(code : Int32) { removed if code == REMOVE_DONE; done.call(code == REMOVE_DONE); nil }
+    store_remove(@next, url)
+    nil
+  end
+
+  # Told the address of a visit or of an address whose removal is asked for.
+  property on_forget : Proc(String, Nil)? = nil
+
+  def forgets(url : String) : Nil
+    if f = @on_forget
+      f.call(url)
+    end
+    nil
+  end
+
+  # Told after a visit or an address was removed.
+  property on_removed : Proc(Nil)? = nil
+
+  def removed : Nil
+    if f = @on_removed
+      f.call
+    end
+    nil
+  end
+
+  # Rewrites the file. `trim`: visits older than keep_after_ms go; `drop_addresses` too the
+  # addresses last visited before it; `clear`: the visits from clear_from_ms to clear_to_ms and
+  # the addresses left with none; `max_visits` (0 for none): the oldest visits go above it. A
+  # compaction that clears or drops addresses removes the backups, so what it took out is not
+  # left on disk.
+  pub def compact(keep_after_ms : Int64, clear_from_ms : Int64, clear_to_ms : Int64, trim : Bool, drop_addresses : Bool, clear : Bool, max_visits : Int32, &done : Bool -> Nil) : Nil
+    unless @started
+      done.call(false)
+      return
+    end
+    what = 0
+    what |= COMPACT_TRIM if trim
+    what |= COMPACT_DROP_ADDRESSES if drop_addresses
+    what |= COMPACT_CLEAR if clear
+    what |= COMPACT_CLEAN if clear || drop_addresses
+    @next += 1
+    @pending[@next] = ->(code : Int32) { done.call(code == REMOVE_DONE); nil }
+    store_compact(@next, keep_after_ms, clear_from_ms, clear_to_ms, what, max_visits)
+    nil
+  end
+
+  # Keeps a download's row: its id (above 0; a later row of an id replaces the earlier) and the
+  # time it began, which a clear of a range of time reads; rest is whatever else the caller keeps.
+  # flush: the row is on the disk when the shim has written it (a download that ended).
+  pub def download(id : Int32, began_ms : Int64, rest : Array(UInt8), flush : Bool = false) : Nil
+    return unless @started
+    row = Array(UInt8).new(8 + rest.size, 0_u8)
+    8.times { |i| row[i] = ((began_ms >> (8 * i)) & 0xFF_i64).to_u8 }
+    rest.each_with_index { |b, i| row[8 + i] = b }
+    store_download(id, row, flush)
+    nil
+  end
+
+  # Every download row the log holds, the last one of each id, once the store has them; done runs
+  # from the message loop, at once with none when the store is not running.
+  pub def read_downloads(&done : Array(StoredDownload) -> Nil) : Nil
+    unless @started
+      done.call([] of StoredDownload)
+      return
+    end
+    @next += 1
+    @download_reads[@next] = done
+    store_downloads(@next)
+    nil
+  end
+
+  # Clears what began from from_ms to to_ms (both ends in): the visits and the addresses left
+  # with none (visits), the download rows (downloads). The file is rewritten and its backups
+  # go. done says whether that worked and how many visits, addresses and download rows the
+  # rewrite took out (0 when it did not work).
+  pub def clear_range(from_ms : Int64, to_ms : Int64, visits : Bool, downloads : Bool, &done : Bool, Int32, Int32, Int32 -> Nil) : Nil
+    unless @started
+      done.call(false, 0, 0, 0)
+      return
+    end
+    what = COMPACT_CLEAN
+    what |= COMPACT_CLEAR if visits
+    what |= COMPACT_CLEAR_DOWNLOADS if downloads
+    @next += 1
+    id = @next
+    @clear_requests << id
+    @pending[id] = ->(code : Int32) do
+      ok = code == REMOVE_DONE
+      c = @clear_counts
+      done.call(ok, ok ? c[0] : 0, ok ? c[1] : 0, ok ? c[2] : 0)
+      nil
+    end
+    store_compact(id, 0_i64, from_ms, to_ms, what, 0)
+    nil
+  end
+
+  # No key was pressed for two seconds (true) or one was (false): scheduled compaction runs
+  # only while idle.
+  pub def idle=(on : Bool) : Nil
+    return unless @started
+    store_idle(on)
+  end
+
+  # Addresses whose last visit is older than this many days go at the next scheduled
+  # compaction; 0 is no limit. With 0, and until this is called, nothing goes for its age: only
+  # the oldest visits above the store's cap do.
+  pub def keep_days=(days : Int32) : Nil
+    return unless @started
+    store_keep(days)
+  end
+
+  # Writes what is waiting and stops the worker, waiting up to wait_ms for it.
+  pub def close(wait_ms : Int32 = 2000) : Nil
+    return unless @started
+    store_close(wait_ms)
+    @started = false
+    @queries.clear
+    @searches.clear
+    @pending.clear
+    @download_reads.clear
+    @visit_reads.clear
+    @clear_requests.clear
+    release_waiters(false)
+    nil
+  end
+
+  pub def stats : StoreStats
+    s = store_stats
+    StoreStats.new(s[0].to_i32, s[1].to_i32, s[2].to_i32, s[3].to_i32, s[4], s[5], s[6], s[7].to_i32, s[8].to_i32,
+      s[9].to_i32, s[10].to_i32, s[11].to_i32, s[12].to_i32, s[13].to_i32, s[14].to_i32)
+  end
+
+  def event(kind : Int32, request : Int32, value : Int32) : Nil
+    if kind == EVENT_OPENED
+      result = open_result(value)
+      @result = result
+      if fn = @on_open
+        fn.call(result)
+      end
+      release_waiters(true)
+    elsif kind == EVENT_ROWS
+      rows_ready(request)
+    elsif kind == EVENT_DONE
+      if fn = @pending.delete(request)
+        @clear_counts = [0, 0, 0]
+        if @clear_requests.delete(request)
+          if c = store_clear_counts(request)
+            @clear_counts = c
+          end
+        end
+        fn.call(value)
+      end
+    elsif kind == EVENT_DOWNLOADS
+      downloads_ready(request)
+    elsif kind == EVENT_VISITS
+      visits_ready(request)
+    elsif kind == EVENT_NOTE
+      if fn = @on_note
+        fn.call(value)
+      end
+    end
+    nil
+  end
+
+  def open_result(value : Int32) : OpenResult
+    case value
+    when 0 then OpenResult::Ok
+    when 1 then OpenResult::New
+    when 2 then OpenResult::TornTail
+    when 3 then OpenResult::BadRecord
+    when 4 then OpenResult::BadHeader
+    when 5 then OpenResult::NotPrivate
+    else        OpenResult::Locked
+    end
+  end
+
+  def downloads_ready(request : Int32) : Nil
+    fn = @download_reads.delete(request)
+    bytes = store_take(request)
+    return if fn.nil? || bytes.nil?
+    list = [] of StoredDownload
+    if bytes.size >= 4
+      n = peek_u32(bytes, 0).to_i32
+      at = 4
+      n.times do
+        break if at + 8 > bytes.size
+        id = peek_u32(bytes, at).to_i32
+        len = peek_u32(bytes, at + 4).to_i32
+        at += 8
+        break if len < 0 || at + len > bytes.size
+        row = Array(UInt8).new(len, 0_u8)
+        len.times { |i| row[i] = bytes[at + i] }
+        list << StoredDownload.new(id, row)
+        at += len
+      end
+    end
+    fn.call(list)
+  end
+
+  def visits_ready(request : Int32) : Nil
+    fn = @visit_reads.delete(request)
+    bytes = store_take(request)
+    return if fn.nil?
+    if bytes.nil?
+      fn.call([] of VisitRow, 0)
+      return
+    end
+    fn.call(decode_visits(bytes), bytes.size >= 8 ? peek_u32(bytes, 4).to_i32 : 0)
+  end
+
+  # The packed page of visits (wvshim.h): u32 rows, u32 epoch, then per row i64 offset, i64 time,
+  # u8 transition, the address and the title as u16 counts of UTF-16 units.
+  def decode_visits(bytes : Array(UInt8)) : Array(VisitRow)
+    rows = [] of VisitRow
+    return rows if bytes.size < 8
+    n = peek_u32(bytes, 0).to_i32
+    at = 8
+    n.times do
+      break if at + 17 > bytes.size
+      offset = peek_i64(bytes, at)
+      time = peek_i64(bytes, at + 8)
+      transition = bytes[at + 16].to_i32
+      at += 17
+      ulen = peek_u16(bytes, at)
+      url = peek_text(bytes, at + 2, ulen)
+      at += 2 + ulen * 2
+      tlen = peek_u16(bytes, at)
+      title = peek_text(bytes, at + 2, tlen)
+      at += 2 + tlen * 2
+      rows << VisitRow.new(offset, time, transition, url, title)
+    end
+    rows
+  end
+
+  def rows_ready(request : Int32) : Nil
+    search = @searches.delete(request)
+    fn = search || @queries.delete(request)
+    if fn.nil? || (search.nil? && request != @latest)
+      store_forget(request)
+      return
+    end
+    bytes = store_take(request)
+    return if bytes.nil?
+    rows, extras = decode(bytes)
+    fn.call(request, rows, extras)
+  end
+
+  # The packed answer: u32 rows, u32 extras, the rows, the extras (wvshim.h).
+  def decode(bytes : Array(UInt8)) : Tuple(Array(HistoryRow), Array(Frecency))
+    rows = [] of HistoryRow
+    extras = [] of Frecency
+    return {rows, extras} if bytes.size < 8
+    n = peek_u32(bytes, 0).to_i32
+    m = peek_u32(bytes, 4).to_i32
+    at = 8
+    n.times do
+      group = bytes[at].to_i32
+      id = peek_i64(bytes, at + 2)
+      frecency = peek_f64(bytes, at + 10)
+      visits = peek_u32(bytes, at + 18).to_i32
+      typed = peek_u32(bytes, at + 22).to_i32
+      host_visits = peek_u32(bytes, at + 26).to_i32
+      last = peek_i64(bytes, at + 30)
+      ulen = peek_u16(bytes, at + 38)
+      url = peek_text(bytes, at + 40, ulen)
+      at += 40 + ulen * 2
+      tlen = peek_u16(bytes, at)
+      title = peek_text(bytes, at + 2, tlen)
+      at += 2 + tlen * 2
+      rows << HistoryRow.new(id, url, title, group, frecency, visits, typed, host_visits, last)
+    end
+    m.times do
+      value = peek_f64(bytes, at)
+      host_visits = peek_u32(bytes, at + 8).to_i32
+      ulen = peek_u16(bytes, at + 12)
+      url = peek_text(bytes, at + 14, ulen)
+      at += 14 + ulen * 2
+      extras << Frecency.new(url, value, host_visits)
+    end
+    {rows, extras}
+  end
+end

@@ -1,0 +1,231 @@
+# An extension's popup: a small window under the pinned button that opened it. It is an owned
+# window of the browser window, so it stays above it and takes the focus, which kilim's popups never do. It
+# holds one view of the normal profile, on the extension's popup page (chrome-extension://). The window is
+# made hidden; it is sized to its page's content (at least 25 by 25, at most 800 by 600 logical units) and
+# shown once the page has loaded. It closes on Escape, when it loses the focus (a click outside it, or the
+# owner's activation), when its page calls window.close(), and when its page fails to load. Closing destroys
+# its view, and its processes go with it. One of goodnet's shortcuts pressed in it closes it too, and does its work in
+# the browser window.
+
+module src/app/extension_popup
+
+import github.com/tuntii/kilim/kilim/geom::{Rect, Size}
+import github.com/tuntii/kilim/kilim/canvas::{Canvas}
+import github.com/tuntii/kilim/kilim/widget::{Widget}
+import github.com/tuntii/kilim/kilim/win_window::{WinWindow, WindowOptions, quiet_mode?}
+import src/app/native::{tick_ms, frame_size, set_window_rect, client_to_screen, work_area}
+import src/app/page_key::{PageKey, DEADLINE_MS, SAVE_DEADLINE_MS}
+import src/app/shortcuts::{Command, page_shortcuts, command_for, VK_F1, VK_S}
+import src/extensions/popup_page::{parse_size, popup_size, extension_root, popup_opens?}
+import src/session/url_filter::{without_secrets}
+import src/web/shim::{hwnd_of}
+import src/web/web_view::{WebEnv, WebView}
+
+# The size a popup has until its page reports one, and the gap between the button and the popup's top edge,
+# in logical units.
+POPUP_DEFAULT_W = 300
+POPUP_DEFAULT_H = 200
+POPUP_GAP = 4_f32
+# The script that reports the page's content size: the extent of its elements, as "width,height".
+SIZE_SCRIPT = "(function(){var w=0,h=0;var all=document.body?document.body.querySelectorAll('*'):[];for(var i=0;i<all.length;i++){var r=all[i].getBoundingClientRect();if(r.right>w)w=r.right;if(r.bottom>h)h=r.bottom;}return Math.ceil(w)+','+Math.ceil(h);})()"
+
+WM_ACTIVATE = 0x0006_u32
+WA_INACTIVE = 0_u64
+
+# The popup's own widget: it draws nothing, since its view covers the window.
+pub class PopupRoot < Widget
+  pub def preferred(c : Canvas) : Size
+    Size.new(0_f32, 0_f32)
+  end
+
+  pub def draw(c : Canvas) : Nil
+  end
+end
+
+pub class ExtensionPopup
+  getter url : String
+  getter window : WinWindow
+  getter view : WebView?
+  # The tick (ms) the popup was made, and the one it was shown at (-1 until it is).
+  getter opened_ms : Int64
+  getter shown_ms : Int64 = -1_i64
+  getter size : Tuple(Int32, Int32) = {POPUP_DEFAULT_W, POPUP_DEFAULT_H}
+
+  @owner : WinWindow
+  @anchor : Rect
+  @gone : Proc(ExtensionPopup, Nil)
+  @open_tab : Proc(String, Nil)
+  @frame : Tuple(Int32, Int32)
+  # The extension's root (chrome-extension://<id>/): the only extension address a link here may open.
+  @root : String? = nil
+  @closed : Bool = false
+  @by_focus : Bool = false
+  @sized : Bool = false
+  # What a shortcut of goodnet's that was pressed here does in the browser window.
+  property on_command : Proc(Command, Nil)? = nil
+  # Ctrl+K, Ctrl+S and F1 are the page's first, as in a tab.
+  @page_key : PageKey? = nil
+  @pressed : Command = Command::CommandBar
+
+  # Opens the popup of url under anchor, a rect in the owner's client units. gone is told once, when the
+  # popup closes; open_tab gets an address its page asks to open in a new window.
+  def initialize(@owner : WinWindow, @url : String, @anchor : Rect, env : WebEnv, @open_tab : Proc(String, Nil), @gone : Proc(ExtensionPopup, Nil))
+    @root = extension_root(@url)
+    @opened_ms = tick_ms
+    @window = WinWindow.new("", POPUP_DEFAULT_W, POPUP_DEFAULT_H, PopupRoot.new, WindowOptions.new(visible: false, custom_frame: true, owner: nil, resizable: false))
+    @frame = frame_size(@window)
+    @window.on_message { |msg, wp, lp| message(msg, wp, lp) }
+    @window.on_close { close; true }
+    made = WebView.create(env, hwnd_of(@window), @url) { |v| made_view(v); nil }
+    @view = made
+    # A view that failed at once has told the popup already; a view that did not is closed with it.
+    made.close if @closed
+  end
+
+  pub def closed? : Bool
+    @closed
+  end
+
+  # Whether the popup closed by losing the focus.
+  pub def by_focus? : Bool
+    @by_focus
+  end
+
+  # The popup lost the focus: a click outside it, or the owner was activated. It closes.
+  pub def lost_focus : Nil
+    @by_focus = true
+    close
+  end
+
+  # Closes the popup: its view is destroyed, then its window. gone is told once.
+  pub def close : Nil
+    return nil if @closed
+    @closed = true
+    if v = @view
+      v.close
+    end
+    @window.close unless @window.closed?
+    @gone.call(self)
+    nil
+  end
+
+  def made_view(v : WebView?) : Nil
+    if v.nil? || @closed
+      close
+      return nil
+    end
+    view = v.as(WebView)
+    # The popup's window is made hidden, and its view with it: the view is shown on its own, or the engine
+    # keeps it hidden and paints nothing.
+    view.visible = true
+    view.on_nav_done { |ok, _url, _status, _id| page_done(ok); nil }
+    view.on_close_requested { close; nil }
+    view.on_new_window { |r| offer_tab(r.url); r.block; nil }
+    view.on_accelerator { |id| accelerated(id); nil }
+    view.accelerators = page_shortcuts(true).map { |s| s.encoded }
+    waits = PageKey.new(->(ms : Int32, fn : Proc(Nil)) { @owner.after(ms) { fn.call; nil }; nil }, -> { hand_on(@pressed); nil }, ->(_id : Int32) { !@closed })
+    @page_key = waits
+    view.on_key_press do |press, live, vk|
+      @pressed = vk == VK_F1 ? Command::KeysCard : vk == VK_S ? Command::ToggleSidebar : Command::CommandBar
+      waits.pressed(0, press, live, vk == VK_S ? SAVE_DEADLINE_MS : DEADLINE_MS)
+      nil
+    end
+    view.on_key_verdict { |press, letter| waits.verdict(0, press, letter); nil }
+    nil
+  end
+
+  # The popup goes, and the browser window does what the key is for.
+  def hand_on(c : Command) : Nil
+    close
+    if f = @on_command
+      f.call(c)
+    end
+  end
+
+  # A link or window.open of the popup opens a normal tab only for an http(s) address or a page of its own
+  # extension. Anything else is dropped, and logged.
+  def offer_tab(url : String) : Nil
+    if popup_opens?(url, @root)
+      @open_tab.call(url)
+    else
+      STDERR.puts "goodnet: an extension popup asked for an address that is not opened: #{without_secrets(url)}"
+    end
+    nil
+  end
+
+  # The page loaded: its size is read once, then the popup is sized and shown. A page that does not load
+  # has nothing to show, and the popup closes.
+  def page_done(ok : Bool) : Nil
+    return nil if @closed || @sized
+    unless ok
+      close
+      return nil
+    end
+    @sized = true
+    if v = @view
+      v.run_script(SIZE_SCRIPT) { |text| sized(text); nil }
+    end
+    nil
+  end
+
+  def sized(text : String) : Nil
+    return nil if @closed
+    got = parse_size(text)
+    w = POPUP_DEFAULT_W
+    h = POPUP_DEFAULT_H
+    if g = got
+      w = g[0]
+      h = g[1]
+    end
+    sized_to = popup_size(w, h)
+    w = sized_to[0]
+    h = sized_to[1]
+    @size = {w, h}
+    place_and_show(w, h)
+    nil
+  end
+
+  # Puts the popup under its button, right edges together, kept on the owner's monitor, sized w by h
+  # logical units, and shows it with the focus.
+  def place_and_show(w : Int32, h : Int32) : Nil
+    d = @owner.density
+    pw = (w * d).round.to_i32
+    ph = (h * d).round.to_i32
+    outer_w = pw + @frame[0]
+    outer_h = ph + @frame[1]
+    right_px, bottom_px = client_to_screen(@owner, ((@anchor.x + @anchor.w) * d).round.to_i32, ((@anchor.y + @anchor.h) * d).round.to_i32)
+    x = right_px - outer_w
+    y = bottom_px + (POPUP_GAP * d).round.to_i32
+    # Kept on the owner's monitor. A test's windows sit off the screen (quiet mode), where they stay put.
+    unless quiet_mode?
+      wx, wy, ww, wh = work_area(@owner)
+      x = wx + ww - outer_w if x + outer_w > wx + ww
+      x = wx if x < wx
+      y = wy + wh - outer_h if y + outer_h > wy + wh
+      y = wy if y < wy
+    end
+    set_window_rect(@window, x, y, outer_w, outer_h)
+    if v = @view
+      v.place(0, 0, pw, ph)
+    end
+    @window.show(true)
+    @shown_ms = tick_ms
+    if v = @view
+      v.move_focus
+    end
+    nil
+  end
+
+  # Escape closes the popup (the page had the keys; its accelerator tells it).
+  pub def accelerated(id : Int32) : Nil
+    if c = command_for(id)
+      c == Command::ClosePopup ? close : hand_on(c)
+    end
+    nil
+  end
+
+  def message(msg : UInt32, wp : UInt64, lp : Int64) : Int64?
+    lost_focus if msg == WM_ACTIVATE && (wp & 0xFFFF_u64) == WA_INACTIVE
+    nil
+  end
+end

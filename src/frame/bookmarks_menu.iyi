@@ -1,0 +1,450 @@
+# The app menu's bookmark lists, each a popup beside the row that opened it: Bookmarks (the
+# folders first as rows that open their own list, then the bookmarks), a folder's list, and
+# Recently deleted. A click opens a bookmark in the active tab (Ctrl+click or a middle click:
+# a new tab); Right opens a folder's list and Left closes it. A right click on a bookmark or
+# folder opens a small menu: Edit and Delete, or Rename and Delete; Delete leaves an Undo
+# note. The root list ends with Import bookmarks (an HTML file, or a Chrome or Edge profile;
+# not in a private window) and Recently deleted, whose rows restore what was deleted in the
+# last 30 days. Lists size to their rows; a long one scrolls, and one longer than
+# LIST_CAP rows ends with a line saying how many more there are.
+
+module src/frame/bookmarks_menu
+
+import src/frame/ui_size::{UiSize}
+import github.com/tuntii/kilim/kilim/geom::{Rect, Size}
+import github.com/tuntii/kilim/kilim/canvas::{Canvas}
+import github.com/tuntii/kilim/kilim/widget::{Widget, Context}
+import github.com/tuntii/kilim/kilim/box::{Box, Axis}
+import github.com/tuntii/kilim/kilim/event::*
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import github.com/tuntii/kilim/kilim/popup::{Popup}
+import github.com/tuntii/kilim/kilim/theme::{Theme}
+import src/app/browser_window::{BrowserWindow}
+import src/frame/hover::{HoverFade}
+import src/frame/palette::{chosen_theme}
+import src/frame/icons::{AppGlyph, CardGlyph, RowGlyph, Pen, GRID}
+import src/frame/main_menu::{MenuMotion, MenuSeparator, MenuHeading, press, draw_highlight, MENU_PAD, ROW_RADIUS, ROW_BLEED, SHORTCUT_GAP, SHORTCUT_END}
+import src/frame/restore_note::{RestoreNote, undo_delete}
+import src/frame/text_fit::{fit_text}
+import src/store/bookmarks::{Bookmarks, BookmarkNode, ROOT_ID, ROOT_TITLE, DELETED_DAYS}
+import src/nav/url_parts::{host_of}
+import src/app/guests::{Guests, GUESTS_LINE}
+
+pub DELETED_TITLE = "Recently deleted"
+pub IMPORT_TITLE = "Import bookmarks…"
+pub IMPORT_HTML = "A bookmarks file (HTML)…"
+pub NO_PROFILES = "No Chrome or Edge profile found"
+# The id the list of import sources goes by.
+pub IMPORT_FOLDER = "import"
+# The id the list of deleted items goes by, where a folder's id would be.
+pub DELETED_FOLDER = "deleted"
+pub NO_BOOKMARKS = "No bookmarks yet"
+pub EMPTY_FOLDER = "Empty folder"
+pub NOTHING_DELETED = "Nothing deleted in the last #{DELETED_DAYS} days"
+pub EDIT_LABEL = "Edit"
+pub RENAME_LABEL = "Rename"
+pub DELETE_LABEL = "Delete"
+pub FOLDER_REMOVED_NOTE = "Folder deleted"
+pub BOOKMARK_REMOVED_NOTE = "Bookmark deleted"
+# The most rows one list builds.
+pub LIST_CAP = 500
+# A row is never wider than this; a longer title is cut with an ellipsis.
+pub ROW_W = 320_f32
+NOTE_W = 140_f32
+ICON_X = 10_f32
+LABEL_X = 36_f32
+ICON = 16_f32
+DAY_MS = 86_400_000_i64
+VK_CONTROL = 0x11
+
+pub enum MarkGlyph
+  Folder
+  Page
+  Restore
+  Edit
+  Remove
+  Import
+end
+
+# One row of a list: a glyph, the title, and either a muted note or a chevron at the right.
+pub class MarkRow < Widget
+  getter label : String
+  getter glyph : MarkGlyph
+  getter note : String
+  getter submenu : Bool
+  getter id : String
+  getter hover : HoverFade = HoverFade.new
+  @shown : String
+  @shown_note : String
+  @down : MouseButton? = nil
+
+  # open(new_tab) runs for a chosen row, sub for a row with a list of its own, menu for a right
+  # click.
+  def initialize(@label : String, @glyph : MarkGlyph, @note : String, @submenu : Bool, @id : String, @motion : MenuMotion, @theme : -> Theme, @open : Proc(Bool, Nil), @sub : Proc(Nil), @row_menu : Proc(Nil))
+    @shown = @label
+    @shown_note = @note
+  end
+
+  # The title as drawn: cut with an ellipsis once the row has measured it.
+  pub def shown : String
+    @shown
+  end
+
+  pub def focus_changed : Nil
+    @motion.follow(@hover, focused)
+  end
+
+  pub def preferred(c : Canvas) : Size
+    reserve = SHORTCUT_END
+    if @submenu
+      reserve = SHORTCUT_GAP + ICON + SHORTCUT_END
+    elsif !@note.empty?
+      @shown_note = fit_text(c, @note, NOTE_W)
+      reserve = SHORTCUT_GAP + c.measure(@shown_note).w + SHORTCUT_END
+    end
+    @shown = fit_text(c, @label, ROW_W - LABEL_X - reserve)
+    Size.new((LABEL_X + c.measure(@shown).w + reserve).ceil, UiSize.menu_row_h())
+  end
+
+  pub def focusable? : Bool
+    true
+  end
+
+  # Opens the list of a folder's row, or chooses the row.
+  pub def choose(new_tab : Bool = false) : Nil
+    if @submenu
+      @sub.call
+    else
+      @open.call(new_tab)
+    end
+  end
+
+  pub def context : Nil
+    @row_menu.call
+  end
+
+  pub def handle(e : Event, ui : Context) : Bool
+    case e
+    when MouseDown
+      @down = e.button
+      self.pressed = e.button.left?
+      invalidate
+      true
+    when MouseUp
+      b = @down
+      return false if b.nil?
+      @down = nil
+      self.pressed = false
+      invalidate
+      return true unless bounds.contains?(e.x, e.y)
+      case b
+      when MouseButton::Left   then choose(HeldKeys.down?(VK_CONTROL))
+      when MouseButton::Middle then choose(true) unless @submenu
+      when MouseButton::Right  then context
+      end
+      true
+    when KeyDown
+      if @submenu && e.key.right?
+        @sub.call unless e.repeat
+        return true
+      end
+      return false unless e.key.enter? || e.key.space?
+      choose unless e.repeat
+      true
+    else
+      false
+    end
+  end
+
+  pub def draw(c : Canvas) : Nil
+    t = @theme.call
+    b = bounds
+    draw_highlight(c, b, ROW_RADIUS, @hover, pressed, t.row_selected, ROW_BLEED)
+    t = chosen_theme(t, pressed ? 1_f32 : @hover.level)
+    pen = Pen.new(b.x + ICON_X, b.y + ((b.h - ICON) / 2).round, ICON / GRID)
+    case @glyph
+    when MarkGlyph::Folder  then pen.draw_app(c, AppGlyph::Folder, t.muted)
+    when MarkGlyph::Restore then pen.draw_app(c, AppGlyph::Restore, t.muted)
+    when MarkGlyph::Edit    then pen.draw_app(c, AppGlyph::Edit, t.muted)
+    when MarkGlyph::Remove  then pen.draw_app(c, AppGlyph::CloseTab, t.muted)
+    when MarkGlyph::Import  then pen.draw_app(c, AppGlyph::Import, t.muted)
+    else
+      Pen.new(b.x + ICON_X, b.y + ((b.h - ICON) / 2).round, ICON / 24_f32).draw_row(c, RowGlyph::Globe, t.muted)
+    end
+    ty = b.y + ((b.h - c.line_height) / 2).round
+    c.text(b.x + LABEL_X, ty, @shown, t.fg)
+    if @submenu
+      Pen.new(b.x + b.w - SHORTCUT_END - ICON, b.y + ((b.h - ICON) / 2).round, ICON / 24_f32, -90_f32).draw_card(c, CardGlyph::Chevron, t.muted)
+    elsif !@note.empty?
+      c.text(b.x + b.w - SHORTCUT_END - c.measure(@shown_note).w, ty, @shown_note, t.muted)
+    end
+  end
+end
+
+pub class BookmarksMenu
+  # The list opened last that is still open; for tests, which find its rows here.
+  @@shown : BookmarksMenu? = nil
+  # The small menu of a right click, while it is open.
+  @@choices : BookmarksMenu? = nil
+
+  getter popup : Popup?
+  getter rows : Array(MarkRow)
+  getter folder : String
+  getter parent_menu : BookmarksMenu?
+  getter motion : MenuMotion
+  @theme : -> Theme
+  @window : BrowserWindow
+  @bookmarks : Bookmarks
+
+  # Opens the list of a folder (DELETED_FOLDER: of what was deleted) beside the row that
+  # asked for it, `anchor` the row's rect in the popup `parent`. From the keyboard its first
+  # row is highlighted.
+  pub def self.open(parent : Popup, window : BrowserWindow, folder : String, anchor : Rect, from : BookmarksMenu? = nil) : Popup
+    menu = BookmarksMenu.new(window, folder, from)
+    p = start(parent, window, menu, anchor)
+    @@shown = menu
+    p.highlight_first unless parent.pointer_led?
+    p
+  end
+
+  def self.start(parent : Popup, window : BrowserWindow, menu : BookmarksMenu, anchor : Rect) : Popup
+    # The first row of the list lines up with the row that opened it.
+    p = parent.open_child(menu.root, Rect.new(anchor.x, anchor.y - (MENU_PAD + 1), anchor.w, anchor.h), theme: window.popup_theme)
+    menu.popup = p
+    p.on_closed do
+      @@shown = menu.parent_menu if @@shown == menu
+      @@choices = nil if @@choices == menu
+      nil
+    end
+    p
+  end
+
+  pub def self.shown : BookmarksMenu?
+    @@shown
+  end
+
+  pub def self.choices : BookmarksMenu?
+    @@choices
+  end
+
+  def initialize(@window : BrowserWindow, @folder : String, @parent_menu : BookmarksMenu? = nil)
+    @popup = nil
+    @rows = [] of MarkRow
+    @motion = MenuMotion.new
+    w = @window
+    @theme = -> { w.theme }
+    @bookmarks = @window.bookmarks.as(Bookmarks)
+    @items = [] of Widget
+    @root = Box.new(Axis::Column, @items, padding: MENU_PAD)
+    if Guests.on?
+      @items << MenuHeading.new(GUESTS_LINE, @theme)
+    elsif @folder == DELETED_FOLDER
+      build_deleted
+    elsif @folder == IMPORT_FOLDER
+      build_import
+    else
+      build_folder
+    end
+    @root = Box.new(Axis::Column, @items, padding: MENU_PAD)
+  end
+
+  pub def root : Widget
+    @root
+  end
+
+  pub def items : Array(Widget)
+    @items
+  end
+
+  pub def popup=(p : Popup) : Nil
+    @popup = p
+    @motion.popup = p
+  end
+
+  pub def row(label : String) : MarkRow?
+    @rows.each { |r| return r if r.label == label }
+    nil
+  end
+
+  # The folders first, then the bookmarks, each in its order.
+  def build_folder : Nil
+    kids = @bookmarks.children(@folder)
+    ordered = kids.select { |n| n.folder? } + kids.reject { |n| n.folder? }
+    shown = ordered.size > LIST_CAP ? ordered[0, LIST_CAP] : ordered
+    shown.each { |n| add_node(n) }
+    if shown.empty?
+      @items << MenuHeading.new(@folder == ROOT_ID ? NO_BOOKMARKS : EMPTY_FOLDER, @theme)
+    end
+    if ordered.size > shown.size
+      @items << MenuHeading.new("#{ordered.size - shown.size} more: find them in the address box", @theme)
+    end
+    if @folder == ROOT_ID
+      @items << MenuSeparator.new(@theme)
+      unless @window.private?
+        add_row(IMPORT_TITLE, MarkGlyph::Import, "", true, IMPORT_FOLDER, ->(t : Bool) { nil }, -> { open_list(IMPORT_FOLDER, IMPORT_TITLE) }, -> { nil })
+      end
+      add_row(DELETED_TITLE, MarkGlyph::Restore, "", true, DELETED_FOLDER, ->(t : Bool) { nil }, -> { open_list(DELETED_FOLDER, DELETED_TITLE) }, -> { nil })
+    end
+  end
+
+  def add_node(n : BookmarkNode) : Nil
+    id = n.id
+    if n.folder?
+      add_row(n.title, MarkGlyph::Folder, "", true, id, ->(t : Bool) { nil }, -> { open_list(id, n.title) }, -> { choices(id) })
+    else
+      url = n.url || ""
+      add_row(title_of(n), MarkGlyph::Page, "", false, id, ->(t : Bool) { open_mark(url, t) }, -> { nil }, -> { choices(id) })
+    end
+  end
+
+  # An HTML file to pick, and every Chrome and Edge profile found.
+  def build_import : Nil
+    add_row(IMPORT_HTML, MarkGlyph::Page, "", false, "file", ->(t : Bool) { import_from("", "") }, -> { nil }, -> { nil })
+    found = @window.import_sources
+    found.each do |src|
+      file = src.file
+      name = src.name
+      add_row(name, MarkGlyph::Page, "", false, file, ->(t : Bool) { import_from(file, name) }, -> { nil }, -> { nil })
+    end
+    @items << MenuHeading.new(NO_PROFILES, @theme) if found.empty?
+  end
+
+  def import_from(file : String, name : String) : Nil
+    shut
+    @window.import_bookmarks(file, name)
+  end
+
+  # Newest first, with the folder each came from; no more than LIST_CAP rows.
+  def build_deleted : Nil
+    now = @bookmarks.clock.call
+    limit = DELETED_DAYS.to_i64 * DAY_MS
+    all = @bookmarks.deleted
+    # The title of every deleted item by id, made once, for the "from" notes.
+    titles = {} of String => String
+    all.each { |d| titles[d.node.id] = d.node.title }
+    list = all.select { |d| now - d.deleted_at <= limit }.reversed
+    shown = list.size > LIST_CAP ? list[0, LIST_CAP] : list
+    shown.each do |d|
+      id = d.node.id
+      glyph = d.node.folder? ? MarkGlyph::Folder : MarkGlyph::Page
+      note = "from #{folder_name(d.former_parent, titles)}"
+      add_row(title_of(d.node), glyph, note, false, id, ->(t : Bool) { restore(id) }, -> { nil }, -> { nil })
+    end
+    @items << MenuHeading.new(NOTHING_DELETED, @theme) if list.empty?
+    if list.size > shown.size
+      @items << MenuHeading.new("#{list.size - shown.size} more deleted items are not shown", @theme)
+    end
+  end
+
+  # A folder's name: one that is deleted too is found among the titles of the deleted; none,
+  # Bookmarks.
+  def folder_name(id : String, deleted_titles : Hash(String, String)) : String
+    if f = @bookmarks.get(id)
+      return f.title
+    end
+    deleted_titles[id]? || ROOT_TITLE
+  end
+
+  # A bookmark's title, else its host, else its address.
+  def title_of(n : BookmarkNode) : String
+    return n.title unless n.title.strip.empty?
+    url = n.url || ""
+    host = host_of(url)
+    host.empty? ? url : host
+  end
+
+  def add_row(label : String, glyph : MarkGlyph, note : String, submenu : Bool, id : String, open : Proc(Bool, Nil), sub : Proc(Nil), menu : Proc(Nil)) : Nil
+    r = MarkRow.new(label, glyph, note, submenu, id, @motion, @theme, open, sub, menu)
+    @rows << r
+    @items << r
+  end
+
+  # The list of a folder (or of what was deleted) beside the row of that id.
+  def open_list(id : String, label : String) : Nil
+    p = @popup
+    r = @rows.find { |m| m.id == id && m.submenu }
+    return unless p && r && p.open?
+    BookmarksMenu.open(p, @window, id, r.bounds, self)
+  end
+
+  def open_mark(url : String, new_tab : Bool) : Nil
+    shut
+    @window.open_bookmark(url, new_tab)
+  end
+
+  # The small menu of a right click on a row: Edit or Rename, and Delete.
+  def choices(id : String) : Nil
+    p = @popup
+    r = @rows.find { |m| m.id == id }
+    n = @bookmarks.get(id)
+    return unless p && r && n && p.open?
+    menu = BookmarksMenu.new(@window, n.folder? ? RENAME_LABEL : EDIT_LABEL, self, id)
+    pop = BookmarksMenu.start(p, @window, menu, r.bounds)
+    @@choices = menu
+    pop.highlight_first unless p.pointer_led?
+  end
+
+  # The menu of one row's choices.
+  def initialize(@window : BrowserWindow, first : String, @parent_menu : BookmarksMenu, id : String)
+    @popup = nil
+    @rows = [] of MarkRow
+    @motion = MenuMotion.new
+    w = @window
+    @theme = -> { w.theme }
+    @bookmarks = @window.bookmarks.as(Bookmarks)
+    @folder = id
+    @items = [] of Widget
+    @root = Box.new(Axis::Column, @items, padding: MENU_PAD)
+    n = @bookmarks.get(id)
+    folder = !n.nil? && n.folder?
+    add_row(first, MarkGlyph::Edit, "", false, id, ->(t : Bool) { folder ? rename(id) : edit(id) }, -> { nil }, -> { nil })
+    add_row(DELETE_LABEL, MarkGlyph::Remove, "", false, id, ->(t : Bool) { remove(id) }, -> { nil }, -> { nil })
+    @root = Box.new(Axis::Column, @items, padding: MENU_PAD)
+  end
+
+  def edit(id : String) : Nil
+    shut
+    if n = @bookmarks.get(id)
+      @window.open_bookmark_card(n)
+    end
+  end
+
+  def rename(id : String) : Nil
+    shut
+    if n = @bookmarks.get(id)
+      @window.rename_folder(n)
+    end
+  end
+
+  # The bookmark, or the folder with all that is in it, goes to Recently deleted; the note
+  # puts it back.
+  def remove(id : String) : Nil
+    n = @bookmarks.get(id)
+    return unless n
+    note = n.folder? ? FOLDER_REMOVED_NOTE : BOOKMARK_REMOVED_NOTE
+    b = @bookmarks
+    shut
+    b.remove(id, b.clock.call)
+    w = @window
+    RestoreNote.open(w, note, -> { undo_delete(w, b, id); nil })
+  end
+
+  # A deleted item goes back where it was, or into Bookmarks; the note says where, and
+  # Undo puts it back in Recently deleted exactly as it was.
+  def restore(id : String) : Nil
+    b = @bookmarks
+    shut
+    n = b.restore(id)
+    return unless n
+    where = b.get(n.parent_id)
+    name = where ? where.title : ROOT_TITLE
+    RestoreNote.open(@window, "Restored to #{name}", -> { b.undo_restore(id); nil })
+  end
+
+  # Closes every list, whichever one this is.
+  def shut : Nil
+    if p = @popup
+      p.chain_root.close("bookmark list action")
+    end
+  end
+end

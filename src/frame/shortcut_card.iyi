@@ -1,0 +1,393 @@
+# The card that adds or edits a new tab's shortcut: its name and its address in two fields, Cancel
+# and Done. An address must be http or https (and within 2048 bytes); a name within 80 characters,
+# and an empty name takes the address's host. It is a kept popup under the tile that never takes the
+# keyboard; the window hands it the keys and the typed text (BookmarkKeys), as for the rename card.
+# For a folder it is the name alone. ShortcutMenu is the menu of a tile or of an item of the open folder, opened by a
+# right click: Edit shortcut and Remove shortcut, and what a folder can do.
+
+module src/frame/shortcut_card
+
+import github.com/tuntii/kilim/kilim/geom::{Rect, Size}
+import github.com/tuntii/kilim/kilim/canvas::{Canvas}
+import github.com/tuntii/kilim/kilim/widget::{Widget}
+import github.com/tuntii/kilim/kilim/event::*
+import github.com/tuntii/kilim/kilim/popup::{Popup}
+import github.com/tuntii/kilim/kilim/box::{Box, Axis}
+import github.com/tuntii/kilim/kilim/theme::{Theme}
+import src/app/browser_window::{BrowserWindow, BookmarkKeys}
+import src/app/native::{tick_ms}
+import src/frame/app_menu::{AppMenuRow}
+import src/frame/bookmark_card::{CardField, CardAction}
+import src/frame/card_keys::{VK_RETURN, VK_ESCAPE, VK_TAB, VK_SPACE, edit_key}
+import src/frame/consent_card::{CLICK_DELAY_MS}
+import src/frame/icons::{AppGlyph}
+import src/frame/main_menu::{MenuMotion, MENU_PAD, menu_width}
+import src/frame/palette::{Palette}
+import src/nav/url_parts::{host_of, display_url, edited_url}
+import src/suggest/shortcuts::{Tile, NAME_MAX, ADDRESS_MAX, valid_address?, valid_name?}
+
+pub EDIT_HEADING = "Edit shortcut"
+pub ADD_HEADING = "Add shortcut"
+pub EDIT_LABEL = "Edit shortcut"
+pub REMOVE_LABEL = "Remove shortcut"
+pub FOLDER_HEADING = "Name of the folder"
+pub OPEN_ALL_LABEL = "Open all"
+pub RENAME_LABEL = "Rename folder"
+pub UNGROUP_LABEL = "Ungroup"
+pub REMOVE_FOLDER_LABEL = "Remove folder"
+pub TAKE_OUT_LABEL = "Take out of the folder"
+pub CARD_W = 320_f32
+PAD = 16_f32
+HEAD_GAP = 14_f32
+FIELD_H = 30_f32
+FIELD_GAP = 10_f32
+FOOT_GAP = 16_f32
+FOOT_PAD = 14_f32
+BUTTON_GAP = 8_f32
+DEFAULT_ADDRESS = "https://"
+
+pub class ShortcutCard < Widget
+  # The card opened last, for tests.
+  @@shown : ShortcutCard? = nil
+  @@clock : Proc(Int64) = -> { tick_ms }
+
+  getter name : CardField
+  getter address : CardField
+  getter cancel_button : CardAction
+  getter done_button : CardAction
+  getter popup : Popup?
+  getter slot : Int32
+  # The place in the folder at the slot this card is for, or -1 for the slot itself.
+  getter item : Int32
+  @window : BrowserWindow
+  @palette : -> Palette
+  @heading : String
+  # The shortcuts of the folder this card renames; nil when it is for a shortcut.
+  @folder : Array(Tile)? = nil
+  @opened : Int64 = 0_i64
+  @settled : Bool = false
+  # The address as it was, with the user name and password the field does not show.
+  @whole : String = ""
+
+  # The time in milliseconds the click guard measures by; tests replace it.
+  pub def self.clock=(f : Proc(Int64)) : Nil
+    @@clock = f
+  end
+
+  pub def self.shown : ShortcutCard?
+    @@shown
+  end
+
+  # Opens the card for a slot, or for a place in the folder there (item): `current` is the tile it changes, nil for an
+  # empty place. anchor is the place's rect in window units.
+  pub def self.open(window : BrowserWindow, slot : Int32, current : Tile?, anchor : Rect, item : Int32 = -1) : ShortcutCard?
+    card = ShortcutCard.new(window, slot, current, item)
+    card.opened_now
+    p = Popup.open(window.window, card, anchor, keep: true, theme: window.popup_theme)
+    p.pointer_highlights = false
+    card.popup = p
+    @@shown = card
+    keys = BookmarkKeys.new(
+      p,
+      -> { p.open? && Popup.current(window.window) == p },
+      ->(vk : Int32, shift : Bool, ctrl : Bool, repeat : Bool) { card.key(vk, shift, ctrl, repeat) },
+      ->(s : String) { card.text(s) },
+      ->(note : Bool) { card.cancel; nil },
+      -> { card.ime_caret },
+      -> { card.model_changed })
+    window.bookmark_keys = keys
+    p.on_closed do
+      @@shown = nil if @@shown == card
+      window.bookmark_keys = nil if window.bookmark_keys == keys
+      window.window.ime_caret = nil
+      nil
+    end
+    window.guard_popup(p)
+    window.shortcut_popup = p
+    window.window.ime_caret = -> { card.ime_caret }
+    card.focus_field(card.name)
+    card.name.select_all
+    card
+  end
+
+  def initialize(@window : BrowserWindow, @slot : Int32, current : Tile?, @item : Int32 = -1)
+    @popup = nil
+    palette = -> { @window.title_bar.palette }
+    @palette = palette
+    name0 = ""
+    address0 = DEFAULT_ADDRESS
+    if c = current
+      name0 = c.name
+      @whole = c.address
+      address0 = display_url(@whole)
+      @folder = c.items
+    end
+    @heading = current.nil? ? ADD_HEADING : (@folder ? FOLDER_HEADING : EDIT_HEADING)
+    @name = CardField.new(palette, "Name", name0)
+    @name.max_chars = NAME_MAX
+    @address = CardField.new(palette, "Address", address0)
+    @address.max_bytes = ADDRESS_MAX
+    @cancel_button = CardAction.new("Cancel", false, palette, -> { ready? }, -> { true }, -> { cancel })
+    @done_button = CardAction.new("Done", true, palette, -> { ready? }, -> { true }, -> { done })
+    parts.each { |w| w.parent = self }
+  end
+
+  pub def popup=(p : Popup) : Nil
+    @popup = p
+  end
+
+  pub def opened_now : Nil
+    @opened = @@clock.call
+  end
+
+  # Whether a press on a button counts yet.
+  pub def ready? : Bool
+    @@clock.call - @opened >= CLICK_DELAY_MS
+  end
+
+  def parts : Array(Widget)
+    return [@name, @cancel_button, @done_button] of Widget if @folder
+    [@name, @address, @cancel_button, @done_button] of Widget
+  end
+
+  pub def children : Array(Widget)
+    parts
+  end
+
+  # Saves the tile and closes. An address that is not http or https, or a name that is too long,
+  # keeps the card open with its field ringed.
+  pub def done : Nil
+    return if @settled
+    if items = @folder
+      return rename(items)
+    end
+    addr = edited_url(@address.text, @whole)
+    unless valid_address?(addr)
+      @address.bad = true
+      invalidate
+      return
+    end
+    nm = @name.text.strip
+    unless valid_name?(nm)
+      @name.bad = true
+      invalidate
+      return
+    end
+    @settled = true
+    title = nm
+    title = host_of(addr) if nm.empty?
+    t = Tile.new(title, addr)
+    @item < 0 ? @window.set_shortcut(@slot, t) : @window.set_folder_item(@slot, @item, t)
+    shut
+  end
+
+  # Saves the folder's name. An empty one, or one that is too long, keeps the card open with the field ringed.
+  def rename(items : Array(Tile)) : Nil
+    nm = @name.text.strip
+    if nm.empty? || !valid_name?(nm)
+      @name.bad = true
+      invalidate
+      return
+    end
+    @settled = true
+    @window.set_shortcut(@slot, Tile.new(nm, "", items))
+    shut
+  end
+
+  pub def cancel : Nil
+    return if @settled
+    @settled = true
+    shut
+  end
+
+  pub def model_changed : Nil
+    invalidate
+  end
+
+  def shut : Nil
+    if p = @popup
+      p.close("shortcut card closed") if p.open?
+    end
+  end
+
+  def focus_field(w : Widget) : Nil
+    p = @popup
+    return unless p
+    p.window.ui.focus(w)
+    invalidate
+    @window.window.text_input_changed
+  end
+
+  # A key the window hands the card. True if the card took it.
+  pub def key(vk : Int32, shift : Bool, ctrl : Bool, repeat : Bool) : Bool
+    p = @popup
+    return false unless p && p.open?
+    case vk
+    when VK_RETURN
+      unless repeat
+        f = p.window.ui.focused
+        if f.is_a?(CardAction)
+          f.press
+        else
+          done
+        end
+      end
+      return true
+    when VK_ESCAPE
+      cancel unless repeat
+      return true
+    when VK_TAB
+      list = parts
+      f = p.window.ui.focused
+      i = f ? list.index(f) : nil
+      j = i.nil? ? 0 : (i + (shift ? list.size - 1 : 1)) % list.size
+      focus_field(list[j])
+      if (t = list[j]).is_a?(CardField)
+        t.select_all
+      end
+      return true
+    when VK_SPACE
+      return true if p.window.ui.focused.is_a?(CardField)
+      p.key(KeyDown.new(Key::Space, Mods.new, repeat))
+      return true
+    end
+    return false unless p.window.ui.focused.is_a?(CardField)
+    code = edit_key(vk, shift, ctrl)
+    return false unless code
+    p.window.inject(KeyDown.new(code, Mods.new(shift: shift, primary: ctrl, word: ctrl), repeat))
+    true
+  end
+
+  # Typed text for the focused field. True if one took it.
+  pub def text(s : String) : Bool
+    p = @popup
+    return false unless p
+    p.text(s)
+  end
+
+  pub def ime_caret : Rect?
+    p = @popup
+    return nil unless p && p.open?
+    f = p.window.ui.focused
+    return nil unless f.is_a?(CardField)
+    r = f.caret_rect
+    return nil unless r
+    o = p.origin
+    Rect.new(r.x + o[0] + 1, r.y + o[1] + 1, r.w, r.h)
+  end
+
+  pub def preferred(c : Canvas) : Size
+    fields = @folder ? FIELD_H : FIELD_H + FIELD_GAP + FIELD_H
+    Size.new(CARD_W - 2, PAD + c.line_height + HEAD_GAP + fields + FOOT_GAP + FIELD_H + FOOT_PAD)
+  end
+
+  pub def layout(r : Rect, c : Canvas) : Nil
+    super
+    y = r.y + PAD + c.line_height + HEAD_GAP
+    @name.place(Rect.new(r.x + PAD, y, r.w - 2 * PAD, FIELD_H), c)
+    unless @folder
+      y += FIELD_H + FIELD_GAP
+      @address.place(Rect.new(r.x + PAD, y, r.w - 2 * PAD, FIELD_H), c)
+    end
+    y += FIELD_H + FOOT_GAP
+    dw = @done_button.preferred(c).w
+    cw = @cancel_button.preferred(c).w
+    @done_button.place(Rect.new(r.x + r.w - PAD - dw, y, dw, FIELD_H), c)
+    @cancel_button.place(Rect.new(r.x + r.w - PAD - dw - BUTTON_GAP - cw, y, cw, FIELD_H), c)
+  end
+
+  pub def draw(c : Canvas) : Nil
+    p = @palette.call
+    b = bounds
+    c.fill_rect(b, p.menu)
+    c.text(b.x + PAD, b.y + PAD, @heading, p.text, true)
+    parts.each { |w| w.draw(c) }
+  end
+end
+
+# The menu of a new tab's tile, opened by a right click on it: Edit shortcut and Remove shortcut, in
+# the app menu's look and as wide as its widest row.
+pub class ShortcutMenu
+  # The menu opened last; for tests, which find its rows here.
+  @@shown : ShortcutMenu? = nil
+
+  getter popup : Popup?
+  getter rows : Array(AppMenuRow)
+  getter slot : Int32
+  getter motion : MenuMotion
+  @theme : -> Theme
+
+  pub def self.open(window : BrowserWindow, slot : Int32, anchor : Rect, item : Int32 = -1) : Popup?
+    menu = ShortcutMenu.new(window, slot, anchor, item)
+    width = menu_width(window.window.canvas, menu.items)
+    p = Popup.open(window.window, menu.root, Rect.new(anchor.x, anchor.y, width, anchor.h), theme: window.popup_theme)
+    menu.popup = p
+    @@shown = menu
+    p.highlight_first if window.key_open
+    p.on_closed do
+      @@shown = nil if @@shown == menu
+      nil
+    end
+    p
+  end
+
+  pub def self.shown : ShortcutMenu?
+    @@shown
+  end
+
+  def initialize(@window : BrowserWindow, @slot : Int32, anchor : Rect, item : Int32 = -1)
+    @popup = nil
+    @rows = [] of AppMenuRow
+    @items = [] of Widget
+    @motion = MenuMotion.new
+    window = @window
+    @theme = -> { window.theme }
+    slot = @slot
+    t = window.tile_at(slot)
+    folder = !t.nil? && t.folder?
+    if item >= 0
+      add(EDIT_LABEL, AppGlyph::Edit) { ShortcutCard.open(window, slot, window.folder_item(slot, item), anchor, item); nil }
+      add(TAKE_OUT_LABEL, AppGlyph::MoveWindow) { window.take_out_item(slot, item); nil } if window.takes_out?(slot, item)
+      add(REMOVE_LABEL, AppGlyph::CloseTab) { window.set_folder_item(slot, item, nil); nil }
+    elsif folder
+      add(OPEN_ALL_LABEL, AppGlyph::NewTab) { window.open_folder_tabs(slot, false); nil }
+      add(RENAME_LABEL, AppGlyph::Edit) { ShortcutCard.open(window, slot, window.tile_at(slot), anchor); nil }
+      add(UNGROUP_LABEL, AppGlyph::Folder) { window.ungroup_tiles(slot); nil } if window.ungroups_tiles?(slot)
+      add(REMOVE_FOLDER_LABEL, AppGlyph::CloseTab) { window.set_shortcut(slot, nil); nil }
+    else
+      add(EDIT_LABEL, AppGlyph::Edit) { ShortcutCard.open(window, slot, window.tile_at(slot), anchor); nil }
+      add(REMOVE_LABEL, AppGlyph::CloseTab) { window.set_shortcut(slot, nil); nil }
+    end
+    @root = Box.new(Axis::Column, @items, padding: MENU_PAD)
+  end
+
+  # A row that closes the menu and does its thing.
+  def add(label : String, glyph : AppGlyph, &act : -> Nil) : Nil
+    row = AppMenuRow.new(label, glyph, "", -> { close; act.call; nil }, @motion, @theme)
+    @rows << row
+    @items << row
+  end
+
+  pub def root : Widget
+    @root
+  end
+
+  pub def items : Array(Widget)
+    @items
+  end
+
+  pub def labels : Array(String)
+    @rows.map { |r| r.label }
+  end
+
+  pub def popup=(p : Popup) : Nil
+    @popup = p
+    @motion.popup = p
+  end
+
+  def close : Nil
+    if p = @popup
+      p.close("shortcut menu action") if p.open?
+    end
+  end
+end

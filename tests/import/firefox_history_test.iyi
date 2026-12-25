@@ -1,0 +1,113 @@
+# Firefox history on fixtures built in a temp folder through the shim's seam: a places.sqlite whose rows are left in
+# its -wal file is read from the copy with them; visit_date microseconds from 1970 become milliseconds; a date
+# before 1970 is skipped; visit type 2 is typed and others are links; counts match. The history import writes the
+# visits into a store under "Firefox, <folder>" with a second run adding none. With winsqlite3 missing, Firefox
+# history is skipped with one line and the run still ends. Prints `firefox history ok` and exits 0, or the reason
+# and 1.
+
+module tests/import/firefox_history_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import src/store/history_store::{HistoryStore, OpenResult}
+import src/store/import_job::{HistoryImport}
+import src/import/copy::{make_copy, CopyStatus}
+import src/import/firefox::{firefox_counts, firefox_page}
+import src/import/chromium::{ChromiumStatus}
+import src/import/profiles::{ProfileEntry, ProfileState}
+import tests/support/import_rig::{make_db, set_dll_dir}
+import tests/support/store_rig::{open_in, wait}
+import tests/support/session_rig::{temp_folder, remove_folder}
+
+def fail(why : String) : NoReturn
+  puts "firefox history FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+FIREFOX_SCHEMA = "CREATE TABLE moz_places(id INTEGER PRIMARY KEY, url TEXT, title TEXT); " +
+  "CREATE TABLE moz_historyvisits(id INTEGER PRIMARY KEY, place_id INTEGER, visit_date INTEGER, visit_type INTEGER); " +
+  "INSERT INTO moz_places(id, url, title) VALUES(1, 'https://a.test/', 'A'); " +
+  "INSERT INTO moz_places(id, url, title) VALUES(2, 'https://b.test/', 'B'); " +
+  "INSERT INTO moz_historyvisits(id, place_id, visit_date, visit_type) VALUES(1, 1, 1000000, 2); " +
+  "INSERT INTO moz_historyvisits(id, place_id, visit_date, visit_type) VALUES(2, 2, 0, 1); " +
+  "INSERT INTO moz_historyvisits(id, place_id, visit_date, visit_type) VALUES(3, 1, -5, 2); " +
+  "INSERT INTO moz_historyvisits(id, place_id, visit_date, visit_type) VALUES(4, 2, 1700000000000000, 1); "
+
+def main : Int32
+  root = temp_folder("firefox-history")
+  folder = File.join(root, "Profiles", "abc.default-release")
+  places = File.join(folder, "places.sqlite")
+  # The rows stay in places.sqlite-wal: the copy must take that file too.
+  expect(make_db(places, FIREFOX_SCHEMA, true), "the fixture was not made")
+  expect(File.exists?(places + "-wal"), "the fixture has no -wal file")
+
+  c = make_copy(File.join(root, "copies"), places)
+  expect(c.status == CopyStatus::Ok, "the copy was refused")
+  counts = firefox_counts(c)
+  expect(counts.status == ChromiumStatus::Ok && counts.urls == 2 && counts.visits == 4, "counts were #{counts.urls}, #{counts.visits}")
+  page = firefox_page(c, 0_i64, 1000)
+  expect(page.status == ChromiumStatus::Ok && page.rows == 4 && page.last_id == 4, "page had #{page.rows} rows")
+  kept = page.visits
+  expect(kept.size == 3, "kept #{kept.size} visits, not 3 (the one before 1970 is skipped)")
+  expect(kept[0].at_ms == 1000_i64 && kept[0].typed && kept[0].url == "https://a.test/", "first visit #{kept[0].at_ms} typed #{kept[0].typed}")
+  expect(kept[1].at_ms == 0_i64 && !kept[1].typed && kept[1].title == "B", "epoch visit #{kept[1].at_ms}")
+  expect(kept[2].at_ms == 1700000000000_i64 && !kept[2].typed, "later visit at #{kept[2].at_ms}")
+  c.release
+
+  # A file that is not a places file is refused.
+  other = File.join(root, "other", "places.sqlite")
+  expect(make_db(other, "CREATE TABLE things(id INTEGER PRIMARY KEY);", false), "the other fixture was not made")
+  oc = make_copy(File.join(root, "copies"), other)
+  expect(firefox_counts(oc).status == ChromiumStatus::Refused, "a foreign file was not refused")
+  oc.release
+
+  # The history import writes the visits under the Firefox label, and a second run adds none.
+  store_dir = File.join(root, "store")
+  store = HistoryStore.new(store_dir)
+  expect(open_in(store) != OpenResult::Locked, "the store did not open")
+  profile = ProfileEntry.new("Firefox", "abc.default-release", ProfileState::Found, places)
+  job = HistoryImport.new(store, File.join(root, "copies"))
+  ended = [] of Int32
+  job.run([profile], [0], -> { false }, -> { ended << 1; nil })
+  expect(wait(30000) { !ended.empty? }, "the import did not end")
+  expect(job.added == 3 && job.skipped == 0, "first run added #{job.added}, skipped #{job.skipped}")
+  expect(job.log.includes?("Firefox, abc.default-release: 3 visits added, 0 already there."), "log was #{job.log}")
+  expect(store.stats.visits == 3, "store holds #{store.stats.visits} visits")
+
+  again = HistoryImport.new(store, File.join(root, "copies"))
+  done = [] of Int32
+  again.run([profile], [0], -> { false }, -> { done << 1; nil })
+  expect(wait(30000) { !done.empty? }, "the second import did not end")
+  expect(again.added == 0 && again.skipped == 3, "second run added #{again.added}, skipped #{again.skipped}")
+  store.close
+
+  # A profile whose folder is missing is one line; winsqlite3 missing is one line for Firefox history, and the run ends.
+  gone = ProfileEntry.new("Firefox", "gone.default", ProfileState::Missing, File.join(root, "gone", "places.sqlite"))
+  skipped = HistoryImport.new(store, File.join(root, "copies"))
+  missing_end = [] of Int32
+  skipped.run([gone], [0], -> { false }, -> { missing_end << 1; nil })
+  expect(wait(30000) { !missing_end.empty? }, "the missing profile run did not end")
+  expect(skipped.log == ["Firefox, gone.default: skipped, the profile folder is missing."], "missing folder log was #{skipped.log}")
+
+  empty = File.join(root, "empty")
+  Dir.mkdir_p(empty)
+  set_dll_dir(empty)
+  dll = HistoryImport.new(store, File.join(root, "copies"))
+  dll_end = [] of Int32
+  dll.run([profile], [0], -> { false }, -> { dll_end << 1; nil })
+  expect(wait(30000) { !dll_end.empty? }, "the run without winsqlite3 did not end")
+  expect(dll.log == ["Firefox history was skipped: winsqlite3 is not available."], "no-winsqlite3 log was #{dll.log}")
+  expect(dll.added == 0, "a visit was added without winsqlite3")
+  set_dll_dir(nil)
+
+  expect(Dir.children(File.join(root, "copies")).empty?, "a copy folder was left behind")
+  remove_folder(root)
+  puts "firefox history ok"
+  0
+end
+
+exit main

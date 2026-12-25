@@ -1,0 +1,295 @@
+# The icons of the new tab's shortcuts, kept in the shortcuts folder of the data folder. Pages are
+# served from a temporary folder as https://gn.test/ (no network); the window is off-screen.
+# - The icon of any normal tab's page is kept, so a host that becomes a tile later shows it; a tile with
+#   no stored icon shows the icon of an open tab of its host.
+# - No page preview is taken: no visit writes one, in a normal tab or from a shortcut. A preview an
+#   earlier version left is deleted by a prune and by Clear browsing data with history ticked.
+# - A private window keeps neither an icon nor a preview.
+# - Clear browsing data with history ticked deletes the leftover previews and the icons of the hosts that
+#   nothing names any more (not the bookmarks', the shortcuts' or the open tabs' hosts); with history left
+#   out they stay.
+# - A host whose first label is a device name (con, nul, com1 ...) or longer than 200 bytes names no
+#   file, and a host in capitals names none either.
+# - At most ICON_MAX icons are kept: past it the least recently written go, down to ICON_TRIM_TO; a prune
+#   keeps the hosts the tiles name, and the others up to the same cap.
+# - A page with a certificate error keeps no icon, the same page with a fine certificate does.
+# Prints `shortcut art ok` and exits 0, or the reason and 1.
+
+module tests/app/shortcut_art_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/time::{Time}
+import github.com/tuntii/kilim/kilim/canvas::{Image}
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import src/app/app::{GoodnetApp, ICON_SWEEP_MS}
+import src/app/browser_window::{BrowserWindow}
+import src/store/clearing::{Range, ClearChoice}
+import src/store/history_store::{Transition}
+import src/store/image_file::{read_image, write_image, JPEG_FORMAT}
+import src/store/shortcut_art::{ShortcutArt, SHORTCUT_FOLDER, art_host?, fit_icon, ICON_MAX, ICON_TRIM_TO}
+import src/suggest/shortcuts::{Tile}
+import src/tabs/tab::{Tab}
+import tests/support/favicon_png::{solid_png}
+import tests/support/private_rig::{Rig}
+import tests/support/record_rig::{Folders, make_app}
+
+GN = "https://gn.test/"
+RED_PAGE = "<!doctype html><title>red</title><link rel='icon' type='image/png' href='red.png'>"
+PLAIN_PAGE = "<!doctype html><title>plain</title>"
+RED_PIXEL = 0xFFFF0000_u32
+
+def clear_and_wait(app : GoodnetApp, bw : BrowserWindow, choice : ClearChoice) : Nil
+  before = app.clears_done
+  app.clear_data(bw, choice)
+  Rig.pump(bw, "the clear", 30000) { app.clears_done > before }
+end
+
+def loaded(bw : BrowserWindow, t : Tab, title : String) : Nil
+  Rig.pump(bw, "the page #{title}") { t.title == title && !t.loading && t.last_nav_ok == true }
+end
+
+def gone(path : String) : Nil
+  File.delete(path) if File.exists?(path)
+end
+
+def count_files(folder : String, suffix : String) : Int32
+  n = 0
+  Dir.children(folder).each do |name|
+    n += 1 if name.ends_with?(suffix)
+  end
+  n
+end
+
+# A label of n bytes.
+def label_of(n : Int32) : String
+  s = ""
+  while s.bytesize < n
+    s += "a"
+  end
+  s
+end
+
+# The file an earlier version wrote a host's preview to.
+def leftover(art : ShortcutArt, host : String) : String
+  File.join(art.folder, host + ".preview.jpg")
+end
+
+# The store on its own: the names it refuses, the cap on the icons kept, the previews an earlier
+# version left, and the prune to the hosts of the tiles.
+def store_rules(art : ShortcutArt) : Nil
+  img = Image.new(2, 2, Array(UInt32).new(4, RED_PIXEL))
+  ["con", "CON", "prn", "aux", "nul.gn.test", "Com1", "com9.gn.test", "lpt1", "lpt9"].each do |h|
+    Rig.expect(!art_host?(h), "#{h} names a picture file")
+  end
+  ["console.gn.test", "com10", "lpt0", "gn.test"].each do |h|
+    Rig.expect(art_host?(h), "#{h} names no picture file")
+  end
+  Rig.expect(art_host?(label_of(200)), "a host of 200 bytes names no picture file")
+  Rig.expect(!art_host?(label_of(201)), "a host of 201 bytes names a picture file")
+  Rig.expect(!art.keep_icon("nul.gn.test", img), "an icon was kept for a device name")
+  Rig.expect(!File.exists?(art.icon_path("nul.gn.test")), "a file was written for a device name")
+  puts "names: a device name, or a host in capitals, or one of more than 200 bytes names no file"
+
+  # ICON_MAX + 1 icons: the write that goes past the cap trims the folder down to ICON_TRIM_TO.
+  i = 0
+  while i <= ICON_MAX
+    art.keep_icon("h#{i}.gn.test", img)
+    i += 1
+  end
+  icons = count_files(art.folder, ".icon.png")
+  Rig.expect(icons == ICON_TRIM_TO, "#{icons} icons kept, not #{ICON_TRIM_TO}")
+  Rig.expect(art.icon_count == ICON_TRIM_TO, "the count is #{art.icon_count}, not #{ICON_TRIM_TO}")
+  Rig.expect(File.exists?(art.icon_path("h#{ICON_MAX}.gn.test")), "the newest icon was trimmed")
+  puts "caps: past #{ICON_MAX} icons the folder is trimmed to #{ICON_TRIM_TO}, the oldest going"
+
+  # The trim comes in batches: the next ICON_MAX - ICON_TRIM_TO new icons come without one.
+  i = 0
+  while i < ICON_MAX - ICON_TRIM_TO
+    art.keep_icon("b#{i}.gn.test", img)
+    i += 1
+  end
+  Rig.expect(count_files(art.folder, ".icon.png") == ICON_MAX, "the batch trimmed early: #{count_files(art.folder, ".icon.png")} icons")
+  art.keep_icon("b-last.gn.test", img)
+  Rig.expect(count_files(art.folder, ".icon.png") == ICON_TRIM_TO, "the batch did not trim at #{ICON_MAX + 1} icons")
+  puts "batch: the trim runs once for each #{ICON_MAX - ICON_TRIM_TO} new icons"
+
+  # Previews an earlier version left: a prune deletes them all and keeps the icons up to the cap.
+  i = 0
+  while i <= 5
+    write_image(leftover(art, "h#{i}.gn.test"), img, JPEG_FORMAT)
+    i += 1
+  end
+  art.prune(["b-last.gn.test"])
+  previews = count_files(art.folder, ".preview.jpg")
+  Rig.expect(previews == 0, "the prune left #{previews} previews")
+  Rig.expect(count_files(art.folder, ".icon.png") == ICON_TRIM_TO, "a prune under the cap changed the icons")
+  Rig.expect(File.exists?(art.icon_path("b-last.gn.test")), "the prune deleted a tile's icon")
+  art.prune([] of String)
+  icons = count_files(art.folder, ".icon.png")
+  Rig.expect(icons == ICON_TRIM_TO, "the prune to no tile left #{icons} icons")
+  puts "prune: a tile's icon stays; the others stay up to the cap; leftover previews go"
+end
+
+def main : Int32
+  Rig.name = "shortcut art"
+  HeldKeys.fake = [] of Int32
+  f = Folders.new("shortcut-art")
+  f.page("red.html", RED_PAGE)
+  f.page("red2.html", "<!doctype html><title>red2</title>")
+  f.page("plain.html", PLAIN_PAGE)
+  File.write(File.join(f.pages, "red.png"), solid_png(16, 16, 0xFF0000_u32))
+  app = make_app(f)
+
+  art = ShortcutArt.new(File.join(f.store, SHORTCUT_FOLDER))
+  icon = art.icon_path("gn.test")
+  preview = leftover(art, "gn.test")
+
+  bw = app.open(GN + "plain.html")
+  tab = bw.active_tab
+  loaded(bw, tab, "plain")
+  # The picture writes need the COM apartment the first web view makes, so the store is checked now.
+  store_rules(art)
+
+  # A host that is not a tile yet keeps its icon, so the tile made of it later shows the icon.
+  gone(icon)
+  bw.submit(GN + "red.html")
+  loaded(bw, tab, "red")
+  Rig.pump(bw, "the icon of a host that is not a tile", 15000) { File.exists?(icon) }
+  bw.set_shortcut(0, Tile.new("Red", GN + "red.html"))
+  shown = bw.new_tab_page.icon_at(0)
+  Rig.expect(!shown.nil?, "the tile made later shows no icon")
+  if img = shown
+    Rig.expect(img.pixels[0] == RED_PIXEL, "the later tile's first pixel is #{img.pixels[0].to_s(16)}, not red")
+  end
+  # A tile with no stored icon shows the icon of an open tab of its host (the tab shows red.html).
+  gone(icon)
+  bw.refresh_shortcut_art
+  shown = bw.new_tab_page.icon_at(0)
+  Rig.expect(!shown.nil?, "a tile with no stored icon shows no open tab's icon")
+  if img = shown
+    Rig.expect(img.pixels[0] == RED_PIXEL, "the open tab's icon is #{img.pixels[0].to_s(16)}, not red")
+  end
+  puts "tiles: a host that was not a tile keeps its icon; a tile without one uses an open tab's icon"
+
+  # A shortcut opened from the new tab: its icon is kept, and no preview is taken after a moment.
+  gone(icon)
+  gone(preview)
+  bw.submit(GN + "plain.html")
+  loaded(bw, tab, "plain")
+  bw.open_tile(0)
+  loaded(bw, tab, "red")
+  Rig.pump(bw, "the icon file", 15000) { File.exists?(icon) }
+  px = read_image(icon)
+  Rig.expect(!px.nil?, "the icon file is not an image")
+  if img = px
+    Rig.expect(img.pixels[0] == RED_PIXEL, "the icon's first pixel is #{img.pixels[0].to_s(16)}, not red")
+  end
+  puts "icon: the icon of a shortcut's host is kept when its tab shows one"
+
+  Rig.settle(bw, 2600)
+  Rig.expect(!File.exists?(preview), "a visit from a shortcut wrote a preview")
+  puts "no preview: a visit from a shortcut writes none"
+
+  # A visit to the host in a normal tab writes none either.
+  bw.submit(GN + "plain.html")
+  loaded(bw, tab, "plain")
+  bw.submit(GN + "red2.html")
+  loaded(bw, tab, "red2")
+  Rig.settle(bw, 2600)
+  Rig.expect(!File.exists?(preview), "a visit in a normal tab wrote a preview")
+  puts "no preview: a visit in a normal tab writes none either"
+
+  # A private window keeps neither an icon nor a preview.
+  gone(icon)
+  gone(preview)
+  pw = app.open_private(GN + "plain.html")
+  Rig.expect(!pw.nil?, "no private window opened")
+  if p = pw
+    ptab = p.active_tab
+    loaded(p, ptab, "plain")
+    p.submit(GN + "red.html")
+    loaded(p, ptab, "red")
+    Rig.settle(p, 2600)
+    Rig.expect(!File.exists?(preview), "a private window took a preview")
+    Rig.expect(!File.exists?(icon), "a private window kept an icon")
+  end
+  puts "private: a private window takes no preview and keeps no icon"
+
+  # Clear browsing data: cookies alone keep the icons and a leftover preview; history removes the preview and the
+  # icon of a host that nothing names. gn.test stays named by the open tab, so its icon stays.
+  bw.submit(GN + "red.html")
+  loaded(bw, tab, "red")
+  Rig.pump(bw, "the icon before the clears") { File.exists?(icon) }
+  write_image(preview, Image.new(2, 2, Array(UInt32).new(4, RED_PIXEL)), JPEG_FORMAT)
+  stray = art.icon_path("stray.gn.test")
+  art.keep_icon("stray.gn.test", Image.new(2, 2, Array(UInt32).new(4, RED_PIXEL)))
+  clear_and_wait(app, bw, ClearChoice.new(Range::All, false, false, false, true, false))
+  Rig.expect(File.exists?(preview), "a clear without history deleted the leftover preview")
+  Rig.expect(File.exists?(icon) && File.exists?(stray), "a clear without history deleted an icon")
+  clear_and_wait(app, bw, ClearChoice.new(Range::All, true, false, false, false, false))
+  Rig.expect(!File.exists?(preview), "a clear with history left the leftover preview")
+  Rig.expect(!File.exists?(stray), "a clear with history kept the icon of a host nothing names")
+  Rig.expect(File.exists?(icon), "a clear with history deleted the icon of an open tab's host")
+  puts "clear: with history ticked the leftover previews and the icons of unnamed hosts go; without it they stay"
+
+  # The removal of one address, and not only a clear, takes the icons that nothing names any more, a moment later.
+  art.keep_icon("stray.gn.test", Image.new(2, 2, Array(UInt32).new(4, RED_PIXEL)))
+  kept = [] of Bool
+  app.store.import_visit("https://gone.gn.test/", "gone", Time.utc.to_unix_ms - 60000, Transition::Link, "test", "test|1")
+  app.store.import_end { |added, skipped| kept << (added == 1); nil }
+  Rig.pump(bw, "the visit to remove") { !kept.empty? }
+  Rig.expect(kept[0], "the visit to remove was not stored")
+  removed = [] of Bool
+  app.store.remove("https://gone.gn.test/") { |ok| removed << ok; nil }
+  Rig.pump(bw, "the removal of an address") { !removed.empty? }
+  Rig.expect(removed[0], "the address was not removed")
+  Rig.pump(bw, "the sweep after a removal", ICON_SWEEP_MS + 15000) { !File.exists?(stray) }
+  Rig.expect(File.exists?(icon), "the sweep after a removal deleted the icon of an open tab's host")
+  puts "removal: the icons that nothing names go a moment after"
+
+  # A large icon is shrunk to the mean of its pixels, not to every second one.
+  chequer = Array(UInt32).new(64 * 64, 0xFF000000_u32)
+  i = 0
+  while i < chequer.size
+    chequer[i] = 0xFFFFFFFF_u32 if ((i % 64) + (i // 64)) % 2 == 0
+    i += 1
+  end
+  small = fit_icon(Image.new(64, 64, chequer))
+  Rig.expect(small.width == 32 && small.pixels.all? { |p| p == 0xFF808080_u32 }, "a shrunk chequer is #{small.pixels[0].to_s(16)}, not grey")
+  puts "shrink: a large icon is averaged"
+
+  # A page with a certificate error keeps no icon; the same page with a fine certificate keeps one.
+  bw.submit(GN + "plain.html")
+  loaded(bw, tab, "plain")
+  gone(icon)
+  bw.submit(GN + "red.html")
+  loaded(bw, tab, "red")
+  Rig.pump(bw, "the icon of a page with a fine certificate", 15000) { File.exists?(icon) }
+  gone(icon)
+  bw.submit(GN + "plain.html")
+  loaded(bw, tab, "plain")
+  if p = tab.page
+    p.cert_error(GN + "red.html")
+  end
+  bw.submit(GN + "red.html")
+  loaded(bw, tab, "red")
+  Rig.settle(bw, 2600)
+  Rig.expect(!File.exists?(icon), "a page with a certificate error kept its icon")
+  puts "certificate: an icon is kept from a page with a fine certificate, and not from one with an error"
+
+  if open_private_window = pw
+    open_private_window.close_window
+    Rig.pump(bw, "the private window to close") { open_private_window.window.closed? }
+  end
+  bw.close_window
+  Rig.pump(bw, "the window to close") { bw.window.closed? }
+  app.quit
+  app.run
+  HeldKeys.fake = nil
+  Rig.remove(f.root)
+  puts "shortcut art ok"
+  0
+end
+
+exit main

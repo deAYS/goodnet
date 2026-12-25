@@ -1,0 +1,343 @@
+# The extensions menu on a real normal profile, with two extensions installed through the scripted download (no socket). One row
+# for each in name order, with a pin and a switch, and no memory is read for it. A click on the pin saves it, one on the
+# switch turns the extension off and on, and the menu stays. A click on the row opens the extension, its options when it has
+# no popup, and what else there is when it has neither; one that is off is turned on. When the engine refuses, the switch goes
+# back and the row says so. A right click has Options, Check for updates and Remove…, which asks first; the pinned button's own
+# menu has these too. An update that asks for more has a row of its own until it is looked at. The add card takes a Store link
+# and an ID and refuses a look-alike host; a click on each foot row runs it.
+# Prints `extensions_menu ok` and exits 0, or the reason and 1.
+
+@[Unsafe("sends window messages to a popup's window, as Windows sends a click")]
+module tests/extensions/extensions_menu_test
+
+import github.com/tuntii/kilim/kilim/win32::*
+import github.com/tuntii/kilim/kilim/popup::{Popup}
+import github.com/tuntii/kilim/kilim/widget::{Widget}
+import github.com/tuntii/kilim/kilim/event::*
+import github.com/tuntii/kilim/kilim/geom::{Rect}
+import std/digest::{SHA256}
+import src/app/native::{tick_ms}
+import src/app/browser_window::{BrowserWindow}
+import src/frame/app_menu::{AppMenuRow}
+import src/extensions/ext_list::{ADD_LABEL, MANAGE_LABEL}
+import src/app/extensions_host::{ExtensionsHost}
+import src/extensions/check_answer::{CheckAnswer}
+import src/extensions/index::{ExtRecord}
+import src/extensions/install_note::{InstallNote}
+import src/extensions/store::{hex_of}
+import src/extensions/manifest::{ManifestInfo}
+import src/extensions/store_link::{id_of_entry}
+import src/frame/extensions_menu::{ExtensionsMenu, ExtRow}
+import src/frame/extensions_add_card::{ExtAddCard}
+import src/frame/frame_menu::{FrameMenu}
+import src/frame/item_menu::{ItemMenu}
+import src/app/guests::{Guests, GUESTS_LINE}
+import github.com/tuntii/kilim/kilim/testing::{RecordCanvas}
+import src/frame/page_menu::{PageMenuRow}
+import src/frame/pinned_buttons::{PinnedButton}
+import src/extensions/store_link::{BAD_ENTRY_LINE}
+import src/frame/choice_card::{ChoiceCard}
+import src/web/extension_shim::{CrxPackage}
+import tests/support/crx_fixture::{use_publisher, build}
+import tests/support/zip_writer::{zip_part, zip_of}
+import tests/support/extension_rig::{developer_id, package_for, make_env, listing, record_of, StepQueue}
+import tests/support/session_rig::{temp_folder, remove_folder}
+import tests/support/store_rig::{expect, wait}
+import tests/support/fetch_seams::{reset_fetch, answer_redirect, answer_body, answer_status, fetch_urls}
+
+HOST = "https://clients2.googleusercontent.com/crx/blobs/tok/pkg.crx"
+OPTIONS_PAGE = "options.html"
+# A version as long as some extensions really have.
+LONG = "2026.1218.19370.12"
+
+# A package with an options page, signed as package_for signs one.
+def package_with_options(developer : Int32, name : String, version : String, page : String) : String
+  manifest = "{\"manifest_version\":3,\"name\":\"#{name}\",\"version\":\"#{version}\",\"key\":\"not-the-key\",\"permissions\":[\"storage\"],\"options_page\":\"#{page}\"}"
+  parts = [zip_part("manifest.json", manifest), zip_part("background.js", "console.log(1)"), zip_part(page, "<p>Options</p>")]
+  expect(use_publisher(1), "the test publisher key is not accepted")
+  build(zip_of(parts), developer, 1)
+end
+
+# Downloads and verifies the package for the ID, and adds it to the host, waiting for each step.
+def install(host : ExtensionsHost, queue : StepQueue, id : String, package : String) : Nil
+  reset_fetch
+  answer_redirect(HOST)
+  answer_body(package)
+  asked = [] of ManifestInfo
+  ask = ->(pkg : CrxPackage, info : ManifestInfo) { asked << info; nil }
+  line = host.install(id, ->(n : InstallNote) { nil }, ask)
+  expect(line.nil?, "the install did not start: #{line}")
+  expect(wait(60000) { queue.run_due; !asked.empty? }, "no permission card")
+  added = [] of String
+  host.add_held(->(text : String, ok : Bool) { added << text; nil })
+  expect(wait(60000) { queue.run_due; !added.empty? }, "the add did not finish")
+  nil
+end
+
+# Opens the menu under the puzzle button.
+def open_menu(bw : BrowserWindow, host : ExtensionsHost, queue : StepQueue) : ExtensionsMenu
+  ExtensionsMenu.open(bw, host, bw.toolbar.extensions.bounds, -> { nil })
+  expect(wait(20000) { queue.run_due; !ExtensionsMenu.shown.nil? }, "the menu did not open")
+  ExtensionsMenu.shown.as(ExtensionsMenu)
+end
+
+def main : Int32
+  dir = temp_folder("ext-menu")
+  root = dir + "\\extensions"
+  env = make_env(dir + "\\profile", true)
+  queue = StepQueue.new
+  host = ExtensionsHost.new(env, root, ->(ms : Int32, f : Proc(Nil)) { queue.later(ms, f); nil }, -> { tick_ms })
+  host.start
+  expect(wait(60000) { queue.run_due; host.finished? }, "the start did not finish")
+
+  beta = developer_id(0)
+  alpha = developer_id(1)
+  install(host, queue, beta, package_with_options(0, "Beta", "1.0.0", OPTIONS_PAGE))
+  install(host, queue, alpha, package_for(1, "Alpha", "1.0.0"))
+  expect(host.loaded.size == 2, "two extensions did not load: #{host.loaded.size}")
+
+  bw = BrowserWindow.new(nil)
+  bw.show(false)
+  bw.window.step
+  bw.show_extensions_button(true)
+
+  told = [] of String
+  bw.on_tell = ->(s : String) { told << s; nil }
+
+  # Rows in name order, on and not pinned. Nothing is measured for them.
+  reads = ExtensionsHost.memory_reads
+  menu = open_menu(bw, host, queue)
+  expect(menu.rows.map { |r| r.name } == ["Alpha", "Beta"], "the rows are #{menu.rows.map { |r| r.name }}")
+  expect(menu.rows.all? { |r| r.on? && !r.pin.pinned && r.said.empty? }, "a row does not start on and unpinned")
+  expect(ExtensionsHost.memory_reads == reads, "the menu read the memory")
+  puts "one row for each extension"
+
+  # While guests are watching a line stands for them; what adds and manages them stays.
+  menu.popup.as(Popup).close("test")
+  Guests.on = true
+  menu = open_menu(bw, host, queue)
+  c = RecordCanvas.new
+  menu.popup.as(Popup).window.step
+  menu.root.draw(c)
+  expect(menu.rows.empty? && c.calls.none? { |l| l.includes?("Alpha") || l.includes?("Beta") } && c.calls.any? { |l| l.includes?(GUESTS_LINE) }, "guests see the extensions: #{menu.rows.map { |r| r.name }}")
+  menu.popup.as(Popup).close("test")
+  Guests.on = false
+  menu = open_menu(bw, host, queue)
+  expect(menu.rows.size == 2, "the extensions did not come back")
+  puts "a line for guests"
+
+  # The pin.
+  click_row(menu, row(menu, beta).pin)
+  expect(record_of(root, beta).as(ExtRecord).pinned && row(menu, beta).pin.pinned && row(menu, beta).pin.label == "Unpin", "a click on the pin did not pin it")
+  click_row(menu, row(menu, beta).pin)
+  expect(!record_of(root, beta).as(ExtRecord).pinned && !row(menu, beta).pin.pinned && open?(menu), "a second click did not unpin it")
+  puts "the pin is saved, and the menu stays"
+
+  # The switch, and a click on the row of one that is off.
+  click_row(menu, row(menu, beta).switch)
+  expect(!row(menu, beta).on?, "the switch did not go over at once")
+  expect(wait(20000) { queue.run_due; !host.loaded.includes?(beta) && !listing(env, queue).map { |e| e.id }.includes?(beta) }, "the switch did not turn Beta off")
+  expect(!record_of(root, beta).as(ExtRecord).enabled && open?(menu), "off is not saved, or the menu went")
+  click_row(menu, row(menu, beta))
+  expect(row(menu, beta).on? && open?(menu), "a click on the row of one that is off did not turn it on")
+  expect(wait(20000) { queue.run_due; host.loaded.includes?(beta) && record_of(root, beta).as(ExtRecord).enabled }, "Beta was not turned on")
+  # The engine gives another ID than the store's: it is refused.
+  click_row(menu, row(menu, beta).switch)
+  expect(wait(20000) { queue.run_due; !host.loaded.includes?(beta) }, "the switch did not turn Beta off again")
+  host.test_expected_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  click_row(menu, row(menu, beta).switch)
+  expect(wait(20000) { queue.run_due; !row(menu, beta).said.empty? }, "a refused extension said nothing")
+  expect(!row(menu, beta).on? && row(menu, beta).said == "Could not be turned on", "a refused extension is shown as on: #{row(menu, beta).said}")
+  host.test_expected_id = nil
+  click_row(menu, row(menu, beta).switch)
+  expect(row(menu, beta).said.empty?, "the row still says that it could not be turned on")
+  expect(wait(20000) { queue.run_due; host.loaded.includes?(beta) }, "Beta was not turned on again")
+  puts "the switch turns it off and on, and goes back when the engine refuses"
+
+  # A right click has the rest, over the menu.
+  right_click(menu, row(menu, alpha))
+  own = ItemMenu.shown
+  expect(!own.nil? && own.labels == ["Check for updates", "Remove…"] && open?(menu), "a right click offers #{own.nil? ? "nothing" : own.labels.to_s}")
+  ItemMenu.shown.as(ItemMenu).close
+  menu.more(beta, true)
+  expect(ItemMenu.shown.as(ItemMenu).labels == ["Options", "Check for updates", "Remove…"], "Beta's offers #{ItemMenu.shown.as(ItemMenu).labels}")
+  before = bw.tabs.tabs.size
+  ItemMenu.shown.as(ItemMenu).row("Options").as(PageMenuRow).choose
+  expect(!open?(menu), "the menu stays open behind the options")
+  expect(wait(20000) { queue.run_due; bw.tabs.tabs.size == before + 1 }, "Options did not open a tab")
+
+  # The pinned button's own menu, on and off.
+  host.set_pinned(beta, true)
+  gone = 0
+  FrameMenu.new(bw, Rect.new(500_f32, 40_f32, 1_f32, 1_f32), false, host, -> { gone += 1; nil }, ->(s : String) { nil }).open(PinnedButton.new(beta, "Beta", nil, true))
+  own = ItemMenu.shown.as(ItemMenu)
+  expect(own.labels == ["Turn on", "Unpin from the toolbar", "Check for updates", "Remove…", "Manage extensions"], "the button of one that is off offers #{own.labels}")
+  own.close
+  FrameMenu.new(bw, Rect.new(500_f32, 40_f32, 1_f32, 1_f32), false, host, -> { gone += 1; nil }, ->(s : String) { nil }).open(PinnedButton.new(beta, "Beta", nil))
+  own = ItemMenu.shown.as(ItemMenu)
+  expect(own.labels == ["Turn off", "Unpin from the toolbar", "Options", "Check for updates", "Remove…", "Manage extensions"], "the pinned button offers #{own.labels}")
+  own.row("Unpin from the toolbar").as(PageMenuRow).choose
+  expect(wait(5000) { queue.run_due; gone > 0 } && !record_of(root, beta).as(ExtRecord).pinned, "Unpin left the pin")
+  puts "a right click has the rest, and so has the pinned button"
+
+  # A click on the row: the options of one with no popup; what there is to do with one that has neither.
+  menu = open_menu(bw, host, queue)
+  before = bw.tabs.tabs.size
+  click_row(menu, row(menu, beta))
+  expect(wait(20000) { queue.run_due; bw.tabs.tabs.size == before + 1 } && !open?(menu), "a click on Beta's row did not open it")
+  menu = open_menu(bw, host, queue)
+  click_row(menu, row(menu, alpha))
+  expect(!ItemMenu.shown.nil? && open?(menu), "a click on Alpha's row did nothing")
+  puts "a click on the row opens the extension"
+
+  # Updates are asked for from there: up to date, and one that asks for more, which has a row until it is looked at.
+  reset_fetch
+  answer_body(nothing_newer(alpha))
+  ItemMenu.shown.as(ItemMenu).row("Check for updates").as(PageMenuRow).choose
+  expect(wait(20000) { queue.run_due; !told.empty? }, "the check gave no answer")
+  expect(told == ["Alpha is up to date."], "the check said #{told}")
+  reset_fetch
+  offer(alpha, "1.5.0", wider_alpha("1.5.0"))
+  menu = open_menu(bw, host, queue)
+  menu.more(alpha, false)
+  ItemMenu.shown.as(ItemMenu).row("Check for updates").as(PageMenuRow).choose
+  expect(wait(20000) { queue.run_due; !ChoiceCard.shown.nil? }, "an update that asks for more did not ask")
+  settle_card(queue)
+  ChoiceCard.shown.as(ChoiceCard).choose_index(0)
+  # One that the check in the background found.
+  reset_fetch
+  offer(alpha, LONG, wider_alpha(LONG))
+  known = 0
+  expect(host.check_for(alpha, ->(_a : CheckAnswer?) { known += 1; nil }), "the check did not start")
+  expect(wait(20000) { queue.run_due; known == 1 }, "the check in the background gave no answer")
+  menu = open_menu(bw, host, queue)
+  wide = menu.items.select { |w| w.is_a?(AppMenuRow) && w.as(AppMenuRow).label == "Review update to #{LONG}…" }
+  expect(wide.size == 1, "the menu has no row for the waiting update")
+  click_row(menu, wide[0])
+  expect(wait(20000) { queue.run_due; !open?(menu) && !ChoiceCard.shown.nil? }, "the row did not open the update's card")
+  settle_card(queue)
+  ChoiceCard.shown.as(ChoiceCard).choose_index(0)
+  puts "updates are asked for and looked at from the menu"
+
+  # Remove asks first: Cancel keeps the extension, Remove unloads it and deletes it.
+  2.times do |i|
+    menu = open_menu(bw, host, queue)
+    menu.more(alpha, false)
+    ItemMenu.shown.as(ItemMenu).row("Remove…").as(PageMenuRow).choose
+    expect(wait(20000) { queue.run_due; !ChoiceCard.shown.nil? }, "Remove did not ask")
+    settle_card(queue)
+    ChoiceCard.shown.as(ChoiceCard).choose_index(i)
+    expect(!record_of(root, alpha).nil?, "Cancel removed the extension") if i == 0
+  end
+  expect(wait(20000) { queue.run_due; record_of(root, alpha).nil? }, "Remove did not delete the record")
+  expect(!host.loaded.includes?(alpha), "Alpha is still loaded")
+  expect(wait(20000) { queue.run_due; !listing(env, queue).map { |e| e.id }.includes?(alpha) }, "the engine still lists Alpha")
+  puts "remove asks, then removes and unloads"
+
+  # The add card takes an ID and a Store link, and refuses a look-alike host.
+  seen = [] of String
+  bw.on_install { |id| seen << id; nil }
+  ExtAddCard.open(bw, -> { nil })
+  card = ExtAddCard.shown
+  expect(!card.nil?, "the add card did not open")
+  c = card.as(ExtAddCard)
+  c.field.text = "https://chromewebstore.google.com.evil.test/detail/x/" + developer_id(2)
+  c.submit
+  expect(c.error == BAD_ENTRY_LINE, "a look-alike host gave #{c.error}")
+  expect(seen.empty?, "a look-alike host started an install")
+  c.field.text = "https://chromewebstore.google.com/detail/some-name/" + developer_id(2)
+  c.submit
+  expect(seen == [developer_id(2)], "the Store link started #{seen.join(",")}")
+  expect(ExtAddCard.shown.nil?, "the add card stayed open after the link")
+  ExtAddCard.open(bw, -> { nil })
+  c = ExtAddCard.shown.as(ExtAddCard)
+  c.field.text = developer_id(2)
+  c.submit
+  expect(seen.size == 2 && seen[1] == developer_id(2), "the ID did not start an install")
+  puts "the add card accepts an ID and a Store link and refuses a look-alike host"
+
+  # The foot rows run their commands on a click: Add extension… opens the add card, and Manage extensions opens
+  # Settings at its Extensions section.
+  menu = open_menu(bw, host, queue)
+  click_row(menu, foot_row(menu, ADD_LABEL))
+  expect(wait(20000) { queue.run_due; !ExtAddCard.shown.nil? }, "a click on Add extension… did not open the add card")
+  menu = open_menu(bw, host, queue)
+  click_row(menu, foot_row(menu, MANAGE_LABEL))
+  expect(wait(20000) { queue.run_due; bw.settings_active? }, "a click on Manage extensions did not open Settings")
+  puts "the foot rows run their commands on a click"
+
+  env.release
+  remove_folder(dir)
+  puts "extensions_menu ok"
+  0
+end
+
+# The Store's answer that names no newer version, and the one that offers a package at version.
+def nothing_newer(id : String) : String
+  "<gupdate><app appid=\"#{id}\"><updatecheck status=\"noupdate\"/></app></gupdate>"
+end
+
+def offer(id : String, version : String, package : String) : Nil
+  hash = hex_of(SHA256.hash_bytes(package))
+  answer_body("<gupdate><app appid=\"#{id}\" status=\"ok\"><updatecheck codebase=\"#{HOST}\" hash_sha256=\"#{hash}\" size=\"1\" status=\"ok\" version=\"#{version}\"/></app></gupdate>")
+  answer_body(package)
+end
+
+# Alpha at version, asking for tabs as well as what package_for asks for.
+def wider_alpha(version : String) : String
+  manifest = "{\"manifest_version\":3,\"name\":\"Alpha\",\"version\":\"#{version}\",\"key\":\"not-the-key\",\"permissions\":[\"storage\",\"tabs\"]}"
+  build(zip_of([zip_part("manifest.json", manifest), zip_part("background.js", "console.log(1)")]), 1, 1)
+end
+
+def row(menu : ExtensionsMenu, id : String) : ExtRow
+  r = menu.row(id)
+  expect(!r.nil?, "the menu has no row for #{id}")
+  r.as(ExtRow)
+end
+
+def right_click(menu : ExtensionsMenu, w : Widget) : Nil
+  win = menu.popup.as(Popup).window
+  b = w.bounds
+  win.inject MouseMove.new(b.x + 20_f32, b.y + 10_f32)
+  win.inject MouseDown.new(b.x + 20_f32, b.y + 10_f32, MouseButton::Right)
+  win.inject MouseUp.new(b.x + 20_f32, b.y + 10_f32, MouseButton::Right)
+end
+
+def open?(menu : ExtensionsMenu) : Bool
+  p = menu.popup
+  !p.nil? && p.as(Popup).open?
+end
+
+# The foot row with this label, as the menu adds it after its separator.
+def foot_row(menu : ExtensionsMenu, label : String) : AppMenuRow
+  found : AppMenuRow? = nil
+  menu.items.each do |w|
+    if w.is_a?(AppMenuRow) && w.as(AppMenuRow).label == label
+      found = w.as(AppMenuRow)
+    end
+  end
+  expect(!found.nil?, "the menu has no #{label} row")
+  found.as(AppMenuRow)
+end
+
+# A left click on the middle of a row, sent to the menu's popup window as Windows sends it.
+def click_row(menu : ExtensionsMenu, row : Widget) : Nil
+  p = menu.popup.as(Popup)
+  b = row.bounds
+  d = p.window.density
+  at = lparam(((b.x + b.w / 2) * d).round.to_i, ((b.y + b.h / 2) * d).round.to_i)
+  LibWin.SendMessageW(p.window.handle, WM_LBUTTONDOWN, 1_u64, at)
+  LibWin.SendMessageW(p.window.handle, WM_LBUTTONUP, 0_u64, at)
+end
+
+def lparam(x : Int32, y : Int32) : Int64
+  (x & 0xFFFF).to_i64 | ((y & 0xFFFF).to_i64 << 16)
+end
+
+# Waits past the card's click guard, so a press on its button counts.
+def settle_card(queue : StepQueue) : Nil
+  wait(600) { queue.run_due; false }
+  nil
+end
+
+exit main

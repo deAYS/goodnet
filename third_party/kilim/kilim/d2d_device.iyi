@@ -1,0 +1,867 @@
+# What every window's D2dCanvas shares: one Direct3D device and the Direct2D device
+# on it, the DXGI factory that makes swap chains, the Direct2D and DirectWrite
+# factories, the embedded font and the text layout cache. A window owns only its
+# swap chain and the device context drawing into it, so a second window costs
+# those two. When the GPU device is lost, every window's target goes with it, and
+# the next frame of each makes them again on a new device.
+
+@[Unsafe("holds Direct3D, Direct2D and DirectWrite COM objects as raw pointers")]
+module kilim/d2d_device
+
+import std/atomic
+import std/box::{Box}
+import std/static_array
+import kilim/win32::*
+import kilim/geom::{Size}
+import kilim/canvas::{Font, Face}
+import kilim/theme::*
+
+# The same embedded font as SdlCanvas (Noto Sans Regular, OFL: assets/fonts/OFL.txt),
+# so both backends look alike. Characters it lacks (emoji, CJK) come from
+# DirectWrite's system fallback.
+FONT_DATA     = {{ read_file("#{__DIR__}/../assets/fonts/NotoSans-Regular.ttf") }}
+FONT_FAMILY   = "Noto Sans"
+# Without IDWriteFactory5 (Windows 10 before 1703) the font cannot be loaded from memory.
+SYSTEM_FAMILY = "Segoe UI"
+
+# A laid-out string, reused until evicted (layouts do not depend on colour or target).
+pub struct TextLayout
+  getter layout : Void*
+  getter size : Size
+
+  def initialize(@layout : Void*, @size : Size)
+  end
+end
+
+# A Face as DirectWrite takes it: a one-font collection and the family in it.
+struct DwFace
+  getter collection : Void*
+  getter family : String
+
+  def initialize(@collection : Void*, @family : String)
+  end
+end
+
+# What D2dDevice#matched_font finds: the family asked for, the weight asked for and the
+# matched font's own, and its DWRITE_FONT_SIMULATIONS (0: none; 1: emboldened, 2:
+# slanted).
+pub struct MatchedFont
+  getter family : String
+  getter weight : UInt32
+  getter font_weight : UInt32
+  getter simulations : UInt32
+
+  def initialize(@family : String, @weight : UInt32, @font_weight : UInt32, @simulations : UInt32)
+  end
+end
+
+# shortcut: cleared whole when full (no LRU), as in SdlCanvas.
+LAYOUT_CACHE_MAX = 1024
+
+# The width and height a text is laid out in: more than any text needs, as nothing wraps.
+pub LAYOUT_BOX = 100000_f32
+
+# The longest wait for the GPU in D2dDevice#finish.
+FINISH_MS = 200_u64
+
+# The graphics card's device, made on a thread of its own (D2dDevice.quick_start). A driver can take a few hundred
+# milliseconds for its first device in a process.
+class CardJob
+  # The device and its context once done; null when there is no usable card.
+  property d3d : Void*
+  property context : Void*
+  # Signaled when the thread is over.
+  getter over : Void*
+  @flag : Atomic(Int32) = Atomic(Int32).new(0)
+  @thread : IyiThread? = nil
+  # The thread has only the job's address, which the garbage collector does not see: it is held here.
+  @box : Void*? = nil
+
+  def initialize
+    @d3d = null
+    @context = null
+    @over = LibWin.CreateEventW(null, 1, 0, Pointer(UInt16).new(0_u64))
+  end
+
+  pub def done? : Bool
+    @flag.get_acquire == 1
+  end
+
+  pub def start : Nil
+    box = Box(CardJob).box(self)
+    @box = box
+    addr = box.address
+    @thread = IyiThread.start(-> { CardJob.run_at(addr); nil })
+    nil
+  end
+
+  # Waits for the thread and closes its event.
+  pub def join : Nil
+    if t = @thread
+      t.join
+      @thread = nil
+    end
+    LibWin.CloseHandle(@over) unless @over.address == 0
+    @over = null
+  end
+
+  def self.run_at(addr : UInt64) : Nil
+    Box(CardJob).unbox(Pointer(Void).new(addr)).run
+  end
+
+  def run : Nil
+    levels = Pointer(UInt32).new(0_u64)
+    d3d = context = null
+    hr = LibD3D11.D3D11CreateDevice(null, 1_u32, null, 0x20_u32, levels, 0_u32, 7_u32, pointerof(d3d), levels, pointerof(context))
+    if hr >= 0
+      @d3d = d3d
+      @context = context
+    end
+    @flag.set_release(1)
+    LibWin.SetEvent(@over)
+    nil
+  end
+end
+
+pub class D2dDevice
+  @@shared : D2dDevice? = nil
+
+  # The process's one device, made on first use. Windows live on one thread, so
+  # this is never reached from another.
+  pub def self.shared : D2dDevice
+    if d = @@shared
+      return d
+    end
+    d = D2dDevice.new
+    @@shared = d
+    d
+  end
+
+  # For tests: the next window makes the shared device anew, as the first one of a process does.
+  pub def self.fresh : Nil
+    if d = @@shared
+      d.lose
+    end
+    @@shared = nil
+  end
+
+  # Whether the device is the software rasterizer.
+  pub def software? : Bool
+    @on_software
+  end
+
+  # ID2D1Factory1; also makes the DC render target screenshots draw into.
+  getter factory : Void*
+  # The family text is drawn in: the first installed of font_families, else
+  # FONT_FAMILY, or SYSTEM_FAMILY if it could not be loaded.
+  getter font_family : String
+  getter line_height : Float32
+  # ID2D1StrokeStyle with round caps and joins, for Canvas#stroke_shape.
+  getter round_stroke : Void*
+
+  @@font_families = [] of String
+  @@text_size : Float32 = FONT_SIZE
+
+  # System font families to draw text in, the first one installed taking it; empty (the
+  # default) keeps the embedded font. A device reads it when it is made, so set it
+  # before the first window (apply_text changes it later).
+  pub def self.font_families=(names : Array(String)) : Nil
+    @@font_families = names
+  end
+
+  pub def self.font_families : Array(String)
+    @@font_families
+  end
+
+  # Sets the families and the size (logical pixels) the text is drawn in, and draws every
+  # window's text in them from the next layout on: the text formats are made again and the
+  # laid-out strings made in the old ones are dropped.
+  pub def self.apply_text(names : Array(String), px : Float32) : Nil
+    @@font_families = names
+    @@text_size = px
+    if d = @@shared
+      d.restyle
+    end
+  end
+
+  # The first device of the process is the software rasterizer, which is there in some milliseconds, so the first
+  # window need not wait for the driver of the graphics card; the loop then has the card's device made on a thread
+  # (start_card) and every window goes on with that one (take_card). Set before the first window.
+  pub def self.quick_start=(on : Bool) : Nil
+    @@quick_start = on
+  end
+
+  @@quick_start = false
+
+  # The windows draw with the software rasterizer until the card's device is there.
+  pub def waits_for_card? : Bool
+    @waits_for_card
+  end
+
+  # Whether start_card has something to do: the first device is there and is the software one.
+  pub def self.card_due? : Bool
+    d = @@shared
+    !d.nil? && d.card_due?
+  end
+
+  pub def card_due? : Bool
+    @waits_for_card && @card.nil? && @d2d.address != 0
+  end
+
+  # Starts making the card's device if the windows wait for one. Returns the event that is signaled once it is made
+  # (then call take_card), or null.
+  pub def start_card : Void*
+    return null unless card_due?
+    job = CardJob.new
+    return null if job.over.address == 0
+    @card = job
+    job.start
+    job.over
+  end
+
+  # The card's device takes the place of the software one: every canvas lets go of what it made and keeps its last
+  # frame on the screen until it has drawn one on the new device. Waits for the thread if it is not over. False when
+  # nothing changed: the card gave no device, so the software one stays.
+  pub def take_card : Bool
+    job = @card
+    return false if job.nil?
+    job.join
+    @card = nil
+    @waits_for_card = false
+    return false if job.d3d.address == 0
+    fns = @moves.values
+    @moves.clear
+    @watchers.clear
+    fns.each { |f| f.call }
+    clear_context
+    drop_device
+    @d3d = job.d3d
+    @d3d_context = job.context
+    @on_software = false
+    # A card that is gone already: the next frame makes another one.
+    drop_device unless make_rest
+    true
+  end
+
+  # The program ends: the thread is not left inside the driver.
+  pub def drop_card : Nil
+    job = @card
+    return if job.nil?
+    job.join
+    @card = nil
+    release(job.context)
+    release(job.d3d)
+  end
+
+  def initialize
+    @waits_for_card = @@quick_start
+    @card = nil
+    @moves = {} of Int32 => -> Nil
+    @factory = null
+    @dwrite = null
+    @font_loader = null
+    @fonts = null
+    @system = null
+    @embedded = null
+    @embedded_tried = false
+    @factory5 = false
+    @size = @@text_size
+    @font_family = SYSTEM_FAMILY
+    @format = null
+    @bold_format = null
+    @line_height = 0_f32
+    @layouts = {} of String => TextLayout
+    @bold_layouts = {} of String => TextLayout
+    @formats = {} of Tuple(Float32, Bool, Face?) => Void*
+    @font_layouts = {} of Tuple(String, Float32, Bool, Face?) => TextLayout
+    @faces = {} of Face => DwFace?
+    @d3d = null
+    @d3d_context = null
+    @d2d = null
+    @dxgi = null
+    @round_stroke = null
+    @watchers = {} of Int32 => -> Nil
+    @next_watch = 1
+    # ID2D1Factory1: CreateDevice, for a device context on a swap chain.
+    iid = guid(0xbb12d362_u32, 0xdaee_u16, 0x4b9a_u16, StaticArray[0xaa_u8, 0x1d_u8, 0x14_u8, 0xba_u8, 0x40_u8, 0x1c_u8, 0xfa_u8, 0x1f_u8])
+    hr_fatal(LibD2D.D2D1CreateFactory(0_u32, pointerof(iid), null, pointerof(@factory)), "D2D1CreateFactory")
+    # IDWriteFactory5 if there is one (its vtable starts with IDWriteFactory's), else IDWriteFactory.
+    iid = guid(0x958db99a_u32, 0xbe2a_u16, 0x4f09_u16, StaticArray[0xaf_u8, 0x7d_u8, 0x65_u8, 0x18_u8, 0x98_u8, 0x03_u8, 0xd1_u8, 0xd3_u8])
+    factory5 = LibDWrite.DWriteCreateFactory(0_u32, pointerof(iid), pointerof(@dwrite)) >= 0
+    unless factory5
+      iid = guid(0xb859ee5a_u32, 0xd838_u16, 0x4b5b_u16, StaticArray[0xa2_u8, 0xe8_u8, 0x1a_u8, 0xdc_u8, 0x7d_u8, 0x93_u8, 0xdb_u8, 0x48_u8])
+      hr_fatal(LibDWrite.DWriteCreateFactory(0_u32, pointerof(iid), pointerof(@dwrite)), "DWriteCreateFactory")
+    end
+    @factory5 = factory5
+    choose_font
+    # D2D1_CAP_STYLE_ROUND and D2D1_LINE_JOIN_ROUND; a factory resource, so it outlives a lost device.
+    props = LibD2D::StrokeProps.new
+    props.start_cap = props.end_cap = props.dash_cap = props.line_join = 2_u32
+    props.miter_limit = 10_f32
+    # ID2D1Factory::CreateStrokeStyle
+    create = com(Proc(Void*, LibD2D::StrokeProps*, Float32*, UInt32, Void**, Int32), slot(@factory, 11))
+    hr_fatal(create.call(@factory, pointerof(props), Pointer(Float32).new(0_u64), 0_u32, pointerof(@round_stroke)), "CreateStrokeStyle")
+    @format = text_format(400_u32)
+    # DWRITE_FONT_WEIGHT_SEMI_BOLD. With the embedded Noto Sans, which is Regular only,
+    # DirectWrite makes the bold face by emboldening it; a system family has its own.
+    @bold_format = text_format(600_u32)
+    @line_height = layout(" ").size.h
+  end
+
+  # Makes the face the text formats use: the first of font_families that is installed, else
+  # the embedded font, else SYSTEM_FAMILY from the system collection (@fonts null).
+  def choose_font : Nil
+    @fonts = null
+    @font_family = SYSTEM_FAMILY
+    pick_system_family unless @@font_families.empty?
+    if @fonts.address == 0 && @factory5
+      load_font
+      if @embedded.address != 0
+        @fonts = @embedded
+        @font_family = FONT_FAMILY
+      end
+    end
+  end
+
+  # The first of font_families in the system collection, which then becomes @fonts; the
+  # collection is got once and kept, so the installed families can be listed later.
+  def pick_system_family : Nil
+    if @system.address == 0
+      coll = null
+      # IDWriteFactory::GetSystemFontCollection(out, check for updates)
+      return if com(Proc(Void*, Void**, Int32, Int32), slot(@dwrite, 3)).call(@dwrite, pointerof(coll), 0) < 0
+      @system = coll
+    end
+    @@font_families.each do |name|
+      if family_index(@system, name) >= 0
+        @fonts = @system
+        @font_family = name
+        return
+      end
+    end
+  end
+
+  # The names of the installed font families, each once, sorted. The English name is taken
+  # where the family has one.
+  pub def installed_families : Array(String)
+    if @system.address == 0
+      coll = null
+      return [] of String if com(Proc(Void*, Void**, Int32, Int32), slot(@dwrite, 3)).call(@dwrite, pointerof(coll), 0) < 0
+      @system = coll
+    end
+    names = [] of String
+    # IDWriteFontCollection::GetFontFamilyCount
+    count = com(Proc(Void*, UInt32), slot(@system, 3)).call(@system)
+    i = 0_u32
+    while i < count
+      family = null
+      # IDWriteFontCollection::GetFontFamily(index, out)
+      if com(Proc(Void*, UInt32, Void**, Int32), slot(@system, 4)).call(@system, i, pointerof(family)) >= 0
+        name = family_name(family)
+        names << name unless name.empty? || names.includes?(name)
+      end
+      release(family)
+      i += 1
+    end
+    names.sorted
+  end
+
+  # The family's name in English, or its first name when it has none in English.
+  def family_name(family : Void*) : String
+    strings = null
+    # IDWriteFontFamily::GetFamilyNames(out)
+    return "" if com(Proc(Void*, Void**, Int32), slot(family, 6)).call(family, pointerof(strings)) < 0
+    index = 0_u32
+    exists = 0
+    locale = wide("en-us")
+    # IDWriteLocalizedStrings::FindLocaleName(locale, index, exists)
+    com(Proc(Void*, UInt16*, UInt32*, Int32*, Int32), slot(strings, 4)).call(strings, locale.to_unsafe, pointerof(index), pointerof(exists))
+    index = 0_u32 if exists == 0
+    length = 0_u32
+    # IDWriteLocalizedStrings::GetStringLength(index, length), ::GetString(index, buffer, size)
+    name = ""
+    if com(Proc(Void*, UInt32, UInt32*, Int32), slot(strings, 7)).call(strings, index, pointerof(length)) >= 0
+      buf = Array(UInt16).new(length.to_i32 + 1, 0_u16)
+      com(Proc(Void*, UInt32, UInt16*, UInt32, Int32), slot(strings, 8)).call(strings, index, buf.to_unsafe, length + 1)
+      name = from_wide(buf.to_unsafe)
+    end
+    release(strings)
+    name
+  end
+
+  # Makes the text formats again in the families and size of apply_text, and drops the
+  # laid-out strings made in the old ones.
+  def restyle : Nil
+    @text_version += 1
+    @size = @@text_size
+    release(@format)
+    release(@bold_format)
+    clear_layouts
+    choose_font
+    @format = text_format(400_u32)
+    @bold_format = text_format(600_u32)
+    @line_height = layout(" ").size.h
+  end
+
+  # Releases every laid-out string; the next one is laid out again in the current formats.
+  def clear_layouts : Nil
+    @layouts.each_value { |o| release(o.layout) }
+    @layouts.clear
+    @bold_layouts.each_value { |o| release(o.layout) }
+    @bold_layouts.clear
+    @font_layouts.each_value { |o| release(o.layout) }
+    @font_layouts.clear
+    # Those without a face of their own are in the family of apply_text.
+    @formats.each_value { |o| release(o) }
+    @formats.clear
+  end
+
+  # Counts the changes of the text's families and size.
+  getter text_version : Int32 = 0
+
+  # The size the text is drawn at, in logical pixels.
+  pub def text_size : Float32
+    @size
+  end
+
+  # The family's index in the collection, or -1 when it has none of that name.
+  def family_index(coll : Void*, name : String) : Int32
+    w = wide(name)
+    index = 0_u32
+    exists = 0
+    # IDWriteFontCollection::FindFamilyName
+    hr = com(Proc(Void*, UInt16*, UInt32*, Int32*, Int32), slot(coll, 5)).call(coll, w.to_unsafe, pointerof(index), pointerof(exists))
+    hr >= 0 && exists != 0 ? index.to_i32 : -1
+  end
+
+  # The font DirectWrite matches for the regular or the bold text format: the
+  # format's family looked up in its collection at its weight, normal stretch and
+  # style. Nil when the family is not in the collection.
+  pub def matched_font(bold : Bool) : MatchedFont?
+    format = bold ? @bold_format : @format
+    coll = null
+    # IDWriteTextFormat::GetFontCollection; null means the system collection.
+    com(Proc(Void*, Void**, Int32), slot(format, 19)).call(format, pointerof(coll))
+    if coll.address == 0
+      return nil if com(Proc(Void*, Void**, Int32, Int32), slot(@dwrite, 3)).call(@dwrite, pointerof(coll), 0) < 0
+    end
+    # IDWriteTextFormat::GetFontFamilyNameLength, ::GetFontFamilyName, ::GetFontWeight
+    n = com(Proc(Void*, UInt32), slot(format, 20)).call(format)
+    buf = Array(UInt16).new(n.to_i32 + 1, 0_u16)
+    com(Proc(Void*, UInt16*, UInt32, Int32), slot(format, 21)).call(format, buf.to_unsafe, n + 1)
+    name = from_wide(buf.to_unsafe)
+    weight = com(Proc(Void*, UInt32), slot(format, 22)).call(format)
+    index = family_index(coll, name)
+    family = font = null
+    found : MatchedFont? = nil
+    # IDWriteFontCollection::GetFontFamily, IDWriteFontFamily::GetFirstMatchingFont(weight,
+    # DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL)
+    if index >= 0 && com(Proc(Void*, UInt32, Void**, Int32), slot(coll, 4)).call(coll, index.to_u32, pointerof(family)) >= 0
+      if com(Proc(Void*, UInt32, UInt32, UInt32, Void**, Int32), slot(family, 7)).call(family, weight, 5_u32, 0_u32, pointerof(font)) >= 0
+        # IDWriteFont::GetWeight, ::GetSimulations
+        found = MatchedFont.new(name, weight, com(Proc(Void*, UInt32), slot(font, 4)).call(font),
+          com(Proc(Void*, UInt32), slot(font, 10)).call(font))
+      end
+    end
+    release(font)
+    release(family)
+    release(coll)
+    found
+  end
+
+  # A no-wrap text format of the font at the weight.
+  def text_format(weight : UInt32) : Void*
+    new_format(@font_family, @fonts, weight, @size)
+  end
+
+  # The format for a font that is not the text's own (own?), made on first use. One without a face takes the text's
+  # family, one with a face that cannot be read too.
+  def format(font : Font) : Void*
+    key = {font.size, font.bold, font.face}
+    if o = @formats[key]?
+      return o
+    end
+    from = (face = font.face) ? load_face(face.cut(font.bold)) : nil
+    made = from ? new_format(from.family, from.collection, font.bold ? 700_u32 : 400_u32, font.size) : new_format(@font_family, @fonts, font.bold ? 600_u32 : 400_u32, font.size)
+    @formats[key] = made
+    made
+  end
+
+  # Whether the font is the one of apply_text, regular or bold: its size is that one's, whatever DEFAULT_FONT_SIZE says.
+  def own?(font : Font) : Bool
+    font.size == FONT_SIZE && font.face.nil?
+  end
+
+  def new_format(family_name : String, fonts : Void*, weight : UInt32, size : Float32) : Void*
+    family = wide(family_name)
+    locale = wide("en-us")
+    format = null
+    # IDWriteFactory::CreateTextFormat(family, collection, weight, style, stretch, size, locale, out)
+    create = com(Proc(Void*, UInt16*, Void*, UInt32, UInt32, UInt32, Float32, UInt16*, Void**, Int32), slot(@dwrite, 15))
+    hr_fatal(create.call(@dwrite, family.to_unsafe, fonts, weight, 0_u32, 5_u32, size, locale.to_unsafe, pointerof(format)), "CreateTextFormat")
+    # IDWriteTextFormat::SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)
+    com(Proc(Void*, UInt32, Int32), slot(format, 5)).call(format, 1_u32)
+    format
+  end
+
+  # FONT_DATA as a one-font collection in @fonts. On any failure @fonts stays null
+  # and text uses SYSTEM_FAMILY (or a family of font_families) from the system collection.
+  def load_font : Nil
+    return if @embedded_tried
+    @embedded_tried = true
+    coll = load_font_data(FONT_DATA)
+    return if coll.address == 0
+    # The file must really be that family.
+    if family_index(coll, FONT_FAMILY) >= 0
+      @embedded = coll
+    else
+      release(coll)
+    end
+  end
+
+  # *face* for DirectWrite, loaded on first use and kept; nil for one it cannot read.
+  def load_face(face : Face) : DwFace?
+    return @faces[face] if @faces.has_key?(face)
+    coll = @factory5 && !face.data.empty? ? load_font_data(face.data) : null
+    made : DwFace? = nil
+    unless coll.address == 0
+      family = null
+      # IDWriteFontCollection::GetFontFamily(index, out)
+      if com(Proc(Void*, UInt32, Void**, Int32), slot(coll, 4)).call(coll, 0_u32, pointerof(family)) >= 0
+        name = family_name(family)
+        made = DwFace.new(coll, name) unless name.empty?
+      end
+      release(family)
+      release(coll) unless made
+    end
+    @faces[face] = made
+    made
+  end
+
+  # A font file's bytes as a collection of what is in it; null when DirectWrite cannot read it.
+  def load_font_data(data : String) : Void*
+    if @font_loader.address == 0
+      # IDWriteFactory5::CreateInMemoryFontFileLoader, IDWriteFactory::RegisterFontFileLoader
+      return null if com(Proc(Void*, Void**, Int32), slot(@dwrite, 44)).call(@dwrite, pointerof(@font_loader)) < 0
+      if com(Proc(Void*, Void*, Int32), slot(@dwrite, 13)).call(@dwrite, @font_loader) < 0
+        release(@font_loader)
+        @font_loader = null
+        return null
+      end
+    end
+    file = builder = set = coll = null
+    # IDWriteInMemoryFontFileLoader::CreateInMemoryFontFileReference(factory, data, size, owner, out);
+    # a null owner makes the loader keep its own copy of the data.
+    ok = com(Proc(Void*, Void*, Void*, UInt32, Void*, Void**, Int32), slot(@font_loader, 4)).call(@font_loader, @dwrite, data.to_unsafe.as(Void*), data.bytesize.to_u32, null, pointerof(file)) >= 0
+    # IDWriteFactory5::CreateFontSetBuilder, IDWriteFontSetBuilder1::AddFontFile, ::CreateFontSet
+    ok = ok && com(Proc(Void*, Void**, Int32), slot(@dwrite, 43)).call(@dwrite, pointerof(builder)) >= 0
+    ok = ok && com(Proc(Void*, Void*, Int32), slot(builder, 7)).call(builder, file) >= 0
+    ok = ok && com(Proc(Void*, Void**, Int32), slot(builder, 6)).call(builder, pointerof(set)) >= 0
+    # IDWriteFactory3::CreateFontCollectionFromFontSet
+    ok = ok && com(Proc(Void*, Void*, Void**, Int32), slot(@dwrite, 37)).call(@dwrite, set, pointerof(coll)) >= 0
+    release(file)
+    release(builder)
+    release(set)
+    ok ? coll : null
+  end
+
+  # Whether a call on the device went well. False when the device is gone (its driver was reset or
+  # updated): the caller drops what was made on it with `lose`. Any other failure is fatal.
+  pub def alive?(hr : Int32, why : String) : Bool
+    hr = hooked(hr)
+    return true if hr >= 0
+    return false if lost?(hr)
+    hr_fatal(hr, why)
+    true
+  end
+
+  # Whether hr is the failure of a call on a device that is gone.
+  pub def lost?(hr : Int32) : Bool
+    return false if hr >= 0
+    hr == D2DERR_RECREATE_TARGET || hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || gone?
+  end
+
+  # For tests: the nth call from here whose result is looked at answers as on a device that is gone; 0 for none.
+  property lose_in : Int32 = 0
+
+  # For tests that make many devices: the software rasterizer, which is made faster than one on a graphics card.
+  property software : Bool = false
+
+  def hooked(hr : Int32) : Int32
+    return hr if @lose_in == 0
+    @lose_in -= 1
+    @lose_in == 0 ? DXGI_ERROR_DEVICE_REMOVED : hr
+  end
+
+  # A Direct2D device context on the device, for one window; makes the device
+  # first if there is none (at the first window, or after it was lost). Null when the device is gone.
+  pub def new_context : Void*
+    ctx = null
+    return ctx if @d2d.address == 0 && !make
+    # ID2D1Device::CreateDeviceContext
+    return ctx if alive?(com(Proc(Void*, UInt32, Void**, Int32), slot(@d2d, 4)).call(@d2d, 0_u32, pointerof(ctx)), "CreateDeviceContext")
+    release(ctx)
+    null
+  end
+
+  # A flip-model swap chain of pw x ph pixels for the window, keeping the last frame, and the HRESULT
+  # of making it. Translucent: premultiplied alpha, made for a DirectComposition visual (no window)
+  # so a system backdrop shows through the pixels that are not opaque.
+  pub def try_swap_chain(hwnd : Void*, pw : Int32, ph : Int32, translucent : Bool) : Tuple(Void*, Int32)
+    return {null, DXGI_ERROR_DEVICE_REMOVED} if @d2d.address == 0 && !make
+    desc = LibD2D::SwapChainDesc1.new
+    desc.width = pw.to_u32
+    desc.height = ph.to_u32
+    desc.format = 87_u32          # DXGI_FORMAT_B8G8R8A8_UNORM
+    desc.sample_count = 1_u32
+    desc.usage = 0x20_u32         # DXGI_USAGE_RENDER_TARGET_OUTPUT
+    desc.buffer_count = 2_u32
+    desc.scaling = 1_u32          # DXGI_SCALING_NONE: a live resize does not stretch the old frame
+    desc.swap_effect = 3_u32      # DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL
+    desc.alpha_mode = 3_u32       # DXGI_ALPHA_MODE_IGNORE
+    swap = null
+    if translucent
+      desc.alpha_mode = 1_u32     # DXGI_ALPHA_MODE_PREMULTIPLIED
+      # IDXGIFactory2::CreateSwapChainForComposition(device, desc, no output restriction)
+      create = com(Proc(Void*, Void*, LibD2D::SwapChainDesc1*, Void*, Void**, Int32), slot(@dxgi, 24))
+      hr = hooked(create.call(@dxgi, @d3d, pointerof(desc), null, pointerof(swap)))
+      return {swap, hr} if hr >= 0
+      release(swap)
+      return {null, hr}
+    end
+    # IDXGIFactory2::CreateSwapChainForHwnd, IDXGIFactory::MakeWindowAssociation(DXGI_MWA_NO_ALT_ENTER)
+    create = com(Proc(Void*, Void*, Void*, LibD2D::SwapChainDesc1*, Void*, Void*, Void**, Int32), slot(@dxgi, 15))
+    hr = hooked(create.call(@dxgi, @d3d, hwnd, pointerof(desc), null, null, pointerof(swap)))
+    if hr < 0
+      release(swap)
+      return {null, hr}
+    end
+    com(Proc(Void*, Void*, UInt32, Int32), slot(@dxgi, 8)).call(@dxgi, hwnd, 2_u32)
+    {swap, hr}
+  end
+
+  # Whether the GPU device is gone without a frame having noticed yet; nothing can be made on it then.
+  pub def gone? : Bool
+    return false if @d3d.address == 0
+    # ID3D11Device::GetDeviceRemovedReason
+    com(Proc(Void*, Int32), slot(@d3d, 39)).call(@d3d) < 0
+  end
+
+  # The DXGI device of the Direct3D device, a new reference (the caller releases it).
+  pub def dxgi_device : Void*
+    query(@d3d, guid(0x54ec77fa_u32, 0x1377_u16, 0x44e6_u16, StaticArray[0x8c_u8, 0x32_u8, 0x88_u8, 0xfd_u8, 0x5f_u8, 0x44_u8, 0xc8_u8, 0x4c_u8]), "IDXGIDevice")
+  end
+
+  # The D3D device, the Direct2D device on it and the DXGI factory that made its adapter. False,
+  # with nothing kept, when the device is gone again, as can happen while its driver is updated.
+  def make : Bool
+    # D3D11_CREATE_DEVICE_BGRA_SUPPORT, which Direct2D needs. Without a usable GPU
+    # (CI, some virtual machines) WARP, the software rasterizer, takes over.
+    levels = Pointer(UInt32).new(0_u64)
+    # Only the first one: a device made after one was lost is the card's again.
+    quick = @waits_for_card && @d3d_made == 0
+    @waits_for_card = false if !quick && @card.nil?
+    @d3d_made += 1
+    @on_software = false
+    hr = @software || quick ? -1 : LibD3D11.D3D11CreateDevice(null, 1_u32, null, 0x20_u32, levels, 0_u32, 7_u32, pointerof(@d3d), levels, pointerof(@d3d_context))
+    if hr < 0
+      @on_software = true
+      hr = LibD3D11.D3D11CreateDevice(null, 5_u32, null, 0x20_u32, levels, 0_u32, 7_u32, pointerof(@d3d), levels, pointerof(@d3d_context))
+    end
+    unless alive?(hr, "D3D11CreateDevice")
+      drop_device
+      return false
+    end
+    make_rest
+  end
+
+  # What goes on the Direct3D device: see make.
+  def make_rest : Bool
+    dxgi = dxgi_device
+    # ID2D1Factory1::CreateDevice
+    ok = alive?(com(Proc(Void*, Void*, Void**, Int32), slot(@factory, 17)).call(@factory, dxgi, pointerof(@d2d)), "ID2D1Factory1::CreateDevice")
+    # IDXGIDevice::GetAdapter, IDXGIObject::GetParent(IDXGIFactory2)
+    adapter = null
+    ok = ok && alive?(com(Proc(Void*, Void**, Int32), slot(dxgi, 7)).call(dxgi, pointerof(adapter)), "GetAdapter")
+    iid = guid(0x50c83a1c_u32, 0xe072_u16, 0x4c48_u16, StaticArray[0x87_u8, 0xb0_u8, 0x36_u8, 0x30_u8, 0xfa_u8, 0x36_u8, 0xa6_u8, 0xd0_u8])
+    ok = ok && alive?(com(Proc(Void*, LibD2D::Guid*, Void**, Int32), slot(adapter, 6)).call(adapter, pointerof(iid), pointerof(@dxgi)), "IDXGIFactory2")
+    release(adapter)
+    release(dxgi)
+    drop_device unless ok
+    ok
+  end
+
+  def drop_device : Nil
+    release(@dxgi)
+    release(@d2d)
+    release(@d3d_context)
+    release(@d3d)
+    @dxgi = @d2d = @d3d_context = @d3d = null
+  end
+
+  # Runs the block when the device is lost, before the device goes; a canvas drops
+  # what it made on it there. Returns an id for unwatch.
+  # move runs instead when the card's device takes the place of this one (take_card).
+  pub def watch(move : -> Nil, &fn : -> Nil) : Int32
+    id = @next_watch
+    @next_watch += 1
+    @watchers[id] = fn
+    @moves[id] = move
+    id
+  end
+
+  pub def unwatch(id : Int32) : Nil
+    @watchers.delete(id)
+    @moves.delete(id)
+  end
+
+  # The device was lost (or a test says so): every target made on it is dropped,
+  # then the device itself; the next context or swap chain makes a new one.
+  pub def lose : Nil
+    fns = @watchers.values
+    @watchers.clear
+    @moves.clear
+    fns.each { |f| f.call }
+    clear_context
+    drop_device
+  end
+
+  # ID3D11DeviceContext::ClearState, ::Flush: the released swap chains go now.
+  def clear_context : Nil
+    return if @d3d_context.address == 0
+    com(Proc(Void*, Nil), slot(@d3d_context, 110)).call(@d3d_context)
+    com(Proc(Void*, Nil), slot(@d3d_context, 111)).call(@d3d_context)
+  end
+
+  # After a swap chain is released. A window can have one flip-model swap chain, and
+  # D3D frees the old one only after its pending work, which this sends now.
+  pub def flush : Nil
+    return if @d3d_context.address == 0
+    # ID3D11DeviceContext::Flush
+    com(Proc(Void*, Nil), slot(@d3d_context, 111)).call(@d3d_context)
+  end
+
+  # Waits until the GPU has drawn all it was given, at most FINISH_MS.
+  pub def finish : Nil
+    return if @d3d_context.address == 0
+    # D3D11_QUERY_DESC: D3D11_QUERY_EVENT, no flags
+    desc = 0_u64
+    query = null
+    # ID3D11Device::CreateQuery, ID3D11DeviceContext::End, ::GetData(query, done, 4, flags 0: flushes)
+    return if com(Proc(Void*, UInt64*, Void**, Int32), slot(@d3d, 24)).call(@d3d, pointerof(desc), pointerof(query)) < 0
+    com(Proc(Void*, Void*, Nil), slot(@d3d_context, 28)).call(@d3d_context, query)
+    get = com(Proc(Void*, Void*, Void*, UInt32, UInt32, Int32), slot(@d3d_context, 29))
+    done = 0
+    start = LibWin.GetTickCount64
+    # S_FALSE (1): not yet
+    while get.call(@d3d_context, query, pointerof(done).as(Void*), 4_u32, 0_u32) == 1 && LibWin.GetTickCount64 - start < FINISH_MS
+      LibWin.SwitchToThread
+    end
+    release(query)
+  end
+
+  # The laid-out string, from the cache when it was laid out before. Layouts are in
+  # DIPs, so one serves every window whatever its scale.
+  pub def layout(s : String, bold : Bool = false) : TextLayout
+    cache = bold ? @bold_layouts : @layouts
+    if t = cache[s]?
+      return t
+    end
+    if cache.size >= LAYOUT_CACHE_MAX
+      cache.each_value { |o| release(o.layout) }
+      cache.clear
+    end
+    t = lay_out(s, bold ? @bold_format : @format)
+    cache[s] = t
+    t
+  end
+
+  # The same in a font: without a size or a face of its own, the text's own.
+  pub def layout(s : String, font : Font) : TextLayout
+    return layout(s, font.bold) if own?(font)
+    key = {s, font.size, font.bold, font.face}
+    if t = @font_layouts[key]?
+      return t
+    end
+    if @font_layouts.size >= LAYOUT_CACHE_MAX
+      @font_layouts.each_value { |o| release(o.layout) }
+      @font_layouts.clear
+    end
+    t = lay_out(s, format(font))
+    @font_layouts[key] = t
+    t
+  end
+
+  pub def line_height(font : Font) : Float32
+    own?(font) ? @line_height : layout(" ", font).size.h
+  end
+
+  def lay_out(s : String, format : Void*) : TextLayout
+    ws = wide(s)
+    tl = null
+    # IDWriteFactory::CreateTextLayout(text, length, format, max_w, max_h, out)
+    create = com(Proc(Void*, UInt16*, UInt32, Void*, Float32, Float32, Void**, Int32), slot(@dwrite, 18))
+    hr_fatal(create.call(@dwrite, ws.to_unsafe, (ws.size - 1).to_u32, format, LAYOUT_BOX, LAYOUT_BOX, pointerof(tl)), "CreateTextLayout")
+    m = LibDWrite::TextMetrics.new
+    # IDWriteTextLayout::GetMetrics
+    com(Proc(Void*, LibDWrite::TextMetrics*, Int32), slot(tl, 60)).call(tl, pointerof(m))
+    # Trailing spaces count (the caret sits after them).
+    TextLayout.new(tl, Size.new(m.width_trailing, m.height))
+  end
+
+  # IUnknown::QueryInterface; the platform is unusable without it.
+  pub def query(obj : Void*, iid : LibD2D::Guid, what : String) : Void*
+    out = null
+    hr_fatal(com(Proc(Void*, LibD2D::Guid*, Void**, Int32), slot(obj, 0)).call(obj, pointerof(iid), pointerof(out)), what)
+    out
+  end
+
+  @factory : Void*
+  @dwrite : Void*
+  @font_loader : Void*
+  # The collection the formats use: @system, @embedded, or null for SYSTEM_FAMILY from @system.
+  @fonts : Void*
+  # The system font collection, got once and kept.
+  @system : Void*
+  # The embedded font's collection, made on first need.
+  @embedded : Void*
+  @embedded_tried : Bool
+  @factory5 : Bool
+  @size : Float32
+  @format : Void*
+  @bold_format : Void*
+  @layouts : Hash(String, TextLayout)
+  @bold_layouts : Hash(String, TextLayout)
+  # For fonts of another size or face: the formats and strings, and the faces read.
+  @formats : Hash(Tuple(Float32, Bool, Face?), Void*)
+  @font_layouts : Hash(Tuple(String, Float32, Bool, Face?), TextLayout)
+  @faces : Hash(Face, DwFace?)
+  @d3d : Void*
+  @d3d_context : Void*
+  # ID2D1Device on @d3d; every window's context is made from it.
+  @d2d : Void*
+  # IDXGIFactory2 of @d3d's adapter; makes the swap chains.
+  @dxgi : Void*
+  @round_stroke : Void*
+  @watchers : Hash(Int32, -> Nil)
+  @moves : Hash(Int32, -> Nil)
+  @waits_for_card : Bool
+  @card : CardJob?
+  @on_software : Bool = false
+  # How many devices were asked for.
+  @d3d_made : Int32 = 0
+  @next_watch : Int32
+end
+
+# shortcut: iyi has no rescue; a failed COM call at this level means the platform is
+# unusable, so the program exits with the HRESULT (as sdl_fatal does for SDL).
+pub def hr_fatal(hr : Int32, why : String) : Nil
+  return if hr >= 0
+  STDERR.puts "kilim: #{why}: HRESULT 0x#{hr.unsafe_to_u32.to_s(16)}"
+  exit 1
+end
+
+pub def win_fatal(why : String) : NoReturn
+  STDERR.puts "kilim: #{why}: error #{LibWin.GetLastError}"
+  exit 1
+end

@@ -1,0 +1,377 @@
+# The browser's side of the goodnet:// message bridge. A message from a goodnet page is checked
+# here, in this order: its source, the page's rate, its size, its JSON, its id and token, its type
+# for the page, and its fields. A message that passes runs its type's handler, and its answer is
+# the JSON text to post back. A message that fails gets {"id":N,"ok":false,"code":"..."} and nothing
+# else happens; the refusals are counted by code. Nothing of a message is written to a file or a log.
+module src/content/bridge
+
+import std/json::{JSON, Any}
+import src/content/answer::{Answer}
+import src/content/messages::{MessageRow, Field, FieldKind, message_rows, page_hosts}
+import src/content/settings_page::{SettingsPage}
+import src/content/history_page::{HistoryPage}
+import src/content/downloads_page::{DownloadsPage}
+import src/content/bookmarks_page::{BookmarksPage}
+import src/content/extensions_page::{ExtensionsPage}
+import src/content/blocker_page::{BlockerPage}
+import src/content/import_page::{ImportPage}
+import src/content/default_page::{DefaultPage}
+import src/content/practice_page::{PracticePage}
+import src/content/update_page::{UpdatePage}
+
+# The most bytes of a message, the most bytes of an answer, and the messages a page may send in a second.
+pub MESSAGE_MAX = 16384
+pub REPLY_MAX = 262144
+pub RATE_PER_SECOND = 50
+
+pub class Bridge
+  getter refusals : Int32 = 0
+
+  @codes : Hash(String, Int32) = {} of String => Int32
+  # The view whose message is being handled, "" while none is: two windows may show the same page, and what it asks for
+  # belongs to its own.
+  @@asking : String = ""
+  @stamps : Array(Int64) = [] of Int64
+  # Handlers whose answer comes later: each gets done and calls it once with its answer.
+  @deferred : Hash(String, Proc(Hash(String, Any), Bool, Proc(Answer, Nil), Nil)) = {} of String => Proc(Hash(String, Any), Bool, Proc(Answer, Nil), Nil)
+  # Handlers that keep a page's channel: each also gets a push, which sends a text to the page's document.
+  @watchers : Hash(String, Proc(Hash(String, Any), Bool, Proc(Answer, Nil), Proc(String, Nil), String, String, Nil)) = {} of String => Proc(Hash(String, Any), Bool, Proc(Answer, Nil), Proc(String, Nil), String, String, Nil)
+
+  # Handlers get the message and whether the page's window is private.
+  def initialize(@rows : Array(MessageRow), @handlers : Hash(String, Proc(Hash(String, Any), Bool, Answer)), @clock : Proc(Int64), @private_check : -> Bool = -> { false })
+  end
+
+  # The bridge the browser uses: the message rows, and the handlers of the settings page.
+  pub def self.standard(clock : Proc(Int64), private_check : -> Bool = -> { false }) : Bridge
+    handlers = {} of String => Proc(Hash(String, Any), Bool, Answer)
+    handlers["settings.get"] = ->(h : Hash(String, Any), private_view : Bool) { SettingsPage.get(h, private_view) }
+    handlers["settings.set"] = ->(h : Hash(String, Any), private_view : Bool) { SettingsPage.set(h, private_view) }
+    handlers["settings.keep_site"] = ->(h : Hash(String, Any), private_view : Bool) { SettingsPage.keep_site(h, private_view) }
+    handlers["settings.reset"] = ->(h : Hash(String, Any), private_view : Bool) { SettingsPage.reset(private_view) }
+    handlers["bookmarks.tree"] = ->(h : Hash(String, Any), private_view : Bool) { BookmarksPage.tree(h, private_view) }
+    handlers["bookmarks.list"] = ->(h : Hash(String, Any), private_view : Bool) { BookmarksPage.list(h, private_view) }
+    handlers["bookmarks.place"] = ->(h : Hash(String, Any), private_view : Bool) { BookmarksPage.place(h, private_view) }
+    handlers["bookmarks.shift"] = ->(h : Hash(String, Any), private_view : Bool) { BookmarksPage.shift(h, private_view) }
+    handlers["bookmarks.check_alias"] = ->(h : Hash(String, Any), private_view : Bool) { BookmarksPage.check_alias(h, private_view) }
+    handlers["bookmarks.update"] = ->(h : Hash(String, Any), private_view : Bool) { BookmarksPage.update(h, private_view) }
+    handlers["bookmarks.export"] = ->(h : Hash(String, Any), private_view : Bool) { BookmarksPage.export_all(private_view) }
+    handlers["bookmarks.remove_many"] = ->(h : Hash(String, Any), private_view : Bool) { BookmarksPage.remove_many(h, private_view) }
+    handlers["bookmarks.undo_remove_many"] = ->(h : Hash(String, Any), private_view : Bool) { BookmarksPage.undo_remove_many(h, private_view) }
+    handlers["bookmarks.place_many"] = ->(h : Hash(String, Any), private_view : Bool) { BookmarksPage.place_many(h, private_view) }
+    handlers["bookmarks.undo_place_many"] = ->(h : Hash(String, Any), private_view : Bool) { BookmarksPage.undo_place_many(h, private_view) }
+    handlers["bookmarks.open_many"] = ->(h : Hash(String, Any), private_view : Bool) { BookmarksPage.open_many(h, private_view) }
+    handlers["bookmarks.new_folder"] = ->(h : Hash(String, Any), private_view : Bool) { BookmarksPage.new_folder(h, private_view) }
+    handlers["bookmarks.remove"] = ->(h : Hash(String, Any), private_view : Bool) { BookmarksPage.remove(h, private_view) }
+    handlers["bookmarks.undo_remove"] = ->(h : Hash(String, Any), private_view : Bool) { BookmarksPage.undo_remove(h, private_view) }
+    handlers["bookmarks.restore"] = ->(h : Hash(String, Any), private_view : Bool) { BookmarksPage.restore(h, private_view) }
+    handlers["bookmarks.undo_restore"] = ->(h : Hash(String, Any), private_view : Bool) { BookmarksPage.undo_restore(h, private_view) }
+    handlers["bookmarks.sources"] = ->(h : Hash(String, Any), private_view : Bool) { BookmarksPage.sources(h, private_view) }
+    handlers["bookmarks.import"] = ->(h : Hash(String, Any), private_view : Bool) { BookmarksPage.import_source(h, private_view) }
+    handlers["history.open"] = ->(h : Hash(String, Any), private_view : Bool) { HistoryPage.open_address(h, private_view) }
+    handlers["history.copy"] = ->(h : Hash(String, Any), private_view : Bool) { HistoryPage.copy_address(h, private_view) }
+    handlers["bookmarks.copy"] = ->(h : Hash(String, Any), private_view : Bool) { BookmarksPage.copy_address(h, private_view) }
+    handlers["bookmarks.open"] = ->(h : Hash(String, Any), private_view : Bool) { BookmarksPage.open_address(h, private_view) }
+    handlers["extensions.pin"] = ->(h : Hash(String, Any), private_view : Bool) { ExtensionsPage.pin(h, private_view) }
+    handlers["extensions.options"] = ->(h : Hash(String, Any), private_view : Bool) { ExtensionsPage.options(h, private_view) }
+    handlers["extensions.add"] = ->(h : Hash(String, Any), private_view : Bool) { ExtensionsPage.add(h, private_view) }
+    handlers["settings.practice"] = ->(h : Hash(String, Any), private_view : Bool) { PracticePage.open(private_view) }
+    handlers["practice.state"] = ->(h : Hash(String, Any), private_view : Bool) { PracticePage.state(private_view) }
+    handlers["practice.done"] = ->(h : Hash(String, Any), private_view : Bool) { PracticePage.learn(h, private_view) }
+    handlers["practice.go"] = ->(h : Hash(String, Any), private_view : Bool) { PracticePage.go(h, private_view) }
+    handlers["blocker.add"] = ->(h : Hash(String, Any), private_view : Bool) { BlockerPage.add(private_view) }
+    handlers["import.tick"] = ->(h : Hash(String, Any), private_view : Bool) { ImportPage.tick(h, private_view) }
+    handlers["import.run"] = ->(h : Hash(String, Any), private_view : Bool) { ImportPage.run(private_view) }
+    handlers["import.cancel"] = ->(h : Hash(String, Any), private_view : Bool) { ImportPage.cancel(private_view) }
+    handlers["import.status"] = ->(h : Hash(String, Any), private_view : Bool) { ImportPage.status(private_view) }
+    handlers["import.reinstall"] = ->(h : Hash(String, Any), private_view : Bool) { ImportPage.reinstall(private_view) }
+    handlers["import.install"] = ->(h : Hash(String, Any), private_view : Bool) { ImportPage.install(h, private_view) }
+    handlers["default.state"] = ->(h : Hash(String, Any), private_view : Bool) { DefaultPage.state(private_view) }
+    handlers["default.make"] = ->(h : Hash(String, Any), private_view : Bool) { DefaultPage.make(private_view) }
+    handlers["update.state"] = ->(h : Hash(String, Any), private_view : Bool) { UpdatePage.state(private_view) }
+    handlers["update.check"] = ->(h : Hash(String, Any), private_view : Bool) { UpdatePage.check(private_view) }
+    handlers["update.restart"] = ->(h : Hash(String, Any), private_view : Bool) { UpdatePage.restart(private_view) }
+    bridge = Bridge.new(message_rows, handlers, clock, private_check)
+    bridge.watch("update.watch", ->(h : Hash(String, Any), private_view : Bool, done : Proc(Answer, Nil), push : Proc(String, Nil), view : String, token : String) { UpdatePage.watch(done, push, view); nil })
+    bridge.defer("settings.choose_picture", ->(h : Hash(String, Any), private_view : Bool, done : Proc(Answer, Nil)) { SettingsPage.choose_picture(private_view, done); nil })
+    bridge.defer("settings.clear_rewind", ->(h : Hash(String, Any), private_view : Bool, done : Proc(Answer, Nil)) { SettingsPage.clear_rewind(private_view, done); nil })
+    bridge.defer("settings.choose_folder", ->(h : Hash(String, Any), private_view : Bool, done : Proc(Answer, Nil)) { SettingsPage.choose_folder(private_view, done); nil })
+    bridge.defer("history.page", ->(h : Hash(String, Any), private_view : Bool, done : Proc(Answer, Nil)) { HistoryPage.page(h, private_view, done); nil })
+    bridge.defer("history.search", ->(h : Hash(String, Any), private_view : Bool, done : Proc(Answer, Nil)) { HistoryPage.search(h, private_view, done); nil })
+    bridge.defer("history.icons", ->(h : Hash(String, Any), private_view : Bool, done : Proc(Answer, Nil)) { HistoryPage.icons(h, private_view, done); nil })
+    bridge.defer("history.remove_visit", ->(h : Hash(String, Any), private_view : Bool, done : Proc(Answer, Nil)) { HistoryPage.remove_visit(h, private_view, done); nil })
+    bridge.defer("history.remove_address", ->(h : Hash(String, Any), private_view : Bool, done : Proc(Answer, Nil)) { HistoryPage.remove_address(h, private_view, done); nil })
+    bridge.defer("history.remove_span", ->(h : Hash(String, Any), private_view : Bool, done : Proc(Answer, Nil)) { HistoryPage.remove_span(h, private_view, done); nil })
+    bridge.watch("history.watch", ->(h : Hash(String, Any), private_view : Bool, done : Proc(Answer, Nil), push : Proc(String, Nil), view : String, token : String) { HistoryPage.watch(done, push, view); nil })
+    bridge.watch("history.hold", ->(h : Hash(String, Any), private_view : Bool, done : Proc(Answer, Nil), push : Proc(String, Nil), view : String, token : String) { done.call(HistoryPage.hold(h, private_view, view)); nil })
+    bridge.watch("history.let_go", ->(h : Hash(String, Any), private_view : Bool, done : Proc(Answer, Nil), push : Proc(String, Nil), view : String, token : String) { done.call(HistoryPage.let_go(h, view)); nil })
+    bridge.defer("history.clear_request", ->(h : Hash(String, Any), private_view : Bool, done : Proc(Answer, Nil)) { HistoryPage.clear_request(h, private_view, done); nil })
+    bridge.watch("downloads.page", ->(h : Hash(String, Any), private_view : Bool, done : Proc(Answer, Nil), push : Proc(String, Nil), view : String, token : String) { DownloadsPage.page(h, private_view, done, push, view, token); nil })
+    bridge.watch("downloads.unwatch", ->(h : Hash(String, Any), private_view : Bool, done : Proc(Answer, Nil), push : Proc(String, Nil), view : String, token : String) { DownloadsPage.unwatch(view, token); done.call(Answer.done(DownloadsPage.empty_data)); nil })
+    bridge.defer("downloads.act", ->(h : Hash(String, Any), private_view : Bool, done : Proc(Answer, Nil)) { DownloadsPage.act(h, private_view, done); nil })
+    bridge.defer("downloads.clear", ->(h : Hash(String, Any), private_view : Bool, done : Proc(Answer, Nil)) { DownloadsPage.clear(h, private_view, done); nil })
+    bridge.defer("downloads.undo_clear", ->(h : Hash(String, Any), private_view : Bool, done : Proc(Answer, Nil)) { DownloadsPage.undo_clear(h, private_view, done); nil })
+    bridge.defer("downloads.remove", ->(h : Hash(String, Any), private_view : Bool, done : Proc(Answer, Nil)) { DownloadsPage.remove(h, private_view, done); nil })
+    bridge.defer("downloads.open_folder", ->(h : Hash(String, Any), private_view : Bool, done : Proc(Answer, Nil)) { DownloadsPage.open_folder(h, private_view, done); nil })
+    bridge.defer("extensions.list", ->(h : Hash(String, Any), private_view : Bool, done : Proc(Answer, Nil)) { ExtensionsPage.list(h, private_view, done); nil })
+    bridge.defer("extensions.enable", ->(h : Hash(String, Any), private_view : Bool, done : Proc(Answer, Nil)) { ExtensionsPage.enable(h, private_view, done); nil })
+    bridge.defer("extensions.check", ->(h : Hash(String, Any), private_view : Bool, done : Proc(Answer, Nil)) { ExtensionsPage.check(h, private_view, done); nil })
+    bridge.defer("extensions.remove", ->(h : Hash(String, Any), private_view : Bool, done : Proc(Answer, Nil)) { ExtensionsPage.remove(h, private_view, done); nil })
+    bridge.defer("import.scan", ->(h : Hash(String, Any), private_view : Bool, done : Proc(Answer, Nil)) { ImportPage.scan(private_view, done); nil })
+    bridge.defer("blocker.state", ->(h : Hash(String, Any), private_view : Bool, done : Proc(Answer, Nil)) { BlockerPage.state(private_view, done); nil })
+    bridge.defer("blocker.enable", ->(h : Hash(String, Any), private_view : Bool, done : Proc(Answer, Nil)) { BlockerPage.enable(h, private_view, done); nil })
+    bridge.watch("bookmarks.watch", ->(h : Hash(String, Any), private_view : Bool, done : Proc(Answer, Nil), push : Proc(String, Nil), view : String, token : String) { BookmarksPage.watch(done, push, view); nil })
+    bridge.watch("import.watch", ->(h : Hash(String, Any), private_view : Bool, done : Proc(Answer, Nil), push : Proc(String, Nil), view : String, token : String) { ImportPage.watch(done, push, view); nil })
+    bridge.watch("practice.hold", ->(h : Hash(String, Any), private_view : Bool, done : Proc(Answer, Nil), push : Proc(String, Nil), view : String, token : String) { PracticePage.hold(h, done, view); nil })
+    bridge.watch("practice.ready", ->(h : Hash(String, Any), private_view : Bool, done : Proc(Answer, Nil), push : Proc(String, Nil), view : String, token : String) { PracticePage.ready(done, view); nil })
+    bridge.watch("practice.leave", ->(h : Hash(String, Any), private_view : Bool, done : Proc(Answer, Nil), push : Proc(String, Nil), view : String, token : String) { PracticePage.leave(done, view); nil })
+    bridge.watch("extensions.watch",->(h : Hash(String, Any), private_view : Bool, done : Proc(Answer, Nil), push : Proc(String, Nil), view : String, token : String) { ExtensionsPage.watch(done, push, view); nil })
+    bridge
+  end
+
+  # Adds a handler whose answer comes later (a store's): it gets done, and calls done once with
+  # the answer it makes.
+  pub def defer(type : String, fn : Proc(Hash(String, Any), Bool, Proc(Answer, Nil), Nil)) : Nil
+    @deferred[type] = fn
+  end
+
+  # Adds a handler that answers later and keeps the page's channel: it gets done, a push, which
+  # sends a text to the page's current document, and the view and the token the message came from
+  # (what names the page's watch: no page names its own).
+  pub def watch(type : String, fn : Proc(Hash(String, Any), Bool, Proc(Answer, Nil), Proc(String, Nil), String, String, Nil)) : Nil
+    @watchers[type] = fn
+  end
+
+  # The view is gone or its document changed: what its pages watch is let go.
+  pub def view_gone(view : String) : Nil
+    HistoryPage.drop_view(view)
+    DownloadsPage.drop_view(view)
+    BookmarksPage.drop_view(view)
+    ExtensionsPage.drop_view(view)
+    ImportPage.drop_view(view)
+    UpdatePage.drop_view(view)
+    PracticePage.drop_view(view)
+    nil
+  end
+
+  # The page host a source names, when it is exactly goodnet://<host> or goodnet://<host>/ for one
+  # of the page hosts, or goodnet://settings/<section> for the settings page. nil for anything else:
+  # goodnet://settings.evil, goodnet://SETTINGS, goodnet://settings:443 and goodnet://settings// are
+  # all refused.
+  pub def self.origin_host(source : String) : String?
+    return nil unless source.starts_with?("goodnet://")
+    rest = source[10, source.size - 10]
+    cut = rest.index('/')
+    host = cut.nil? ? rest : rest[0, cut]
+    return nil unless page_hosts.includes?(host)
+    return host if cut.nil?
+    path = rest[cut, rest.size - cut]
+    return host if path == "/"
+    host == "settings" && settings_path?(path) ? host : nil
+  end
+
+  # Whether a path under the settings host is a plain one, as content_pages.cpp takes it: "/", or
+  # names of letters, digits, dots, dashes and underscores between slashes, none of them all dots,
+  # with one slash at the end allowed.
+  def self.settings_path?(path : String) : Bool
+    return true if path == "/"
+    body = path.ends_with?("/") ? path[0, path.size - 1] : path
+    return false if body.size < 2 || body[0, 1] != "/"
+    names = body[1, body.size - 1]
+    return false if names.starts_with?("/") || names.ends_with?("/") || names.includes?("//")
+    names.split('/').all? { |n| plain_name?(n) }
+  end
+
+  def self.plain_name?(name : String) : Bool
+    plain = !name.empty?
+    all_dots = true
+    name.each_char do |c|
+      o = c.ord
+      plain = false unless (o >= 97 && o <= 122) || (o >= 65 && o <= 90) || (o >= 48 && o <= 57) || o == 45 || o == 95 || o == 46
+      all_dots = false if o != 46
+    end
+    plain && !all_dots
+  end
+
+  # The source, the token and the message of a text the shim sent, one per line; nil when the
+  # text has fewer than two line feeds. A slice counts bytes, and a text's size letters.
+  pub def self.split_text(text : String) : Array(String)?
+    a = text.index('\n')
+    return nil if a.nil?
+    rest = text[a + 1, text.bytesize - a - 1]
+    b = rest.index('\n')
+    return nil if b.nil?
+    [text[0, a], rest[0, b], rest[b + 1, rest.bytesize - b - 1]]
+  end
+
+  # How many messages were refused for this code.
+  pub def refused(code : String) : Int32
+    @codes[code]? || 0
+  end
+
+  # The answer to a message from a goodnet page, when it is answered at once: a JSON text. A message
+  # that a deferred handler takes is answered later through reply, and this gives nil. main is
+  # whether its main frame sent it, and text is what the shim forwarded (see split_text).
+  pub def receive(main : Bool, text : String) : String
+    box = [] of String
+    now = receive_later(main, text, ->(r : String) { box << r; nil })
+    now || (box.empty? ? "" : box[0])
+  end
+
+  pub def self.asking : String
+    @@asking
+  end
+
+  # view names the view the message came from (its document's watches are kept under it).
+  pub def receive_later(main : Bool, text : String, reply : Proc(String, Nil), view : String = "") : String?
+    @@asking = view
+    now = handle(main, text, reply, view)
+    @@asking = ""
+    now
+  end
+
+  def handle(main : Bool, text : String, reply : Proc(String, Nil), view : String) : String?
+    parts = Bridge.split_text(text)
+    return refuse("origin", 0_i64) if parts.nil?
+    return refuse("origin", 0_i64) unless main
+    host = Bridge.origin_host(parts[0])
+    return refuse("origin", 0_i64) if host.nil?
+    token = parts[1]
+    message = parts[2]
+    return refuse("rate", id_in(message)) unless take_stamp
+    return refuse("size", 0_i64) if message.bytesize > MESSAGE_MAX
+    doc = JSON.parse?(message)
+    return refuse("schema", 0_i64) if doc.nil?
+    h = doc.as_h?
+    return refuse("schema", 0_i64) if h.nil?
+    id = id_of(h)
+    return refuse("schema", 0_i64) if id.nil?
+    return refuse("token", id) unless token_ok?(h, token)
+    type = h["type"]?
+    return refuse("schema", id) if type.nil?
+    name = type.as_s?
+    return refuse("schema", id) if name.nil?
+    row = find_row(name, host)
+    return refuse("type", id) if row.nil?
+    return refuse("schema", id) unless fields_ok?(row, h)
+    if watcher = @watchers[name]?
+      watcher.call(h, @private_check.call, ->(answer : Answer) { reply.call(answered(id, answer)); nil }, ->(text : String) { reply.call(text); nil }, view, token)
+      return nil
+    end
+    if deferred = @deferred[name]?
+      deferred.call(h, @private_check.call, ->(answer : Answer) { reply.call(answered(id, answer)); nil })
+      return nil
+    end
+    answer = Answer.done(Any.new({} of String => Any))
+    if handler = @handlers[name]?
+      answer = handler.call(h, @private_check.call)
+    end
+    answered(id, answer)
+  end
+
+  # The reply to a message whose handler gave answer: its data, or the refusal's code.
+  def answered(id : Int64, answer : Answer) : String
+    return refuse(answer.code, id) unless answer.ok
+    ok_reply_for(id, answer.data)
+  end
+
+  # The reply to a message whose handler answered with data: the data's JSON text is checked to fit
+  # REPLY_MAX with the id around it, and to parse, before it is spliced in. A reply that does not
+  # fit or does not parse is refused as "reply"; it is never cut.
+  def ok_reply_for(id : Int64, data : Any) : String
+    text = data.to_json
+    head = "{\"id\":#{id},\"ok\":true,\"data\":"
+    return refuse("reply", id) if head.bytesize + text.bytesize + 1 > REPLY_MAX
+    return refuse("reply", id) if JSON.parse?(text).nil?
+    head + text + "}"
+  end
+
+  def refuse(code : String, id : Int64) : String
+    @refusals += 1
+    @codes[code] = (@codes[code]? || 0) + 1
+    "{\"id\":#{id},\"ok\":false,\"code\":\"#{code}\"}"
+  end
+
+  # Whether the page may send one more message now: RATE_PER_SECOND in any second, at most.
+  def take_stamp : Bool
+    now = @clock.call
+    @stamps = @stamps.select { |t| now - t < 1000 }
+    return false if @stamps.size >= RATE_PER_SECOND
+    @stamps << now
+    true
+  end
+
+  # The id of a message: an integer from 1 to 2147483647.
+  def id_of(h : Hash(String, Any)) : Int64?
+    v = h["id"]?
+    return nil if v.nil?
+    i = v.as_i64?
+    return nil if i.nil?
+    return nil if i < 1 || i > 2147483647
+    i
+  end
+
+  # The id a refused message names, so the page can settle its request: 0 when the message is over the size limit,
+  # is not JSON or names no valid id.
+  def id_in(message : String) : Int64
+    return 0_i64 if message.bytesize > MESSAGE_MAX
+    doc = JSON.parse?(message)
+    return 0_i64 if doc.nil?
+    h = doc.as_h?
+    return 0_i64 if h.nil?
+    id_of(h) || 0_i64
+  end
+
+  # The token must be the one the shim forwarded with the message, and never an empty one.
+  def token_ok?(h : Hash(String, Any), token : String) : Bool
+    return false if token.empty?
+    t = h["token"]?
+    return false if t.nil?
+    s = t.as_s?
+    return false if s.nil?
+    s == token
+  end
+
+  def find_row(type : String, host : String) : MessageRow?
+    @rows.find { |r| r.type == type && r.host == host }
+  end
+
+  # Every field of the row is there with its type and limits, and the message has nothing else
+  # but the reserved names (type, id and token).
+  def fields_ok?(row : MessageRow, h : Hash(String, Any)) : Bool
+    return false if row.fields.any? { |f| !field_ok?(f, h[f.name]?) }
+    return false if h.keys.any? { |k| !reserved?(k) && !row.fields.any? { |f| f.name == k } }
+    true
+  end
+
+  def reserved?(k : String) : Bool
+    k == "type" || k == "id" || k == "token"
+  end
+
+  def field_ok?(f : Field, v : Any?) : Bool
+    return !f.required if v.nil?
+    case f.kind
+    when FieldKind::Text
+      s = v.as_s?
+      return false if s.nil?
+      s.bytesize <= f.max
+    when FieldKind::Integer
+      i = v.as_i64?
+      return false if i.nil?
+      i >= f.min && i <= f.max
+    when FieldKind::Flag
+      !v.as_bool?.nil?
+    when FieldKind::Choice
+      s = v.as_s?
+      return false if s.nil?
+      f.choices.includes?(s)
+    when FieldKind::Scalar
+      if s = v.as_s?
+        return s.bytesize <= f.max
+      end
+      return true unless v.as_i64?.nil?
+      !v.as_bool?.nil?
+    else
+      false
+    end
+  end
+end

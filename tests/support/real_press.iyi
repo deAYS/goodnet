@@ -1,0 +1,277 @@
+# A key or a click as Windows itself brings it, without touching the user's keyboard or mouse: the messages are posted to
+# the test's own window that has the keyboard focus (the engine's, in its browser process, or the frame's), and the keys
+# held are set in the input queue those windows share with the test's thread (a child window of another process joins its
+# parent's queue), which nothing else reads. So a press goes the whole way of a real one: the engine raises its
+# accelerator event for it (keys_seen in view_seams tells), and what goodnet leaves goes on to the page. The key events
+# of DevTools skip that first half.
+@[Unsafe("posts input messages to the test's own windows and sets the key state of the test's own input queue")]
+module tests/support/real_press
+
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import github.com/tuntii/kilim/kilim/win32::*
+import github.com/tuntii/kilim/kilim/win_window::{WinWindow}
+import src/app/browser_window::{BrowserWindow}
+import src/app/native::{tick_ms}
+import tests/support/private_rig::{Rig}
+
+@[Link("user32")]
+lib LibRealPress
+  fun GetWindow(hwnd : Void*, cmd : UInt32) : Void*
+  fun GetClassNameW(hwnd : Void*, name : UInt16*, size : Int32) : Int32
+  fun SetFocus(hwnd : Void*) : Void*
+  fun GetParent(hwnd : Void*) : Void*
+  fun SetActiveWindow(hwnd : Void*) : Void*
+  fun SetKeyboardState(state : UInt8*) : Int32
+  fun MapVirtualKeyW(code : UInt32, map : UInt32) : UInt32
+end
+
+GW_CHILD = 5_u32
+GW_HWNDNEXT = 2_u32
+WM_KEYDOWN_R = 0x0100_u32
+WM_KEYUP_R = 0x0101_u32
+WM_SYSKEYDOWN_R = 0x0104_u32
+WM_SYSKEYUP_R = 0x0105_u32
+WM_MOUSEMOVE_R = 0x0200_u32
+WM_LBUTTONDOWN_R = 0x0201_u32
+WM_LBUTTONUP_R = 0x0202_u32
+WM_RBUTTONDOWN_R = 0x0204_u32
+WM_PARENTNOTIFY_R = 0x0210_u32
+
+pub CTRL_KEY = 0x11
+pub SHIFT_KEY = 0x10
+pub ALT_KEY = 0x12
+pub WIN_KEY = 0x5B
+F10_KEY = 0x79
+# The left one of each, whose state Windows keeps too.
+LEFT_KEYS = {0x11 => 0xA2, 0x10 => 0xA0, 0x12 => 0xA4}
+
+pub class RealPress
+  # Presses the key with the modifiers as fingers do: those go down first, one by one, and up last. held: how long the
+  # key is down. again: how often it repeats meanwhile, as a key that is held does. caps: with Caps Lock on.
+  pub def self.press(bw : BrowserWindow, vk : Int32, mods : Array(Int32) = [] of Int32, held : Int32 = 60, again : Int32 = 0, caps : Bool = false) : Nil
+    HeldKeys.fake = nil
+    down = [] of Int32
+    mods.each do |m|
+      down << m
+      hold(down, caps)
+      send(m, down)
+      Rig.settle(bw, 20)
+    end
+    hold(down + [vk], caps)
+    send(vk, down)
+    Rig.settle(bw, held)
+    again.times do
+      send(vk, down, again: true)
+      Rig.settle(bw, 30)
+    end
+    hold(down, caps)
+    send(vk, down, up: true)
+    Rig.settle(bw, 20)
+    mods.reversed.each do |m|
+      before = down.dup
+      down.delete(m)
+      hold(down, caps)
+      send(m, before, up: true)
+      Rig.settle(bw, 20)
+    end
+    hold([] of Int32)
+    HeldKeys.fake = [] of Int32
+  end
+
+  # The same key, no longer down than goodnet takes to answer: until the block says that it did, limit ms at most. Whether
+  # it did.
+  pub def self.quick(bw : BrowserWindow, vk : Int32, mods : Array(Int32), limit : Int32, &came : -> Bool) : Bool
+    HeldKeys.fake = nil
+    hold(mods + [vk])
+    mods.each_with_index { |m, i| send(m, mods[0..i]) }
+    send(vk, mods)
+    # A lone Alt acts as it goes up.
+    if vk == ALT_KEY
+      Rig.settle(bw, 20)
+      hold([] of Int32)
+      send(vk, mods, up: true)
+    end
+    start = tick_ms
+    until ok = came.call
+      break if tick_ms - start > limit
+      bw.window.step
+      sleep(1)
+    end
+    unless vk == ALT_KEY
+      hold(mods)
+      send(vk, mods, up: true)
+    end
+    mods.reversed.each { |m| send(m, mods, up: true) }
+    2.times { bw.window.step }
+    hold([] of Int32)
+    HeldKeys.fake = [] of Int32
+    ok
+  end
+
+  # A left click at x, y (pixels) of the page; as with a real one, the window above it hears of the press first. moves: the
+  # mouse moves there first. The real mouse is elsewhere, so Windows tells the page at once that it left again; a page that
+  # cares how long it rested there gets a press without that move, after one of DevTools (mouse_step in store_pages).
+  pub def self.click(bw : BrowserWindow, x : Int32, y : Int32, moves : Bool = true) : Nil
+    page = child(bw, "Chrome_RenderWidgetHostHWND")
+    Rig.fail("the page has no window to click on") if page.address == 0_u64
+    LibWin.SendMessageW(bw.window.handle, WM_PARENTNOTIFY_R, WM_LBUTTONDOWN_R.to_u64, point(x, y))
+    mouse(bw, page, point(x, y), moves: moves)
+  end
+
+  # A right click at x, y (pixels) of the page.
+  pub def self.right_click(bw : BrowserWindow, x : Int32, y : Int32) : Nil
+    page = child(bw, "Chrome_RenderWidgetHostHWND")
+    Rig.fail("the page has no window to click on") if page.address == 0_u64
+    LibWin.SendMessageW(bw.window.handle, WM_PARENTNOTIFY_R, WM_RBUTTONDOWN_R.to_u64, point(x, y))
+    mouse(bw, page, point(x, y), WM_RBUTTONDOWN_R, 2_u64)
+  end
+
+  # A left click at x, y (logical units) of the frame.
+  pub def self.click_frame(bw : BrowserWindow, x : Float32, y : Float32) : Nil
+    d = bw.window.density
+    mouse(bw, bw.window.handle, point((x * d).to_i32, (y * d).to_i32))
+  end
+
+  # The same with the right button.
+  pub def self.right_click_frame(bw : BrowserWindow, x : Float32, y : Float32) : Nil
+    d = bw.window.density
+    mouse(bw, bw.window.handle, point((x * d).to_i32, (y * d).to_i32), WM_RBUTTONDOWN_R, 2_u64)
+  end
+
+  # The mouse taken from one place of the frame to another with its left button down, in steps, and let go there. before: run
+  # before it is let go.
+  pub def self.drag_frame(bw : BrowserWindow, from : Tuple(Float32, Float32), to : Tuple(Float32, Float32), before : Proc(Nil) = -> { nil }) : Nil
+    d = bw.window.density
+    h = bw.window.handle
+    LibWin.PostMessageW(h, WM_MOUSEMOVE_R, 0_u64, point((from[0] * d).to_i32, (from[1] * d).to_i32))
+    LibWin.PostMessageW(h, WM_LBUTTONDOWN_R, 1_u64, point((from[0] * d).to_i32, (from[1] * d).to_i32))
+    Rig.settle(bw, 60)
+    (1..12).each do |i|
+      x = from[0] + (to[0] - from[0]) * i / 12_f32
+      y = from[1] + (to[1] - from[1]) * i / 12_f32
+      LibWin.PostMessageW(h, WM_MOUSEMOVE_R, 1_u64, point((x * d).to_i32, (y * d).to_i32))
+      Rig.settle(bw, 20)
+    end
+    before.call
+    LibWin.PostMessageW(h, WM_LBUTTONUP_R, 0_u64, point((to[0] * d).to_i32, (to[1] * d).to_i32))
+    Rig.settle(bw, 60)
+  end
+
+  # A left click at x, y (logical units) of a window of its own, as a popup is.
+  pub def self.click_window(bw : BrowserWindow, w : WinWindow, x : Float32, y : Float32) : Nil
+    mouse(bw, w.handle, point((x * w.density).to_i32, (y * w.density).to_i32))
+  end
+
+  # Gives the frame's window the keyboard, as a click on it does.
+  pub def self.frame_focus(bw : BrowserWindow) : Nil
+    frame_focus(bw.window)
+  end
+
+  pub def self.frame_focus(w : WinWindow) : Nil
+    LibRealPress.SetFocus(w.handle)
+    nil
+  end
+
+  # Makes the window the active one of the test's own, as Alt+Tab between two of them does.
+  pub def self.activate(bw : BrowserWindow) : Nil
+    activate(bw.window)
+  end
+
+  pub def self.activate(w : WinWindow) : Nil
+    LibRealPress.SetActiveWindow(w.handle)
+    nil
+  end
+
+  # Whether the keyboard is with the page of the tab shown.
+  pub def self.in_page?(bw : BrowserWindow) : Bool
+    f = LibWin.GetFocus.address
+    f != 0_u64 && f == child(bw, "Chrome_WidgetWin_1").address
+  end
+
+  # What has the keyboard, by the names of its windows from the inside out.
+  pub def self.where(bw : BrowserWindow) : String
+    h = LibWin.GetFocus
+    return "nobody" if h.address == 0_u64
+    return "the window" if h.address == bw.window.handle.address
+    names = [] of String
+    while h.address != 0_u64 && names.size < 6
+      names << class_of(h) + (LibWin.IsWindowVisible(h) != 0 ? "" : " (hidden)")
+      h = LibRealPress.GetParent(h)
+    end
+    names.join(" in ")
+  end
+
+  # Holds exactly these keys in the queue of the test's windows.
+  def self.hold(keys : Array(Int32), caps : Bool = false) : Nil
+    state = Array(UInt8).new(256, 0_u8)
+    keys.each do |k|
+      state[k] = 0x80_u8
+      if left = LEFT_KEYS[k]?
+        state[left] = 0x80_u8
+      end
+    end
+    state[0x14] = 1_u8 if caps
+    LibRealPress.SetKeyboardState(state.to_unsafe)
+    nil
+  end
+
+  # One key message, to the window that has the keyboard now. down: the modifiers held with it.
+  def self.send(vk : Int32, down : Array(Int32), up : Bool = false, again : Bool = false) : Nil
+    held_alt = (vk == ALT_KEY || down.includes?(ALT_KEY)) && !down.includes?(CTRL_KEY)
+    lp = 1_i64 | (LibRealPress.MapVirtualKeyW(vk.to_u32, 0_u32).to_i64 << 16)
+    # The arrows and their neighbours, and the Windows keys, are extended keys.
+    lp |= 1_i64 << 24 if (vk >= 0x21 && vk <= 0x28) || vk == 0x2D || vk == 0x2E || vk == WIN_KEY
+    lp |= 1_i64 << 29 if held_alt
+    lp |= 1_i64 << 30 if up || again
+    lp |= 1_i64 << 31 if up
+    sys = held_alt || vk == F10_KEY
+    to = LibWin.GetFocus
+    # With the keyboard nowhere Windows brings the key to the active window, as a system key.
+    if to.address == 0_u64
+      to = LibWin.GetActiveWindow
+      sys = true
+    end
+    msg = up ? (sys ? WM_SYSKEYUP_R : WM_KEYUP_R) : (sys ? WM_SYSKEYDOWN_R : WM_KEYDOWN_R)
+    LibWin.PostMessageW(to, msg, vk.to_u64, lp)
+    nil
+  end
+
+  pub def self.point(x : Int32, y : Int32) : Int64
+    (y.to_i64 << 16) | (x.to_i64 & 0xFFFF_i64)
+  end
+
+  # down: the message of the button that goes down, whose release is the next one; held: that button in wParam.
+  def self.mouse(bw : BrowserWindow, to : Void*, at : Int64, down : UInt32 = WM_LBUTTONDOWN_R, held : UInt64 = 1_u64, moves : Bool = true) : Nil
+    if moves
+      LibWin.PostMessageW(to, WM_MOUSEMOVE_R, 0_u64, at)
+      Rig.settle(bw, 40)
+    end
+    LibWin.PostMessageW(to, down, held, at)
+    Rig.settle(bw, 60)
+    LibWin.PostMessageW(to, down + 1_u32, 0_u64, at)
+    Rig.settle(bw, 60)
+  end
+
+  # The visible window of that class under the browser window's: the one of the page shown.
+  pub def self.child(bw : BrowserWindow, name : String) : Void*
+    find(bw.window.handle, name)
+  end
+
+  def self.find(parent : Void*, name : String) : Void*
+    h = LibRealPress.GetWindow(parent, GW_CHILD)
+    while h.address != 0_u64
+      if LibWin.IsWindowVisible(h) != 0
+        return h if class_of(h) == name
+        found = find(h, name)
+        return found if found.address != 0_u64
+      end
+      h = LibRealPress.GetWindow(h, GW_HWNDNEXT)
+    end
+    null
+  end
+
+  pub def self.class_of(h : Void*) : String
+    buf = Array(UInt16).new(64, 0_u16)
+    from_wide(buf.to_unsafe, LibRealPress.GetClassNameW(h, buf.to_unsafe, 64))
+  end
+end

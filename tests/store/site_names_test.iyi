@@ -1,0 +1,177 @@
+# The rules of the names used on sites: what may be kept as one and when a sign-in went through (src/tabs/sign_in), and the store of
+# them (src/store/site_names).
+# - A mail address, a name, a customer's or a telephone number are names; a code, a card number, a password and nothing are not.
+# - A sign-in counts once its fields were not there twice, a second apart; not when they stand in a new document, when the page or
+#   the user says that it failed, or when it takes too long. The name of a first step waits for its password, on the same site or a
+#   few pages on.
+# - A host has the names of the hosts it is part of, not the other way round, and no more than five; the last used comes first, and
+#   letters large or small are one name.
+# - The file is written a moment later and read at the next start; a clear takes what was first used in its time; a year without a
+#   use, too many hosts, and a damaged file.
+# Prints `site names ok` and exits 0, or the reason and 1.
+
+module tests/store/site_names_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import src/store/site_names::{SiteNames, HOSTS_MOST, NAMES_MOST, NAMES_UNUSED_MS}
+import src/tabs/sign_in::*
+import tests/support/session_rig::{temp_folder, remove_folder}
+
+DAY = 86_400_000_i64
+NOW = [2_000_i64 * DAY]
+WAITING = [] of Proc(Nil)
+
+def expect(ok : Bool, what : String) : Nil
+  return if ok
+  puts "site names FAIL: #{what}"
+  exit 1
+end
+
+def kept(path : String) : SiteNames
+  SiteNames.new(path, ->(_ms : Int32, f : Proc(Nil)) { WAITING << f; nil }, -> { NOW[0] })
+end
+
+def run_waiting : Nil
+  list = WAITING.dup
+  WAITING.clear
+  list.each { |f| f.call }
+end
+
+def names : Nil
+  ["anna@example.test", "anna.berg+shop@mail.example.test", "Anna Berg", "annaberg85", "AnnaBerg85", "anna_berg", "WORK\\anna", "çağla", "Ünal", "+90 555 123 45 67", "123456789", "o'neil@example.test", "Ab1@example.test"].each do |s|
+    expect(name_like?(s), "#{s.inspect} is no name")
+  end
+  ["", "   ", "123456", "12345678", "0000", "4111 1111 1111 1111", "5500005555555559", "Xk9mQ2vL", "Tulpe-4711!", "p4$$w0rd", "hunter2#", "a\nb", "*****", "a" * 255].each do |s|
+    expect(!name_like?(s), "#{s.inspect} is a name")
+  end
+  expect(names_host("https://www.Example.com:8443/a?b") == "example.com" && names_host("http://localhost:3000/") == "localhost", "the hosts are #{names_host("https://www.Example.com:8443/a?b")} and #{names_host("http://localhost:3000/")}")
+  ["file:///C:/a.html", "data:text/html,x", "about:srcdoc", "goodnet://settings/", "chrome-extension://abc/x.html", ""].each { |u| expect(names_host(u).nil?, "#{u} has the host #{names_host(u)}") }
+  puts "names: addresses, names and numbers, and no code, card or password"
+end
+
+GONE = [{"7", Seen::Gone}]
+
+def sent(name : String = "anna", at : Int64 = 0_i64) : SignIn
+  s = SignIn.new
+  s.sent("example.test", name, "7", "11", "12", at)
+  s
+end
+
+def sign_ins : Nil
+  s = sent
+  expect(s.seen([{"7", Seen::Password}], 500_i64).wait? && s.waits, "a sign-in on its way is over")
+  expect(s.seen(GONE, 1000_i64).wait? && s.seen(GONE, 1100_i64).wait?, "two looks at once are enough")
+  expect(s.seen(GONE, 2000_i64).through? && s.name == "anna" && !s.waits, "one that went through is not seen")
+
+  s = sent
+  s.seen(GONE, 500_i64)
+  s.committed
+  expect(s.seen(GONE, 1600_i64).wait?, "a look at the page before counts for the new one")
+  expect(s.seen([{"8", Seen::Password}], 2600_i64).over? && !s.waits && s.name.empty?, "the same field in a new page is no failure")
+  s = sent
+  expect(s.seen([{"9", Seen::Name}], 500_i64).over?, "back at the first step is no failure")
+  s = sent
+  expect(s.seen([{"7", Seen::Gone}, {"8", Seen::Password}], 500_i64).over?, "a frame with the field is no failure")
+  s = sent
+  s.failed
+  expect(s.seen(GONE, 5000_i64).over?, "one that failed goes on")
+  s = sent
+  expect(s.seen(GONE, SENT_MS + 1).over?, "one waits for ever")
+  s = sent
+  expect(s.seen([] of Tuple(String, Seen), 500_i64).wait?, "no answer counts as one")
+
+  # In two steps.
+  s = SignIn.new
+  s.step("login.example.test", "anna@example.test", 0_i64)
+  s.committed
+  s.sent("auth.example.test", "", "7", "11", "0", 5000_i64)
+  expect(s.name == "anna@example.test" && s.host == "login.example.test", "two steps give #{s.name} on #{s.host}")
+  s = SignIn.new
+  s.step("news.test", "anna@example.test", 0_i64)
+  6.times { s.committed }
+  s.sent("shop.test", "", "7", "11", "0", 5000_i64)
+  expect(s.name.empty?, "a name from another site is taken for this one")
+  s = SignIn.new
+  s.step("example.test", "anna@example.test", 0_i64)
+  s.sent("example.test", "", "7", "11", "0", STEP_MS + 1)
+  expect(s.name.empty?, "a first step waits for ever")
+  s = SignIn.new
+  s.step("example.test", "Xk9mQ2vL", 0_i64)
+  s.sent("example.test", "", "7", "11", "0", 5000_i64)
+  expect(s.name.empty?, "a password in the first step is a name")
+  puts "sign-ins: through, failed, too late and in two steps"
+end
+
+def keeping(dir : String) : Nil
+  path = File.join(dir, "names.json")
+  s = kept(path)
+  s.keep("example.test", "anna@example.test")
+  s.keep("login.example.test", "bert")
+  s.keep("example.test", "carla")
+  s.keep("example.test", "ANNA@example.test")
+  expect(s.names_for("example.test") == ["ANNA@example.test", "carla"], "example.test has #{s.names_for("example.test")}")
+  expect(s.names_for("login.example.test") == ["bert", "ANNA@example.test", "carla"], "a part of it has #{s.names_for("login.example.test")}")
+  expect(s.names_for("test").empty? && s.names_for("myexample.test").empty? && !s.any?("other.test") && s.any?("a.b.example.test"), "another host has names")
+  expect(SiteNames.line_of("10.0.0.7") == ["10.0.0.7"] && SiteNames.line_of("localhost") == ["localhost"], "an address in numbers is part of another")
+  expect(!File.exists?(path), "the file is written at once")
+  run_waiting
+  text = File.read(path)
+  expect(text.includes?("carla") && !text.downcase.includes?("password"), "the file is #{text}")
+  expect(kept(path).names_for("login.example.test") == ["bert", "ANNA@example.test", "carla"], "the next start has #{kept(path).names_for("login.example.test")}")
+  s.forget("login.example.test", "anna@example.test")
+  expect(s.names_for("example.test") == ["carla"] && s.names_for("login.example.test") == ["bert", "carla"], "what was forgotten is there: #{s.names_for("example.test")}")
+  7.times { |i| s.keep("many.test", "name#{i}") }
+  expect(s.names_for("many.test") == ["name6", "name5", "name4", "name3", "name2"] && NAMES_MOST == 5, "a host keeps #{s.names_for("many.test")}")
+  odd = "WORK\\o'çağ"
+  s.keep("odd.test", odd)
+  s.save
+  expect(kept(path).names_for("odd.test") == [odd], "an odd name comes back as #{kept(path).names_for("odd.test")}")
+  puts "store: hosts and their parts, five a host, written a moment later"
+end
+
+def clearing(dir : String) : Nil
+  path = File.join(dir, "clear.json")
+  s = kept(path)
+  s.keep("a.test", "old")
+  NOW[0] += 10 * DAY
+  s.keep("a.test", "new")
+  s.keep("a.test", "old")
+  s.clear(NOW[0] - DAY, NOW[0] + DAY)
+  expect(s.names_for("a.test") == ["old"], "a clear of a day leaves #{s.names_for("a.test")}")
+  used = "\"used\":#{NOW[0]}"
+  expect(!File.read(path).includes?(used), "a word of the use stays: #{File.read(path)}")
+  s.clear(0_i64, NOW[0] + DAY)
+  expect(s.size == 0 && !File.read(path).includes?("old"), "a clear of all leaves #{File.read(path)}")
+
+  s.keep("year.test", "anna")
+  s.save
+  NOW[0] += NAMES_UNUSED_MS + 1
+  expect(kept(path).size == 0, "a name lives longer than a year without a use")
+  (HOSTS_MOST + 3).times do |i|
+    NOW[0] += 1
+    s.keep("h#{i}.test", "anna")
+  end
+  expect(s.size == HOSTS_MOST && !s.any?("h2.test") && s.any?("h3.test"), "#{s.size} hosts are kept")
+
+  File.write(path, "{\"hosts\":{\"a.test\":[{\"name\":\"anna\",\"since\":1,\"used\":#{NOW[0]}},{\"name\":\"\",\"since\":1,\"used\":1},7],\"B\\\" x\":[{\"name\":\"x\",\"since\":1,\"used\":1}],\"c.test\":\"x\"}}")
+  s = kept(path)
+  expect(s.names_for("a.test") == ["anna"] && s.size == 1, "a file with nonsense gives #{s.size} hosts")
+  File.write(path, "{\"hosts\":{\"a.test\":[")
+  expect(kept(path).size == 0, "a damaged file gives names")
+  puts "store: a clear, a year, too many, and a damaged file"
+end
+
+def main : Int32
+  dir = temp_folder("names")
+  Dir.mkdir_p(dir)
+  names
+  sign_ins
+  keeping(dir)
+  clearing(dir)
+  remove_folder(dir)
+  puts "site names ok"
+  0
+end
+
+exit main

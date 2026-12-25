@@ -1,0 +1,407 @@
+# The card that clears browsing data: a time range as radio rows and seven boxes (history, the
+# downloads list, closed tabs, cookies and site data, cached files, what was typed in forms,
+# passwords; the first three start ticked, and no choice of a range ticks another), and a line of
+# what it does not touch. A kept popup that never takes the keyboard:
+# the window hands it the keys (CardKeys). Cancel is highlighted first; Tab and the arrows move,
+# Enter and Space press, Escape cancels; presses in the first 400 ms are ignored. Clear with
+# nothing ticked says so and stays; otherwise it hands the choice to the window and closes.
+# The card is whole on the screen wherever the window stands: it goes up where there is no room below, and where the screen
+# has no room for all of it, what is between the heading and the buttons scrolls.
+
+module src/frame/clear_card
+
+import github.com/tuntii/kilim/kilim/event::{KeyDown, Key, Mods}
+import github.com/tuntii/kilim/kilim/geom::{Rect, Size}
+import github.com/tuntii/kilim/kilim/canvas::{Canvas}
+import github.com/tuntii/kilim/kilim/widget::{Widget}
+import github.com/tuntii/kilim/kilim/popup::{Popup}
+import github.com/tuntii/kilim/kilim/scroll::{Scroll}
+import github.com/tuntii/kilim/kilim/wrap::{wrap}
+import src/app/browser_window::{BrowserWindow, CardKeys}
+import src/app/native::{tick_ms}
+import src/frame/consent_card::{CardCheck, CLICK_DELAY_MS, CONSENT_W}
+import src/frame/dialog_card::{CardButton, CARD_TOP}
+import src/frame/engine_card::{EngineRow}
+import src/frame/palette::{Palette}
+import src/store/clearing::{Range, ClearChoice, NOT_TOUCHED, range_label}
+
+pub CLEAR_HEADING = "Clear browsing data"
+pub HISTORY_LABEL = "History, Rewind and what suggestions learned"
+pub DOWNLOADS_LABEL = "The downloads list (the files stay on disk)"
+pub CLOSED_LABEL = "Recently closed tabs and windows"
+pub COOKIES_LABEL = "Cookies and site data (you are signed out of sites)"
+pub CACHE_LABEL = "Cached files"
+pub FORMS_LABEL = "What you typed in forms"
+pub PASSWORDS_LABEL = "Passwords"
+pub NOTHING_TICKED = "Nothing is ticked."
+pub CLEAR_BUTTON = "Clear"
+pub CANCEL_BUTTON = "Cancel"
+pub CLEAR_W = CONSENT_W
+PAD = 16_f32
+HEAD_GAP = 8_f32
+ROW_H = 30_f32
+GROUP_GAP = 10_f32
+CHECK_GAP = 8_f32
+TEXT_GAP = 12_f32
+BUTTON_H = 32_f32
+BUTTON_GAP = 8_f32
+RANGES = [Range::Hour, Range::Day, Range::Week, Range::All]
+# The least gap between the card and the edge of the screen's work area.
+EDGE_GAP = 8_f32
+# The least that scrolls: two rows and a bit of the next.
+BODY_LEAST = 72_f32
+
+# What stands between the heading and the buttons: the ranges, the boxes and the line of what is not touched.
+class ClearBody < Widget
+  def initialize(@rows : Array(EngineRow), @checks : Array(CardCheck), @palette : -> Palette)
+    children.each { |w| w.parent = self }
+  end
+
+  pub def children : Array(Widget)
+    list = [] of Widget
+    @rows.each { |r| list << r }
+    @checks.each { |k| list << k }
+    list
+  end
+
+  def inner_w : Float32
+    CLEAR_W - 2 - 2 * PAD
+  end
+
+  pub def wrapped(c : Canvas, text : String) : Array(String)
+    chars = [] of Char
+    text.each_char { |ch| chars << ch }
+    wrap(c, text, inner_w).map do |l|
+      String.build { |s| (l.start...l.stop).each { |i| s << chars[i] } }
+    end
+  end
+
+  # The top of the line of what is not touched, from the body's own.
+  def note_top(c : Canvas) : Float32
+    h = @rows.size * ROW_H + GROUP_GAP
+    @checks.each { |k| h += k.preferred(c).h + CHECK_GAP }
+    h
+  end
+
+  pub def preferred(c : Canvas) : Size
+    Size.new(CLEAR_W - 2, note_top(c) + wrapped(c, NOT_TOUCHED).size * c.line_height)
+  end
+
+  # Its own width, whatever a scroll bar takes: the bar stands in the padding.
+  pub def layout(r : Rect, c : Canvas) : Nil
+    super
+    @rows.each_with_index { |row, i| row.place(Rect.new(r.x + 6, r.y + i * ROW_H, CLEAR_W - 14, ROW_H), c) }
+    y = r.y + @rows.size * ROW_H + GROUP_GAP
+    @checks.each do |k|
+      h = k.preferred(c).h
+      k.place(Rect.new(r.x + PAD, y, inner_w, h), c)
+      y += h + CHECK_GAP
+    end
+  end
+
+  # With the ring round a box that has the keys, and the last box with the line below it, which has none.
+  pub def reveal(r : Rect) : Nil
+    last = @checks.last.bounds
+    more = r.y >= last.y ? bounds.y + bounds.h - r.y - r.h : 4_f32
+    super(Rect.new(r.x, r.y - 4_f32, r.w, r.h + 4_f32 + more))
+  end
+
+  pub def draw(c : Canvas) : Nil
+    children.each { |w| w.draw(c) }
+    y = bounds.y + note_top(c)
+    wrapped(c, NOT_TOUCHED).each do |l|
+      c.text(bounds.x + PAD, y, l, @palette.call.muted)
+      y += c.line_height
+    end
+  end
+
+  @palette : -> Palette
+end
+
+pub class ClearCard < Widget
+  # The card opened last, for tests.
+  @@shown : ClearCard? = nil
+  @@clock : Proc(Int64) = -> { tick_ms }
+
+  getter rows : Array(EngineRow)
+  getter history : CardCheck
+  getter downloads : CardCheck
+  getter closed : CardCheck
+  getter cookies : CardCheck
+  getter cache : CardCheck
+  getter forms : CardCheck
+  getter passwords : CardCheck
+  getter cancel_button : CardButton
+  getter clear_button : CardButton
+  getter popup : Popup?
+  # The line "Nothing is ticked." shows after Clear was pressed with nothing ticked, until
+  # something is.
+  getter nothing_shown : Bool = false
+  getter range : Range = Range::Hour
+  @window : BrowserWindow
+  @palette : -> Palette
+  @opened : Int64 = 0_i64
+  @answered : Bool = false
+  @body : ClearBody
+  getter scroll : Scroll
+
+  # The time in milliseconds the card measures its delay by; tests replace it.
+  pub def self.clock=(f : Proc(Int64)) : Nil
+    @@clock = f
+  end
+
+  pub def self.shown : ClearCard?
+    @@shown
+  end
+
+  # Opens the card over the page area of the window, or gives the one that is open.
+  pub def self.open(window : BrowserWindow) : ClearCard
+    if (s = @@shown) && (sp = s.popup) && sp.open?
+      return s
+    end
+    card = ClearCard.new(window)
+    card.opened_now
+    p = Popup.open(window.window, card, card.place_now, keep: true, theme: window.popup_theme, anchor_now: -> { card.place_now.as(Rect?) })
+    p.pointer_highlights = false
+    card.popup = p
+    @@shown = card
+    keys = CardKeys.new(
+      p,
+      -> { p.open? && Popup.current(window.window) == p },
+      -> { card.choose_highlighted },
+      -> { card.cancel },
+      ->(forward : Bool) { card.move(forward) },
+      -> { card.choose_highlighted })
+    window.card_keys = keys
+    window.clear_popup = p
+    p.on_closed do
+      @@shown = nil if @@shown == card
+      window.card_keys = nil if window.card_keys == keys
+      window.clear_popup = nil if window.clear_popup == p
+      window.card_closed
+      nil
+    end
+    window.guard_popup(p)
+    p.window.ui.focus(card.cancel_button)
+    window.take_card_focus
+    card
+  end
+
+  def initialize(@window : BrowserWindow)
+    @popup = nil
+    palette = -> { @window.title_bar.palette }
+    @palette = palette
+    @rows = [] of EngineRow
+    RANGES.each_with_index do |r, i|
+      row = EngineRow.new(range_label(r), range_label(r), palette, -> { true }, -> { pick(r) })
+      row.checked = r == @range
+      @rows << row
+    end
+    ready = -> { ready? }
+    changed = ->(on : Bool) { ticked; nil }
+    @history = CardCheck.new(HISTORY_LABEL, palette, ready, changed)
+    @downloads = CardCheck.new(DOWNLOADS_LABEL, palette, ready, changed)
+    @closed = CardCheck.new(CLOSED_LABEL, palette, ready, changed)
+    @cookies = CardCheck.new(COOKIES_LABEL, palette, ready, changed)
+    @cache = CardCheck.new(CACHE_LABEL, palette, ready, changed)
+    @forms = CardCheck.new(FORMS_LABEL, palette, ready, changed)
+    @passwords = CardCheck.new(PASSWORDS_LABEL, palette, ready, changed)
+    @history.checked = true
+    @downloads.checked = true
+    @closed.checked = true
+    @body = ClearBody.new(@rows, checks, palette)
+    @scroll = Scroll.new(@body)
+    @cancel_button = CardButton.new(CANCEL_BUTTON, false, palette, -> { cancel })
+    @clear_button = CardButton.new(CLEAR_BUTTON, true, palette, -> { pressed_clear })
+    children.each { |w| w.parent = self }
+  end
+
+  pub def popup=(p : Popup) : Nil
+    @popup = p
+  end
+
+  def opened_now : Nil
+    @opened = @@clock.call
+  end
+
+  # Whether the card takes presses on its buttons and boxes yet.
+  pub def ready? : Bool
+    @@clock.call - @opened >= CLICK_DELAY_MS
+  end
+
+  pub def answered? : Bool
+    @answered
+  end
+
+  # What the card would clear now.
+  pub def choice : ClearChoice
+    ClearChoice.new(@range, @history.checked, @downloads.checked, @closed.checked, @cookies.checked, @cache.checked, @passwords.checked, @forms.checked)
+  end
+
+  pub def checks : Array(CardCheck)
+    [@history, @downloads, @closed, @cookies, @cache, @forms, @passwords]
+  end
+
+  pub def children : Array(Widget)
+    [@scroll, @cancel_button, @clear_button] of Widget
+  end
+
+  def pick(r : Range) : Nil
+    @range = r
+    @rows.each_with_index { |row, i| row.checked = RANGES[i] == r }
+    invalidate
+  end
+
+  # A box was ticked or cleared: the line about nothing ticked goes once something is.
+  def ticked : Nil
+    if @nothing_shown && !choice.nothing?
+      @nothing_shown = false
+      resized
+    end
+    invalidate
+  end
+
+  def pressed_clear : Nil
+    clear if ready?
+  end
+
+  # Clear: with nothing ticked the card says so and stays; else the window clears and the card
+  # closes.
+  pub def clear : Nil
+    return if @answered
+    if choice.nothing?
+      unless @nothing_shown
+        @nothing_shown = true
+        resized
+      end
+      return
+    end
+    @answered = true
+    @window.start_clear(choice)
+    shut
+  end
+
+  pub def cancel : Nil
+    return if @answered
+    @answered = true
+    shut
+  end
+
+  def shut : Nil
+    if p = @popup
+      p.close("clear card closed") if p.open?
+    end
+  end
+
+  def resized : Nil
+    invalidate
+    if p = @popup
+      p.refit if p.open?
+    end
+  end
+
+  # Enter and Space: the highlighted row, box or button is pressed; with none, the card is
+  # cancelled.
+  pub def choose_highlighted : Nil
+    h = nil
+    if p = @popup
+      h = p.highlighted
+    end
+    if h
+      @rows.each do |r|
+        if h == r
+          r.press
+          return
+        end
+      end
+      checks.each do |c|
+        if h == c
+          c.toggle if ready?
+          return
+        end
+      end
+      if h == @clear_button
+        pressed_clear
+        return
+      end
+    end
+    cancel
+  end
+
+  pub def move(forward : Bool) : Nil
+    if p = @popup
+      p.key(KeyDown.new(forward ? Key::Down : Key::Up, Mods.new)) if p.open?
+    end
+  end
+
+  # --- layout ---
+
+  pub def wrapped(c : Canvas, text : String) : Array(String)
+    @body.wrapped(c, text)
+  end
+
+  # Where the card goes: at the top of the page area, or as far above it as it takes to be on the screen whole, also with the
+  # line that nothing is ticked.
+  pub def place_now : Rect
+    area = @window.page_area
+    x = area.x + ((area.w - CLEAR_W) / 2).round
+    y = area.y + CARD_TOP
+    top, bottom = Popup.room(@window.window, x, y)
+    c = @window.window.canvas
+    # The popup's own edge is a pixel at the top and one at the bottom.
+    h = head_h(c) + @body.preferred(c).h + foot_h(c, true) + 2_f32
+    # The window may be on another screen by now.
+    @most = bottom - top - 2 * EDGE_GAP - 2_f32
+    invalidate
+    y = bottom - EDGE_GAP - h if y + h > bottom - EDGE_GAP
+    y = top + EDGE_GAP if y < top + EDGE_GAP
+    Rect.new(x, y, CLEAR_W, 0_f32)
+  end
+
+  # The most the card may be high.
+  @most : Float32 = 0_f32
+
+  def head_h(c : Canvas) : Float32
+    PAD + c.line_height + HEAD_GAP
+  end
+
+  # From the end of what scrolls to the end of the card.
+  def foot_h(c : Canvas, nothing : Bool = @nothing_shown) : Float32
+    TEXT_GAP + (nothing ? c.line_height + 6_f32 : 0_f32) + BUTTON_H + PAD
+  end
+
+  pub def preferred(c : Canvas) : Size
+    body = @body.preferred(c).h
+    most = @most - head_h(c) - foot_h(c)
+    most = BODY_LEAST if most < BODY_LEAST
+    Size.new(CLEAR_W - 2, head_h(c) + (body > most ? most : body) + foot_h(c))
+  end
+
+  pub def layout(r : Rect, c : Canvas) : Nil
+    super
+    top = r.y + head_h(c)
+    room = r.y + r.h - foot_h(c) - top
+    # The window has whole pixels: less than one is no reason to scroll.
+    body = @body.preferred(c).h
+    room = body if (body - room).abs < 1_f32
+    @scroll.place(Rect.new(r.x, top, r.w, room), c)
+    cw = @clear_button.preferred(c).w
+    kw = @cancel_button.preferred(c).w
+    by = r.y + r.h - PAD - BUTTON_H
+    @clear_button.place(Rect.new(r.x + r.w - PAD - cw, by, cw, BUTTON_H), c)
+    @cancel_button.place(Rect.new(r.x + r.w - PAD - cw - BUTTON_GAP - kw, by, kw, BUTTON_H), c)
+  end
+
+  pub def draw(c : Canvas) : Nil
+    p = @palette.call
+    b = bounds
+    c.fill_rect(b, p.menu)
+    c.text(b.x + PAD, b.y + PAD, CLEAR_HEADING, p.text, true)
+    children.each { |w| w.draw(c) }
+    s = @scroll.bounds
+    # A line where what scrolls is cut says that there is more.
+    c.fill_rect(Rect.new(b.x, s.y, b.w, 1_f32), p.line) if @scroll.offset > 0_f32
+    c.fill_rect(Rect.new(b.x, s.y + s.h - 1_f32, b.w, 1_f32), p.line) if @body.preferred(c).h - @scroll.offset > s.h + 0.5_f32
+    c.text(b.x + PAD, s.y + s.h + TEXT_GAP - 4_f32, NOTHING_TICKED, p.warn) if @nothing_shown
+  end
+end

@@ -1,0 +1,220 @@
+# The GPU device goes away: its driver is reset or updated, a laptop changes its card. The window draws again on a new
+# device, at the scale it had, also when the new device goes again at any call that makes something on it, when the
+# device goes as the window gets a new size, or while it changes between the opaque and the see-through surface.
+# Windows only; elsewhere it only checks that it builds.
+
+@[Unsafe("reads the test windows' pixels through the Win32 API")]
+module test/device_lost_test
+
+import kilim/testing::*
+
+{% if flag?(:win32) && !flag?(:sdl) %}
+  import kilim/win32::*
+  import kilim/app::{App}
+  import kilim/d2d_device::{D2dDevice}
+  import kilim/win_window::{WinWindow, WindowOptions}
+  import kilim/geom::{Rect, Size}
+  import kilim/canvas::{Canvas, Color}
+  import kilim/widget::*
+
+  @[Link("user32")]
+  lib LibLostTest
+    fun PrintWindow(hwnd : Void*, dc : Void*, flags : UInt32) : Int32
+  end
+
+  @[Link("kernel32")]
+  lib LibLostSleep
+    fun Sleep(ms : UInt32) : Void
+  end
+
+  INNER = Color.new(200_u8, 60_u8, 20_u8)
+  EDGE  = Color.new(20_u8, 90_u8, 200_u8)
+
+  # EDGE all round, INNER more than 20 units inside.
+  class Face < Widget
+    pub def preferred(c : Canvas) : Size
+      Size.new(10_f32, 10_f32)
+    end
+
+    pub def draw(c : Canvas) : Nil
+      c.fill_rect(bounds, EDGE)
+      c.fill_rect(bounds.inset(20_f32), INNER)
+    end
+  end
+
+  # The client area as the compositor has it (PW_CLIENTONLY | PW_RENDERFULLCONTENT), 0xRRGGBB.
+  def pixel(win : WinWindow, x : Int32, y : Int32) : UInt32
+    r = LibWin::RectI.new
+    LibWin.GetClientRect(win.handle, pointerof(r))
+    screen = LibWin.GetDC(null)
+    mem = LibWin.CreateCompatibleDC(screen)
+    LibWin.ReleaseDC(null, screen)
+    bmi = LibWin::BitmapInfoHeader.new
+    bmi.size = 40_u32
+    bmi.width = r.right
+    bmi.height = -r.bottom
+    bmi.planes = 1_u16
+    bmi.bit_count = 32_u16
+    bits = null
+    dib = LibWin.CreateDIBSection(mem, pointerof(bmi), 0_u32, pointerof(bits), null, 0_u32)
+    old = LibWin.SelectObject(mem, dib)
+    WinWindow.wait_shown
+    expect LibLostTest.PrintWindow(win.handle, mem, 3_u32) != 0, "PrintWindow"
+    p = bits.as(UInt32*)[y * r.right + x] & 0xFFFFFF_u32
+    LibWin.SelectObject(mem, old)
+    LibWin.DeleteObject(dib)
+    LibWin.DeleteDC(mem)
+    p
+  end
+
+  def hex(c : Color) : String
+    ((c.r.to_u32 << 16) | (c.g.to_u32 << 8) | c.b.to_u32).to_s(16)
+  end
+
+  # The window's own pixels: INNER up to 20 units from its edges, EDGE beyond, at the scale it has.
+  def whole(win : WinWindow, what : String) : Nil
+    r = LibWin::RectI.new
+    LibWin.GetClientRect(win.handle, pointerof(r))
+    d = win.density
+    [{24_f32, INNER}, {16_f32, EDGE}].each do |at|
+      x = r.right - (at[0] * d).round.to_i
+      y = r.bottom - (at[0] * d).round.to_i
+      expect_eq pixel(win, x, y).to_s(16), hex(at[1]), "#{what}: #{at[0]} units from the bottom right corner at #{d}"
+    end
+  end
+
+  def scale(win : WinWindow, percent : Int32) : Nil
+    dpi = (96 * percent // 100).to_u64
+    r = LibWin::RectI.new
+    r.left = -32000
+    r.top = -32000
+    r.right = r.left + 3 * percent
+    r.bottom = r.top + 2 * percent
+    LibWin.SendMessageW(win.handle, WM_DPICHANGED, dpi | (dpi << 16), pointerof(r).address.unsafe_to_i64)
+  end
+
+  def scales(translucent : Bool) : Nil
+    kind = translucent ? "see-through" : "opaque"
+    # Its first frame, on a display that is scaled already.
+    [150, 200].each do |percent|
+      first = WinWindow.new("first", 300, 200, Face.new, WindowOptions.new(visible: false, translucent: translucent))
+      scale(first, percent)
+      first.show(activate: false)
+      whole(first, "#{kind}, the first frame at #{percent}%")
+      first.close
+    end
+    win = WinWindow.new("lost", 300, 200, Face.new, WindowOptions.new(translucent: translucent))
+    [100, 125, 150, 200].each do |percent|
+      scale(win, percent)
+      win.step
+      whole(win, "#{kind}, #{percent}%")
+      win.canvas.lose_device
+      win.ui.repaint_all
+      win.step
+      win.step
+      expect win.canvas.attached?, "#{kind}, #{percent}%: no target after a lost device"
+      whole(win, "#{kind}, #{percent}% after a lost device")
+    end
+    win.close
+  end
+
+  # Steps the window until it has drawn again; the wait for another try is a millisecond here.
+  def comes_back(win : WinWindow, what : String) : Nil
+    200.times do
+      win.step
+      break if win.canvas.attached? && !win.ui.needs_frame?
+      LibLostSleep.Sleep(1_u32)
+    end
+    expect win.canvas.attached? && !win.ui.needs_frame?, "#{what}: the window draws no more"
+  end
+
+  # The device goes at the first call whose answer is looked at, then at the second and so on, until the block ends
+  # before it does. After each the window lives on and draws again.
+  def lost_at_each(win : WinWindow, what : String, before : -> Nil, act : -> Nil) : Int32
+    device = D2dDevice.shared
+    n = 1
+    while true
+      comes_back(win, "#{what}, before call #{n}")
+      before.call
+      device.lose_in = n
+      act.call
+      break if device.lose_in > 0
+      comes_back(win, "#{what}, lost at call #{n}")
+      whole(win, "#{what}, lost at call #{n}")
+      n += 1
+    end
+    device.lose_in = 0
+    comes_back(win, what)
+    n - 1
+  end
+
+  def lost_again(translucent : Bool) : Nil
+    kind = translucent ? "see-through" : "opaque"
+    win = WinWindow.new("lost", 300, 200, Face.new, WindowOptions.new(translucent: translucent, convertible: true))
+    scale(win, 150)
+    # The new device goes too, while it is made or in its first frame.
+    n = lost_at_each(win, "#{kind}, a new device", -> { D2dDevice.shared.lose; nil }, -> { win.step; nil })
+    puts "#{kind}: a device lost again at any of #{n} calls"
+    expect n >= 8, "only #{n} calls were tried"
+    wide = false
+    grow = -> {
+      wide = !wide
+      LibWin.SetWindowPos(win.handle, null, 0, 0, wide ? 460 : 480, 320, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)
+      nil
+    }
+    n = lost_at_each(win, "#{kind}, a new size", -> { win.step; nil }, grow)
+    puts "#{kind}: a new size, lost at any of #{n} calls"
+    expect n >= 3, "only #{n} calls were tried for a new size"
+    n = lost_at_each(win, "#{kind}, to the other surface", -> { WinWindow.convert([win], translucent); nil }, -> {
+      WinWindow.convert([win], !translucent)
+      expect_eq win.translucent?, !translucent, "#{kind}: on the other surface"
+      nil
+    })
+    puts "#{kind}: to the other surface, lost at any of #{n} calls"
+    expect n >= 5, "only #{n} calls were tried for the other surface"
+    win.close
+  end
+
+  # A device that stays away is not asked for in every pass of the loop, and the window can be closed meanwhile.
+  def stays_away : Nil
+    WinWindow.retry_ms = 60
+    device = D2dDevice.shared
+    win = WinWindow.new("away", 300, 200, Face.new)
+    other = WinWindow.new("other", 300, 200, Face.new)
+    win.step
+    device.lose
+    device.lose_in = 1
+    50.times { win.step }
+    expect !win.canvas.attached? && !other.canvas.attached?, "a device was made again at once"
+    # The loop wakes by itself for the next try.
+    drawn = false
+    win.every(5) do
+      if win.canvas.attached? && other.canvas.attached?
+        drawn = true
+        other.close
+        win.close
+      end
+      nil
+    end
+    win.after(3000) { win.close; other.close; nil }
+    App.run
+    expect drawn, "the windows did not draw again by themselves"
+  end
+{% end %}
+
+def main : Int32
+  {% if flag?(:win32) && !flag?(:sdl) %}
+    scales(false)
+    scales(true)
+    WinWindow.retry_ms = 1
+    D2dDevice.shared.software = true
+    D2dDevice.shared.lose
+    lost_again(false)
+    lost_again(true)
+    stays_away
+  {% end %}
+  puts "device lost ok"
+  0
+end
+
+exit main

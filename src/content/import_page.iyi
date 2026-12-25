@@ -1,0 +1,218 @@
+# The Import section's handlers in Settings: a scan of the profiles, the ticks, a run, a cancel, the
+# status, and a watch that the browser pushes when the status changes. The browser attaches the host's calls as procs,
+# so nothing here reads a file, holds a path or touches a window. A private window reads the status and changes nothing.
+
+module src/content/import_page
+
+import std/json::{Any}
+import src/content/answer::{Answer}
+import src/import/import_plan::{PlanProfile, ImportState, SIGN_IN_LINE, NEVER_LINE}
+
+# The browser's side of the section: scan runs the scan and calls its done once the plan is ready; tick ticks one kind
+# of one profile by its token; run starts the run (false when nothing is ticked or a run is on); cancel asks the run to
+# stop; state gives the state the section draws.
+pub class ImportPorts
+  getter scan : Proc(Proc(Nil), Nil)
+  getter tick : Proc(String, String, Bool, Bool)
+  getter run : Proc(Bool)
+  getter cancel : Proc(Nil)
+  getter state : Proc(ImportState)
+
+  def initialize(@scan : Proc(Proc(Nil), Nil), @tick : Proc(String, String, Bool, Bool), @run : Proc(Bool), @cancel : Proc(Nil), @state : Proc(ImportState))
+  end
+end
+
+# One extension a browser on this PC kept that is not installed here: its Store ID, the profiles it is in
+# ("Chrome, Default") and its name.
+pub class ReinstallRow
+  getter id : String
+  getter label : String
+  getter name : String
+
+  def initialize(@id : String, @label : String, @name : String)
+  end
+end
+
+pub class ImportPage
+  @@ports : ImportPorts? = nil
+  # The reinstall list (its rows, read by the browser when a scan ends) and the install of one ID, which is the
+  # Extensions section's own install. Nothing is listed or installed until the browser attaches them.
+  @@reinstall_rows : Proc(Array(ReinstallRow))? = nil
+  @@install_id : Proc(String, Bool)? = nil
+  # Gives the icon of a browser by its name as a data address, or nil.
+  @@icon : Proc(String, String?)? = nil
+  # The pages that watch the status, by their view. Each gets a push when the status may have changed.
+  @@watchers : Hash(String, Proc(String, Nil)) = {} of String => Proc(String, Nil)
+
+  pub def self.attach(ports : ImportPorts?) : Nil
+    @@ports = ports
+    nil
+  end
+
+  # import.scan: reads the profiles and their counts, and answers with the status once the scan has ended.
+  pub def self.scan(private_view : Bool, done : Proc(Answer, Nil)) : Nil
+    if private_view
+      done.call(Answer.refused("private"))
+      return nil
+    end
+    ports = @@ports
+    if ports.nil?
+      done.call(Answer.refused("unavailable"))
+      return nil
+    end
+    ports.scan.call(-> { done.call(Answer.done(status_data(ports.state.call, true))); nil })
+    nil
+  end
+
+  # import.tick: one kind (profile, bookmarks or history) of the profile named by its token, on or off. The token
+  # comes in the field profile: a message's own token field is the bridge's.
+  pub def self.tick(h : Hash(String, Any), private_view : Bool) : Answer
+    return Answer.refused("private") if private_view
+    ports = @@ports
+    return Answer.refused("unavailable") if ports.nil?
+    token = text_of(h, "profile")
+    kind = text_of(h, "kind")
+    return Answer.refused("token") if token.nil? || kind.nil?
+    v = h["on"]?
+    on = v ? (v.as_bool? || false) : false
+    return Answer.refused("token") unless ports.tick.call(token.as(String), kind.as(String), on)
+    Answer.done(status_data(ports.state.call))
+  end
+
+  # import.run: starts the run of what is ticked; refused when nothing is ticked, and as "busy" when a run is on or a
+  # scan is not over (another window may have asked for it).
+  pub def self.run(private_view : Bool) : Answer
+    return Answer.refused("private") if private_view
+    ports = @@ports
+    return Answer.refused("unavailable") if ports.nil?
+    unless ports.run.call
+      plan = ports.state.call.plan
+      return Answer.refused(plan.nil? || plan.nothing? ? "nothing" : "busy")
+    end
+    Answer.done(status_data(ports.state.call))
+  end
+
+  # import.cancel: asks the run to stop after its step.
+  pub def self.cancel(private_view : Bool) : Answer
+    return Answer.refused("private") if private_view
+    ports = @@ports
+    return Answer.refused("unavailable") if ports.nil?
+    ports.cancel.call
+    Answer.done(status_data(ports.state.call))
+  end
+
+  pub def self.attach_icons(icon : Proc(String, String?)?) : Nil
+    @@icon = icon
+    nil
+  end
+
+  pub def self.attach_reinstall(rows : Proc(Array(ReinstallRow)), install : Proc(String, Bool)) : Nil
+    @@reinstall_rows = rows
+    @@install_id = install
+    nil
+  end
+
+  # import.reinstall: the rows of the reinstall list, one each: the ID, the name and the profiles' label.
+  pub def self.reinstall(private_view : Bool) : Answer
+    return Answer.refused("private") if private_view
+    rows = @@reinstall_rows
+    return Answer.refused("unavailable") if rows.nil?
+    list = [] of Any
+    rows.call.each do |r|
+      d = {} of String => Any
+      d["id"] = Any.new(r.id)
+      d["label"] = Any.new(r.label)
+      d["name"] = Any.new(r.name)
+      list << Any.new(d)
+    end
+    reply = {} of String => Any
+    reply["rows"] = Any.new(list)
+    Answer.done(Any.new(reply))
+  end
+
+  # import.install: starts the install of the ID a reinstall row names, as the Extensions section's Add does. Refused
+  # when no ID is named or the install did not start (no settings window is open to take it).
+  pub def self.install(h : Hash(String, Any), private_view : Bool) : Answer
+    return Answer.refused("private") if private_view
+    port = @@install_id
+    return Answer.refused("unavailable") if port.nil?
+    id = text_of(h, "item")
+    return Answer.refused("item") if id.nil? || id.as(String).empty?
+    return Answer.refused("unavailable") unless port.call(id.as(String))
+    Answer.done(Any.new({} of String => Any))
+  end
+
+  # import.status: the status the section draws, for a private window too.
+  pub def self.status(private_view : Bool) : Answer
+    ports = @@ports
+    return Answer.refused("unavailable") if ports.nil?
+    Answer.done(status_data(ports.state.call))
+  end
+
+  # import.watch: the page is pushed when the status may have changed, and asks for it again then.
+  pub def self.watch(done : Proc(Answer, Nil), push : Proc(String, Nil), view : String) : Nil
+    @@watchers[view] = push unless view.empty?
+    done.call(Answer.done(Any.new({} of String => Any)))
+    nil
+  end
+
+  # The view is gone or its document changed: its watch is let go.
+  pub def self.drop_view(view : String) : Nil
+    @@watchers.delete(view)
+    nil
+  end
+
+  # Told by the browser when the status changed (a scan, a tick, a step of a run).
+  pub def self.changed : Nil
+    text = "{\"id\":0,\"ok\":true,\"push\":\"import\",\"data\":{}}"
+    @@watchers.values.each { |p| p.call(text) }
+    nil
+  end
+
+  # The status as the section reads it: the run's line and summary, the two lines that show before Import, the count
+  # line of what is ticked, and one row per profile (its token, browser, folder name, counts, ticks and note). Only the
+  # answer to a scan has the browsers' icons, as the page draws its rows from that one.
+  pub def self.status_data(state : ImportState, icons : Bool = false) : Any
+    d = {} of String => Any
+    d["running"] = Any.new(state.running)
+    d["line"] = Any.new(state.line)
+    d["summary"] = Any.new(state.summary)
+    d["missed"] = Any.new(state.missed)
+    d["part"] = Any.new(state.part.to_i64)
+    d["sign_in"] = Any.new(SIGN_IN_LINE)
+    d["never"] = Any.new(NEVER_LINE)
+    rows = [] of Any
+    plan = state.plan
+    count = ""
+    if plan
+      count = plan.count_line
+      plan.profiles.each { |p| rows << profile_row(p, icons) }
+    end
+    d["count_line"] = Any.new(count)
+    d["profiles"] = Any.new(rows)
+    Any.new(d)
+  end
+
+  def self.profile_row(p : PlanProfile, icons : Bool) : Any
+    r = {} of String => Any
+    if icons
+      fn = @@icon
+      url = fn.nil? ? nil : fn.call(p.browser)
+      r["icon"] = Any.new(url) if url
+    end
+    r["token"] = Any.new(p.token)
+    r["browser"] = Any.new(p.browser)
+    r["name"] = Any.new(p.folder)
+    r["visits"] = Any.new(p.visits)
+    r["bookmarks"] = Any.new(p.bookmarks)
+    r["history_on"] = Any.new(p.history_on)
+    r["bookmarks_on"] = Any.new(p.bookmarks_on)
+    r["note"] = Any.new(p.note)
+    Any.new(r)
+  end
+
+  def self.text_of(h : Hash(String, Any), key : String) : String?
+    v = h[key]?
+    v ? v.as_s? : nil
+  end
+end

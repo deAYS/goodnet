@@ -1,0 +1,296 @@
+# The extension store (src/extensions/store.iyi) on test packages built in the test process: a
+# valid install keeps the files and the verified key; a refusal writes nothing; a second version sits
+# beside the first; reinstall, remove and the fault seams leave no partial state. Every folder is
+# under a temp folder of this test, and is removed at the end. Prints `store ok` and exits 0, or the
+# reason and 1.
+
+module tests/extensions/store_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/random::{Random}
+import std/json::{Any}
+import src/extensions/files::{ExtFiles}
+import src/extensions/index::{ExtRecord, ExtensionIndex}
+import src/extensions/manifest::{read_manifest, ManifestInfo}
+import src/extensions/store::{ExtensionStore, UNPACK_FAILED, INSTALL_FAILED, OLDER}
+import src/settings/owner_only::{owner_only?}
+import src/web/extension_shim::{refusal_text, CrxRefusal}
+import tests/support/crx_fixture::{key_spki, id_of, base64_of, use_publisher, build, flipped}
+import tests/support/zip_writer::{zip_part, zip_of, ZipPart}
+
+def fail(why : String) : NoReturn
+  puts "store FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+# The text of a file, "" when it cannot be read.
+def read_of(path : String) : String
+  text = File.read?(path)
+  text.is_a?(String) ? text.as(String) : ""
+end
+
+# The one line an install gave, or "a record".
+def line_of(r : ExtRecord | String) : String
+  r.is_a?(String) ? r.as(String) : "a record"
+end
+
+def expect_line(r : ExtRecord | String, line : String, what : String) : Nil
+  expect(r.is_a?(String) && r.as(String) == line, "#{what}: got #{line_of(r)}")
+end
+
+def manifest_text(name : String, version : String) : String
+  "{\"manifest_version\":3,\"name\":\"#{name}\",\"version\":\"#{version}\",\"key\":\"not-the-key\",\"permissions\":[\"storage\"],\"host_permissions\":[\"https://example.test/*\"]}"
+end
+
+# A package for the developer key `developer`, signed by the test publisher key 1.
+def package_for(developer : Int32, name : String, version : String, extra : Array(ZipPart)) : String
+  parts = [zip_part("manifest.json", manifest_text(name, version)), zip_part("background.js", "console.log(1)")]
+  extra.each { |p| parts << p }
+  build(zip_of(parts), developer, 1)
+end
+
+def key_of(folder : String) : String
+  info = read_manifest(read_of(folder + "\\manifest.json"))
+  return "" if info.nil?
+  value = info.as(ManifestInfo).document["key"]?
+  value.nil? ? "" : value.as_s?.as(String)
+end
+
+def main : Int32
+  expect(use_publisher(1), "the test publisher key 1 is not made")
+  id0 = id_of(key_spki(0, 0))
+  id1 = id_of(key_spki(0, 1))
+  base = File.join(Dir.tempdir, "goodnet-test-ext-#{Random.hex(6)}")
+  root = base + "\\extensions"
+  store = ExtensionStore.new(root)
+  expect(store.list.size == 0, "a new store is not empty")
+  expect(owner_only?(root), "the extensions folder is not kept to the user alone")
+
+  # A valid install: the files are there, the manifest carries the verified key, the folder is read-only.
+  alpha = package_for(0, "Alpha", "1.0.0", [zip_part("lib/a.js", "alpha")])
+  first = store.install_bytes(alpha, id0)
+  expect(first.is_a?(ExtRecord), "a valid package is refused: #{line_of(first)}")
+  rec = first.as(ExtRecord)
+  expect(rec.id == id0 && rec.name == "Alpha" && rec.version == "1.0.0", "the record is wrong")
+  folder = store.folder_of(id0).as(String)
+  expect(folder == root + "\\" + id0 + "\\1.0.0", "the folder is #{folder}")
+  expect(read_of(folder + "\\lib\\a.js") == "alpha", "a file is not unpacked")
+  expect(read_of(folder + "\\background.js") == "console.log(1)", "a second file is not unpacked")
+  expect(key_of(folder) == base64_of(key_spki(0, 0)), "the manifest key is not the verified key")
+  expect(!File.writable?(folder + "\\lib\\a.js"), "an unpacked file is writable")
+  expect(File.info?(folder + "\\lib\\a.js").nil? == false, "the file is not there")
+  expect(store.intact?(id0), "a fresh install is not intact")
+
+  # A second install of the same version: refused, and nothing is replaced.
+  before = store.files_hash(root)
+  expect_line(store.install_bytes(alpha, id0), "Alpha is already added.", "the same version")
+  expect(store.files_hash(root) == before, "a refused install changed the tree")
+
+  # Bravo, from the second developer key: the list is in install order.
+  bravo = package_for(1, "Bravo", "2.0.0", [zip_part("b.txt", "bravo")])
+  expect(store.install_bytes(bravo, id1).is_a?(ExtRecord), "Bravo is refused")
+  names = store.list.map { |r| r.name }
+  expect(names.size == 2 && names[0] == "Alpha" && names[1] == "Bravo", "the list is not in install order")
+
+  # A higher version installs beside the first and the index points to it.
+  alpha2 = package_for(0, "Alpha", "1.1.0", [zip_part("lib/a.js", "alpha")])
+  second = store.install_bytes(alpha2, id0)
+  expect(second.is_a?(ExtRecord), "1.1.0 is refused: #{line_of(second)}")
+  expect(second.as(ExtRecord).previous_version == "1.0.0", "the previous version is not kept")
+  expect(store.find(id0).as(ExtRecord).version == "1.1.0", "the index does not point to 1.1.0")
+  expect(File.info?(root + "\\" + id0 + "\\1.0.0").nil? == false, "1.0.0 was removed too early")
+  expect(store.folder_of(id0).as(String) == root + "\\" + id0 + "\\1.1.0", "the folder is not 1.1.0")
+
+  # An older version is refused.
+  expect_line(store.install_bytes(alpha, id0), OLDER, "an older version")
+
+  # A folder that lost a file is made again from its package.
+  folder2 = store.folder_of(id0).as(String)
+  expect(ExtFiles.remove_file(folder2 + "\\lib\\a.js"), "the file could not be removed")
+  expect(!store.intact?(id0), "a folder with a missing file is intact")
+  again = store.reinstall(id0)
+  expect(again.is_a?(ExtRecord), "reinstall refused: #{line_of(again)}")
+  expect(read_of(folder2 + "\\lib\\a.js") == "alpha", "the file is not back after reinstall")
+  expect(store.intact?(id0), "a reinstalled folder is not intact")
+
+  # Removing Bravo takes its folder, its package and its index entry; a second remove changes nothing.
+  bravo_folder = store.folder_of(id1).as(String)
+  expect(store.remove(id1), "remove refused")
+  expect(File.info?(bravo_folder).nil?, "the folder is still there")
+  expect(File.info?(root + "\\packages\\" + id1 + "-2.0.0.crx").nil?, "the package is still there")
+  expect(store.find(id1).nil?, "the index still has Bravo")
+  expect(!store.remove(id1), "a second remove says it did something")
+  expect(store.list.size == 1, "the list changed on a second remove")
+
+  # A fault at the rename, the index or the package leaves no folder, no package and no index change.
+  before = store.files_hash(root)
+  store.fault_at = "rename"
+  expect_line(store.install_bytes(bravo, id1), INSTALL_FAILED, "a rename fault")
+  store.fault_at = "index"
+  expect_line(store.install_bytes(bravo, id1), INSTALL_FAILED, "an index fault")
+  store.fault_at = "package"
+  expect_line(store.install_bytes(bravo, id1), INSTALL_FAILED, "a package fault")
+  store.fault_at = ""
+  expect(store.files_hash(root) == before, "a failed install left something behind")
+  expect(Dir.children(root + "\\staging").size == 0, "staging is not empty after a failure")
+  expect(store.list.size == 1, "the list changed after a failed install")
+
+  # A hand-built package cannot be installed: the store takes only a CrxPackage from verify_bytes or
+  # verify_package, and its constructor is private, so no case here builds one by hand.
+  # A package that fails verification writes nothing: the wrong ID, and a changed byte.
+  before = store.files_hash(root)
+  expect_line(store.install_bytes(bravo, id0), "This package is for another extension.", "a wrong ID")
+  tampered = flipped(bravo, bravo.bytesize - 5, 1_u8)
+  expect_line(store.install_bytes(tampered, id1), refusal_text(CrxRefusal::Changed), "a changed package")
+  expect(store.files_hash(root) == before, "a refused package changed the tree")
+
+  # A name that climbs out of its folder is refused, and nothing is written above it.
+  escape = build(zip_of([zip_part("manifest.json", manifest_text("Bravo", "2.0.0")), zip_part("..\\evil.txt", "evil")]), 1, 1)
+  expect_line(store.install_bytes(escape, id1), UNPACK_FAILED, "a name that climbs out")
+  expect(File.info?(root + "\\staging\\evil.txt").nil?, "a file was written inside staging, above its folder")
+  expect(File.info?(root + "\\evil.txt").nil? && File.info?(base + "\\evil.txt").nil?, "a file was written above staging")
+  expect(store.files_hash(root) == before, "a climbing name changed the tree")
+
+  # A manifest with no name, or a bad version, is refused, and staging is left empty.
+  before = store.files_hash(root)
+  no_name = build(zip_of([zip_part("manifest.json", "{\"manifest_version\":3,\"version\":\"1.0\"}")]), 1, 1)
+  expect_line(store.install_bytes(no_name, id1), UNPACK_FAILED, "a manifest with no name")
+  bad_version = build(zip_of([zip_part("manifest.json", manifest_text("Bravo", "1.x"))]), 1, 1)
+  expect_line(store.install_bytes(bad_version, id1), UNPACK_FAILED, "a bad version")
+  expect(store.files_hash(root) == before, "a manifest refusal changed the tree")
+
+  # The staging folder is swept when the store opens again.
+  File.write?(root + "\\staging\\leftover\\junk.txt", "junk")
+  reopened = ExtensionStore.new(root)
+  expect(File.info?(root + "\\staging\\leftover").nil?, "the staging folder was not swept")
+  expect(reopened.list.size == 1 && reopened.find(id0).is_a?(ExtRecord), "the list is not kept on reopen")
+
+  # A later install of Bravo works again after the faults are cleared.
+  expect(reopened.install_bytes(bravo, id1).is_a?(ExtRecord), "Bravo is refused after the faults")
+  expect(reopened.list.size == 2, "Bravo is not in the list")
+
+  # Leftovers the list does not name are swept when the store opens: a version folder, a package,
+  # a folder for an ID the list does not hold and a .new file. The listed versions stay.
+  stray_id = id_of(key_spki(0, 7))
+  Dir.mkdir_p(root + "\\" + id0 + "\\7.7.7")
+  expect(File.write?(root + "\\" + id0 + "\\7.7.7\\junk.txt", "junk").nil?, "the stray version could not be written")
+  Dir.mkdir_p(root + "\\" + stray_id + "\\1.0.0")
+  expect(File.write?(root + "\\packages\\" + id0 + "-7.7.7.crx", "junk").nil?, "the stray package could not be written")
+  expect(File.write?(root + "\\index.json.new", "junk").nil?, "the stray .new file could not be written")
+  swept = ExtensionStore.new(root)
+  expect(File.info?(root + "\\" + id0 + "\\7.7.7").nil?, "an unlisted version folder was kept")
+  expect(File.info?(root + "\\" + stray_id).nil?, "a folder for an ID the list does not hold was kept")
+  expect(File.info?(root + "\\packages\\" + id0 + "-7.7.7.crx").nil?, "an unlisted package was kept")
+  expect(File.info?(root + "\\index.json.new").nil?, "a .new file was kept")
+  expect(ExtFiles.here?(root + "\\" + id0 + "\\1.1.0") && ExtFiles.here?(root + "\\" + id0 + "\\1.0.0"), "a listed version was swept")
+  expect(swept.list.size == 2, "the sweep changed the list")
+
+  # A package in a file is unpacked from the bytes verified, and the stored package is those bytes.
+  alpha3 = package_for(0, "Alpha", "1.2.0", [zip_part("lib/a.js", "alpha")])
+  alpha3_path = base + "\\alpha-1.2.0.crx"
+  expect(File.write?(alpha3_path, alpha3).nil?, "the package file is not written")
+  from_file = reopened.install_path(alpha3_path, id0)
+  expect(from_file.is_a?(ExtRecord) && from_file.as(ExtRecord).version == "1.2.0", "a package in a file is refused: #{line_of(from_file)}")
+  expect(read_of(root + "\\packages\\" + id0 + "-1.2.0.crx") == alpha3, "the stored package is not the verified bytes")
+  expect(read_of(reopened.folder_of(id0).as(String) + "\\lib\\a.js") == "alpha", "a file is not unpacked from the package in a file")
+  expect_line(reopened.install_path(base + "\\missing.crx", id0), refusal_text(CrxRefusal::Unreadable), "a missing package file")
+
+  # A version that climbs out of its folder is dropped when the store opens, and nothing outside the
+  # extensions folder is deleted. The record cannot be removed either.
+  escape_base = base + "\\escape"
+  escape_root = escape_base + "\\extensions"
+  Dir.mkdir_p(escape_root)
+  outside = escape_base + "\\x"
+  Dir.mkdir_p(outside)
+  expect(File.write?(outside + "\\keep.txt", "keep").nil?, "the outside file could not be written")
+  climbing = ExtRecord.new(id0, "Climbs", "1.0.0")
+  climbing.version = "..\\..\\x"
+  expect(ExtensionIndex.new(escape_root + "\\index.json").write([climbing]), "the climbing list could not be written")
+  escaped = ExtensionStore.new(escape_root)
+  expect(escaped.list.size == 0, "a climbing version was kept")
+  expect(read_of(outside + "\\keep.txt") == "keep", "a file outside the extensions folder was deleted")
+  expect(!escaped.remove(id0), "a dropped record was removed")
+  expect(read_of(outside + "\\keep.txt") == "keep", "removing outside the folder deleted a file")
+
+  # Names from the package's _locales: the default_locale's message names the extension, and a key that no
+  # locale holds names it by its folder ID.
+  locale_id = id_of(key_spki(0, 0))
+  localized_manifest = "{\"manifest_version\":3,\"name\":\"__MSG_extName__\",\"version\":\"1.0.0\",\"key\":\"not-the-key\",\"default_locale\":\"en\",\"short_name\":\"__MSG_Short__\",\"description\":\"plain\",\"permissions\":[\"storage\"],\"icons\":{\"32\":\"/icons/32.png\"}}"
+  localized = build(zip_of([zip_part("manifest.json", localized_manifest), zip_part("icons/32.png", "png"), zip_part("_locales/en/messages.json", "{\"extName\":{\"message\":\"SBlock \\u202eYouTube\\u200b\"},\"short\":{\"message\":\"SBlock\"}}")]), 0, 1)
+  locale_store = ExtensionStore.new(base + "\\locales\\extensions")
+  made = locale_store.install_bytes(localized, locale_id)
+  expect(made.is_a?(ExtRecord), "the localized package is refused: #{line_of(made)}")
+  expect(made.as(ExtRecord).name == "SBlock YouTube", "the name is #{made.as(ExtRecord).name}")
+  read_back = locale_store.version_manifest(locale_id, "1.0.0")
+  expect(!read_back.nil?, "the localized version's manifest cannot be read")
+  expect(read_back.as(ManifestInfo).name == "SBlock YouTube", "the manifest name is not localized")
+  short = read_back.as(ManifestInfo).document["short_name"]?
+  expect(!short.nil? && short.as(Any).as_s? == "SBlock", "short_name is not localized")
+  unknown = build(zip_of([zip_part("manifest.json", "{\"manifest_version\":3,\"name\":\"__MSG_gone__\",\"version\":\"1.0.0\",\"key\":\"not-the-key\",\"default_locale\":\"en\",\"permissions\":[\"storage\"]}"), zip_part("_locales/en/messages.json", "{\"other\":{\"message\":\"x\"}}")]), 0, 1)
+  fresh = ExtensionStore.new(base + "\\fallback\\extensions")
+  fallback = fresh.install_bytes(unknown, locale_id)
+  expect(fallback.is_a?(ExtRecord), "the package with a missing key is refused: #{line_of(fallback)}")
+  expect(fallback.as(ExtRecord).name == locale_id, "a missing key named it #{fallback.as(ExtRecord).name}, not its ID")
+  # An extension installed before names were localized kept the raw key: the store names it again on open.
+  stale = locale_store.list
+  stale.each { |r| r.name = "__MSG_extName__" if r.id == locale_id }
+  ExtensionIndex.new(base + "\\locales\\extensions\\index.json").write(stale)
+  reopened = ExtensionStore.new(base + "\\locales\\extensions")
+  renamed = reopened.find(locale_id)
+  expect(!renamed.nil? && renamed.as(ExtRecord).name == "SBlock YouTube", "an old raw name stayed: #{renamed.nil? ? "none" : renamed.as(ExtRecord).name}")
+  again = ExtensionStore.new(base + "\\locales\\extensions").find(locale_id)
+  expect(!again.nil? && again.as(ExtRecord).name == "SBlock YouTube", "the new name was not saved")
+
+  ExtFiles.remove_tree(base)
+  # A name is one plain line: line breaks become spaces, and characters that turn the text round them about
+  # are dropped.
+  named = ExtensionStore.new(base + "\\named")
+  tricky = "Ad\\nBlock#{0x202E.chr}ten#{0x200B.chr}doog"
+  got = named.install_bytes(package_for(0, tricky, "1.0.0", [] of ZipPart), id0)
+  expect(got.is_a?(ExtRecord) && got.as(ExtRecord).name == "Ad Blocktendoog", "a tricky name is shown as #{got.is_a?(ExtRecord) ? got.as(ExtRecord).name.inspect : got}")
+  expect_line(ExtensionStore.new(base + "\\named3").install_bytes(package_for(0, "#{0x202E.chr}#{0x200B.chr}", "1.0.0", [] of ZipPart), id0), UNPACK_FAILED, "a name that shows nothing")
+
+  # A package that has a file where it also has a folder is refused; goodnet stays up.
+  clash = base + "\\clash"
+  cs = ExtensionStore.new(clash)
+  ["a|a/b.js", "a/b.js|a"].each do |order|
+    parts = order.split('|').map { |n| zip_part(n, "x") }
+    expect_line(cs.install_bytes(package_for(0, "Clash", "1.0.0", parts), id0), UNPACK_FAILED, "a file and a folder of one name (#{order})")
+  end
+  expect(cs.list.empty? && Dir.children(clash + "\\staging").empty?, "a refused package left something behind")
+
+  # Files where goodnet's own folders should be: the store starts, says no to an install, and works
+  # again once the way is free.
+  ["", "\\packages", "\\staging", "\\" + id0].each_with_index do |where, i|
+    blocked = base + "\\blocked#{i}"
+    Dir.mkdir_p(blocked) unless where.empty?
+    File.write(blocked + where, "a file")
+    bs = ExtensionStore.new(blocked)
+    got = bs.install_bytes(package_for(0, "Blocked", "1.0.0", [] of ZipPart), id0)
+    # A stray file under an extension's own name is a leftover, and goes at the start.
+    expect(where.ends_with?(id0) ? got.is_a?(ExtRecord) : got.is_a?(String), "with a file at #{where.inspect} an install gave #{line_of(got)}")
+    expect(!bs.remove(id1), "removing what is not there worked")
+    unless where.ends_with?(id0)
+      File.delete(blocked + where)
+      expect(ExtensionStore.new(blocked).install_bytes(package_for(0, "Blocked", "1.0.0", [] of ZipPart), id0).is_a?(ExtRecord), "once the file at #{where.inspect} was gone an install was still refused")
+    end
+  end
+  # A folder that goes away while goodnet runs.
+  away = base + "\\away"
+  gone_store = ExtensionStore.new(away)
+  ExtFiles.remove_tree(away)
+  gone_store.sweep_staging
+  got = gone_store.install_bytes(package_for(0, "Away", "1.0.0", [] of ZipPart), id0)
+  gone_store.remove(id0)
+  puts "blocked folders: refused in one line, goodnet stays up"
+
+  puts "store ok"
+  0
+end
+
+exit main

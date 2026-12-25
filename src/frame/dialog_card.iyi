@@ -1,0 +1,411 @@
+# The card a page's dialog is shown on: the heading names the frame that asked,
+# the page's message follows as plain text (at most MESSAGE_LINES lines, ending in "…"
+# where it was cut), a prompt has a text box, and the buttons are OK and Cancel (OK alone
+# for an alert), or Leave and Stay for the leave check. A page that asks too often also
+# gets "Stop this page from asking". It is a kept popup centred near the top of the page
+# area, in the look of the blocked-popup panel, so it never takes the focus from the frame;
+# the window hands it the keys and the typed text.
+
+module src/frame/dialog_card
+
+import github.com/tuntii/kilim/kilim/geom::{Rect, Size}
+import github.com/tuntii/kilim/kilim/canvas::{Canvas, Font}
+import github.com/tuntii/kilim/kilim/widget::{Widget, Context}
+import github.com/tuntii/kilim/kilim/event::*
+import github.com/tuntii/kilim/kilim/popup::{Popup}
+import github.com/tuntii/kilim/kilim/textbox::{Textbox}
+import github.com/tuntii/kilim/kilim/theme::{Theme}
+import github.com/tuntii/kilim/kilim/win_window::{WinWindow}
+import github.com/tuntii/kilim/kilim/wrap::{wrap}
+import src/frame/card_keys::{VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP}
+import src/frame/palette::{Palette}
+import src/frame/text_fit::{fit_text}
+import src/tabs/page_dialogs::{PageDialog, DialogKind, dialog_heading}
+
+# The card's width with its 1 px border; narrower only where the page area is.
+pub DIALOG_MAX_W = 360_f32
+# At most this many lines of the message are drawn.
+pub MESSAGE_LINES = 20
+DIALOG_PAD = 16_f32
+HEAD_GAP = 8_f32
+TEXT_GAP = 12_f32
+BOX_H = 30_f32
+BUTTON_H = 32_f32
+BUTTON_PAD = 16_f32
+BUTTON_GAP = 8_f32
+BUTTON_RADIUS = 7_f32
+# The card's top below the top of the page area.
+pub CARD_TOP = 8_f32
+pub OK_TEXT = "OK"
+pub CANCEL_TEXT = "Cancel"
+pub LEAVE_TEXT = "Leave"
+pub STAY_TEXT = "Stay"
+pub STOP_TEXT = "Stop this page from asking"
+# What a leave check says: the page's own message is empty.
+pub LEAVE_MESSAGE = "Changes you made may not be saved."
+
+# The message cut to the lines that fit: the first `most` (at most MESSAGE_LINES) of its
+# wrapped lines, the last one ending in "…" where text was left out. bold: it is drawn in bold, which is wider.
+pub def message_lines(c : Canvas, text : String, width : Float32, most : Int32 = MESSAGE_LINES, bold : Bool = false) : Array(String)
+  chars = [] of Char
+  text.each_char { |ch| chars << ch }
+  all = wrap(c, text, width, Font.new(bold: bold)).map do |l|
+    String.build { |s| (l.start...l.stop).each { |i| s << chars[i] } }
+  end
+  return all if all.size <= most
+  cut = all[0, most]
+  cut[most - 1] = fit_text(c, cut[most - 1].strip + "…", width, bold)
+  cut
+end
+
+# Places the buttons at y in a row that ends at right, as on every card: the main one is the last.
+pub def place_buttons(c : Canvas, row : Array(CardButton), right : Float32, y : Float32) : Nil
+  x = right
+  row.reversed.each do |b|
+    w = b.preferred(c).w
+    b.place(Rect.new(x - w, y, w, BUTTON_H), c)
+    x -= w + BUTTON_GAP
+  end
+end
+
+# A button of the card, in the look of the blocked panel's: a left click, or Enter or
+# Space while it is highlighted, chooses it. The main one is filled with the palette's
+# main button colour and has a 1 px line border.
+pub class CardButton < Widget
+  property label : String
+  getter primary : Bool
+
+  def initialize(@label : String, @primary : Bool, @palette : -> Palette, @action : -> Nil)
+  end
+
+  pub def preferred(c : Canvas) : Size
+    Size.new(c.measure(@label).w + 2 * BUTTON_PAD, BUTTON_H)
+  end
+
+  pub def choose : Nil
+    @action.call
+  end
+
+  pub def focusable? : Bool
+    true
+  end
+
+  pub def handle(e : Event, ui : Context) : Bool
+    case e
+    when MouseDown
+      return false unless e.button.left?
+      self.pressed = true
+      invalidate
+      true
+    when MouseUp
+      return false unless pressed
+      self.pressed = false
+      invalidate
+      choose if bounds.contains?(e.x, e.y)
+      true
+    when KeyDown
+      return false unless e.key.enter? || e.key.space?
+      choose unless e.repeat
+      true
+    else
+      false
+    end
+  end
+
+  pub def focus_changed : Nil
+    invalidate
+  end
+
+  pub def draw(c : Canvas) : Nil
+    p = @palette.call
+    t = Theme.current
+    b = bounds
+    if @primary
+      c.fill_round_rect(b, BUTTON_RADIUS, p.primary)
+      c.stroke_round_rect(b, BUTTON_RADIUS, p.line)
+      ink = p.on_primary
+    else
+      c.fill_round_rect(b, BUTTON_RADIUS, focused || pressed ? p.menu_selection : p.hover)
+      c.stroke_round_rect(b, BUTTON_RADIUS, p.line)
+      ink = (focused || pressed ? p.chosen : p).text
+    end
+    c.stroke_round_rect(b.inset(-2_f32), BUTTON_RADIUS + 2, t.focus_ring) if focused
+    w = c.measure(@label).w
+    c.text(b.x + ((b.w - w) / 2).round, b.y + ((b.h - c.line_height) / 2).round, @label, ink)
+  end
+
+  @palette : -> Palette
+  @action : -> Nil
+end
+
+pub class DialogCard < Widget
+  # The card opened last, for tests.
+  @@shown : DialogCard? = nil
+
+  getter dialog : PageDialog
+  # A prompt's text box.
+  getter box : Textbox?
+  # OK or Leave.
+  getter main : CardButton
+  # Cancel or Stay; none for an alert.
+  getter second : CardButton?
+  getter stop : CardButton?
+  getter popup : Popup?
+
+  # Opens the card of the dialog in the page area (window units) of the owner: centred,
+  # CARD_TOP below its top edge. A prompt's box has the focus, else the main button is
+  # highlighted.
+  pub def self.open(owner : WinWindow, palette : -> Palette, dialog : PageDialog, area : Rect) : DialogCard
+    card = DialogCard.new(dialog, palette, area.w, area.h)
+    w = card.width + 2
+    anchor = Rect.new(area.x + ((area.w - w) / 2).round, area.y + CARD_TOP, w, 0_f32)
+    p = Popup.open(owner, card, anchor, keep: true)
+    card.popup = p
+    @@shown = card
+    p.on_closed do
+      @@shown = nil if @@shown == card
+      nil
+    end
+    p.window.ui.focus(card.box || card.main)
+    card
+  end
+
+  pub def self.shown : DialogCard?
+    @@shown
+  end
+
+  # limit: the room the card may take, in window units.
+  def initialize(@dialog : PageDialog, @palette : -> Palette, limit : Float32 = DIALOG_MAX_W, height : Float32 = 100000_f32)
+    @limit = limit
+    @height = height
+    @popup = nil
+    @box = nil
+    @second = nil
+    @stop = nil
+    kind = @dialog.kind
+    ok_text = kind == DialogKind::Leave ? LEAVE_TEXT : OK_TEXT
+    @main = CardButton.new(ok_text, true, @palette, -> { accept })
+    if kind != DialogKind::Alert
+      @second = CardButton.new(kind == DialogKind::Leave ? STAY_TEXT : CANCEL_TEXT, false, @palette, -> { cancel })
+    end
+    if kind == DialogKind::Prompt
+      @box = Textbox.new("", @dialog.default_text, nil, ->(s : String) { accept; nil })
+    end
+    if @dialog.spam
+      @stop = CardButton.new(STOP_TEXT, false, @palette, -> { @dialog.stop_asking })
+    end
+    parts.each { |w| w.parent = self }
+  end
+
+  pub def popup=(p : Popup) : Nil
+    @popup = p
+  end
+
+  # The widgets in the order Tab goes through them.
+  def parts : Array(Widget)
+    list = [] of Widget
+    if b = @box
+      list << b
+    end
+    row.each { |b| list << b }
+    if s = @stop
+      list << s
+    end
+    list
+  end
+
+  pub def children : Array(Widget)
+    parts
+  end
+
+  # OK, or Leave: the page gets yes, and a prompt its text.
+  pub def accept : Nil
+    b = @box
+    @dialog.answer(true, b ? b.text : "")
+  end
+
+  pub def cancel : Nil
+    @dialog.answer(false)
+  end
+
+  # Enter: the button with the highlight, else the main one.
+  pub def enter : Nil
+    s = @second
+    if s && s.focused
+      s.choose
+    elsif (t = @stop) && t.focused
+      t.choose
+    else
+      accept
+    end
+  end
+
+  # Escape: an alert has only OK, so it is answered; the rest are cancelled.
+  pub def escape : Nil
+    if @dialog.kind == DialogKind::Alert
+      accept
+    else
+      cancel
+    end
+  end
+
+  # A key pressed in the window's frame, which has the focus while the card is up: Enter and Escape
+  # answer, Tab and the arrows move between the buttons, the editing keys go to a prompt's box. True
+  # when the card took it.
+  pub def window_key(vk : Int32, shift : Bool, repeat : Bool) : Bool
+    p = @popup
+    return false unless p
+    if vk == VK_RETURN
+      enter unless repeat
+      return true
+    elsif vk == VK_ESCAPE
+      escape unless repeat
+      return true
+    end
+    b = @box
+    typing = !b.nil? && b.focused
+    key = case vk
+          when VK_TAB, VK_DOWN then shift && vk == VK_TAB ? Key::Up : Key::Down
+          when VK_UP           then Key::Up
+          when VK_LEFT         then typing ? Key::Left : Key::Up
+          when VK_RIGHT        then typing ? Key::Right : Key::Down
+          when VK_HOME         then Key::Home
+          when VK_END          then Key::End
+          when VK_BACK         then Key::Backspace
+          when VK_DELETE       then Key::Delete
+          when VK_SPACE        then typing ? nil : Key::Space
+          else                      nil
+          end
+    return false unless key
+    if typing && (key.left? || key.right? || key.home? || key.end? || key.backspace? || key.delete?)
+      p.window.inject(KeyDown.new(key, Mods.new(shift: shift), repeat))
+    else
+      p.key(KeyDown.new(key, Mods.new))
+    end
+    true
+  end
+
+  # A UTF-16 unit typed in the window's frame, for a prompt's box; a character beyond the BMP comes as
+  # two. True when the box took it.
+  pub def typed(unit : UInt16) : Bool
+    b = @box
+    p = @popup
+    return false unless b && b.focused && p
+    if unit >= 0xD800_u16 && unit <= 0xDBFF_u16
+      @high = unit
+      return true
+    end
+    s = ""
+    if unit >= 0xDC00_u16 && unit <= 0xDFFF_u16
+      s = (0x10000 + ((@high.to_i32 - 0xD800) << 10) + (unit.to_i32 - 0xDC00)).chr.to_s unless @high == 0_u16
+      @high = 0_u16
+    elsif unit >= 0x20_u16 && unit != 0x7F_u16
+      s = unit.to_i32.chr.to_s
+    end
+    p.text(s) unless s.empty?
+    true
+  end
+
+  # What the card says under its heading: the page's message, or the fixed text of the
+  # leave check.
+  # Whether Enter and Escape are for it now: a card of the page beside the one in use shows no ring until the user is there.
+  pub def keyed=(on : Bool) : Nil
+    if p = @popup
+      p.window.ui.focus(on ? (@box || @main) : nil)
+    end
+  end
+
+  pub def message : String
+    @dialog.kind == DialogKind::Leave ? LEAVE_MESSAGE : @dialog.message
+  end
+
+  pub def heading : String
+    dialog_heading(@dialog.kind, @dialog.origin, @dialog.frame)
+  end
+
+  # The card's width inside its border.
+  pub def width : Float32
+    w = @limit - 2
+    w = DIALOG_MAX_W - 2 if w > DIALOG_MAX_W - 2
+    w < 2 * DIALOG_PAD + 40 ? 2_f32 * DIALOG_PAD + 40 : w
+  end
+
+  # The lines the page area has room for under the rest of the card, one at least.
+  def room(c : Canvas) : Int32
+    lh = c.line_height
+    rest = CARD_TOP * 2 + 2 + 2 * DIALOG_PAD + lh + HEAD_GAP + TEXT_GAP + BUTTON_H
+    rest += TEXT_GAP + BOX_H if @box
+    rest += BUTTON_GAP + BUTTON_H if @stop
+    n = ((@height - rest) / lh).floor.to_i
+    n = MESSAGE_LINES if n > MESSAGE_LINES
+    n < 1 ? 1 : n
+  end
+
+  def lines(c : Canvas, w : Float32) : Array(String)
+    message_lines(c, message, w - 2 * DIALOG_PAD, room(c))
+  end
+
+  # The buttons in a row; the stop button, when there is one, in a row of its own.
+  def row : Array(CardButton)
+    s = @second
+    s ? [s, @main] : [@main]
+  end
+
+  pub def preferred(c : Canvas) : Size
+    w = width
+    lh = c.line_height
+    h = DIALOG_PAD + lh + HEAD_GAP
+    n = lines(c, w).size
+    h += n * lh if message != ""
+    h += TEXT_GAP + BOX_H if @box
+    h += TEXT_GAP + BUTTON_H
+    h += BUTTON_GAP + BUTTON_H if @stop
+    Size.new(w, h + DIALOG_PAD)
+  end
+
+  # The message's lines, as drawn.
+  pub def shown_lines(c : Canvas) : Array(String)
+    message == "" ? [] of String : lines(c, width)
+  end
+
+  pub def layout(r : Rect, c : Canvas) : Nil
+    super
+    lh = c.line_height
+    y = r.y + DIALOG_PAD + lh + HEAD_GAP
+    y += shown_lines(c).size * lh
+    if b = @box
+      y += TEXT_GAP
+      b.place(Rect.new(r.x + DIALOG_PAD, y, r.w - 2 * DIALOG_PAD, BOX_H), c)
+      y += BOX_H
+    end
+    y += TEXT_GAP
+    right = r.x + r.w - DIALOG_PAD
+    place_buttons(c, row, right, y)
+    if s = @stop
+      place_buttons(c, [s], right, y + BUTTON_H + BUTTON_GAP)
+    end
+  end
+
+  pub def draw(c : Canvas) : Nil
+    p = @palette.call
+    b = bounds
+    lh = c.line_height
+    # The popup window gives the card its rounded corners and its edge.
+    c.fill_rect(b, p.menu)
+    x = b.x + DIALOG_PAD
+    y = b.y + DIALOG_PAD
+    c.text(x, y, fit_text(c, heading, b.w - 2 * DIALOG_PAD, true), p.text, true)
+    y += lh + HEAD_GAP
+    shown_lines(c).each do |l|
+      c.text(x, y, l, p.text)
+      y += lh
+    end
+    parts.each { |w| w.draw(c) }
+  end
+
+  # The first half of a pair typed so far.
+  @high : UInt16 = 0_u16
+  @palette : -> Palette
+  @limit : Float32
+  @height : Float32
+end

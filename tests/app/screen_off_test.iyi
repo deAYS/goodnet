@@ -1,0 +1,151 @@
+# Nobody sees a page while the PC is locked or its display is off (BrowserWindow#screen_changed): the page of the active window
+# draws nothing then and is told that it is hidden, and what plays goes on. Unlocked, or the display on, it draws at once, but not
+# while the other still holds; and a window made active draws whatever was told before. Windows' messages are sent by the test.
+# Prints `screen off ok` and exits 0, or the reason and 1.
+
+@[Unsafe("sends window messages to the test window")]
+module tests/app/screen_off_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import github.com/tuntii/kilim/kilim/win32::*
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow, COVER_CHECK_MS}
+import src/app/native::{tick_ms}
+import src/frame/palette::{ThemeChoice}
+import src/tabs/tab::{Tab}
+import src/web/web_view::{WebView}
+import tests/support/session_rig::{temp_folder, remove_folder}
+
+PAGE = "<!doctype html><title>box</title><body style='margin:0;background:#336699'><video id=v width=64 height=48 loop muted src=clip.webm></video><i id=b style='position:absolute;top:0;width:9px;height:9px;background:#fff'></i><script>let n = 0; (function f() { n++; b.style.left = n % 200 + 'px'; requestAnimationFrame(f) })()</script>"
+WM_ACTIVATE = 0x0006_u32
+
+def fail(why : String) : NoReturn
+  puts "screen off FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def pump(bw : BrowserWindow, what : String, ms : Int32 = 30000, &cond : -> Bool) : Nil
+  start = tick_ms
+  until cond.call
+    fail("still waiting for #{what} after #{ms} ms") if tick_ms - start > ms
+    bw.window.step
+    sleep(5)
+  end
+end
+
+def settle(bw : BrowserWindow, ms : Int32) : Nil
+  start = tick_ms
+  while tick_ms - start < ms
+    bw.window.step
+    sleep(5)
+  end
+end
+
+def ask(bw : BrowserWindow, t : Tab, js : String) : String
+  p = t.page
+  fail("tab #{t.id} has no page") unless p
+  got = [] of String
+  p.run_script(js) { |r| got << r.gsub("\"", ""); nil }
+  pump(bw, js) { got.size > 0 }
+  got[0]
+end
+
+# How many frames the page draws in 300 ms.
+def frames(bw : BrowserWindow, t : Tab) : Int32
+  a = ask(bw, t, "n").to_i? || -1
+  settle(bw, 300)
+  (ask(bw, t, "n").to_i? || -1) - a
+end
+
+def drawing(bw : BrowserWindow, t : Tab, what : String) : Nil
+  n = frames(bw, t)
+  seen = ask(bw, t, "document.visibilityState")
+  expect(n > 5 && seen == "visible" && !bw.pages.unseen, "#{what}: #{n} frames, #{seen}, unseen #{bw.pages.unseen}")
+end
+
+def resting(bw : BrowserWindow, t : Tab, what : String) : Nil
+  pump(bw, "#{what} to rest", COVER_CHECK_MS + 3000) { bw.pages.unseen }
+  settle(bw, 200)
+  n = frames(bw, t)
+  seen = ask(bw, t, "document.visibilityState")
+  expect(n == 0 && seen == "hidden", "#{what}: #{n} frames, #{seen}")
+end
+
+def active(bw : BrowserWindow, on : Bool) : Nil
+  LibWin.SendMessageW(bw.window.handle, WM_ACTIVATE, on ? 1_u64 : 0_u64, 0_i64)
+  nil
+end
+
+# Windows tells the window that the PC was locked or unlocked.
+def lock(bw : BrowserWindow, on : Bool) : Nil
+  LibWin.SendMessageW(bw.window.handle, 0x02B1_u32, on ? 7_u64 : 8_u64, 1_i64)
+  nil
+end
+
+# The same of the display: a POWERBROADCAST_SETTING with GUID_CONSOLE_DISPLAY_STATE.
+def display(bw : BrowserWindow, on : Bool) : Nil
+  words = [0x56_u8, 0x95_u8, 0xe6_u8, 0x6f_u8, 0x4a_u8, 0x70_u8, 0xa0_u8, 0x47_u8, 0x8f_u8, 0x24_u8, 0xc2_u8, 0x8d_u8, 0x93_u8, 0x6f_u8, 0xda_u8, 0x47_u8, 4_u8, 0_u8, 0_u8, 0_u8, on ? 1_u8 : 0_u8, 0_u8, 0_u8, 0_u8]
+  LibWin.SendMessageW(bw.window.handle, 0x0218_u32, 0x8013_u64, words.to_unsafe.address.to_i64)
+  nil
+end
+
+def screen(bw : BrowserWindow, a : Tab) : Nil
+  lock(bw, true)
+  resting(bw, a, "the active window's page on a locked PC")
+  first = ask(bw, a, "v.currentTime").to_f? || 0.0
+  settle(bw, 400)
+  expect((ask(bw, a, "v.currentTime").to_f? || 0.0) != first && ask(bw, a, "v.paused") == "false", "the clip stands still while the PC is locked")
+  display(bw, false)
+  lock(bw, false)
+  settle(bw, 200)
+  expect(bw.pages.unseen, "unlocked with the display off, the page draws")
+  start = tick_ms
+  display(bw, true)
+  pump(bw, "the page to draw once the display is on", 500) { !bw.pages.unseen }
+  settle(bw, 100)
+  drawing(bw, a, "the display on again, after #{tick_ms - start} ms")
+  display(bw, false)
+  resting(bw, a, "the active window's page with the display off")
+  # Made active, somebody is there, whatever was told before.
+  active(bw, true)
+  settle(bw, COVER_CHECK_MS + 500)
+  drawing(bw, a, "made active with no word of the display")
+  puts "locked, or the display off: the page rests, the sound goes on"
+end
+
+def main : Int32
+  HeldKeys.fake = [] of Int32
+  dir = temp_folder("screen-off")
+  pages = File.join(dir, "pages")
+  Dir.mkdir_p(pages)
+  clip = File.read?("tests/fixtures/pip_clip.webm")
+  File.write(File.join(pages, "clip.webm"), clip.is_a?(String) ? clip : "")
+  File.write(File.join(pages, "p0.html"), PAGE)
+  WebView.map_host("gn.test", pages)
+  app = GoodnetApp.new(File.join(dir, "data"), ThemeChoice::Dark, -> { true })
+  bw = app.open("https://gn.test/p0.html")
+  a = bw.active_tab
+  pump(bw, "the page") { !a.page.nil? && !a.loading && a.last_nav_ok == true && !a.committed.empty? }
+  if p = a.page
+    p.dev_call("Runtime.evaluate", "{\"expression\":\"v.muted = false; v.play()\",\"userGesture\":true}") { |_hr, _json| nil }
+  end
+  pump(bw, "the clip to play") { (ask(bw, a, "v.currentTime").to_f? || 0.0) > 0.2 }
+  active(bw, true)
+  settle(bw, 300)
+  drawing(bw, a, "active")
+  screen(bw, a)
+  bw.window.after(10000) { fail("the window did not close"); nil }
+  bw.close_tab(a.id)
+  app.run
+  remove_folder(dir)
+  puts "screen off ok"
+  0
+end
+
+exit main

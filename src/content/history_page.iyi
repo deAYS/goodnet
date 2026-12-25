@@ -1,0 +1,422 @@
+# The handlers of the history page: a page of visits, a search, the icons a reply left out, the removal of one
+# visit, of an address or of a span of time, and the request to clear browsing data. The store answers later, so each handler gets
+# done and calls it once with its answer. A private window reads nothing and changes nothing: its
+# page lists no row. Nothing here opens a card; the app attaches what a clear request does.
+#
+# A visit's place in the log is good for one epoch of the file: every page carries the epoch, a
+# cursor or a removal that names an older one is answered "stale", and the page then reloads.
+module src/content/history_page
+
+import std/json::{Any}
+import src/content/answer::{Answer}
+import src/content/site_icons::{icons_for, REPLY_ROOM}
+import src/nav/url_parts::{host_of, web_url?}
+import src/store/history_store::{HistoryStore, HistoryRow, VisitRow, QueryMode, VISIT_PAGE_MAX, SEARCH_MAX, REMOVE_DONE, REMOVE_STALE}
+
+# The text of the rows a reply gives, in encoded JSON bytes at most; a reply is at most 256 KB, so a
+# page of long addresses gives fewer rows and the page asks for the rest from the last one it has.
+ROW_BUDGET = 200000
+# The most hosts one history.icons message asks for.
+ICON_ASKED_MAX = 32
+
+# The most removals one page may have waiting.
+HELD_MAX = 500
+# A place past the end of any log, so a page of visits below it starts with those of its own second.
+PLACE_END = 9007199254740991_i64
+# How often the removal of a visit whose place moved meanwhile is asked again.
+HELD_TRIES = 5
+
+# A removal a page offers to undo: of one visit (time in seconds), of an address (time -1), or of all visits from time on until
+# before another second (till, -1 for the others).
+struct Held
+  getter view : String
+  getter url : String
+  getter time : Int64
+  getter till : Int64
+
+  def initialize(@view : String, @url : String, @time : Int64, @till : Int64)
+  end
+end
+
+pub class HistoryPage
+  @@held : Array(Held) = [] of Held
+  # How many runs of removals are under way.
+  @@making : Int32 = 0
+  @@store : HistoryStore? = nil
+  @@clear : Proc(Nil)? = nil
+  @@icon : Proc(String, String?)? = nil
+  @@open_address : Proc(String, Bool, Bool)? = nil
+  # Whether visits are kept at all; true with nothing attached.
+  @@keeps : Proc(Bool)? = nil
+  @@copier : Proc(String, Bool, Bool)? = nil
+  # Told the span of a removal (ms since 1970), for what else is kept of that time.
+  @@on_span : Proc(Int64, Int64, Nil)? = nil
+  # The pages that watch the list, by their view. Each gets a push when the browsing data was cleared.
+  @@watchers : Hash(String, Proc(String, Nil)) = {} of String => Proc(String, Nil)
+
+  # The store the pages read and remove from, what the clear request does (the app opens the
+  # card), the data address of a host's kept icon (nil when it has none), and what opens an address in a new
+  # tab (true: behind this one). Nothing attached: the pages list nothing and refuse changes.
+  pub def self.attach(store : HistoryStore?, clear : Proc(Nil)?, icon : Proc(String, String?)? = nil, open_address : Proc(String, Bool, Bool)? = nil) : Nil
+    @@store = store
+    @@clear = clear
+    @@held = [] of Held
+    @@making = 0
+    @@icon = icon
+    @@open_address = open_address
+    nil
+  end
+
+  # What says whether visits are kept (the Keep history setting), for the line of a page that has none.
+  pub def self.keeps=(fn : Proc(Bool)?) : Nil
+    @@keeps = fn
+    nil
+  end
+
+  # history.watch: the page is pushed once the browsing data was cleared, and reads its list again.
+  pub def self.watch(done : Proc(Answer, Nil), push : Proc(String, Nil), view : String) : Nil
+    @@watchers[view] = push unless view.empty?
+    done.call(Answer.done(empty_data))
+    nil
+  end
+
+  # Told by the app: a clear of the history has ended.
+  pub def self.cleared : Nil
+    text = "{\"id\":0,\"ok\":true,\"push\":\"history\",\"data\":{}}"
+    @@watchers.values.each { |p| p.call(text) }
+    nil
+  end
+
+  pub def self.on_span=(fn : Proc(Int64, Int64, Nil)?) : Nil
+    @@on_span = fn
+    nil
+  end
+
+  # What copies a link; the second argument is whether the page is a private window's.
+  pub def self.copier=(fn : Proc(String, Bool, Bool)?) : Nil
+    @@copier = fn
+    nil
+  end
+
+  # history.copy: the address of a row on the clipboard.
+  pub def self.copy_address(h : Hash(String, Any), private_view : Bool) : Answer
+    fn = @@copier
+    return Answer.refused("unavailable") if fn.nil?
+    url = text_of(h, "url")
+    return Answer.refused("address") if url.nil? || !web_url?(url)
+    return Answer.refused("copy") unless fn.call(url, private_view)
+    Answer.done(empty_data)
+  end
+
+  # history.open: opens the address of a row in a new tab, when it is a web address.
+  pub def self.open_address(h : Hash(String, Any), private_view : Bool) : Answer
+    return Answer.refused("private") if private_view
+    fn = @@open_address
+    return Answer.refused("unavailable") if fn.nil?
+    url = text_of(h, "url")
+    return Answer.refused("address") if url.nil? || !web_url?(url)
+    v = h["background"]?
+    behind = v ? (v.as_bool? || false) : false
+    return Answer.refused("open") unless fn.call(url, behind)
+    Answer.done(empty_data)
+  end
+
+  # history.page: the newest visits, or the ones below the cursor (before_time, before_visit and
+  # epoch, the cursor's and the epoch its page came with; both cursor fields, or neither), at most
+  # VISIT_PAGE_MAX of them. A cursor whose epoch is no longer the file's is answered "stale".
+  pub def self.page(h : Hash(String, Any), private_view : Bool, done : Proc(Answer, Nil)) : Nil
+    before_time = h["before_time"]?
+    before_visit = h["before_visit"]?
+    epoch_v = h["epoch"]?
+    return done.call(Answer.refused("cursor")) if before_time.nil? != before_visit.nil?
+    return done.call(Answer.refused("cursor")) if !before_time.nil? && epoch_v.nil?
+    return done.call(Answer.done(visits_data([] of VisitRow, 0_i64, 0_i64, true))) if private_view
+    store = @@store
+    return done.call(Answer.done(visits_data([] of VisitRow, 0_i64, 0_i64, false))) if store.nil?
+    if before_time.nil?
+      store.visits(VISIT_PAGE_MAX) { |rows, epoch| done.call(Answer.done(visits_data(rows, store.stats.visits.to_i64, epoch.to_i64, false))); nil }
+    else
+      time = before_time.as_i64? || 0_i64
+      visit = before_visit.nil? ? 0_i64 : (before_visit.as_i64? || 0_i64)
+      want = epoch_v.nil? ? -1_i64 : (epoch_v.as_i64? || -1_i64)
+      store.visits_after(time, visit, VISIT_PAGE_MAX) { |rows, epoch|
+        if epoch.to_i64 != want
+          done.call(Answer.refused("stale"))
+        else
+          done.call(Answer.done(visits_data(rows, store.stats.visits.to_i64, epoch.to_i64, false)))
+        end
+        nil
+      }
+    end
+    nil
+  end
+
+  # history.search: the newest 100 addresses whose title or address the text matches. A private
+  # window searches nothing.
+  pub def self.search(h : Hash(String, Any), private_view : Bool, done : Proc(Answer, Nil)) : Nil
+    return done.call(Answer.done(search_data([] of HistoryRow, false))) if private_view
+    text = text_of(h, "text")
+    return done.call(Answer.refused("text")) if text.nil?
+    store = @@store
+    return done.call(Answer.done(search_data([] of HistoryRow, false))) if store.nil?
+    store.query(text, QueryMode::Search, [] of String) { |_id, rows, _extras| done.call(Answer.done(search_data(rows, false))); nil }
+    nil
+  end
+
+  # history.icons: the kept icons of the hosts a page asked for, one host a line, at most ICON_ASKED_MAX of them and
+  # within REPLY_ROOM bytes. The page asks for the hosts its reply gave no icon for. A private window gets none.
+  pub def self.icons(h : Hash(String, Any), private_view : Bool, done : Proc(Answer, Nil)) : Nil
+    text = text_of(h, "hosts")
+    return done.call(Answer.refused("hosts")) if text.nil?
+    hosts = private_view ? [] of String : text.split("\n").first(ICON_ASKED_MAX)
+    wrapped = {} of String => Any
+    wrapped["icons"] = icons_for(@@icon, hosts, REPLY_ROOM)
+    done.call(Answer.done(Any.new(wrapped)))
+    nil
+  end
+
+  # history.remove_visit: one visit, named by its id (its place in the log) with its address, its
+  # second, and the epoch the place is from; the store checks them. A place from an older epoch is
+  # "stale", and the page asks again with the place of the same visit in the reloaded list.
+  pub def self.remove_visit(h : Hash(String, Any), private_view : Bool, done : Proc(Answer, Nil)) : Nil
+    return done.call(Answer.refused("private")) if private_view
+    store = @@store
+    return done.call(Answer.refused("unavailable")) if store.nil?
+    visit = h["visit"]?
+    time = h["time"]?
+    url = text_of(h, "url")
+    epoch_v = h["epoch"]?
+    return done.call(Answer.refused("visit")) if visit.nil? || time.nil? || url.nil? || epoch_v.nil?
+    epoch = epoch_v.as_i64? || 0_i64
+    return done.call(Answer.refused("visit")) if epoch < 1_i64 || epoch > 2147483647_i64
+    store.remove_visit_at(visit.as_i64? || 0_i64, url, time.as_i64? || 0_i64, epoch.to_i32) { |code|
+      if code == REMOVE_DONE
+        done.call(Answer.done(empty_data))
+      elsif code == REMOVE_STALE
+        done.call(Answer.refused("stale"))
+      else
+        done.call(Answer.refused("remove"))
+      end
+      nil
+    }
+    nil
+  end
+
+  # history.remove_address: every visit to the address, and the address. It names no place in the
+  # log, so no epoch is needed.
+  pub def self.remove_address(h : Hash(String, Any), private_view : Bool, done : Proc(Answer, Nil)) : Nil
+    return done.call(Answer.refused("private")) if private_view
+    store = @@store
+    return done.call(Answer.refused("unavailable")) if store.nil?
+    url = text_of(h, "url")
+    return done.call(Answer.refused("url")) if url.nil?
+    store.remove(url) { |ok| done.call(ok ? Answer.done(empty_data) : Answer.refused("remove")); nil }
+    nil
+  end
+
+  # history.remove_span: every visit from one second on until before another.
+  pub def self.remove_span(h : Hash(String, Any), private_view : Bool, done : Proc(Answer, Nil)) : Nil
+    return done.call(Answer.refused("private")) if private_view
+    store = @@store
+    return done.call(Answer.refused("unavailable")) if store.nil?
+    from = int_of(h, "from")
+    till = int_of(h, "until")
+    return done.call(Answer.refused("span")) if from < 0 || till <= from
+    clear_span(store, from, till) { |ok| done.call(ok ? Answer.done(empty_data) : Answer.refused("remove")); nil }
+    nil
+  end
+
+  def self.clear_span(store : HistoryStore, from : Int64, till : Int64, &done : Bool -> Nil) : Nil
+    if f = @@on_span
+      f.call(from * 1000, till * 1000)
+    end
+    store.clear_range(from * 1000, till * 1000 - 1, true, false) { |ok, _visits, _addresses, _downloads| done.call(ok); nil }
+  end
+
+  # history.hold: a removal the page made in its list and offers to undo. Should the view go away first (its tab is
+  # closed, another page opens in it), the browser makes the removal.
+  pub def self.hold(h : Hash(String, Any), private_view : Bool, view : String) : Answer
+    return Answer.refused("private") if private_view
+    url = text_of(h, "url")
+    return Answer.refused("url") if url.nil?
+    return Answer.refused("full") if @@held.count { |x| x.view == view } >= HELD_MAX
+    till = int_of(h, "until")
+    return Answer.refused("span") if url.empty? != (till >= 0)
+    @@held << Held.new(view, url, int_of(h, "time"), till)
+    Answer.done(empty_data)
+  end
+
+  # history.let_go: the removal was undone, or made by the page.
+  pub def self.let_go(h : Hash(String, Any), view : String) : Answer
+    url = text_of(h, "url")
+    time = int_of(h, "time")
+    till = int_of(h, "until")
+    if at = @@held.index { |x| x.view == view && x.url == url && x.time == time && x.till == till }
+      @@held.delete_at(at)
+    end
+    Answer.done(empty_data)
+  end
+
+  # The view is gone or shows another document: the removals its page still held are made, one after the other, as each
+  # moves the places of the other visits.
+  pub def self.drop_view(view : String) : Nil
+    @@watchers.delete(view)
+    mine = @@held.select { |x| x.view == view }
+    return nil if mine.empty?
+    @@held.delete_if { |x| x.view == view }
+    start_making(mine)
+  end
+
+  # goodnet ends: every removal still held is made now. making? says when the store has answered them all.
+  pub def self.make_held : Nil
+    all = @@held
+    @@held = [] of Held
+    start_making(all)
+  end
+
+  pub def self.making? : Bool
+    @@making > 0
+  end
+
+  def self.start_making(all : Array(Held)) : Nil
+    store = @@store
+    return nil if store.nil? || !store.started? || all.empty?
+    @@making += 1
+    make(store, all, 0, 0)
+  end
+
+  def self.make(store : HistoryStore, all : Array(Held), at : Int32, tries : Int32) : Nil
+    if at >= all.size
+      @@making -= 1
+      return nil
+    end
+    one = all[at]
+    if one.till >= 0
+      clear_span(store, one.time, one.till) { |_ok| make(store, all, at + 1, 0); nil }
+      return nil
+    end
+    if one.time < 0
+      store.remove(one.url) { |_ok| make(store, all, at + 1, 0); nil }
+      return nil
+    end
+    # The visit is looked up by its address and time: its place is good for this epoch only.
+    store.visits_after(one.time, PLACE_END, VISIT_PAGE_MAX) { |rows, epoch|
+      row = rows.find { |r| r.time == one.time && r.url == one.url }
+      if row.nil?
+        make(store, all, at + 1, 0)
+      else
+        store.remove_visit_at(row.offset, one.url, one.time, epoch) { |code|
+          if code == REMOVE_STALE && tries < HELD_TRIES
+            make(store, all, at, tries + 1)
+          else
+            make(store, all, at + 1, 0)
+          end
+          nil
+        }
+      end
+      nil
+    }
+    nil
+  end
+
+  # The number of a field, -1 without one.
+  def self.int_of(h : Hash(String, Any), key : String) : Int64
+    v = h[key]?
+    v ? (v.as_i64? || -1_i64) : -1_i64
+  end
+
+  # history.clear_request: the app opens the clear card. A private window has none.
+  pub def self.clear_request(h : Hash(String, Any), private_view : Bool, done : Proc(Answer, Nil)) : Nil
+    return done.call(Answer.refused("private")) if private_view
+    if fn = @@clear
+      fn.call
+    end
+    done.call(Answer.done(empty_data))
+    nil
+  end
+
+  # The page of visits as the page draws it: rows newest first, whether more may follow, how many
+  # visits the store holds, and the epoch the places are from. A private window's page lists none.
+  def self.visits_data(rows : Array(VisitRow), total : Int64, epoch : Int64, private_view : Bool) : Any
+    list = [] of Any
+    hosts = [] of String
+    rows.each do |r|
+      row = {} of String => Any
+      row["visit"] = Any.new(r.offset)
+      row["time"] = Any.new(r.time)
+      row["url"] = Any.new(r.url)
+      row["title"] = Any.new(r.title)
+      row["transition"] = Any.new(r.transition.to_i64)
+      row["host"] = Any.new(host_of(r.url))
+      list << Any.new(row)
+      hosts << host_of(r.url)
+    end
+    list = fit(list, ROW_BUDGET)
+    wrapped = {} of String => Any
+    wrapped["rows"] = Any.new(list)
+    wrapped["icons"] = icons_for(@@icon, hosts.first(list.size), icon_room(list))
+    wrapped["more"] = Any.new(rows.size == VISIT_PAGE_MAX || list.size < rows.size)
+    wrapped["total"] = Any.new(total)
+    wrapped["epoch"] = Any.new(epoch)
+    keeps = @@keeps
+    wrapped["off"] = Any.new(keeps.nil? ? false : !keeps.call)
+    wrapped["private"] = Any.new(private_view)
+    Any.new(wrapped)
+  end
+
+  # The newest matches as rows: the address's last visit in seconds, and no visit id (a search
+  # row has none, so the page offers only the address's removal for it).
+  def self.search_data(rows : Array(HistoryRow), private_view : Bool) : Any
+    list = [] of Any
+    hosts = [] of String
+    rows.each do |r|
+      row = {} of String => Any
+      row["visit"] = Any.new(0_i64)
+      row["time"] = Any.new(r.last_visit_ms / 1000)
+      row["url"] = Any.new(r.url)
+      row["title"] = Any.new(r.title)
+      row["transition"] = Any.new(0_i64)
+      row["host"] = Any.new(host_of(r.url))
+      list << Any.new(row)
+      hosts << host_of(r.url)
+    end
+    list = fit(list, ROW_BUDGET)
+    wrapped = {} of String => Any
+    wrapped["rows"] = Any.new(list)
+    wrapped["icons"] = icons_for(@@icon, hosts.first(list.size), icon_room(list))
+    wrapped["more"] = Any.new(rows.size == SEARCH_MAX || list.size < rows.size)
+    wrapped["total"] = Any.new(list.size.to_i64)
+    wrapped["private"] = Any.new(private_view)
+    Any.new(wrapped)
+  end
+
+  # The rows that fit in budget bytes, each counted by its encoded JSON size, from the first on; the
+  # rest are left out, so a reply is trimmed rather than refused.
+  def self.fit(list : Array(Any), budget : Int32) : Array(Any)
+    out = [] of Any
+    bytes = 2
+    list.each do |row|
+      cost = row.to_json.bytesize + 1
+      break if bytes + cost > budget
+      bytes += cost
+      out << row
+    end
+    out
+  end
+
+  # The bytes of icons a reply may carry beside these rows: what the reply room leaves after their encoded size.
+  def self.icon_room(rows : Array(Any)) : Int32
+    used = 2
+    rows.each { |row| used += row.to_json.bytesize + 1 }
+    REPLY_ROOM - used
+  end
+
+  def self.empty_data : Any
+    Any.new({} of String => Any)
+  end
+
+  def self.text_of(h : Hash(String, Any), key : String) : String?
+    v = h[key]?
+    v ? v.as_s? : nil
+  end
+end

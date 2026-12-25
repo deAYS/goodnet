@@ -1,0 +1,161 @@
+# A download whose connection breaks, from a server on this PC that can send a file from any byte on:
+# - the engine starts it again by itself a few times; when it has given up, the row is Interrupted and
+#   the popup and the downloads page offer Resume and Cancel;
+# - Resume asks for the rest only, and the file ends whole; while there is no server the row comes
+#   back to Interrupted, and Resume works later;
+# - a download the engine had ended for good (no server) goes on after Resume with its progress, can be
+#   paused, resumed and cancelled, and is Interrupted again when the connection breaks once more;
+# - Cancel ends an interrupted one;
+# - a server that can only send the whole file again leaves Failed with Retry;
+# - neither of the two leaves a part of the file in the folder.
+# Prints `resume download ok` and exits 0, or the reason and 1.
+
+module tests/app/resume_download_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/content/downloads_page::{DownloadsPage}
+import src/downloads/download_list::{Download, DlState}
+import src/frame/download_popup::{DownloadPopup, DownloadView}
+import tests/support/download_server::{DownloadServer}
+import tests/support/private_rig::{Rig}
+import tests/support/record_rig::{HOST, Folders, make_app}
+
+SIZE = 4_000_000
+
+def expect(ok : Bool, what : String) : Nil
+  Rig.expect(ok, what)
+end
+
+# Starts a download that breaks off for good; its row.
+def broken(bw : BrowserWindow, app : GoodnetApp, url : String) : Download
+  # Not by their number: a new row takes the place of one of the same file that was cancelled.
+  before = app.downloads.last(1).map { |x| x.id }
+  bw.submit(url)
+  Rig.pump(bw, "the row of #{url}", 30000) { app.downloads.last(1).map { |x| x.id } != before }
+  d = app.downloads.rows.last
+  Rig.pump(bw, "the end of the engine's tries", 40000) { d.state != DlState::InProgress }
+  d
+end
+
+# The names of the buttons on the row in the popup.
+def popup_buttons(bw : BrowserWindow, d : Download) : Array(String)
+  v = DownloadPopup.open(bw, false).as(DownloadView)
+  Rig.settle(bw, 200)
+  row = v.row_for(d.id)
+  names = row ? row.buttons.map { |b| b.name } : [] of String
+  if p = v.popup
+    p.close("the test")
+  end
+  Rig.settle(bw, 200)
+  names
+end
+
+def main : Int32
+  Rig.name = "resume download"
+  f = Folders.new("resumedownload")
+  dl = File.join(f.root, "downloads")
+  Dir.mkdir_p(dl)
+  f.page("start.html", "<!doctype html><title>start</title>")
+  app = make_app(f, "", dl)
+  bw = app.open(HOST + "start.html")
+  t = bw.active_tab
+  Rig.pump(bw, "the first page", 60000) { !t.page.nil? && !t.loading && t.last_nav_ok == true && app.store.open? }
+  srv = DownloadServer.new
+  group do |g|
+    srv.start(g)
+    srv.cut = 200_000
+    d = broken(bw, app, srv.url("/ranged?n=#{SIZE}"))
+    got = d.bytes_received
+    expect(d.state == DlState::Interrupted && got >= 200_000 && got < SIZE, "a download that broke off is #{d.state} at #{got}: #{d.failure}")
+    expect(bw.toolbar.downloads.dot, "the button has no dot for a download that broke off")
+    expect(popup_buttons(bw, d) == ["Resume", "Cancel"], "the popup offers #{popup_buttons(bw, d)}")
+    expect(DownloadsPage.buttons_of(d, false) == ["resume", "cancel"], "the page offers #{DownloadsPage.buttons_of(d, false)}")
+    puts "broken off at #{got} of #{SIZE}: Interrupted, with Resume"
+
+    srv.down = true
+    expect(app.downloads.resume(d.id), "Resume was refused")
+    Rig.pump(bw, "the resumed row", 5000) { d.state == DlState::InProgress }
+    Rig.pump(bw, "the row after a Resume with no server", 30000) { d.state != DlState::InProgress }
+    expect(d.state == DlState::Interrupted && d.bytes_received >= got, "after a Resume with no server it is #{d.state} at #{d.bytes_received}")
+    puts "no server: it waits for Resume again"
+
+    srv.down = false
+    srv.cut = 300_000
+    expect(app.downloads.resume(d.id), "the second Resume was refused")
+    Rig.pump(bw, "the row to go on", 5000) { d.state == DlState::InProgress }
+    Rig.pump(bw, "the row to break off again", 30000) { d.state != DlState::InProgress }
+    expect(d.state == DlState::Interrupted && d.bytes_received > got, "a resumed download that broke off again is #{d.state} at #{d.bytes_received}")
+    puts "broken off again at #{d.bytes_received}"
+
+    srv.cut = 0
+    srv.hits.clear
+    got = d.bytes_received
+    expect(app.downloads.resume(d.id), "the third Resume was refused")
+    Rig.pump(bw, "the whole file", 30000) { !d.running? }
+    asked = srv.hits.select { |h| h.starts_with?("from ") }
+    expect(d.state == DlState::Complete && File.exists?(d.path) && File.size(d.path) == SIZE, "the resumed download is #{d.state}")
+    expect(asked == ["from #{got}"], "the resumed download asked for #{asked}")
+    expect(app.downloads.size == 1, "Resume made #{app.downloads.size} rows")
+    puts "resumed: only the rest was asked for, and the file is whole"
+
+    [true, false].each do |finish|
+      srv.cut = 200_000
+      d = broken(bw, app, srv.url("/ranged?n=#{SIZE}&finish=#{finish}"))
+      srv.down = true
+      app.downloads.resume(d.id)
+      Rig.pump(bw, "the tries with no server", 5000) { d.state == DlState::InProgress }
+      Rig.pump(bw, "the end of the tries with no server", 30000) { d.state != DlState::InProgress }
+      srv.down = false
+      srv.cut = 0
+      srv.pace = 150
+      got = d.bytes_received
+      expect(app.downloads.resume(d.id), "Resume was refused after no server")
+      Rig.pump(bw, "progress", 10000) { d.state == DlState::InProgress && d.bytes_received > got + 200_000 }
+      if finish
+        expect(app.downloads.pause(d.id), "Pause was refused")
+        Rig.pump(bw, "the paused row", 5000) { d.state == DlState::Paused }
+        Rig.settle(bw, 700)
+        at = d.bytes_received
+        Rig.settle(bw, 1500)
+        expect(d.state == DlState::Paused && d.bytes_received == at && at < SIZE, "a paused download went from #{at} to #{d.bytes_received}, #{d.state}")
+        expect(app.downloads.resume(d.id), "Resume was refused after Pause")
+        Rig.pump(bw, "the end after a pause", 30000) { !d.running? }
+        expect(d.state == DlState::Complete && File.size(d.path) == SIZE, "after a pause it is #{d.state} with #{File.size(d.path)} bytes")
+      else
+        path = d.path
+        expect(app.downloads.cancel(d.id), "Cancel was refused while it went on")
+        Rig.pump(bw, "the cancelled row", 5000) { d.state == DlState::Cancelled }
+        Rig.settle(bw, 1000)
+        expect(!File.exists?(path) && Dir.children(dl).none? { |n| n.includes?(".crdownload") }, "a cancelled download left its file")
+      end
+      srv.pace = 0
+    end
+    puts "after no server at all: progress, Pause, Resume and Cancel work"
+
+    srv.cut = 200_000
+    d = broken(bw, app, srv.url("/ranged?n=#{SIZE}&again=1"))
+    expect(d.state == DlState::Interrupted && app.downloads.cancel(d.id) && d.handle > 0, "Cancel was refused")
+    Rig.pump(bw, "the cancelled row", 5000) { !d.running? }
+    expect(d.state == DlState::Cancelled, "a cancelled download is #{d.state}")
+    expect(!File.exists?(d.path) && Dir.children(dl).none? { |n| n.includes?(".crdownload") }, "Cancel of an interrupted download left a part of it: #{Dir.children(dl)}")
+    puts "Cancel ends an interrupted one, and nothing of it stays in the folder"
+
+    d = broken(bw, app, srv.url("/ranged?n=#{SIZE}&whole=1"))
+    expect(d.state == DlState::Failed && !d.failure.empty?, "a download the server can only begin again is #{d.state}: #{d.failure}")
+    expect(popup_buttons(bw, d) == ["Retry"], "its popup row offers #{popup_buttons(bw, d)}")
+    expect(!File.exists?(d.path) && Dir.children(dl).none? { |n| n.includes?(".crdownload") }, "a failed download left a part of it: #{Dir.children(dl)}")
+    puts "a server that begins again: Failed, with Retry"
+    srv.stop
+  end
+  app.quit
+  Rig.pump(bw, "the window to close", 30000) { bw.window.closed? }
+  app.run
+  Rig.remove(f.root)
+  puts "resume download ok"
+  0
+end
+
+exit main

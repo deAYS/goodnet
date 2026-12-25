@@ -1,0 +1,216 @@
+# What the private window tests share: a temporary folder of pages served as https://gn.test/,
+# waiting while the window's loop runs, a page's answer to a script, and the end of the
+# private browser process (only a process whose image is msedgewebview2.exe and whose
+# command line names the folder asked for).
+
+@[Unsafe("ends the test's own private browser process through the Win32 API")]
+module tests/support/private_rig
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/process::{Process}
+import std/random::{Random}
+import github.com/tuntii/kilim/kilim/win32::{wide, from_wide}
+import src/app/browser_window::{BrowserWindow}
+import src/app/native::{tick_ms}
+import src/tabs/tab::{Tab}
+import src/web/web_view::{WebView}
+
+pub HOST = "https://gn.test/"
+pub A_URL = HOST + "a.html"
+pub B_URL = HOST + "b.html"
+
+# a.html sets a cookie, a local storage item and an IndexedDB database; b.html reads them.
+PAGES = [
+  {"a.html", "<!doctype html><title>a</title><script>document.cookie = 'gnk=1; path=/'; localStorage.setItem('gnl', 'x'); indexedDB.open('gndb', 1)</script>"},
+  {"b.html", "<!doctype html><title>b</title>"},
+]
+
+PROCESS_TERMINATE = 0x0001_u32
+PROCESS_SYNCHRONIZE = 0x00100000_u32
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000_u32
+PROCESS_COMMAND_LINE = 60
+
+@[Link("kernel32")]
+lib LibRig
+  fun OpenProcess(access : UInt32, inherit : Int32, pid : UInt32) : Void*
+  fun CloseHandle(handle : Void*) : Int32
+  fun TerminateProcess(handle : Void*, code : Int32) : Int32
+  fun WaitForSingleObject(h_handle : Void*, dw_milliseconds : Int32) : Int32
+  fun QueryFullProcessImageNameW(process : Void*, flags : Int32, name : UInt16*, size : Int32*) : Int32
+  fun GetLongPathNameW(short : UInt16*, long : UInt16*, size : UInt32) : UInt32
+end
+
+@[Link("ntdll")]
+lib LibRigNt
+  fun NtQueryInformationProcess(handle : Void*, kind : Int32, info : Void*, size : UInt32, returned : UInt32*) : Int32
+end
+
+pub class Rig
+  @@name = "private"
+
+  pub def self.name=(n : String) : Nil
+    @@name = n
+  end
+
+  pub def self.fail(why : String) : NoReturn
+    puts "#{@@name} FAIL: #{why}"
+    exit 1
+  end
+
+  pub def self.expect(ok : Bool, what : String) : Nil
+    fail(what) unless ok
+  end
+
+  # A new temporary folder with the pages in pages/, served as gn.test.
+  pub def self.pages_folder : String
+    dir = File.join(Dir.tempdir, "goodnet-test-#{Random.rand(1_000_000_000)}")
+    pages = File.join(dir, "pages")
+    Dir.mkdir_p(pages)
+    PAGES.each { |p| File.write(File.join(pages, p[0]), p[1]) }
+    WebView.map_host("gn.test", pages)
+    dir
+  end
+
+  pub def self.remove(dir : String) : Nil
+    tries = 0
+    while Dir.exists?(dir) && tries < 40
+      Process.run("cmd.exe", ["/c", "rd", "/s", "/q", dir])
+      sleep(250) if Dir.exists?(dir)
+      tries += 1
+    end
+    puts "temp folder left behind: #{dir}" if Dir.exists?(dir)
+  end
+
+  pub def self.pump(bw : BrowserWindow, what : String, ms : Int32 = 30000, &cond : -> Bool) : Nil
+    start = tick_ms
+    until cond.call
+      fail("still waiting for #{what} after #{ms // 1000} s") if tick_ms - start > ms
+      bw.window.step
+      sleep(10)
+    end
+  end
+
+  pub def self.settle(bw : BrowserWindow, ms : Int32) : Nil
+    start = tick_ms
+    while tick_ms - start < ms
+      bw.window.step
+      sleep(10)
+    end
+  end
+
+  pub def self.page_of(t : Tab) : WebView
+    p = t.page
+    fail("tab #{t.id} has no page") unless p
+    p
+  end
+
+  pub def self.loaded(bw : BrowserWindow, t : Tab, title : String) : Nil
+    pump(bw, "tab #{t.id} titled #{title}") { t.title == title && !t.loading && t.last_nav_ok == true }
+  end
+
+  # The page's answer to a script as JSON; fails when it gives none within 5 s.
+  pub def self.ask(bw : BrowserWindow, t : Tab, js : String, what : String) : String
+    got = [] of String
+    page_of(t).run_script(js) { |r| got << r; nil }
+    pump(bw, what, 5000) { got.size > 0 }
+    got[0]
+  end
+
+  # The entries of the temp folder that are goodnet-private-* folders.
+  pub def self.private_folders(root : String) : Array(String)
+    return [] of String unless Dir.exists?(root)
+    Dir.children(root).select { |n| n.starts_with?("goodnet-private-") && !n.ends_with?("-cleanup") }
+  end
+
+  # Every file under dir, as relative paths with a slash.
+  pub def self.files_under(dir : String, prefix : String = "") : Array(String)
+    list = [] of String
+    return list unless Dir.exists?(dir)
+    Dir.children(dir).each do |n|
+      path = File.join(dir, n)
+      rel = prefix.empty? ? n : prefix + "/" + n
+      if Dir.exists?(path)
+        list.concat(files_under(path, rel))
+      else
+        list << rel
+      end
+    end
+    list
+  end
+
+  def self.command_line(handle : Void*) : String
+    buf = Array(UInt16).new(8192, 0_u16)
+    got = 0_u32
+    return "" unless LibRigNt.NtQueryInformationProcess(handle, PROCESS_COMMAND_LINE, buf.to_unsafe.as(Void*), (buf.size * 2).to_u32, pointerof(got)) >= 0
+    from_wide(buf.to_unsafe + 8, buf[0].to_i32 // 2)
+  end
+
+  def self.image_of(handle : Void*) : String
+    buf = Array(UInt16).new(1024, 0_u16)
+    size = 1024
+    return "" unless LibRig.QueryFullProcessImageNameW(handle, 0, buf.to_unsafe, pointerof(size)) != 0
+    from_wide(buf.to_unsafe, size)
+  end
+
+  def self.long_path(path : String) : String
+    src = wide(path.gsub('/', '\\'))
+    buf = Array(UInt16).new(2048, 0_u16)
+    n = LibRig.GetLongPathNameW(src.to_unsafe, buf.to_unsafe, 2048_u32)
+    text = n > 0_u32 && n < 2048_u32 ? from_wide(buf.to_unsafe, n.to_i32) : path
+    text.downcase.gsub('/', '\\')
+  end
+
+  def self.data_dir_of(command : String) : String
+    marker = "--user-data-dir="
+    at = command.downcase.index(marker)
+    return "" unless at
+    rest = command[at + marker.size, command.size - at - marker.size]
+    quoted = rest.starts_with?('"')
+    rest = rest[1, rest.size - 1] if quoted
+    stop = rest.index(quoted ? '"' : ' ')
+    long_path(stop ? rest[0, stop] : rest)
+  end
+
+  # Ends the browser process pid, but only when it is a WebView2 process started with the
+  # user data folder given; fails the test otherwise.
+  pub def self.terminate(pid : UInt32, data_dir : String) : Nil
+    fail("the page has no browser process") if pid == 0_u32
+    h = LibRig.OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+    fail("process #{pid} cannot be opened") if h.address == 0
+    image = image_of(h).downcase
+    theirs = data_dir_of(command_line(h))
+    mine = long_path(data_dir)
+    unless image.ends_with?("\\msedgewebview2.exe") && !theirs.empty? && theirs.includes?(mine)
+      LibRig.CloseHandle(h)
+      fail("process #{pid} is #{image} and not this test's browser, left alone")
+    end
+    LibRig.TerminateProcess(h, 1)
+    LibRig.CloseHandle(h)
+  end
+
+  # Waits up to ms for the browser process pid to exit, when it is a WebView2 process started
+  # with the user data folder given (its own, so another test's engines are not waited for);
+  # any other process, or one that is gone, is not waited for.
+  pub def self.wait_exit(pid : UInt32, data_dir : String, ms : Int32) : Nil
+    return if pid == 0_u32
+    h = LibRig.OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+    return if h.address == 0
+    image = image_of(h).downcase
+    theirs = data_dir_of(command_line(h))
+    if image.ends_with?("\\msedgewebview2.exe") && !theirs.empty? && theirs.includes?(long_path(data_dir))
+      LibRig.WaitForSingleObject(h, ms)
+    end
+    LibRig.CloseHandle(h)
+  end
+
+  # Deletes a folder of this test that its own engine's helper processes still hold files in,
+  # trying again until it is gone or ms passed.
+  pub def self.clear(dir : String, ms : Int32) : Nil
+    start = tick_ms
+    while Dir.exists?(dir) && tick_ms - start < ms
+      Process.run("cmd.exe", ["/c", "rd", "/s", "/q", dir])
+      sleep(100) if Dir.exists?(dir)
+    end
+  end
+end

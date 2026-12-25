@@ -1,0 +1,550 @@
+# A page that stopped working, and a browser engine that stopped. Pages are served
+# from a temporary folder as https://gn.test/ (no network); clicks are DevTools mouse events
+# on a button covering the page.
+# - Page.crash on the active tab A: A is crashed, its card ("This page stopped working",
+#   "Its process ended. Other tabs are fine.", Reload) covers the page area and has the
+#   focus, its view is hidden and its spoken name ends in ", stopped working". Tab B, made
+#   on its own, answers scripts and keeps the text typed in its address box. Enter on the
+#   card reloads A: the card goes, the view shows again and its page answers. The button
+#   does the same.
+# - A tab opened by A's window.open crashes with A (they share a renderer); both reload.
+# - A held confirm of a page that crashes is dropped without a call into the page: the
+#   tab's dialogs are empty, and after a reload every tab still answers.
+# - The permission card of a page that crashes goes with it, and the reloaded page may ask again.
+# - A tab shown after its view could not be made is crashed, and ensure tries again.
+# - TerminateProcess on the browser (only a process whose image is msedgewebview2.exe and
+#   whose command line has this test's --user-data-dir): the app makes a new environment,
+#   every tab keeps its id, address, zoom and typed text, the active tab has a live page again,
+#   the others are made when shown, and a popup window is closed. A tab whose view was
+#   still being made for a page's request when the engine stopped is an empty new tab
+#   afterwards: nothing is navigated, no "Loading host" title. The three restarts
+#   allowed in a minute work; the fourth stop reports start_failure through
+#   BrowserWindow.on_failure.
+# - A new-window request held while its opener's renderer crashes is blocked: the tab it
+#   was for is an empty new tab, the popup window it was for closes, and the browser lives.
+# Prints `crash ok` and exits 0, or the reason and 1.
+
+@[Unsafe("ends only this test's own browser process through the Win32 API")]
+module tests/app/crash_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/process::{Process}
+import std/random::{Random}
+import github.com/tuntii/kilim/kilim/canvas::{Color}
+import github.com/tuntii/kilim/kilim/event::*
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import github.com/tuntii/kilim/kilim/testing::{RecordCanvas}
+import github.com/tuntii/kilim/kilim/win32::*
+import src/app/app::{GoodnetApp, RESTART_LIMIT, RESTART_WINDOW_MS}
+import src/app/browser_window::{BrowserWindow, start_failure}
+import src/app/native::{tick_ms}
+import src/frame/crash_card::{CrashCard}
+import src/frame/palette::{ThemeChoice}
+import src/tabs/tab::{Tab}
+import src/tabs/tab_pages::{shown_title}
+import src/web/web_view::{NewWindowRequest, WebEnv, WebView}
+import tests/support/page_click::{PageClick}
+import tests/support/view_seams::{permission_held?}
+
+HOST = "https://gn.test/"
+A_URL = HOST + "a.html"
+B_URL = HOST + "b.html"
+OPENER = HOST + "opener.html"
+ASK = HOST + "ask.html"
+
+COVER = "<style>html,body{margin:0;height:100%}button{position:fixed;left:0;top:0;width:100%;height:100%;display:block}</style>"
+
+PAGES = [
+  {"a.html", "<!doctype html><title>a</title>"},
+  {"b.html", "<!doctype html><title>b</title><script>window.mark = 7</script>"},
+  {"opener.html", "<!doctype html><title>opener</title>" + COVER + "<button onclick=\"window.open('b.html')\">tab</button>"},
+  {"popup.html", "<!doctype html><title>popup</title>" + COVER + "<button onclick=\"window.open('b.html', '', 'width=400,height=300')\">open</button>"},
+  {"where.html", "<!doctype html><title>where</title><script>addEventListener('load', () => navigator.geolocation.getCurrentPosition(() => 0, () => 0))</script>"},
+  {"ask.html", "<!doctype html><title>ask</title>" + COVER + "<button onclick=\"document.title = String(confirm('Sure?'))\">ask</button>"},
+]
+
+PROCESS_TERMINATE = 0x0001_u32
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000_u32
+PROCESS_COMMAND_LINE = 60
+
+@[Link("kernel32")]
+lib LibCrash
+  fun OpenProcess(access : UInt32, inherit : Int32, pid : UInt32) : Void*
+  fun CloseHandle(handle : Void*) : Int32
+  fun TerminateProcess(handle : Void*, code : Int32) : Int32
+  fun QueryFullProcessImageNameW(process : Void*, flags : Int32, name : UInt16*, size : Int32*) : Int32
+  fun GetLongPathNameW(short : UInt16*, long : UInt16*, size : UInt32) : UInt32
+end
+
+@[Link("ntdll")]
+lib LibNt
+  fun NtQueryInformationProcess(handle : Void*, kind : Int32, info : Void*, size : UInt32, returned : UInt32*) : Int32
+end
+
+def fail(why : String) : NoReturn
+  puts "crash FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+# Records the colour of each text drawn, with the calls.
+class ColorCanvas < RecordCanvas
+  getter inks : Array(Color) = [] of Color
+
+  pub def text(x : Float32, y : Float32, s : String, c : Color) : Nil
+    super
+    @inks << c
+  end
+
+  pub def text(x : Float32, y : Float32, s : String, c : Color, bold : Bool) : Nil
+    super
+    @inks << c
+  end
+end
+
+def same_color(a : Color, b : Color) : Bool
+  a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a
+end
+
+def pump(bw : BrowserWindow, what : String, ms : Int32 = 30000, &cond : -> Bool) : Nil
+  start = tick_ms
+  until cond.call
+    fail("still waiting for #{what} after #{ms // 1000} s") if tick_ms - start > ms
+    bw.window.step
+    sleep(10)
+  end
+end
+
+def settle(bw : BrowserWindow, ms : Int32) : Nil
+  start = tick_ms
+  while tick_ms - start < ms
+    bw.window.step
+    sleep(10)
+  end
+end
+
+def page_of(t : Tab) : WebView
+  p = t.page
+  fail("tab #{t.id} has no page") unless p
+  p
+end
+
+def loaded(bw : BrowserWindow, t : Tab, title : String) : Nil
+  pump(bw, "tab #{t.id} titled #{title}") { t.title == title && !t.loading && t.last_nav_ok == true }
+end
+
+# The page's answer to a script, as JSON; fails when it gives none within 5 s.
+def ask(bw : BrowserWindow, t : Tab, js : String, what : String) : String
+  got = [] of String
+  page_of(t).run_script(js) { |r| got << r; nil }
+  pump(bw, what, 5000) { got.size > 0 }
+  got[0]
+end
+
+def answers(bw : BrowserWindow, t : Tab, what : String) : Nil
+  expect(ask(bw, t, "6 * 7", what) == "42", "#{what}: a wrong answer")
+end
+
+def crash_page(bw : BrowserWindow, t : Tab) : Nil
+  page_of(t).devtools("Page.crash", "{}")
+  pump(bw, "tab #{t.id} to be crashed", 20000) { t.crashed }
+end
+
+def card_of(bw : BrowserWindow) : CrashCard
+  c = bw.frame.page.cover
+  fail("no cover over the page area") unless c
+  c.as(CrashCard)
+end
+
+# --- the crashed tab ---
+
+def crashing(bw : BrowserWindow, a : Tab, b : Tab) : Nil
+  bw.activate(b.id)
+  bw.window.ui.focus(bw.address_box)
+  bw.address_box.select_all
+  bw.window.inject TextInput.new("typed in b")
+  expect(bw.address_text == "typed in b", "the box shows #{bw.address_text.inspect}")
+  bw.activate(a.id)
+  expect(bw.frame.page.cover.nil?, "a card shows over a working page")
+  crash_page(bw, a)
+  expect(bw.frame.page.cover == card_of(bw), "no card shows for the crashed active tab")
+  expect(!page_of(a).visible?, "the crashed tab's view is shown")
+  expect(a.spoken_name.ends_with?(", stopped working"), "spoken name #{a.spoken_name.inspect}")
+  expect(!b.crashed, "tab B crashed too")
+  expect(bw.window.ui.focused == card_of(bw).button, "the card's button does not have the focus")
+  # The card draws a bold title in the text colour and a muted line under it.
+  rc = ColorCanvas.new
+  card_of(bw).draw(rc)
+  palette = bw.title_bar.palette
+  words = rc.calls.select { |l| l.starts_with?("bold ") || l.starts_with?("text ") }.map { |l| l.split(',', 3)[2] }
+  expect(card_of(bw).button.label == "Reload", "the button reads #{card_of(bw).button.label.inspect}")
+  expect(words.size >= 2 && words[0] == "This page stopped working" && words[1] == "Its process ended. Other tabs are fine.", "the card says #{words}")
+  expect(rc.calls.select { |l| l.starts_with?("bold ") }.size == 1 && rc.calls.select { |l| l.starts_with?("bold ") }[0].ends_with?(words[0]), "the title is not the one bold line: #{rc.calls}")
+  expect(rc.inks.size >= 2 && same_color(rc.inks[0], palette.text) && same_color(rc.inks[1], palette.muted), "the card's text colours are not the text and muted ones")
+  # B is unaffected and keeps its typed text.
+  bw.activate(b.id)
+  expect(bw.frame.page.cover.nil?, "the card stays over tab B")
+  expect(page_of(b).visible? && !b.crashed, "tab B's page is not shown")
+  answers(bw, b, "tab B")
+  expect(bw.address_text == "typed in b", "tab B's box shows #{bw.address_text.inspect}")
+  expect(ask(bw, b, "window.mark", "tab B's own page") == "7", "tab B is not its own page")
+  bw.activate(a.id)
+  expect(bw.frame.page.cover == card_of(bw) && a.crashed, "the card is gone on coming back to A")
+  puts "a crashed page shows its card, hides its view and leaves the other tab alone"
+
+  bw.window.inject(KeyDown.new(Key::Enter, Mods.new))
+  pump(bw, "Enter to reload A", 5000) { !a.crashed }
+  expect(bw.frame.page.cover.nil?, "the card stays after Reload")
+  expect(page_of(a).visible?, "A's view stays hidden after Reload")
+  pump(bw, "A's page to answer", 10000) { !page_of(a).loading? }
+  answers(bw, a, "A after Enter")
+  expect(ask(bw, a, "location.href", "A's address") == "\"#{A_URL}\"", "A reloaded another page")
+
+  crash_page(bw, a)
+  card_of(bw).button.choose
+  expect(!a.crashed && bw.frame.page.cover.nil?, "the Reload button did not clear the crash")
+  pump(bw, "A's page to answer", 10000) { !page_of(a).loading? }
+  answers(bw, a, "A after the button")
+  puts "Enter and the Reload button reload the page and bring it back"
+end
+
+def shared_renderer(bw : BrowserWindow, a : Tab) : Nil
+  page_of(a).navigate(OPENER)
+  loaded(bw, a, "opener")
+  before = bw.tabs.size
+  PageClick.click_until(bw, a, "left", "the tab opened by the page") { bw.tabs.size == before + 1 }
+  child = bw.active_tab
+  expect(child != a, "the new tab was not shown")
+  pump(bw, "the child's page") { child.title == "b" && !child.loading }
+  crash_page(bw, a)
+  pump(bw, "the child to crash with its opener", 5000) { child.crashed }
+  expect(bw.frame.page.cover == card_of(bw), "the crashed child shows no card")
+  bw.pages.reload_crashed(child)
+  bw.activate(a.id)
+  bw.pages.reload_crashed(a)
+  expect(!a.crashed && !child.crashed, "a tab is still crashed after Reload")
+  pump(bw, "A's page", 10000) { !page_of(a).loading? }
+  answers(bw, a, "the opener")
+  bw.activate(child.id)
+  pump(bw, "the child's page", 10000) { !page_of(child).loading? }
+  answers(bw, child, "the child")
+  bw.close_tab(child.id)
+  bw.activate(a.id)
+  puts "a tab opened by the crashed page crashes with it, and reloads"
+end
+
+def held_dialog(bw : BrowserWindow, a : Tab, b : Tab) : Nil
+  page_of(a).navigate(ASK)
+  pump(bw, "the ask page", 30000) { a.title == "ask" && !a.loading }
+  PageClick.click_until(bw, a, "left", "the confirm") { !a.dialogs.empty? }
+  crash_page(bw, a)
+  expect(a.dialogs.empty?, "the dropped dialog stayed in the tab")
+  bw.pages.reload_crashed(a)
+  pump(bw, "A's page", 10000) { !page_of(a).loading? }
+  answers(bw, a, "A after a crash with a held dialog")
+  bw.activate(b.id)
+  answers(bw, b, "B after a crash with a held dialog")
+  bw.activate(a.id)
+  puts "a held confirm is dropped by the crash and the browser lives on"
+end
+
+def held_permission(bw : BrowserWindow, a : Tab, b : Tab) : Nil
+  page_of(a).navigate(HOST + "where.html")
+  pump(bw, "the permission card") { a.title == "where" && !bw.site_permission.nil? }
+  id = a.permissions[0].id
+  crash_page(bw, a)
+  expect(a.permissions.empty? && bw.site_permission.nil?, "the crashed page's permission card stayed: #{a.permissions.size} requests")
+  expect(!permission_held?(page_of(a), id), "the shim holds the crashed page's request")
+  expect(bw.frame.page.cover == card_of(bw), "no card shows for the crashed tab")
+  bw.pages.reload_crashed(a)
+  pump(bw, "the reloaded page's own card") { !page_of(a).loading? && !bw.site_permission.nil? }
+  page_of(a).navigate(A_URL)
+  loaded(bw, a, "a")
+  expect(bw.site_permission.nil?, "the card stayed over the next page")
+  answers(bw, b, "B after a crash with a permission card")
+  puts "a crashed page's permission card goes with it, and the reloaded page asks again"
+end
+
+def failed_view(bw : BrowserWindow) : Nil
+  good = bw.pages.env
+  bw.pages.env = WebEnv.new(nil)
+  t = bw.new_tab(B_URL)
+  expect(t.crashed && t.page.nil? && t.creating.nil?, "a view that failed leaves the tab crashed=#{t.crashed} creating=#{!t.creating.nil?}")
+  expect(bw.frame.page.cover == card_of(bw), "no card for a tab without a view")
+  bw.pages.env = good
+  bw.pages.reload_crashed(t)
+  expect(!t.crashed, "Reload left the tab crashed")
+  pump(bw, "the new view's page", 20000) { t.title == "b" && !t.loading }
+  answers(bw, t, "the tab whose view was made again")
+  bw.close_tab(t.id)
+  puts "a later view that cannot be made is a crashed tab, and Reload makes it again"
+end
+
+# A click on the tab's page asks for a window; the request is taken by the test, and
+# the page's later requests go to the window again.
+def held_request(bw : BrowserWindow, t : Tab) : NewWindowRequest
+  got = [] of NewWindowRequest
+  p = page_of(t)
+  p.on_new_window { |r| got << r; nil }
+  bw.activate(t.id)
+  t.opened_at.clear
+  bw.router.opened_at.clear
+  settle(bw, 100)
+  PageClick.click_until(bw, t, "left", "the held request") { got.size > 0 }
+  p.on_new_window { |r| bw.new_window(t, r); nil }
+  t.opened_at.clear
+  bw.router.opened_at.clear
+  got[0]
+end
+
+# The opener's renderer crashes while the window asked for has no view yet: the request
+# is blocked, the tab it was for is an empty new tab or the popup window is closed, and
+# the browser lives.
+def opener_crashes_early(bw : BrowserWindow, a : Tab, b : Tab) : Nil
+  page_of(a).navigate(OPENER)
+  loaded(bw, a, "opener")
+  req = held_request(bw, a)
+  before = bw.tabs.size
+  WebView.hold_creation
+  bw.new_window(a, req)
+  expect(bw.tabs.size == before + 1, "the request made #{bw.tabs.size - before} tabs")
+  child = bw.tabs.tabs.find { |t| t.opener_id == a.id && t != a }
+  fail("no tab for the request") unless child
+  expect(!child.creating.nil? && child.page.nil? && !req.blocked?, "the tab's view is not being made")
+  crash_page(bw, a)
+  expect(req.blocked?, "the request of the crashed page was not blocked")
+  WebView.release_creation
+  pump(bw, "the tab's view", 20000) { !child.page.nil? && !page_of(child).loading? }
+  settle(bw, 300)
+  expect(shown_title(child.title).empty? && child.committed.empty? && child.typed_url.nil?, "the tab is not empty: title #{child.title.inspect}, committed #{child.committed.inspect}")
+  bw.activate(b.id)
+  answers(bw, b, "tab B after the opener crashed with a held tab request")
+  bw.close_tab(child.id)
+  bw.activate(a.id)
+  bw.pages.reload_crashed(a)
+  pump(bw, "A's page", 10000) { !page_of(a).loading? }
+
+  page_of(a).navigate(HOST + "popup.html")
+  pump(bw, "the popup page") { a.title == "popup" && !a.loading }
+  req = held_request(bw, a)
+  WebView.hold_creation
+  bw.new_window(a, req)
+  expect(bw.popups.size == 1, "the request made #{bw.popups.size} popup windows")
+  pw = bw.popups[0]
+  crash_page(bw, a)
+  expect(req.blocked?, "the popup's request of the crashed page was not blocked")
+  pump(bw, "the popup window to close", 5000) { pw.closed? }
+  WebView.release_creation
+  settle(bw, 300)
+  expect(bw.popups.empty?, "the popup window stayed")
+  bw.activate(b.id)
+  answers(bw, b, "tab B after the opener crashed with a held popup request")
+  bw.activate(a.id)
+  bw.pages.reload_crashed(a)
+  pump(bw, "A's page", 10000) { !page_of(a).loading? }
+  answers(bw, a, "A after the held requests")
+  puts "a request held when its opener's renderer crashes is blocked: the tab is empty, the popup closes, the browser lives"
+end
+
+# --- the stopped engine ---
+
+# The command line of a process, or "".
+def command_line(handle : Void*) : String
+  buf = Array(UInt16).new(8192, 0_u16)
+  got = 0_u32
+  return "" unless LibNt.NtQueryInformationProcess(handle, PROCESS_COMMAND_LINE, buf.to_unsafe.as(Void*), (buf.size * 2).to_u32, pointerof(got)) >= 0
+  # A UNICODE_STRING (length, capacity, padding, pointer: 16 bytes) and its text.
+  from_wide(buf.to_unsafe + 8, buf[0].to_i32 // 2)
+end
+
+def image_of(handle : Void*) : String
+  buf = Array(UInt16).new(1024, 0_u16)
+  size = 1024
+  return "" unless LibCrash.QueryFullProcessImageNameW(handle, 0, buf.to_unsafe, pointerof(size)) != 0
+  from_wide(buf.to_unsafe, size)
+end
+
+# The path with its 8.3 short names (RUNNER~1) spelled out, lower case with backslashes,
+# so two spellings of one folder compare equal. A path that does not exist stays as given.
+def long_path(path : String) : String
+  src = wide(path.gsub('/', '\\'))
+  buf = Array(UInt16).new(2048, 0_u16)
+  n = LibCrash.GetLongPathNameW(src.to_unsafe, buf.to_unsafe, 2048_u32)
+  text = n > 0_u32 && n < 2048_u32 ? from_wide(buf.to_unsafe, n.to_i32) : path
+  text.downcase.gsub('/', '\\')
+end
+
+# The user data folder a command line names, as a long path, or "".
+def data_dir_of(command : String) : String
+  marker = "--user-data-dir="
+  at = command.downcase.index(marker)
+  return "" unless at
+  rest = command[at + marker.size, command.size - at - marker.size]
+  quoted = rest.starts_with?('"')
+  rest = rest[1, rest.size - 1] if quoted
+  stop = rest.index(quoted ? '"' : ' ')
+  long_path(stop ? rest[0, stop] : rest)
+end
+
+# Ends the browser process pid, but only when it is a WebView2 process started with this
+# test's own user data folder; fails the test otherwise.
+def terminate(pid : UInt32, data_dir : String) : Nil
+  fail("the page has no browser process") if pid == 0_u32
+  h = LibCrash.OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+  fail("process #{pid} cannot be opened") if h.address == 0
+  image = image_of(h).downcase
+  theirs = data_dir_of(command_line(h))
+  mine = long_path(data_dir)
+  unless image.ends_with?("\\msedgewebview2.exe") && !theirs.empty? && theirs.includes?(mine)
+    LibCrash.CloseHandle(h)
+    fail("process #{pid} is #{image} and not this test's browser, left alone")
+  end
+  LibCrash.TerminateProcess(h, 1)
+  LibCrash.CloseHandle(h)
+end
+
+# The engine stops while a tab's view is being made for its opener's request: after the
+# restart that tab is an empty new tab, which navigates nothing.
+def half_made(bw : BrowserWindow, a : Tab, b : Tab, data_dir : String) : Nil
+  bw.activate(a.id)
+  page_of(a).navigate(OPENER)
+  loaded(bw, a, "opener")
+  a.opened_at.clear
+  bw.router.opened_at.clear
+  before = bw.tabs.size
+  old = bw.pages.env
+  WebView.hold_creation
+  PageClick.click_until(bw, a, "left", "the tab opened by the page") { bw.tabs.size == before + 1 }
+  child = bw.active_tab
+  expect(child != a && !child.creating.nil? && child.page.nil?, "the new tab's view is not being made")
+  expect(child.title.starts_with?("Loading"), "the tab is titled #{child.title.inspect}")
+  terminate(page_of(a).browser_pid, data_dir)
+  pump(bw, "a new environment", 20000) { bw.pages.env != old && !bw.pages.env.nil? }
+  WebView.release_creation
+  pump(bw, "the new tab's live page", 20000) { !child.page.nil? && !page_of(child).loading? }
+  settle(bw, 300)
+  expect(child.typed_url.nil? && child.committed.empty? && shown_title(child.title).empty?, "the tab is not empty: title #{child.title.inspect}, committed #{child.committed.inspect}, typed #{child.typed_url.inspect}")
+  expect(ask(bw, child, "location.href", "the new tab's address").starts_with?("\"data:"), "the new tab navigated to another page")
+  answers(bw, child, "the new tab after the restart")
+  bw.close_tab(child.id)
+  bw.activate(a.id)
+  pump(bw, "A's live page", 20000) { !a.page.nil? && !page_of(a).loading? && a.title == "opener" }
+  answers(bw, a, "A after the restart with a half-made tab")
+  bw.activate(b.id)
+  pump(bw, "B's live page", 20000) { !b.page.nil? && !page_of(b).loading? && b.title == "b" }
+  answers(bw, b, "B after the restart with a half-made tab")
+  bw.activate(a.id)
+  puts "a tab whose view was being made when the engine stopped is an empty new tab after the restart"
+end
+
+def restarting(app : GoodnetApp, bw : BrowserWindow, a : Tab, b : Tab, data_dir : String) : Nil
+  # B holds typed text; a popup window is open when the engine stops; A is active.
+  bw.activate(b.id)
+  bw.window.ui.focus(bw.address_box)
+  bw.address_box.select_all
+  bw.window.inject TextInput.new("kept text")
+  bw.activate(a.id)
+  expect(b.draft == "kept text", "B's draft is #{b.draft.inspect}")
+  bw.activate(b.id)
+  expect(page_of(b).browser_pid != 0_u32, "no browser process")
+  bw.zoom_in
+  pump(bw, "B's zoom") { b.zoom_percent == 110 }
+  ids = bw.tabs.tabs.map { |t| t.id }
+  urls = bw.tabs.tabs.map { |t| t.committed }
+  old = bw.pages.env
+  bw.activate(a.id)
+  page_of(a).navigate(HOST + "popup.html")
+  pump(bw, "the popup page") { a.title == "popup" && !a.loading }
+  PageClick.click_until(bw, a, "left", "the popup window") { bw.popups.size == 1 }
+  popup = bw.popups[0]
+  a_committed = HOST + "popup.html"
+  a_id = a.id
+
+  terminate(page_of(a).browser_pid, data_dir)
+  pump(bw, "a new environment", 20000) { bw.pages.env != old && !bw.pages.env.nil? }
+  expect(popup.closed? && bw.popups.empty?, "the popup window stayed open")
+  pump(bw, "A's live page", 20000) { !a.page.nil? && !page_of(a).loading? && a.title == "popup" }
+  answers(bw, a, "A after the restart")
+  expect(a.id == a_id && bw.tabs.tabs.map { |t| t.id } == ids, "the tabs' ids changed")
+  expect(a.committed == a_committed && b.committed == urls[1], "the tabs' addresses changed: #{a.committed.inspect} #{b.committed.inspect}")
+  expect(ask(bw, a, "location.href", "A's address") == "\"#{a_committed}\"", "A loaded another page")
+  expect(b.page.nil?, "B has a page before it is shown")
+  expect(b.draft == "kept text", "B's draft is #{b.draft.inspect}")
+  bw.activate(b.id)
+  expect(bw.address_text == "kept text", "B's box shows #{bw.address_text.inspect}")
+  pump(bw, "B's page", 20000) { !b.page.nil? && !page_of(b).loading? && b.title == "b" }
+  answers(bw, b, "B after the restart")
+  expect(b.zoom_percent == 110 && bw.zoom_percent == 110, "B is at #{b.zoom_percent} %, its page at #{bw.zoom_percent} %")
+  expect(bw.address_text == "kept text", "B's box shows #{bw.address_text.inspect} after its page loaded")
+  expect(ask(bw, b, "location.href", "B's address") == "\"#{B_URL}\"", "B loaded another page")
+  bw.activate(a.id)
+  puts "the engine restarts: same tabs, ids, addresses and typed text, a live active page, popups closed"
+
+  # The stop with a half-made tab was the first; one fewer follows within the window.
+  (RESTART_LIMIT - 2).times do
+    before = bw.pages.env
+    terminate(page_of(a).browser_pid, data_dir)
+    pump(bw, "another new environment", 20000) { bw.pages.env != before && !bw.pages.env.nil? }
+    pump(bw, "A's page again", 20000) { !a.page.nil? && !page_of(a).loading? && a.title == "popup" }
+    answers(bw, a, "A after a later restart")
+  end
+
+  # One stop too many.
+  told = [] of String
+  BrowserWindow.on_failure { |text| told << text; nil }
+  terminate(page_of(a).browser_pid, data_dir)
+  pump(bw, "the start failure", 20000) { told.size > 0 }
+  expect(told[0] == start_failure(WebEnv.runtime_version, "the browser engine kept stopping"), "failure text #{told[0].inspect}")
+  expect(told.size == 1, "#{told.size} failures reported")
+  GoodnetApp.restart_window_ms = RESTART_WINDOW_MS
+  puts "#{RESTART_LIMIT} restarts within a minute work; the next stop reports a failed start"
+end
+
+def main : Int32
+  HeldKeys.fake = [] of Int32
+  dir = File.join(Dir.tempdir, "goodnet-test-#{Random.rand(1_000_000_000)}")
+  pages = File.join(dir, "pages")
+  data = File.join(dir, "data")
+  Dir.mkdir_p(pages)
+  PAGES.each { |p| File.write(File.join(pages, p[0]), p[1]) }
+  WebView.map_host("gn.test", pages)
+  app = GoodnetApp.new(data, ThemeChoice::Light, -> { false })
+  # Every stop of this test counts towards the restart limit, however slow the machine.
+  GoodnetApp.restart_window_ms = 3_600_000_i64
+  bw = app.open(A_URL)
+  a = bw.active_tab
+  loaded(bw, a, "a")
+  b = bw.new_tab(B_URL)
+  loaded(bw, b, "b")
+  settle(bw, 300)
+
+  crashing(bw, a, b)
+  shared_renderer(bw, a)
+  held_dialog(bw, a, b)
+  held_permission(bw, a, b)
+  failed_view(bw)
+  opener_crashes_early(bw, a, b)
+  half_made(bw, a, b, data)
+  restarting(app, bw, a, b, data)
+
+  bw.window.after(20000) { fail("the window did not close"); nil }
+  LibWin.SendMessageW(bw.window.handle, WM_CLOSE, 0_u64, 0_i64)
+  app.run
+
+  HeldKeys.fake = nil
+  tries = 0
+  while Dir.exists?(dir) && tries < 40
+    Process.run("cmd.exe", ["/c", "rd", "/s", "/q", dir])
+    sleep(250) if Dir.exists?(dir)
+    tries += 1
+  end
+  puts "temp folder left behind: #{dir}" if Dir.exists?(dir)
+  puts "crash ok"
+  0
+end
+
+exit main

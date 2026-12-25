@@ -1,0 +1,198 @@
+# An address that does not load in a popup window (src/app/popup_window), with a server on this PC and an opener from https://gn.test/:
+# - goodnet's card is over the engine's page, as in a tab, and the bar and the title row stay; the smallest popup shows its text
+#   and its button whole, also for a site with a long name;
+# - Try again, by Enter and by the button, loads the page, which is shown then with window.opener kept;
+# - without a network it says so, and loads by itself when the network is back;
+# - a page that loads has no card, a page the site made for its error neither, nor a certificate problem;
+# - the window closes with its card up, also while it waits for the network.
+# Prints `popup error ok` and exits 0, or the reason and 1.
+
+@[Unsafe("sends key messages to the test window")]
+module tests/app/popup_error_test
+
+import github.com/tuntii/kilim/kilim/animation::{Motion, MotionLevel}
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import github.com/tuntii/kilim/kilim/testing::{RecordCanvas}
+import github.com/tuntii/kilim/kilim/win32::*
+import src/app/browser_window::{BrowserWindow}
+import src/app/popup_window::{PopupWindow}
+import src/frame/error_card::{ErrorCard}
+import src/frame/popup_bar::{POPUP_MIN_W, POPUP_MIN_H}
+import src/tabs/load_error::{ErrorKind}
+import src/web/network::{Network}
+import src/web/shim::{WV_EVENT_NAV_START, WV_EVENT_COMMIT, WV_EVENT_NAV_DONE}
+import tests/support/download_server::{DownloadServer}
+import tests/support/page_click::{PageClick}
+import tests/support/private_rig::{Rig}
+import tests/support/record_rig::{Folders, make_app, HOST}
+
+@[Link("user32")]
+lib LibPopupErrorTest
+  fun IsWindowVisible(hwnd : Void*) : Int32
+end
+
+THERE = "/html?b=%3Ctitle%3Ethere%3C%2Ftitle%3Ewords"
+
+def expect(ok : Bool, what : String) : Nil
+  Rig.expect(ok, what)
+end
+
+# A click on the opener's page opens a popup w x h with the address.
+def popup(bw : BrowserWindow, url : String, w : Int32, h : Int32) : PopupWindow
+  a = bw.active_tab
+  Rig.page_of(a).run_script("window.where = #{url.inspect}; window.size = 'width=#{w},height=#{h}'") { |_r| nil }
+  a.opened_at.clear
+  bw.router.opened_at.clear
+  before = bw.popups.size
+  PageClick.click_until(bw, a, "left", "a popup window") { bw.popups.size > before }
+  Rig.pump(bw, "a popup window") { bw.popups.size > before }
+  bw.popups[bw.popups.size - 1].as(PopupWindow)
+end
+
+# The card over the popup's page, nil while the page itself is shown.
+def card_of(pw : PopupWindow) : ErrorCard?
+  c = pw.error_card
+  c && pw.error_shown? && c.bounds.h > 0 && c.parent == pw.host.parent && !c.parent.nil? ? c : nil
+end
+
+def card(bw : BrowserWindow, pw : PopupWindow, kind : ErrorKind, what : String) : ErrorCard
+  Rig.pump(bw, "the card of #{what}") { !card_of(pw).nil? && !pw.tab.loading }
+  c = card_of(pw)
+  Rig.fail("no card of #{what}") unless c
+  expect(c.kind == kind, "#{what} is told as #{c.kind}, with #{c.code}")
+  expect(!page_shown?(pw), "the engine's page is still shown under the card of #{what}")
+  c
+end
+
+def page_shown?(pw : PopupWindow) : Bool
+  f = pw.pages.frame_handle
+  !f.nil? && LibPopupErrorTest.IsWindowVisible(f.ptr) != 0
+end
+
+# The card has room for its heading, all of what it says of the site, and the button, one under another.
+def whole(pw : PopupWindow, c : ErrorCard, what : String) : Nil
+  b = c.bounds
+  k = c.button.bounds
+  expect(k.x >= b.x && k.x + k.w <= b.x + b.w && k.h > 20 && k.y + k.h <= b.y + b.h, "#{what}: the button #{k} is not in the card #{b}")
+  # Laid out for the canvas it is read from.
+  r = RecordCanvas.new
+  c.layout(b, r)
+  k = c.button.bounds
+  c.draw(r)
+  texts = r.calls.select { |x| x.starts_with?("text") }
+  expect(texts.any? { |x| x.includes?(c.heading.split(' ')[0]) }, "#{what}: the card says #{texts}")
+  expect(c.text_bottom <= k.y, "#{what}: the text ends at #{c.text_bottom}, the button begins at #{k.y}")
+end
+
+def tries(bw : BrowserWindow, server : DownloadServer, dead : String) : Nil
+  pw = popup(bw, dead, 420, 340)
+  c = card(bw, pw, ErrorKind::Refused, "a site that refuses")
+  expect(c.said.includes?(dead[7, dead.size - 8]), "the card says #{c.said}")
+  whole(pw, c, "420 x 340")
+  expect(pw.bar.host.starts_with?("127.0.0.1") && !pw.bar.lock?, "the bar shows #{pw.bar.host.inspect}")
+  expect(pw.bar.bounds.y + pw.bar.bounds.h <= c.bounds.y, "the card covers the bar")
+  pw.close
+  expect(pw.closed?, "the window stays open with its card up")
+
+  server.down = true
+  pw = popup(bw, server.url(THERE), 420, 340)
+  c = card(bw, pw, ErrorKind::Dropped, "a site that breaks off")
+  expect(pw.window.ui.focused == c.button, "Try again has not the focus")
+  before = pw.tab.documents
+  LibWin.SendMessageW(pw.window.handle, WM_KEYDOWN, 0x0D_u64, 1_i64)
+  bare = 0
+  Rig.pump(bw, "the second try") { bare += 1 if card_of(pw).nil?; pw.tab.documents > before && !pw.tab.loading }
+  expect(bare == 0, "while it was tried again the card was gone #{bare} times")
+  server.down = false
+  card(bw, pw, ErrorKind::Dropped, "the second try").button.choose
+  Rig.pump(bw, "the page after Try again") { pw.tab.title == "there" && !pw.tab.loading }
+  Rig.settle(bw, 200)
+  expect(card_of(pw).nil? && page_shown?(pw) && pw.window.ui.focused.nil?, "the page loaded and the card is still there")
+  expect(Rig.ask(bw, pw.tab, "window.opener != null", "the opener") == "true", "the page lost its opener")
+  pw.close
+  puts "a popup's address that does not load has goodnet's card, and Try again loads it"
+end
+
+def smallest(bw : BrowserWindow, dead : String) : Nil
+  pw = popup(bw, dead, 50, 50)
+  c = card(bw, pw, ErrorKind::Refused, "a site that refuses, in the smallest popup")
+  expect(c.bounds.w == POPUP_MIN_W && c.bounds.h == POPUP_MIN_H, "the smallest popup's card is #{c.bounds}")
+  whole(pw, c, "the smallest popup")
+  c.show(ErrorKind::Refused, "sign-in.accounts.a-rather-long-name-of-a-site.example.com.tr", "ERR_CONNECTION_REFUSED", false)
+  Rig.settle(bw, 100)
+  whole(pw, c, "the smallest popup and a long name")
+  pw.close
+  puts "the smallest popup: the text and the button are whole"
+end
+
+def network(bw : BrowserWindow, server : DownloadServer) : Nil
+  Network.fake = false
+  Network.look_ms = 200
+  server.down = true
+  pw = popup(bw, server.url(THERE), 420, 340)
+  card(bw, pw, ErrorKind::Offline, "no network")
+  Rig.settle(bw, 700)
+  card(bw, pw, ErrorKind::Offline, "still no network")
+  server.down = false
+  Network.fake = true
+  Rig.pump(bw, "the page once the network is back", 6000) { pw.tab.title == "there" && !pw.tab.loading }
+  Rig.settle(bw, 200)
+  expect(card_of(pw).nil? && page_shown?(pw), "the page is there and the card too")
+  pw.close
+  Network.fake = false
+  server.down = true
+  pw = popup(bw, server.url(THERE), 420, 340)
+  card(bw, pw, ErrorKind::Offline, "no network, once more")
+  pw.close
+  Rig.settle(bw, 600)
+  Network.fake = true
+  server.down = false
+  puts "no network: the popup loads by itself when it is back, and closes while it waits"
+end
+
+def none(bw : BrowserWindow, server : DownloadServer) : Nil
+  pw = popup(bw, server.url("/no-such-page"), 420, 340)
+  Rig.pump(bw, "the site's own page for its error") { pw.tab.nav_committed && !pw.tab.loading }
+  Rig.settle(bw, 400)
+  expect(card_of(pw).nil? && page_shown?(pw), "a page the site made for its error is covered")
+  p = Rig.page_of(pw.tab)
+  url = server.url("/no-such-page")
+  n = p.started + 1
+  p.event(WV_EVENT_NAV_START, n, "")
+  p.event(WV_EVENT_COMMIT, -n, url)
+  p.cert_error(url)
+  p.event(WV_EVENT_NAV_DONE, n << 1, "-5 #{url}")
+  Rig.settle(bw, 900)
+  expect(card_of(pw).nil? && page_shown?(pw), "a certificate problem is covered by goodnet's card")
+  pw.close
+  puts "the site's own error page and a certificate problem have no card"
+end
+
+def main : Int32
+  Rig.name = "popup error"
+  HeldKeys.fake = [] of Int32
+  Motion.level = MotionLevel::Off
+  Network.fake = true
+  f = Folders.new("popup-error")
+  f.page("opener.html", "<!doctype html><title>opener</title><style>html,body{margin:0;height:100%}button{position:fixed;left:0;top:0;width:100%;height:100%;display:block}</style><button onclick=\"window.open(where, '', size)\">open</button>")
+  # A port where nobody listens: one that was just given back.
+  gone = DownloadServer.new
+  dead = gone.url("/")
+  gone.stop
+  app = make_app(f)
+  bw = app.open(HOST + "opener.html")
+  Rig.loaded(bw, bw.active_tab, "opener")
+  server = DownloadServer.new
+  group do |g|
+    server.start(g)
+    tries(bw, server, dead)
+    smallest(bw, dead)
+    network(bw, server)
+    none(bw, server)
+    server.stop
+  end
+  puts "popup error ok"
+  exit 0
+end
+
+exit main

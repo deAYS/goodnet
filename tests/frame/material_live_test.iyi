@@ -1,0 +1,536 @@
+# The window material changed while windows are open (a real page, off-screen windows). Every normal window goes to the
+# see-through surface and back, both ways and several times: it stays the same window, with its size, its tabs, its page
+# (never loaded again), the keyboard's place and an open menu, and Solid again it draws the very same pixels as before,
+# with nothing of its old surface left under the see-through one. A maximized, a minimized and a not yet shown window
+# take it too, a private one never does. Between Solid and a material the frame fades (a fake clock): 160 ms, 100 under
+# Reduced, not at all under Off, in a Remote Desktop session and for High Contrast; quick changes, a new size, another
+# setting, the window behind another one, a drag, a closing window and a new one during a fade all end right. A lost GPU device
+# leaves each window the surface it has.
+# Prints `material live ok` and exits 0, or the reason and 1.
+
+@[Unsafe("reads the test windows' pixels and state through the Win32 API")]
+module tests/frame/material_live_test
+
+import std/file::{File}
+import std/json::{Any}
+import github.com/tuntii/kilim/kilim/animation::{Motion, MotionLevel}
+import github.com/tuntii/kilim/kilim/canvas::{Color}
+import github.com/tuntii/kilim/kilim/clock::{Clock}
+import github.com/tuntii/kilim/kilim/d2d_device::{D2dDevice}
+import github.com/tuntii/kilim/kilim/event::*
+import github.com/tuntii/kilim/kilim/geom::{Rect}
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import github.com/tuntii/kilim/kilim/popup::{Popup}
+import github.com/tuntii/kilim/kilim/theme::{Theme}
+import github.com/tuntii/kilim/kilim/win32::*
+import github.com/tuntii/kilim/kilim/win_window::{WinWindow}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow, MATERIAL_FADE_MS}
+import src/app/native::{backdrop_attribute, high_contrast?, os_build}
+import src/app/placement::{Monitor, Place}
+import src/frame/main_menu::{MainMenu}
+import src/frame/material::{Material, frame_fill, material_supported?}
+import src/frame/palette::{ThemeChoice}
+import src/tabs/tab_events::{WindowKind}
+import src/web/web_view::{WebView}
+import tests/support/private_rig::{Rig}
+import tests/support/record_rig::{Folders}
+
+PERIOD = 10.0
+WM_SYSCOLORCHANGE_T = 0x0015_u32
+WM_SETTINGCHANGE_T = 0x001A_u32
+SW_SHOWMINNOACTIVE_T = 7
+SW_SHOWNOACTIVATE_T = 4
+WS_EX_NOREDIRECTIONBITMAP_T = 0x00200000_i64
+
+@[Link("user32")]
+lib LibLive
+  fun PrintWindow(hwnd : Void*, dc : Void*, flags : UInt32) : Int32
+  fun GetWindowRect(hwnd : Void*, r : LibWin::RectI*) : Int32
+end
+
+# What the test tells the app of the system.
+class System
+  property contrast : Bool = false
+  property remote : Bool = false
+  property transparency : Bool = true
+end
+
+def expect(ok : Bool, what : String) : Nil
+  Rig.expect(ok, what)
+end
+
+def rect_of(bw : BrowserWindow) : Tuple(Int32, Int32, Int32, Int32)
+  r = LibWin::RectI.new
+  LibLive.GetWindowRect(bw.window.handle, pointerof(r))
+  {r.left, r.top, r.right, r.bottom}
+end
+
+# The top of the client area, h pixels of it, as the compositor has it (PW_CLIENTONLY | PW_RENDERFULLCONTENT) but
+# without Windows' backdrop: see-through pixels lie on black. 0xRRGGBB.
+def top_of(bw : BrowserWindow, h : Int32 = 60) : Array(UInt32)
+  r = LibWin::RectI.new
+  LibWin.GetClientRect(bw.window.handle, pointerof(r))
+  w = r.right
+  screen = LibWin.GetDC(null)
+  mem = LibWin.CreateCompatibleDC(screen)
+  LibWin.ReleaseDC(null, screen)
+  bmi = LibWin::BitmapInfoHeader.new
+  bmi.size = 40_u32
+  bmi.width = w
+  bmi.height = -r.bottom
+  bmi.planes = 1_u16
+  bmi.bit_count = 32_u16
+  bits = null
+  dib = LibWin.CreateDIBSection(mem, pointerof(bmi), 0_u32, pointerof(bits), null, 0_u32)
+  old = LibWin.SelectObject(mem, dib)
+  WinWindow.wait_shown
+  Rig.fail("PrintWindow") if LibLive.PrintWindow(bw.window.handle, mem, 3_u32) == 0
+  src = bits.as(UInt32*)
+  pixels = Array(UInt32).new(w * h) { |i| src[i] & 0xFFFFFF_u32 }
+  LibWin.SelectObject(mem, old)
+  LibWin.DeleteObject(dib)
+  LibWin.DeleteDC(mem)
+  pixels
+end
+
+# A pixel of the title row, right of the tabs, in such a picture.
+def row_pixel(pixels : Array(UInt32)) : Color
+  w = pixels.size // 60
+  colour(pixels[8 * w + w * 3 // 5])
+end
+
+def colour(p : UInt32) : Color
+  Color.new(((p >> 16) & 0xFF_u32).to_u8, ((p >> 8) & 0xFF_u32).to_u8, (p & 0xFF_u32).to_u8, 255_u8)
+end
+
+def hex(c : Color) : String
+  "#" + ((c.r.to_u32 << 16) | (c.g.to_u32 << 8) | c.b.to_u32).to_s(16).rjust(6, '0')
+end
+
+def near?(a : Color, b : Color, by : Int32 = 2) : Bool
+  (a.r.to_i32 - b.r.to_i32).abs <= by && (a.g.to_i32 - b.g.to_i32).abs <= by && (a.b.to_i32 - b.b.to_i32).abs <= by
+end
+
+# The see-through colour on black.
+def on_black(c : Color) : Color
+  Theme.mix(Color.new(0_u8, 0_u8, 0_u8, 255_u8), Color.new(c.r, c.g, c.b, 255_u8), c.a.to_f32 / 255_f32)
+end
+
+def draw(bw : BrowserWindow) : Nil
+  4.times { bw.window.step }
+end
+
+def set(app : GoodnetApp, key : String, value : String) : Nil
+  expect(app.choose_setting(key, Any.new(value)), "#{key} #{value} was not saved")
+end
+
+def wear(app : GoodnetApp, m : String) : Nil
+  set(app, "appearance.material", m)
+end
+
+# The window is on the surface its material needs, asks Windows for its backdrop, and has no fade left.
+def worn(bw : BrowserWindow, m : Material, what : String) : Nil
+  expect(bw.material == m, "#{what}: the material is #{bw.material}")
+  canvas = bw.window.canvas
+  expect(bw.window.translucent? == !m.solid? && canvas.composition? == !m.solid?, "#{what}: the window is not on the surface of #{m}")
+  expect(canvas.alpha_mode == (m.solid? ? 3_u32 : 1_u32), "#{what}: the alpha mode is #{canvas.alpha_mode}")
+  want = m.solid? ? 0 : (m.mica? ? 2 : 3)
+  expect(backdrop_attribute(bw.window) == want, "#{what}: the backdrop attribute is #{backdrop_attribute(bw.window)}, not #{want}")
+  expect(!bw.window.still?, "#{what}: the picture of the solid frame is still there")
+end
+
+# Steps the loop a fake frame at a time until ms later.
+def run_for(bw : BrowserWindow, ms : Float64) : Nil
+  t = Clock.now_ms
+  stop = t + ms
+  while t < stop - 0.001
+    t += PERIOD
+    Clock.fake = t
+    bw.window.step
+  end
+end
+
+def open_app(f : Folders, sys : System) : GoodnetApp
+  HeldKeys.fake = [] of Int32
+  WebView.map_host("gn.test", f.pages)
+  app = GoodnetApp.new(File.join(f.root, "webview"), ThemeChoice::Light, -> { false }, -> { sys.remote }, -> { sys.contrast },
+    agent_root: f.agents, agent_downloads: File.join(f.root, "agent-downloads"), private_root: f.temp,
+    state_path: File.join(f.root, "keep", "state.json"), session_path: f.session, store_dir: f.store, settings_path: f.settings, downloads_folder: f.root)
+  app.notice = ->(_text : String) { nil }
+  app.monitor_source = -> { [Monitor.new("D1", 96, 0, 0, 1920, 1040, true)] }
+  app.place_applier = ->(_bw : BrowserWindow, _p : Place) { nil }
+  app.transparency = -> { sys.transparency }
+  app
+end
+
+# The same window, page and tabs through every change, and the same pixels when it is Solid again.
+def surfaces(app : GoodnetApp, bw : BrowserWindow, other : BrowserWindow, pv : BrowserWindow) : Nil
+  tab = bw.active_tab
+  page = Rig.page_of(tab)
+  Rig.ask(bw, tab, "window.kept = 7", "the page's mark")
+  bw.window.ui.focus(nil)
+  Rig.settle(bw, 200)
+  # Drawn whole, as it is after a change: text at the edge of a partial repaint can differ by a pixel.
+  bw.window.ui.repaint_all
+  draw(bw)
+  before = top_of(bw)
+  expect(near?(row_pixel(before), app.palette.frame), "the solid title row is #{hex(row_pixel(before))}, not the frame colour")
+  handle = bw.window.handle.address
+  place = rect_of(bw)
+  tabs = bw.tabs.tabs.map { |t| t.id }
+  expect((LibWin.GetWindowLongPtrW(bw.window.handle, -20) & WS_EX_NOREDIRECTIONBITMAP_T) != 0_i64, "the window is not made to change its surface")
+  expect((LibWin.GetWindowLongPtrW(pv.window.handle, -20) & WS_EX_NOREDIRECTIONBITMAP_T) == 0_i64, "a private window is made to change its surface")
+  menu = MainMenu.open(bw)
+  bw.window.ui.focus(bw.address_box)
+  [{"mica", Material::Mica}, {"solid", Material::Solid}, {"acrylic", Material::Acrylic}, {"mica", Material::Mica}, {"acrylic", Material::Acrylic}, {"solid", Material::Solid}, {"mica", Material::Mica}].each do |s|
+    wear(app, s[0])
+    worn(bw, s[1], s[0])
+    worn(other, s[1], "#{s[0]}, the other window")
+    worn(pv, Material::Solid, "#{s[0]}, the private window")
+    draw(bw)
+    expect(!Popup.current(bw.window).nil?, "#{s[0]} closed the open menu")
+    # With the last solid frame left under it, the row would have its colour still.
+    want = s[1].solid? ? app.palette.frame : on_black(frame_fill(app.palette, s[1]))
+    expect(near?(row_pixel(top_of(bw)), want, 3), "#{s[0]}: the title row is #{hex(row_pixel(top_of(bw)))} without a backdrop, not #{hex(want)}")
+  end
+  if p = Popup.current(bw.window)
+    p.close
+  end
+  expect(bw.window.ui.focused == bw.address_box, "the address box lost the keyboard")
+  expect(bw.window.handle.address == handle && !bw.window.closed? && bw.window.visible?, "it is another window")
+  expect(rect_of(bw) == place, "the window went from #{place} to #{rect_of(bw)}")
+  expect(bw.tabs.tabs.map { |t| t.id } == tabs && bw.active_tab == tab && Rig.page_of(tab) == page, "the tabs or the page are not the same")
+  expect(Rig.ask(bw, tab, "window.kept", "the page's mark again") == "7", "the page was loaded again")
+  wear(app, "solid")
+  bw.window.ui.focus(nil)
+  Rig.settle(bw, 300)
+  after = top_of(bw)
+  w = before.size // 60
+  differ = [] of String
+  before.each_with_index { |p, i| differ << "#{i % w},#{i // w} #{p.to_s(16)} is #{after[i].to_s(16)}" unless after[i] == p }
+  expect(differ.empty?, "Solid again, #{differ.size} pixels of the title row and the toolbar are not as they were: #{differ[0, 4]}")
+  puts "open windows go to every material and back, the same windows with the same pages, and Solid is as it was"
+end
+
+def states(app : GoodnetApp, bw : BrowserWindow) : Nil
+  # Maximized (by the command, which activates no window): it stays so, at its size.
+  LibWin.SendMessageW(bw.window.handle, WM_SYSCOMMAND, SC_MAXIMIZE, 0_i64)
+  draw(bw)
+  place = rect_of(bw)
+  wear(app, "acrylic")
+  worn(bw, Material::Acrylic, "maximized")
+  expect(bw.window.maximized? && rect_of(bw) == place, "the change took the window out of its maximized state")
+  LibWin.SendMessageW(bw.window.handle, WM_SYSCOMMAND, SC_RESTORE, 0_i64)
+  draw(bw)
+  expect(!bw.window.maximized?, "the window cannot be restored after the change")
+  expect(near?(row_pixel(top_of(bw)), on_black(frame_fill(app.palette, Material::Acrylic)), 3), "after a new size the title row is #{hex(row_pixel(top_of(bw)))}")
+
+  # Minimized: it stays so, and comes back right.
+  LibWin.ShowWindow(bw.window.handle, SW_SHOWMINNOACTIVE_T)
+  draw(bw)
+  wear(app, "solid")
+  expect(LibWin.IsIconic(bw.window.handle) != 0, "the change brought a minimized window back")
+  worn(bw, Material::Solid, "minimized")
+  wear(app, "mica")
+  worn(bw, Material::Mica, "minimized")
+  LibWin.ShowWindow(bw.window.handle, SW_SHOWNOACTIVATE_T)
+  draw(bw)
+  expect(near?(row_pixel(top_of(bw)), on_black(frame_fill(app.palette, Material::Mica)), 3), "back from minimized the title row is #{hex(row_pixel(top_of(bw)))}")
+
+  # Not shown yet: it is shown with the material chosen since.
+  hidden = app.open(nil, WindowKind::Normal, nil, true)
+  expect(!hidden.window.visible?, "the window made for a tab shows by itself")
+  wear(app, "solid")
+  wear(app, "acrylic")
+  hidden.show(false, false)
+  draw(hidden)
+  worn(hidden, Material::Acrylic, "shown after the change")
+  hidden.window.close
+  puts "maximized, minimized and not yet shown windows take the material"
+
+  # Of the opaque surface Windows keeps one pixel, in the corner: it has the frame's colour, in another theme too.
+  ["light", "dark", "light"].each do |mode|
+    set(app, "theme", mode)
+    draw(bw)
+    top = top_of(bw)
+    glass = on_black(frame_fill(app.palette, Material::Acrylic))
+    expect(near?(colour(top[0]), app.palette.frame, 3), "#{mode}: the corner pixel is #{hex(colour(top[0]))}, not #{hex(app.palette.frame)}")
+    expect(near?(colour(top[1]), glass, 3), "#{mode}: the pixel beside it is #{hex(colour(top[1]))}, not #{hex(glass)}")
+  end
+  puts "the one pixel left of the opaque surface has the frame's colour"
+
+  # The device was lost: each window gets its own kind of surface again.
+  ["acrylic", "solid"].each do |m|
+    wear(app, m)
+    D2dDevice.shared.lose
+    draw(bw)
+    expect(bw.window.canvas.attached?, "#{m}: no surface after a lost device")
+    worn(bw, m == "solid" ? Material::Solid : Material::Acrylic, "#{m} after a lost device")
+    set(app, "theme", "dark")
+    draw(bw)
+    corner = colour(top_of(bw)[0])
+    expect(near?(corner, app.palette.frame, 3), "#{m}: after a lost device the corner pixel is #{hex(corner)}, not #{hex(app.palette.frame)}")
+    set(app, "theme", "light")
+    draw(bw)
+  end
+  # Lost, and changed before a frame noticed.
+  D2dDevice.shared.lose
+  wear(app, "mica")
+  draw(bw)
+  worn(bw, Material::Mica, "changed with no device")
+  expect(near?(row_pixel(top_of(bw)), on_black(frame_fill(app.palette, Material::Mica)), 3), "changed with no device the title row is #{hex(row_pixel(top_of(bw)))}")
+  puts "a lost device leaves each window the surface of its material"
+end
+
+def fades(app : GoodnetApp, bw : BrowserWindow, sys : System) : Nil
+  Clock.fake_period = PERIOD
+  Clock.fake = 100000.0
+  Motion.level = MotionLevel::Off
+  wear(app, "solid")
+  draw(bw)
+  w = bw.window
+  Motion.level = MotionLevel::Full
+
+  # Solid to Mica: on the see-through surface at once, from under a picture of the solid frame.
+  wear(app, "mica")
+  expect(w.translucent? && bw.frame.material == Material::Mica && w.still_share == 1_f32, "0 ms into Mica: #{w.still_share} of the solid picture shows")
+  solid = app.palette.frame
+  glass = on_black(frame_fill(app.palette, Material::Mica))
+  w.step
+  expect(near?(row_pixel(top_of(bw)), solid), "0 ms into Mica the title row is #{hex(row_pixel(top_of(bw)))}, not #{hex(solid)} still")
+  run_for(bw, MATERIAL_FADE_MS / 2.0)
+  expect(w.still_share > 0_f32 && w.still_share < 1_f32, "halfway into Mica #{w.still_share} of the solid picture shows")
+  middle = row_pixel(top_of(bw))
+  expect(!near?(middle, solid, 10) && !near?(middle, glass, 10), "halfway into Mica the title row is #{hex(middle)}, not between #{hex(solid)} and #{hex(glass)}")
+  run_for(bw, MATERIAL_FADE_MS / 2.0)
+  worn(bw, Material::Mica, "the end of the fade into Mica")
+
+  # Back: the opaque surface comes when the picture covers it all.
+  wear(app, "solid")
+  expect(w.translucent? && bw.frame.material == Material::Mica && w.still? && w.still_share == 0_f32, "0 ms out of Mica: #{w.still_share} of the solid picture shows")
+  run_for(bw, MATERIAL_FADE_MS / 2.0)
+  expect(w.translucent? && w.still_share > 0_f32 && w.still_share < 1_f32, "halfway out of Mica #{w.still_share} of the solid picture shows")
+  run_for(bw, MATERIAL_FADE_MS / 2.0)
+  worn(bw, Material::Solid, "the end of the fade out of Mica")
+  expect(bw.frame.material == Material::Solid, "Solid again, the frame is drawn for #{bw.frame.material}")
+
+  # Mica to Acrylic is at once, as Windows changes its backdrop at once.
+  wear(app, "mica")
+  run_for(bw, MATERIAL_FADE_MS)
+  wear(app, "acrylic")
+  expect(!w.animating?, "Mica to Acrylic fades")
+  worn(bw, Material::Acrylic, "Acrylic after Mica")
+  puts "the frame fades between Solid and a material, and changes at once between the two materials"
+
+  # Quick changes: from where the picture is, to the last one chosen.
+  wear(app, "solid")
+  run_for(bw, 60.0)
+  share = w.still_share
+  wear(app, "mica")
+  expect(w.still_share == share && share > 0_f32, "the change of mind jumped from #{share} to #{w.still_share}")
+  run_for(bw, 60.0)
+  share = w.still_share
+  wear(app, "solid")
+  expect(w.still_share == share && share > 0_f32, "the second change of mind jumped from #{share} to #{w.still_share}")
+  run_for(bw, 30.0)
+  wear(app, "acrylic")
+  run_for(bw, 30.0)
+  wear(app, "mica")
+  run_for(bw, MATERIAL_FADE_MS)
+  worn(bw, Material::Mica, "after quick changes")
+  wear(app, "acrylic")
+  wear(app, "solid")
+  wear(app, "mica")
+  wear(app, "solid")
+  run_for(bw, MATERIAL_FADE_MS)
+  worn(bw, Material::Solid, "after quick changes back")
+  puts "quick changes end at the last choice"
+
+  # What ends a fade early leaves the window as the fade would have.
+  wear(app, "mica")
+  run_for(bw, 50.0)
+  LibWin.SetWindowPos(w.handle, null, 0, 0, 900, 640, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)
+  worn(bw, Material::Mica, "resized during the fade")
+  wear(app, "solid")
+  run_for(bw, 50.0)
+  LibWin.SetWindowPos(w.handle, null, 0, 0, 940, 660, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)
+  worn(bw, Material::Solid, "resized during the fade back")
+  wear(app, "mica")
+  run_for(bw, MATERIAL_FADE_MS)
+  wear(app, "solid")
+  run_for(bw, 50.0)
+  set(app, "theme", "dark")
+  worn(bw, Material::Solid, "a theme change during the fade")
+  wear(app, "mica")
+  run_for(bw, 50.0)
+  # As when Windows' own theme changes.
+  app.theme = ThemeChoice::Light
+  worn(bw, Material::Mica, "Windows' theme changed during the fade")
+  set(app, "theme", "light")
+  wear(app, "solid")
+  run_for(bw, 200.0)
+  wear(app, "mica")
+  run_for(bw, 50.0)
+  set(app, "layout", "compact")
+  worn(bw, Material::Mica, "a layout change during the fade")
+  set(app, "layout", "standard")
+  run_for(bw, 400.0)
+  puts "a new size, theme or layout during a fade ends it at its end"
+
+  # The device is lost halfway, and the one made for the last frame of the fade is lost at its first call.
+  ["mica", "solid"].each do |m|
+    wear(app, m)
+    run_for(bw, 50.0)
+    D2dDevice.shared.lose
+    run_for(bw, 50.0)
+    D2dDevice.shared.lose_in = 2
+    run_for(bw, MATERIAL_FADE_MS)
+    WinWindow.retry_ms = 1
+    sleep(5)
+    draw(bw)
+    worn(bw, m == "solid" ? Material::Solid : Material::Mica, "#{m}, with the device lost during the fade")
+    expect(bw.window.canvas.attached?, "#{m}: no surface after a device lost during the fade")
+  end
+  want = app.palette.frame
+  expect(near?(row_pixel(top_of(bw)), want), "after devices lost during fades the title row is #{hex(row_pixel(top_of(bw)))}")
+  puts "a device lost during a fade changes nothing of its end"
+
+  # Behind another window, left to Windows, the frame has its solid colours already: nothing to fade.
+  expect(app.choose_setting("appearance.material_behind", Any.new(false)), "the setting was not saved")
+  bw.activated(false)
+  wear(app, "solid")
+  expect(!w.animating?, "a window behind another one fades")
+  worn(bw, Material::Solid, "behind another window")
+  wear(app, "mica")
+  expect(!w.animating?, "a window behind another one fades into Mica")
+  worn(bw, Material::Mica, "Mica behind another window")
+  expect(bw.frame.material == Material::Solid, "behind another window the frame lets the backdrop through")
+  bw.activated(true)
+  expect(bw.frame.material == Material::Mica, "active again the frame has no backdrop")
+
+  # Shorter under Reduced, none under Off or in a Remote Desktop session.
+  Motion.level = MotionLevel::Reduced
+  wear(app, "solid")
+  run_for(bw, 50.0)
+  expect(w.translucent? && w.still_share > 0_f32, "Reduced has no fade")
+  run_for(bw, 50.0)
+  worn(bw, Material::Solid, "Reduced, after 100 ms")
+  Motion.level = MotionLevel::Off
+  wear(app, "mica")
+  expect(!w.animating?, "Off has a fade")
+  worn(bw, Material::Mica, "Off")
+  Motion.level = MotionLevel::Full
+  sys.remote = true
+  wear(app, "solid")
+  expect(!w.animating?, "a Remote Desktop session has a fade")
+  worn(bw, Material::Solid, "a Remote Desktop session")
+  sys.remote = false
+  puts "Reduced fades in 100 ms; Off, Remote Desktop and a window behind another one change at once"
+
+  # A window opened during a fade has the new material, and one closed during it goes quietly.
+  wear(app, "mica")
+  run_for(bw, 50.0)
+  late = app.open
+  draw(late)
+  worn(late, Material::Mica, "opened during the fade")
+  wear(app, "solid")
+  run_for(bw, 50.0)
+  late.window.close
+  run_for(bw, MATERIAL_FADE_MS)
+  worn(bw, Material::Solid, "after another window closed during the fade")
+
+  # A tab is held during the change: the drag goes on, and the frame changes at once.
+  2.times { bw.new_tab(nil) }
+  run_for(bw, 600.0)
+  strip = bw.title_bar.tabs
+  id = bw.active_tab.id
+  r = strip.final_rect(id)
+  Rig.fail("the active tab has no place") if r.nil?
+  at = r.as(Rect)
+  w.inject MouseMove.new(at.x + 40, at.y + at.h / 2)
+  w.inject MouseDown.new(at.x + 40, at.y + at.h / 2, MouseButton::Left)
+  w.inject MouseMove.new(at.x + 10, at.y + at.h / 2)
+  expect(strip.dragging?, "no tab is held")
+  wear(app, "mica")
+  worn(bw, Material::Mica, "with a tab held")
+  expect(strip.dragging?, "the change let go of the tab")
+  w.inject MouseUp.new(at.x + 10, at.y + at.h / 2, MouseButton::Left)
+  expect(bw.active_tab.id == id && bw.tabs.size == 3, "the drag lost a tab")
+  puts "windows opened or closed during a fade, and a held tab, are fine"
+end
+
+# High Contrast on and off again, and the transparency effects, with a material chosen before or meanwhile.
+def system_changes(app : GoodnetApp, bw : BrowserWindow, sys : System) : Nil
+  Motion.level = MotionLevel::Full
+  wear(app, "mica")
+  # The tab held before slides home meanwhile.
+  run_for(bw, 600.0)
+  expect(!bw.window.animating?, "something still moves")
+  sys.contrast = true
+  app.message(bw, WM_SYSCOLORCHANGE_T, 0_u64, 0_i64)
+  expect(app.high_contrast && !bw.window.animating?, "High Contrast does not come at once")
+  worn(bw, Material::Solid, "High Contrast")
+  opened = app.open
+  worn(opened, Material::Solid, "opened under High Contrast")
+  wear(app, "acrylic")
+  worn(bw, Material::Solid, "Acrylic chosen under High Contrast")
+  sys.contrast = false
+  app.message(bw, WM_SYSCOLORCHANGE_T, 0_u64, 0_i64)
+  expect(!bw.window.animating?, "out of High Contrast fades")
+  worn(bw, Material::Acrylic, "out of High Contrast")
+  worn(opened, Material::Acrylic, "opened under High Contrast, then out of it")
+  expect(bw.frame.material == Material::Acrylic, "out of High Contrast the frame is drawn for #{bw.frame.material}")
+  opened.window.close
+  puts "High Contrast makes the windows Solid, and out of it they have the material chosen"
+
+  sys.transparency = false
+  app.message(bw, WM_SETTINGCHANGE_T, 0_u64, 0_i64)
+  wear(app, "solid")
+  wear(app, "mica")
+  expect(bw.frame.material == Material::Solid && !bw.window.animating?, "without transparency effects Mica shows")
+  expect(backdrop_attribute(bw.window) == 1, "without transparency effects the window asks for backdrop #{backdrop_attribute(bw.window)}")
+  sys.transparency = true
+  app.message(bw, WM_SETTINGCHANGE_T, 0_u64, 0_i64)
+  expect(bw.frame.material == Material::Mica, "the transparency effects came back and the frame is solid")
+  worn(bw, Material::Mica, "with transparency effects again")
+  puts "without transparency effects the frame keeps its solid colours through a change"
+end
+
+def main : Int32
+  Rig.name = "material live"
+  if high_contrast? || !material_supported?(os_build)
+    puts "material live skipped: no window material on this Windows or theme"
+    puts "material live ok"
+    return 0
+  end
+  f = Folders.new("material-live")
+  f.page("a.html", "<!doctype html><title>a</title><p>a")
+  sys = System.new
+  app = open_app(f, sys)
+  bw = app.open("https://gn.test/a.html")
+  Rig.loaded(bw, bw.active_tab, "a")
+  other = app.open
+  pv = app.open(nil, WindowKind::Private)
+  surfaces(app, bw, other, pv)
+  pv.window.close
+  other.window.close
+  states(app, bw)
+  bw.window.close
+
+  one = app.open
+  draw(one)
+  fades(app, one, sys)
+  system_changes(app, one, sys)
+  # Closed in the middle of a fade: nothing is left to run on it.
+  wear(app, "solid")
+  run_for(one, 50.0)
+  one.window.close
+  Clock.fake = Clock.now_ms + 500.0
+  one.window.step
+  puts "a window closed during its fade is gone"
+  puts "material live ok"
+  0
+end
+
+exit main

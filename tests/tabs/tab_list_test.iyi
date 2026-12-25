@@ -1,0 +1,306 @@
+# Tab records, a window's tab list and the tab event stream, without a page engine: ids
+# increase and are never reused; adding, moving, activating and removing tabs keep the
+# pinned tabs first and emit one event each; a tab's change is one Updated event, none
+# when nothing changed; an event emitted by a listener reaches every listener after the
+# current one, a listener added meanwhile does not get the current one, and one removed
+# meanwhile is skipped; pinning moves a listed tab to its run; muted and audible emit;
+# a tab's address and title are cut to their caps, and its draft goes when its address
+# changes. A closing tab's successor is its opener when it opened active and no other
+# tab was shown since, else its right neighbour, else its left one.
+# Prints `tab_list ok` and exits 0, or the reason and 1.
+
+module tests/tabs/tab_list_test
+
+import src/tabs/tab::{Tab, MutedReason, URL_CAP, TITLE_CAP}
+import src/tabs/tab_events::{TabEvent, TabEventKind, TabEvents, TabField, TabIds}
+import src/tabs/tab_list::{TabList}
+
+def fail(why : String) : NoReturn
+  puts "tab_list FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def show(e : TabEvent) : String
+  "#{e.kind} tab #{e.tab_id} window #{e.window_id} index #{e.index} from #{e.from_index} field #{e.field} previous #{e.previous_id} closing #{e.window_closing}"
+end
+
+def expect_event(got : TabEvent?, want : TabEvent, what : String) : Nil
+  fail("#{what}: no event") unless got
+  fail("#{what}: got #{show(got)}, want #{show(want)}") unless got == want
+end
+
+# Page-supplied text is cut: an address to URL_CAP characters, a title to TITLE_CAP.
+def check_caps : Nil
+  long = "https://a.example/" + "x" * 10000
+  t = Tab.new(1, long)
+  expect(t.url == long, "the start address given was cut to #{t.url.size} characters")
+  t.url = long
+  expect(t.url.size == URL_CAP && t.url == long[0, URL_CAP], "a reported address of #{long.size} characters kept #{t.url.size}")
+  t.title = "z" * 5000
+  expect(t.title.size == TITLE_CAP, "a title of 5000 characters kept #{t.title.size}")
+  changes = 0
+  t.on_change = ->(_t : Tab, _f : TabField) { changes += 1; nil }
+  t.title = "z" * 6000
+  expect(changes == 0, "a title the same once cut was told as a change")
+  t.draft = "typed"
+  t.url = "https://b.example/"
+  expect(t.draft.nil?, "the draft stayed when the address changed")
+  puts "caps: addresses to #{URL_CAP}, titles to #{TITLE_CAP} characters; a new address drops the draft"
+end
+
+# Pinning a listed tab moves it to the end of the pinned run, unpinning to the start of
+# the others; Updated comes first, then Moved when the index changed.
+def check_pinning : Nil
+  events = [] of TabEvent
+  id = TabEvents.listen { |e| events << e if e.window_id == 8; nil }
+  list = TabList.new(8)
+  t1 = list.add(Tab.new(8))
+  t2 = list.add(Tab.new(8))
+  t3 = list.add(Tab.new(8))
+  count = events.size
+  t3.pinned = true
+  expect(list.tabs.map(&.id) == [t3.id, t1.id, t2.id], "after pinning the last tab: #{list.tabs.map(&.id)}")
+  expect(events.size == count + 2, "#{events.size - count} events for pinning the last tab")
+  expect_event(events[count], TabEvent.new(TabEventKind::Updated, t3.id, 8, 2, field: TabField::Pinned), "pin t3")
+  expect_event(events[count + 1], TabEvent.new(TabEventKind::Moved, t3.id, 8, 0, from_index: 2), "pin t3 moves it")
+  t2.pinned = true
+  expect(list.tabs.map(&.id) == [t3.id, t2.id, t1.id], "a second pinned tab is not at the end of the pinned run: #{list.tabs.map(&.id)}")
+  expect_event(events.last?, TabEvent.new(TabEventKind::Moved, t2.id, 8, 1, from_index: 2), "pin t2 moves it")
+  count = events.size
+  t3.pinned = false
+  expect(list.tabs.map(&.id) == [t2.id, t3.id, t1.id], "an unpinned tab is not first of the others: #{list.tabs.map(&.id)}")
+  expect(events.size == count + 2, "#{events.size - count} events for unpinning")
+  expect_event(events[count], TabEvent.new(TabEventKind::Updated, t3.id, 8, 0, field: TabField::Pinned), "unpin t3")
+  expect_event(events[count + 1], TabEvent.new(TabEventKind::Moved, t3.id, 8, 1, from_index: 0), "unpin t3 moves it")
+  count = events.size
+  t2.pinned = false
+  expect(list.tabs.map(&.id) == [t2.id, t3.id, t1.id] && list.pinned_count == 0, "unpinning the only pinned tab moved it: #{list.tabs.map(&.id)}")
+  expect(events.size == count + 1 && events[count].kind == TabEventKind::Updated, "a pin change in place is not one Updated")
+  TabEvents.unlisten(id)
+  puts "pin: to the end of the pinned run, unpin: to the start of the others, Moved after Updated"
+end
+
+# Muting and sound are one Updated each, none when nothing changed.
+def check_sound : Nil
+  events = [] of TabEvent
+  id = TabEvents.listen { |e| events << e if e.window_id == 10; nil }
+  list = TabList.new(10)
+  t = list.add(Tab.new(10))
+  count = events.size
+  t.muted = MutedReason::User
+  t.muted = MutedReason::User
+  expect(t.muted == MutedReason::User, "muted is #{t.muted}")
+  t.muted = nil
+  muted = events[count..].count { |e| e.field == TabField::Muted }
+  expect(muted == 2 && t.muted.nil?, "#{muted} muted updates for two changes")
+  expect_event(events.last?, TabEvent.new(TabEventKind::Updated, t.id, 10, 0, field: TabField::Muted), "unmute")
+  count = events.size
+  t.audible = true
+  t.audible = true
+  t.audible = false
+  audible = events[count..].count { |e| e.field == TabField::Audible }
+  expect(audible == 2 && !t.audible, "#{audible} audible updates for two changes")
+  TabEvents.unlisten(id)
+  puts "muted and audible: one update per change"
+end
+
+# Every event of a private tab says so, and none of a normal tab does.
+def check_private : Nil
+  events = [] of TabEvent
+  id = TabEvents.listen { |e| events << e if e.window_id == 12; nil }
+  list = TabList.new(12)
+  priv = list.add(Tab.new(12, "", nil, true))
+  plain = list.add(Tab.new(12))
+  list.activate(priv.id)
+  priv.title = "t"
+  list.move(plain.id, 0)
+  list.remove(priv.id)
+  expect(events.size >= 6, "#{events.size} events")
+  events.each do |e|
+    want = e.tab_id == priv.id
+    expect(e.private == want, "#{e.kind} of tab #{e.tab_id} says private #{e.private}")
+  end
+  TabEvents.unlisten(id)
+  puts "tab events say whether the tab is private"
+end
+
+def expect_successor(list : TabList, t : Tab, want : Tab?, what : String) : Nil
+  got = list.successor(t.id)
+  fail("#{what}: the successor is #{got ? got.id : "none"}, want #{want ? want.id : "none"}") unless got == want
+end
+
+def check_successor : Nil
+  list = TabList.new(11)
+  a = list.add(Tab.new(11))
+  list.activate(a.id)
+  c = list.add(Tab.new(11))
+  # A opens B next to it, shown as it opens.
+  b = list.add(Tab.new(11, "", a.id), 1)
+  list.activate(b.id, opened: true)
+  expect(b.return_to == a.id, "B opened active from A returns to #{b.return_to}")
+  expect_successor(list, b, a, "A opens B")
+  # A tab opened from no tab has no opener to go back to.
+  list.activate(c.id, opened: true)
+  expect(b.return_to.nil? && c.return_to.nil?, "showing C left return_to #{b.return_to}, #{c.return_to}")
+  list.activate(b.id)
+  expect(b.return_to.nil?, "B shown again returns to #{b.return_to}")
+  expect_successor(list, b, c, "A opens B, then B -> C -> B")
+  # B opened again from A, A then gone: the right neighbour.
+  list.activate(a.id)
+  list.activate(b.id, opened: true)
+  list.remove(a.id)
+  expect_successor(list, b, c, "B's opener closed")
+  expect_successor(list, c, b, "the last tab of the strip")
+  list.remove(c.id)
+  expect_successor(list, b, nil, "the only tab")
+  expect(list.successor(999).nil?, "a tab not in the list has a successor")
+  # The chain survives closes: A opens B opens C, closing C shows B, closing B shows A.
+  chain = TabList.new(12)
+  ca = chain.add(Tab.new(12))
+  chain.activate(ca.id)
+  cb = chain.add(Tab.new(12, "", ca.id), 1)
+  chain.activate(cb.id, opened: true)
+  cc = chain.add(Tab.new(12, "", cb.id), 2)
+  chain.activate(cc.id, opened: true)
+  expect_successor(chain, cc, cb, "A opens B opens C")
+  chain.activate(cb.id, closing: true)
+  chain.remove(cc.id)
+  expect(cb.return_to == ca.id, "B returns to #{cb.return_to} after C closed")
+  expect_successor(chain, cb, ca, "C closed, then B")
+  chain.activate(ca.id)
+  chain.activate(cb.id)
+  expect(cb.return_to.nil?, "a plain switch left B returning to #{cb.return_to}")
+  puts "successor: the opener until another tab is shown, else right, else left"
+end
+
+def main : Int32
+  events = [] of TabEvent
+  id = TabEvents.listen { |e| events << e if e.window_id == 1; nil }
+
+  a = Tab.new(1)
+  b = Tab.new(1)
+  c = Tab.new(1)
+  expect(a.id < b.id && b.id < c.id, "tab ids #{a.id}, #{b.id}, #{c.id} do not increase")
+  expect(a.window_id == 1 && a.profile == "default" && a.url == "" && a.title == "" && a.status == "complete",
+    "a new tab is #{a.window_id} #{a.profile} #{a.url.inspect} #{a.title.inspect} #{a.status}")
+  w1 = TabIds.next_window
+  w2 = TabIds.next_window
+  expect(w1 >= 1 && w2 > w1, "window ids #{w1}, #{w2} do not increase from 1")
+
+  list = TabList.new(1)
+  list.add(a)
+  list.add(b)
+  list.add(c, 1)
+  expect(list.tabs.map(&.id) == [a.id, c.id, b.id], "the tabs are #{list.tabs.map(&.id)}, want #{[a.id, c.id, b.id]}")
+  expect(list.index_of(c.id) == 1 && list.size == 3 && list.index_of(999) == -1, "index_of c is #{list.index_of(c.id)}")
+  expect(events.size == 3, "#{events.size} events after three adds")
+  expect_event(events[0], TabEvent.new(TabEventKind::Created, a.id, 1, 0), "add a")
+  expect_event(events[1], TabEvent.new(TabEventKind::Created, b.id, 1, 1), "add b")
+  expect_event(events[2], TabEvent.new(TabEventKind::Created, c.id, 1, 1), "add c at 1")
+  puts "add: in order, one Created each"
+
+  list.activate(b.id)
+  expect_event(events.last?, TabEvent.new(TabEventKind::Activated, b.id, 1, 2), "activate b")
+  list.activate(c.id)
+  expect_event(events.last?, TabEvent.new(TabEventKind::Activated, c.id, 1, 1, previous_id: b.id), "activate c")
+  expect(list.active == c && c.last_used > 0, "c is not active, or last used #{c.last_used}")
+  puts "activate: the previous tab named, last use set"
+
+  list.move(a.id, 2)
+  expect_event(events.last?, TabEvent.new(TabEventKind::Moved, a.id, 1, 2, from_index: 0), "move a to 2")
+  expect(list.tabs.map(&.id) == [c.id, b.id, a.id], "the tabs are #{list.tabs.map(&.id)} after the move")
+
+  p = Tab.new(1)
+  p.pinned = true
+  list.add(p, 3)
+  expect(list.index_of(p.id) == 0 && list.pinned_count == 1, "a pinned tab added at 3 is at #{list.index_of(p.id)}")
+  list.move(b.id, 0)
+  expect(list.index_of(b.id) == 1, "a tab moved before the pinned one is at #{list.index_of(b.id)}")
+  list.move(p.id, 3)
+  expect(list.index_of(p.id) == 0, "the pinned tab moved past the others to #{list.index_of(p.id)}")
+  puts "pinned: first, and the others stay after it"
+
+  count = events.size
+  a.title = "x"
+  a.title = "x"
+  titles = events[count..].count { |e| e.kind == TabEventKind::Updated && e.tab_id == a.id && e.field == TabField::Title }
+  expect(titles == 1, "#{titles} title updates for one change")
+  expect_event(events.last?, TabEvent.new(TabEventKind::Updated, a.id, 1, list.index_of(a.id), field: TabField::Title), "a's title")
+  a.loading = true
+  expect(a.status == "loading" && events[events.size - 1].field == TabField::Loading, "loading is not one update")
+  a.set_history(true, false)
+  a.set_history(true, false)
+  history = events[count..].count { |e| e.field == TabField::History }
+  expect(history == 1 && a.can_back && !a.can_forward, "#{history} history updates for one change")
+  puts "update: one event per change"
+
+  list.remove(b.id)
+  expect_event(events.last?, TabEvent.new(TabEventKind::Removed, b.id, 1, -1, from_index: 1, window_closing: false), "remove b")
+  expect(list.find(b.id).nil? && list.size == 3, "b is still in the list")
+  count = events.size
+  b.title = "gone"
+  expect(events.size == count, "a removed tab still emits")
+  list.remove(c.id, true)
+  expect(list.active.nil?, "the removed active tab is still active")
+  expect(events[events.size - 1].window_closing, "removed with the window is not told")
+  expect(Tab.new(1).id > p.id, "a removed tab's id came back")
+  puts "remove: Removed with the index it had, the id not reused"
+
+  # An emit inside a listener comes after the current event, in order, to every
+  # listener; a listener added during an emit hears only later events.
+  first = [] of Int32
+  second = [] of Int32
+  late = [] of Int32
+  added = [false]
+  l1 = TabEvents.listen do |e|
+    if e.window_id == 7
+      first << e.tab_id
+      if e.tab_id == 1
+        TabEvents.emit(TabEvent.new(TabEventKind::Updated, 2, 7, 0))
+        TabEvents.emit(TabEvent.new(TabEventKind::Updated, 3, 7, 0))
+      end
+      unless added[0]
+        added[0] = true
+        TabEvents.listen { |e2| late << e2.tab_id if e2.window_id == 7; nil }
+      end
+    end
+    nil
+  end
+  l2 = TabEvents.listen { |e| second << e.tab_id if e.window_id == 7; nil }
+  TabEvents.emit(TabEvent.new(TabEventKind::Updated, 1, 7, 0))
+  expect(first == [1, 2, 3] && second == [1, 2, 3], "nested emits arrived as #{first} and #{second}")
+  expect(late == [2, 3], "the listener added during an emit heard #{late}")
+  TabEvents.unlisten(l2)
+  TabEvents.emit(TabEvent.new(TabEventKind::Updated, 4, 7, 0))
+  expect(second == [1, 2, 3] && first.last? == 4, "an unlistened listener still hears, or another stopped")
+  TabEvents.unlisten(l1)
+  TabEvents.unlisten(id)
+  puts "nested emit: queued after the current event, in order"
+
+  # A listener removed by an earlier one during an event does not get that event.
+  heard = [] of Int32
+  later = [0]
+  remover = TabEvents.listen do |e|
+    TabEvents.unlisten(later[0]) if e.window_id == 9
+    nil
+  end
+  later[0] = TabEvents.listen { |e| heard << e.tab_id if e.window_id == 9; nil }
+  TabEvents.emit(TabEvent.new(TabEventKind::Updated, 1, 9, 0))
+  expect(heard.empty?, "a listener removed during an event still heard #{heard}")
+  TabEvents.unlisten(remover)
+  puts "unlisten during an event: the removed listener is skipped"
+
+  check_pinning
+  check_sound
+  check_private
+  check_caps
+  check_successor
+  puts "tab_list ok"
+  0
+end
+
+exit main

@@ -1,0 +1,129 @@
+# Puts a finished file in place of another in one step, so a reader never sees half a file.
+# Another program may hold a file open for a moment (a virus scanner, an indexer): a swap or a
+# read that fails then with 5, 32, 33 or 1175 is tried again after a short pause, and retry_ms gives
+# the pauses, 200 ms in all. Any other error, and a file that stays held, end as they did before.
+
+@[Unsafe("replaces a file in one step with MoveFileExW")]
+module src/settings/file_swap
+
+import std/file::{File}
+import github.com/tuntii/kilim/kilim/win32::{wide}
+
+@[Link("kernel32")]
+lib LibSwap
+  fun MoveFileExW(from : UInt16*, to : UInt16*, flags : UInt32) : Int32
+  fun DeleteFileW(name : UInt16*) : Int32
+  fun CreateFileW(name : UInt16*, access : Int32, share : Int32, security : Void*, disposition : Int32, flags : Int32, template : Void*) : Void*
+  fun FlushFileBuffers(handle : Void*) : Int32
+  fun CloseHandle(handle : Void*) : Int32
+  fun GetLastError : Int32
+end
+
+MOVEFILE_REPLACE_EXISTING = 1_u32
+MOVEFILE_WRITE_THROUGH    = 8_u32
+GENERIC_READ = -2147483648
+GENERIC_WRITE = 0x40000000
+SHARE_READ_WRITE = 3
+SHARE_ALL = 7
+OPEN_EXISTING = 3
+SHARING_VIOLATION = 32
+INVALID_HANDLE = 0xFFFFFFFFFFFFFFFF_u64
+
+pub class FileSwap
+  # The pause in ms before try number attempt + 1, after try number attempt (from 0) failed with
+  # the Windows error err; 0 when the call must not be tried again. Only 5 (access denied, which
+  # can also be permanent), 32 (sharing violation), 33 (lock violation) and 1175 (ReplaceFile could
+  # not remove the old file, and both files are as they were) are tried again, and the pauses add
+  # up to 200 ms. The caller does the sleeping: a thread of its own uses its own
+  # Sleep, the UI thread uses sleep.
+  pub def self.retry_ms(err : Int32, attempt : Int32) : Int32
+    return 0 unless err == 5 || err == SHARING_VIOLATION || err == 33 || err == 1175
+    case attempt
+    when 0 then 10
+    when 1 then 20
+    when 2 then 40
+    when 3 then 60
+    when 4 then 70
+    else        0
+    end
+  end
+
+  # Moves `from` over `to`; the copy is deleted when that failed. True when it worked. What
+  # `from` holds is written to the disk first, so the swap never puts a half-written file in
+  # place after a power cut.
+  pub def self.replace(from : String, to : String) : Bool
+    moved = move(from, to)
+    LibSwap.DeleteFileW(wide(from).to_unsafe) unless moved
+    moved
+  end
+
+  # Moves `from` over `to` and nothing else: when the move fails `from` is left where it is, never
+  # deleted. True when it worked.
+  pub def self.move(from : String, to : String) : Bool
+    flush(from)
+    rename(from, to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
+  end
+
+  # Moves `from` to `to` with the MoveFileEx flags given (a file at `to` is replaced only when the
+  # flags say so), tried again while another program holds a file. True when it worked.
+  pub def self.rename(from : String, to : String, flags : UInt32) : Bool
+    moved = LibSwap.MoveFileExW(wide(from).to_unsafe, wide(to).to_unsafe, flags) != 0
+    err = moved ? 0 : LibSwap.GetLastError
+    attempt = 0
+    while !moved
+      ms = retry_ms(err, attempt)
+      break if ms == 0
+      sleep(ms)
+      attempt += 1
+      moved = LibSwap.MoveFileExW(wide(from).to_unsafe, wide(to).to_unsafe, flags) != 0
+      err = moved ? 0 : LibSwap.GetLastError
+    end
+    moved
+  end
+
+  # The text of a file, or nil when it cannot be read. A file another program holds is tried
+  # again within the retry_ms pauses (not at all when patient is false); a missing file, or
+  # another error, is nil at once.
+  pub def self.read_text(path : String, patient : Bool = true) : String?
+    text = File.read?(path)
+    attempt = 0
+    while patient && !text.is_a?(String)
+      # A file that opens now was let go since the read failed, so it is read again too.
+      err = open_error(path)
+      ms = retry_ms(err == 0 ? SHARING_VIOLATION : err, attempt)
+      break if ms == 0
+      sleep(ms)
+      attempt += 1
+      text = File.read?(path)
+    end
+    text.is_a?(String) ? text.as(String) : nil
+  end
+
+  # The Windows error an open of the file for reading gives; 0 when it opens.
+  def self.open_error(path : String) : Int32
+    h = LibSwap.CreateFileW(wide(path).to_unsafe, GENERIC_READ, SHARE_ALL, Pointer(Void).new(0_u64), OPEN_EXISTING, 0, Pointer(Void).new(0_u64))
+    return LibSwap.GetLastError if h.address == INVALID_HANDLE || h.address == 0_u64
+    LibSwap.CloseHandle(h)
+    0
+  end
+
+  # Deletes a file; true when it is gone.
+  pub def self.remove(path : String) : Bool
+    LibSwap.DeleteFileW(wide(path).to_unsafe) != 0
+  end
+
+  # Writes the file's bytes through to the disk.
+  pub def self.flush(path : String) : Bool
+    h = LibSwap.CreateFileW(wide(path).to_unsafe, GENERIC_WRITE, SHARE_READ_WRITE, Pointer(Void).new(0_u64), OPEN_EXISTING, 0, Pointer(Void).new(0_u64))
+    return false if h.address == INVALID_HANDLE
+    done = LibSwap.FlushFileBuffers(h) != 0
+    LibSwap.CloseHandle(h)
+    done
+  end
+
+  # Deletes a file left over by a write that failed.
+  pub def self.discard(path : String) : Nil
+    LibSwap.DeleteFileW(wide(path).to_unsafe)
+    nil
+  end
+end

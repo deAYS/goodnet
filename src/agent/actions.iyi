@@ -1,0 +1,329 @@
+# What goodnet does to an agent's page through DevTools for the tools that act: finding the
+# element a reference stands for, running one of goodnet's own small functions on it (never
+# a script of the agent's), the point to click, the keys to press. Everything here is a call
+# with a callback; the tools in src/agent/tools put the steps together.
+
+module src/agent/actions
+
+import std/json::{JSON, Any}
+import src/agent/access::{json_string}
+import src/agent/devtools::{DevResult}
+import src/agent/page_driver::{PageDriver, EvalResult}
+import src/agent/page_guard::{SENS_DEF}
+import src/agent/program::{clean}
+import src/agent/refs::{RefTarget}
+
+# HRESULT E_INVALIDARG.
+INVALID_ARG = -2147024809
+pub STALE = "the page changed, take a new snapshot"
+pub HIDDEN = "That element is not visible, so it cannot be used. Scroll to it or take a new snapshot."
+pub SENSITIVE_TEXT = "goodnet doesn't let agents type into password or payment fields"
+pub FILE_TEXT = "goodnet doesn't let agents choose files"
+pub FRAME_TEXT = "The focus is in a frame from another site, which goodnet cannot look into, so it cannot tell what field a key would go to: click a field first, and press keys with its reference"
+
+# The element that really has the focus: document.activeElement followed through open shadow
+# roots and same-origin frames (a delegatesFocus host, a frame's own field). When the focus is
+# inside a frame of another site the frame element itself comes back, and foreign() says so.
+DEEP_DEF = "function deepActive(){var e=document.activeElement,n=0;while(e&&n++<20){" \
+           "if(e.shadowRoot&&e.shadowRoot.activeElement){e=e.shadowRoot.activeElement;continue}" \
+           "if(e.tagName==='IFRAME'||e.tagName==='FRAME'){var c=null;try{c=e.contentDocument}catch(x){}if(c&&c.activeElement){e=c.activeElement;continue}}" \
+           "break}return e}" \
+           "function foreign(e){if(!e||(e.tagName!=='IFRAME'&&e.tagName!=='FRAME'))return false;var c=null;try{c=e.contentDocument}catch(x){return true}return !c}"
+
+# What a form that is sent has in it that the user is asked about: "pay" for payment fields (autocomplete cc-*, or a name with
+# card, cvc, cvv or iban in it), "sign" for a password that is not empty (one the engine filled in may not show its value yet),
+# else "no"; and the form an element would submit: a submit button, a label of one, or a field when Enter is pressed in it. A
+# best guess: a page can name its fields as it likes.
+FORM_DEF = SENS_DEF + "function paying(f){for(var i=0;i<f.elements.length;i++){var x=f.elements[i];" \
+                      "var a=(x.getAttribute&&x.getAttribute('autocomplete'))||'';if(/(^|\\s)cc-/i.test(a))return true;" \
+                      "if(/card|cvc|cvv|iban/i.test(String(x.name||'')))return true}return false}" \
+                      "function signing(f){for(var i=0;i<f.elements.length;i++){var x=f.elements[i];if(!sens(x))continue;if(x.value)return true;try{if(x.matches(':autofill'))return true}catch(q){}}return false}" \
+                      "function sends(f){return !f||!f.elements?'no':paying(f)?'pay':signing(f)?'sign':'no'}" \
+                      "function formOf(e,enter){if(!e||!e.closest)return null;var b=e.closest('button,input,select'),l=e.closest('label');if(l&&(!b||!l.contains(b)))b=l.control;if(!b)return null;" \
+                      "var t=String(b.type||'').toLowerCase();" \
+                      "if(b.tagName==='BUTTON')return(t==='submit'||t==='')?b.form:null;" \
+                      "if(t==='submit'||t==='image')return b.form;" \
+                      "return enter&&(b.tagName==='SELECT'||(b.tagName==='INPUT'&&!/^(button|reset|file)$/.test(t)))?b.form:null}"
+
+# Whether a click on an element opens a file dialog: a file field, or a label of one (its text, not a
+# control of its own inside it).
+FILE_DEF = "function picks(e){if(!e||!e.closest)return false;var c=e.closest('input,button,select,textarea,a[href],label');if(!c)return false;" \
+           "if(c.tagName==='LABEL')c=c.control;return !!c&&c.tagName==='INPUT'&&String(c.type).toLowerCase()==='file'}"
+
+# Picks options of a select by value or by text; nothing changes unless every one is found.
+PICK_DEF = "function pick(e,vals){if(e.disabled)return 'disabled';var o=e.options,idx=[];if(!e.multiple)vals=vals.slice(0,1);" \
+           "for(var k=0;k<vals.length;k++){var hit=-1;for(var i=0;i<o.length;i++){var t=String(o[i].textContent||'').trim();" \
+           "if(!o[i].disabled&&(o[i].value===vals[k]||o[i].label===vals[k]||t===vals[k])){hit=i;break}}" \
+           "if(hit<0)return 'missing:'+vals[k];idx.push(hit)}" \
+           "if(e.multiple){for(var j=0;j<o.length;j++)o[j].selected=false}" \
+           "for(var m=0;m<idx.length;m++)o[idx[m]].selected=true;" \
+           "e.dispatchEvent(new Event('input',{bubbles:true}));e.dispatchEvent(new Event('change',{bubbles:true}));return 'ok'}"
+
+# Functions run on an element: each answers a word.
+pub CHECK_FN = "function(){" + SENS_DEF + "var e=this;if(sens(e))return 'sensitive';if(e.tagName==='INPUT'&&String(e.type).toLowerCase()==='file')return 'file';return 'ok'}"
+
+# What a click on the element (or, with enter, Enter or Space in it) would do that goodnet does not let
+# through unasked: "file" when it opens a file dialog, "pay" or "sign" when it sends such a form (FORM_DEF), else "no".
+pub SEND_FN = "function(enter){" + FORM_DEF + FILE_DEF + "if(picks(this))return 'file';return sends(formOf(this,enter))}"
+
+# The same for a click at a point of the page, on whatever stands uppermost there: a label over a button, or the button in the
+# middle of a form that the reference names.
+pub def send_at(x : Float64, y : Float64) : String
+  "(function(x,y){" + FORM_DEF + "var e=document.elementFromPoint(x,y),n=0;while(e&&n++<20){" \
+  "var s=e.shadowRoot&&e.shadowRoot.elementFromPoint(x,y);if(s&&s!==e&&s.getRootNode()===e.shadowRoot){e=s;continue}" \
+  "if(e.tagName!=='IFRAME'&&e.tagName!=='FRAME')break;var c=null;try{c=e.contentDocument}catch(q){}if(!c)break;" \
+  "var r=e.getBoundingClientRect(),g=getComputedStyle(e);x-=r.left+e.clientLeft+(parseFloat(g.paddingLeft)||0);y-=r.top+e.clientTop+(parseFloat(g.paddingTop)||0);" \
+  "e=c.elementFromPoint(x,y)}return sends(formOf(e,false))})(#{x},#{y})"
+end
+
+# Focuses the element and puts the caret at its end.
+pub TYPE_FN = "function(){" + SENS_DEF + DEEP_DEF + "var e=this;if(sens(e))return 'sensitive';if(e.tagName==='INPUT'&&String(e.type).toLowerCase()==='file')return 'file';" \
+              "e.focus();if(sens(deepActive()))return 'sensitive';" \
+              "if(e.isContentEditable){var r=document.createRange();r.selectNodeContents(e);r.collapse(false);var s=getSelection();s.removeAllRanges();s.addRange(r)}" \
+              "else if(typeof e.value==='string'&&e.setSelectionRange){try{var n=e.value.length;e.setSelectionRange(n,n)}catch(x){}}" \
+              "return(document.activeElement===e||e.contains(document.activeElement))?'ok':'nofocus'}"
+
+# Fills a field with a value: a box that takes text is focused and its text selected (the caller
+# then inserts the value); a check box, a list or a date is set directly.
+pub FILL_FN = "function(v){" + SENS_DEF + DEEP_DEF + PICK_DEF + "var e=this,t=e.tagName,ty=String(e.type||'').toLowerCase();if(sens(e))return 'sensitive';" \
+              "function ev(n){e.dispatchEvent(new Event(n,{bubbles:true}))}" \
+              "if(t==='INPUT'&&ty==='file')return 'file';if(t==='SELECT')return pick(e,[v]);" \
+              "if(t==='INPUT'&&(ty==='checkbox'||ty==='radio')){var want=/^(true|on|yes|1|checked)$/i.test(v);if(ty==='radio'&&!want)return 'done';if(e.checked!==want)e.click();return 'done'}" \
+              "if(t==='INPUT'&&/^(date|datetime-local|time|month|week|color|range)$/.test(ty)){e.value=v;ev('input');ev('change');return 'done'}" \
+              "if(t!=='INPUT'&&t!=='TEXTAREA'&&!e.isContentEditable)return 'notfield';e.focus();var a=deepActive();if(sens(a))return 'sensitive';if(a!==e)return 'nofocus';" \
+              "if(e.isContentEditable){var r=document.createRange();r.selectNodeContents(e);var s=getSelection();s.removeAllRanges();s.addRange(r)}else if(e.select)e.select();" \
+              "if(v===''){if(e.isContentEditable)e.textContent='';else e.value='';ev('input');ev('change');return 'done'}return 'text'}"
+
+pub SELECT_FN = "function(vals){" + SENS_DEF + PICK_DEF + "var e=this;if(sens(e))return 'sensitive';if(e.tagName!=='SELECT')return 'notselect';return pick(e,vals)}"
+
+# What a key that types a character would go into: "sensitive" for a password or payment
+# field, "foreign" when the focus is inside a frame of another site, else "ok".
+pub ACTIVE_FIELD = "(function(){" + SENS_DEF + DEEP_DEF + "var e=deepActive();if(foreign(e))return 'foreign';return sens(e)?'sensitive':'ok'})()"
+
+# The same as SEND_FN for the element that has the focus, wherever it is (a shadow tree, a frame of
+# the same site), or "foreign" when it is in a frame of another site, where the form cannot be seen.
+pub def active_send(enter : Bool) : String
+  "(function(){" + FORM_DEF + FILE_DEF + DEEP_DEF + "var e=deepActive();if(foreign(e))return 'foreign';if(picks(e))return 'file';return sends(formOf(e,#{enter}))})()"
+end
+
+# How the page scrolls for a direction: by most of a screen, or to the start or the end; the
+# answer is [x, y, most y, most x].
+pub def scroll_js(direction : String) : String
+  "(function(d){var h=innerHeight,w=innerWidth,de=document.documentElement,dx=0,dy=0,x=null,y=null;" \
+  "if(d==='down')dy=Math.round(h*0.8);else if(d==='up')dy=-Math.round(h*0.8);else if(d==='right')dx=Math.round(w*0.8);" \
+  "else if(d==='left')dx=-Math.round(w*0.8);else if(d==='top')y=0;else if(d==='bottom')y=de.scrollHeight;" \
+  "if(x!==null||y!==null)window.scrollTo({left:x===null?scrollX:x,top:y===null?scrollY:y,behavior:'instant'});" \
+  "else window.scrollBy({left:dx,top:dy,behavior:'instant'});" \
+  "return [Math.round(scrollX),Math.round(scrollY),Math.max(0,de.scrollHeight-innerHeight),Math.max(0,de.scrollWidth-innerWidth)]})(#{json_string(direction)})"
+end
+
+# Why a call to the engine about a node failed, as the agent should hear it.
+pub def problem(res : DevResult) : String
+  return "The page did not answer in time." if res.timed_out?
+  # The engine refuses a node id it does not know (the element is gone) with an invalid argument.
+  return STALE if res.hr == INVALID_ARG
+  m = res.failure
+  low = m.downcase
+  return STALE if low.includes?("find node") || low.includes?("no node") || low.includes?("detached") || low.includes?("given id") || low.includes?("not found")
+  return HIDDEN if low.includes?("box model") || low.includes?("layout object") || low.includes?("not visible")
+  "The page refused the action: #{clean(m, 120)}."
+end
+
+# Why a function run on a node failed.
+pub def eval_problem(e : EvalResult) : String
+  low = e.error.downcase
+  return STALE if low.includes?("context") || low.includes?("object id") || low.includes?("objectid") || low.includes?("no object")
+  "The page did not take the action: #{clean(e.error, 120)}."
+end
+
+# The engine's object for the node a reference stands for, or why not. The block gets the
+# object id and "", or "" and the problem.
+pub def resolve(d : PageDriver, rt : RefTarget, &done : String, String -> Nil) : Nil
+  d.dev.call("DOM.resolveNode", "{\"backendNodeId\":#{rt.backend}}", rt.session) do |res|
+    if res.ok?
+      doc = res.parse
+      h = doc ? doc.as_h? : nil
+      o = h ? h["object"]? : nil
+      oh = o ? o.as_h? : nil
+      idv = oh ? oh["objectId"]? : nil
+      id = idv ? idv.as_s? : nil
+      if id
+        done.call(id, "")
+      else
+        done.call("", STALE)
+      end
+    else
+      done.call("", problem(res))
+    end
+    nil
+  end
+end
+
+# Runs one of goodnet's functions (CHECK_FN, TYPE_FN, ...) on the node, with the arguments
+# as JSON (an array of {"value": ...}); the block gets the word it answered and "", or "" and
+# the problem.
+pub def act(d : PageDriver, rt : RefTarget, fn : String, args : String, &done : String, String -> Nil) : Nil
+  resolve(d, rt) do |object, why|
+    if why.empty?
+      params = "{\"objectId\":#{json_string(object)},\"functionDeclaration\":#{json_string(fn)},\"arguments\":#{args},\"returnByValue\":true,\"silent\":true}"
+      d.dev.call("Runtime.callFunctionOn", params, rt.session) do |res|
+        e = EvalResult.of(res)
+        if e.ok
+          done.call(e.text, "")
+        else
+          done.call("", eval_problem(e))
+        end
+        nil
+      end
+    else
+      done.call("", why)
+    end
+    nil
+  end
+end
+
+def num(v : Any?) : Float64?
+  return nil unless v
+  f = v.as_f?
+  return f if f
+  i = v.as_i64?
+  i ? i.to_f : nil
+end
+
+# The middle of a box model answer's content quad.
+pub def quad_centre(answer : Any?) : Tuple(Float64, Float64)?
+  outer = answer ? answer.as_h? : nil
+  m = outer ? outer["model"]? : nil
+  mh = m ? m.as_h? : nil
+  c = mh ? mh["content"]? : nil
+  quad = c ? c.as_a? : nil
+  return nil unless quad && quad.size >= 8
+  sx = 0.0
+  sy = 0.0
+  4.times do |i|
+    x = num(quad[2 * i])
+    y = num(quad[2 * i + 1])
+    return nil unless x && y
+    sx += x
+    sy += y
+  end
+  {sx / 4.0, sy / 4.0}
+end
+
+# Scrolls the node into view and finds the middle of its box: in the page's viewport for the
+# page itself and frames of its own site, in the frame's own for a frame with a session. The
+# block gets x, y and "", or 0, 0 and the problem.
+pub def point(d : PageDriver, rt : RefTarget, &done : Float64, Float64, String -> Nil) : Nil
+  params = "{\"backendNodeId\":#{rt.backend}}"
+  d.dev.call("DOM.scrollIntoViewIfNeeded", params, rt.session) do |sc|
+    if sc.ok?
+      d.dev.call("DOM.getBoxModel", params, rt.session) do |bm|
+        c = bm.ok? ? quad_centre(bm.parse) : nil
+        if c
+          done.call(c[0], c[1], "")
+        elsif bm.ok?
+          done.call(0.0, 0.0, HIDDEN)
+        else
+          done.call(0.0, 0.0, problem(bm))
+        end
+        nil
+      end
+    else
+      done.call(0.0, 0.0, problem(sc))
+    end
+    nil
+  end
+end
+
+pub def mouse_json(kind : String, x : Float64, y : Float64, buttons : Int32, count : Int32) : String
+  "{\"type\":#{json_string(kind)},\"x\":#{x},\"y\":#{y},\"button\":\"#{kind == "mouseMoved" ? "none" : "left"}\",\"buttons\":#{buttons},\"clickCount\":#{count}}"
+end
+
+# One key as the engine wants it.
+pub class KeySpec
+  getter key : String
+  getter code : String
+  getter vk : Int32
+  # The text the key types ("" for keys that type nothing).
+  getter text : String
+  # Typed with insertText: a character the keyboard table here does not know.
+  getter insert : Bool
+  getter shift : Bool
+
+  def initialize(@key : String, @code : String, @vk : Int32, @text : String, @insert : Bool = false, @shift : Bool = false)
+  end
+
+  pub def down_json : String
+    kind = @text.empty? ? "rawKeyDown" : "keyDown"
+    t = @text.empty? ? "" : ",\"text\":#{json_string(@text)}"
+    "{\"type\":\"#{kind}\",\"key\":#{json_string(@key)},\"code\":#{json_string(@code)},\"windowsVirtualKeyCode\":#{@vk},\"modifiers\":#{@shift ? 8 : 0}#{t}}"
+  end
+
+  pub def up_json : String
+    "{\"type\":\"keyUp\",\"key\":#{json_string(@key)},\"code\":#{json_string(@code)},\"windowsVirtualKeyCode\":#{@vk},\"modifiers\":#{@shift ? 8 : 0}}"
+  end
+
+  # Whether the key puts a character into a field (a character key, Space, or text inserted).
+  pub def types? : Bool
+    @insert || (@key.size == 1 && !@text.empty?)
+  end
+
+  # Whether the key can submit a form (Enter, or Space on a button).
+  pub def submits? : Bool
+    @key == "Enter" || @key == " "
+  end
+end
+
+NAMED = {
+  "enter" => {"Enter", "Enter", 13, "\r"}, "return" => {"Enter", "Enter", 13, "\r"},
+  "tab" => {"Tab", "Tab", 9, ""}, "escape" => {"Escape", "Escape", 27, ""}, "esc" => {"Escape", "Escape", 27, ""},
+  "backspace" => {"Backspace", "Backspace", 8, ""}, "delete" => {"Delete", "Delete", 46, ""},
+  "arrowup" => {"ArrowUp", "ArrowUp", 38, ""}, "up" => {"ArrowUp", "ArrowUp", 38, ""},
+  "arrowdown" => {"ArrowDown", "ArrowDown", 40, ""}, "down" => {"ArrowDown", "ArrowDown", 40, ""},
+  "arrowleft" => {"ArrowLeft", "ArrowLeft", 37, ""}, "left" => {"ArrowLeft", "ArrowLeft", 37, ""},
+  "arrowright" => {"ArrowRight", "ArrowRight", 39, ""}, "right" => {"ArrowRight", "ArrowRight", 39, ""},
+  "home" => {"Home", "Home", 36, ""}, "end" => {"End", "End", 35, ""},
+  "pageup" => {"PageUp", "PageUp", 33, ""}, "pagedown" => {"PageDown", "PageDown", 34, ""},
+  "space" => {" ", "Space", 32, " "},
+}
+
+pub KEY_HELP = "Use a key name (Enter, Tab, Escape, Backspace, Delete, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, Home, End, PageUp, PageDown, Space, F1 to F12), " \
+               "or one character, with Shift+ in front if needed."
+
+# The key a name stands for (a name above, F1 to F12, or one character), with Shift+ in front
+# if wanted; nil for anything else.
+pub def key_spec(name : String) : KeySpec?
+  shift = false
+  base = name
+  if name.size > 1 && name.includes?("+") && !name.ends_with?("++") && name != "+"
+    parts = name.split('+')
+    return nil if parts.size != 2 || parts[0].downcase != "shift"
+    shift = true
+    base = parts[1]
+  end
+  return nil if base.empty?
+  low = base.downcase
+  if n = NAMED[low]?
+    return KeySpec.new(n[0], n[1], n[2], n[3], false, shift)
+  end
+  if low.size >= 2 && low.size <= 3 && low[0] == 'f'
+    num = low[1, low.size - 1].to_i?
+    if num && num >= 1 && num <= 12
+      return KeySpec.new("F#{num}", "F#{num}", 111 + num, "", false, shift)
+    end
+  end
+  return nil unless base.size == 1
+  c = base[0]
+  o = c.ord
+  return nil if o < 0x20 || o == 0x7F
+  if c >= 'a' && c <= 'z'
+    return KeySpec.new(base, "Key#{c.upcase}", c.upcase.ord, base, false, shift)
+  elsif c >= 'A' && c <= 'Z'
+    return KeySpec.new(base, "Key#{c}", o, base, false, true)
+  elsif c >= '0' && c <= '9'
+    return KeySpec.new(base, "Digit#{c}", o, base, false, shift)
+  elsif c == ' '
+    return KeySpec.new(" ", "Space", 32, " ", false, shift)
+  end
+  KeySpec.new(base, "", 0, base, true, shift)
+end

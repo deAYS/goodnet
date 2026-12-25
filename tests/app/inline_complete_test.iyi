@@ -1,0 +1,205 @@
+# Inline completion in the address box of a real window with a real store in a temporary folder
+# (no network, no real input: kilim's own events and window messages):
+# - a host visited twice fills in after a typed character, the rest selected, and Enter opens
+#   what the box shows; visited once, or filled by a paste, nothing is filled in;
+# - an open tab on a host visited twice counts as a host match: the first row is "Switch to tab"
+#   and the box still fills in (with the tab at the very address of the visits, or at another
+#   page of the host);
+# - Backspace takes the fill back and typing on does not fill it again until the box is cleared;
+# - Escape takes the fill back; a host whose most visited address is http fills in to http;
+# - a title match as the first row fills in nothing.
+# Prints `inline complete ok` and exits 0, or the reason and 1.
+
+@[Unsafe("sends window messages to the test window")]
+module tests/app/inline_complete_test
+
+import std/time::{Time}
+import github.com/tuntii/kilim/kilim/event::*
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import github.com/tuntii/kilim/kilim/win32
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/frame/suggest_popup::{SuggestPopup}
+import src/store/history_store::{Transition}
+import src/suggest/ranker::{Row, RowKind}
+import src/web/web_view::{WebView}
+import tests/support/private_rig::{Rig}
+import tests/support/record_rig::{HOST, Folders, make_app}
+
+WM_KEYDOWN_T = 0x0100_u32
+VK_RETURN_T = 0x0D
+VK_ESCAPE_T = 0x1B
+
+def expect(ok : Bool, what : String) : Nil
+  Rig.expect(ok, what)
+end
+
+def press(bw : BrowserWindow, vk : Int32) : Nil
+  HeldKeys.fake = [] of Int32
+  LibWin.SendMessageW(bw.window.handle, WM_KEYDOWN_T, vk.to_u64, 1_i64)
+end
+
+# The box emptied and focused, as a user clearing it does.
+def clear(bw : BrowserWindow) : Nil
+  bw.window.ui.focus(bw.address_box)
+  bw.address_box.select_all
+  bw.window.inject KeyDown.new(Key::Delete, Mods.new)
+  expect(bw.address_text.empty?, "the box was not cleared: #{bw.address_text.inspect}")
+  Rig.settle(bw, 50)
+end
+
+# One character typed after the others.
+def type_more(bw : BrowserWindow, text : String) : Nil
+  bw.window.ui.focus(bw.address_box)
+  bw.window.inject TextInput.new(text)
+end
+
+def start_over(bw : BrowserWindow, text : String) : Nil
+  clear(bw)
+  text.each_char { |ch| type_more(bw, ch.to_s) }
+end
+
+# The store has had time to answer for the typed text; with fills true the box fills in first.
+def settled(bw : BrowserWindow, typed : String, what : String, fills : Bool = true) : Nil
+  Rig.pump(bw, what, 5000) { bw.address_text != typed } if fills
+  Rig.settle(bw, fills ? 100 : 500)
+end
+
+def first_url(bw : BrowserWindow) : String
+  if pop = bw.suggest_popup
+    if r = pop.rows.first?
+      return r.url
+    end
+  end
+  ""
+end
+
+def main : Int32
+  Rig.name = "inline_complete"
+  f = Folders.new("inline-complete")
+  app = make_app(f)
+  bw = app.open(HOST + "a.html")
+  t = bw.active_tab
+  f.page("a.html", "<!doctype html><title>Alpha page</title>")
+  Rig.pump(bw, "the store") { app.store.open? }
+  now = Time.utc.to_unix_ms
+  twice = ->(url : String, title : String) { app.store.visit(url, title, now - 2000_i64, Transition::Link); app.store.visit(url, title, now - 1000_i64, Transition::Typed); nil }
+  twice.call("https://github.com/", "GitHub")
+  twice.call("https://www.docs.test/", "Docs")
+  twice.call("http://plain.test/", "Plain")
+  twice.call("http://plain.test/a", "Plain a")
+  twice.call("https://deep.test/page", "Deep page")
+  twice.call("https://notes.test/", "Release planning notes")
+  app.store.visit("https://gitlab.com/", "GitLab", now - 500_i64, Transition::Link)
+  Rig.settle(bw, 300)
+
+  seen = [] of String
+  WebView.navigator = ->(_v : WebView, url : String) { seen << url; nil }
+
+  # A host visited twice fills in after a typed character, the rest selected.
+  start_over(bw, "gi")
+  settled(bw, "gi", "the store's answer for gi")
+  expect(bw.address_text == "github.com", "gi became #{bw.address_text.inspect}")
+  expect(bw.address_box.selected_text == "thub.com" && bw.address_box.typed_text == "gi", "the filled part is #{bw.address_box.selected_text.inspect}")
+  expect(first_url(bw) == "https://github.com/", "the first row is #{first_url(bw).inspect}")
+  press(bw, VK_RETURN_T)
+  expect(seen.last? == "https://github.com/", "Enter opened #{seen.last?.inspect}")
+  puts "a host visited twice fills in and Enter opens what the box shows"
+
+  # Visited once: nothing is filled in.
+  start_over(bw, "gitl")
+  settled(bw, "gitl", "the store's answer for gitl", false)
+  expect(bw.address_text == "gitl", "a host visited once filled in: #{bw.address_text.inspect}")
+  puts "a host visited once fills in nothing"
+
+  # A paste never fills in.
+  clear(bw)
+  bw.address_box.paste("gi")
+  settled(bw, "gi", "the store's answer for the pasted gi", false)
+  expect(bw.address_text == "gi", "a paste filled in: #{bw.address_text.inspect}")
+  puts "a paste fills in nothing"
+
+  # Backspace takes the fill back; typing on does not fill it in again until the box is cleared.
+  start_over(bw, "gi")
+  settled(bw, "gi", "the store's answer for gi")
+  expect(bw.address_text == "github.com", "gi became #{bw.address_text.inspect}")
+  bw.window.inject KeyDown.new(Key::Backspace, Mods.new)
+  expect(bw.address_text == "gi", "Backspace left #{bw.address_text.inspect}")
+  type_more(bw, "t")
+  settled(bw, "git", "the store's answer for git after Backspace", false)
+  expect(bw.address_text == "git", "the fill came back: #{bw.address_text.inspect}")
+  clear(bw)
+  type_more(bw, "g")
+  type_more(bw, "i")
+  settled(bw, "gi", "the store's answer for gi again")
+  expect(bw.address_text == "github.com", "clearing the box did not turn the fill on again: #{bw.address_text.inspect}")
+  puts "Backspace takes the fill back and it stays off until the box is cleared"
+
+  # Escape takes the fill back and keeps the typed text.
+  press(bw, VK_ESCAPE_T)
+  Rig.pump(bw, "the popup to close", 3000) { bw.suggest_popup.nil? }
+  expect(bw.address_text == "gi", "Escape left #{bw.address_text.inspect}")
+  puts "Escape takes the fill back"
+
+  # A www. host fills in without it, and an http host opens as http.
+  start_over(bw, "doc")
+  settled(bw, "doc", "the store's answer for doc")
+  expect(bw.address_text == "docs.test", "doc became #{bw.address_text.inspect}")
+  start_over(bw, "pla")
+  settled(bw, "pla", "the store's answer for pla")
+  expect(bw.address_text == "plain.test", "pla became #{bw.address_text.inspect}")
+  seen.clear
+  press(bw, VK_RETURN_T)
+  expect(seen.last? == "http://plain.test/", "Enter on an http host opened #{seen.last?.inspect}")
+  puts "a www. host fills in without it; a host whose address is http opens as http"
+
+  # The page of the host is what the box shows, not the page visited most.
+  start_over(bw, "dee")
+  settled(bw, "dee", "the store's answer for dee")
+  expect(bw.address_text == "deep.test", "dee became #{bw.address_text.inspect}")
+  seen.clear
+  press(bw, VK_RETURN_T)
+  expect(seen.last? == "https://deep.test/", "Enter on the host opened #{seen.last?.inspect}")
+  puts "Enter opens the host itself"
+
+  # A title match first: nothing is filled in.
+  start_over(bw, "plan")
+  settled(bw, "plan", "the store's answer for plan", false)
+  expect(bw.address_text == "plan", "a title match filled in: #{bw.address_text.inspect}")
+  puts "a title match fills in nothing"
+
+  # An open tab on a host visited twice: the first row is "Switch to tab" and the box fills in.
+  other = bw.new_tab("https://github.com/", false)
+  Rig.settle(bw, 200)
+  start_over(bw, "git")
+  settled(bw, "git", "the store's answer for git with a tab open")
+  pop = bw.suggest_popup
+  expect(!pop.nil?, "no popup for git with a tab open")
+  first = pop.as(SuggestPopup).rows[0]
+  expect(first.kind == RowKind::SwitchTab && first.tab_id == other.id, "the first row is #{first.kind} #{first.url}")
+  expect(bw.address_text == "github.com", "git with a tab open became #{bw.address_text.inspect}")
+  expect(bw.address_box.selected_text == "hub.com", "the filled part is #{bw.address_box.selected_text.inspect}")
+  puts "an open tab on a host visited twice still fills the host in"
+
+  # The same with the tab at another page of the host: its own address has no visit.
+  bw.close_tab(other.id, ask: false)
+  other = bw.new_tab("https://github.com/issues", false)
+  Rig.settle(bw, 200)
+  start_over(bw, "git")
+  settled(bw, "git", "the store's answer for git with another page open")
+  pop = bw.suggest_popup
+  expect(!pop.nil?, "no popup for git with another page open")
+  first = pop.as(SuggestPopup).rows[0]
+  expect(bw.address_text == "github.com", "git with another page open became #{bw.address_text.inspect} (first row #{first.kind} #{first.url})")
+  puts "a tab on another page of the host fills the host in too"
+
+  WebView.navigator = nil
+  app.live.dup.each { |w| w.tabs.tabs.dup.each { |x| w.close_tab(x.id, ask: false) } }
+  bw.window.after(10000) { Rig.fail("the window did not close"); nil }
+  app.run
+  Rig.remove(f.root)
+  puts "inline complete ok"
+  0
+end
+
+exit main

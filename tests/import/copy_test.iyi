@@ -1,0 +1,107 @@
+# The copy of a browser's database for the import, on files a test writes in a temp folder: the copy has the file and
+# each sidecar that exists (a -wal alone is copied with it), it is made under the injected root, its lock file is
+# there while the run is on and gone after, a change during the copy is copied once more, a second change fails
+# with nothing left behind, and the start sweep removes an unlocked folder left by a crash while it keeps a folder
+# a run still holds, and a young one. Prints `import copy ok` and exits 0, or the reason and 1.
+
+module tests/import/copy_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import src/import/copy::{make_copy, sweep_copies, ImportCopy, CopyStatus}
+import tests/support/import_rig::{put}
+import tests/support/session_rig::{temp_folder, remove_folder}
+
+def fail(why : String) : NoReturn
+  puts "import copy FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def main : Int32
+  root = temp_folder("copy")
+  imports = File.join(root, "import")
+  src = File.join(File.join(root, "browser"), "Default", "History")
+  put(src, "HISTORY-BYTES")
+  put(src + "-wal", "WAL-BYTES")
+  put(src + "-shm", "SHM")
+
+  # The file and each sidecar that exists, and nothing else; the copy is under the injected root.
+  c = make_copy(imports, src)
+  expect(c.status == CopyStatus::Ok, "the copy was not made")
+  folder = c.folder
+  expect(folder.starts_with?(imports), "the copy folder #{folder} is not under the import root")
+  expect(File.read?(c.path) == "HISTORY-BYTES", "the copied bytes are wrong")
+  expect(File.exists?(File.join(folder, "History-wal")) && File.exists?(File.join(folder, "History-shm")), "a sidecar was not copied")
+  expect(!File.exists?(File.join(folder, "History-journal")), "a missing sidecar was made")
+  expect(File.exists?(File.join(folder, "lock")), "no lock file while the run is on")
+  c.release
+  expect(!Dir.exists?(folder), "the copy folder is still there after release")
+  c.release
+
+  # A -wal with no file beside it is copied with it
+  only = File.join(root, "only", "History")
+  put(only, "A")
+  put(only + "-wal", "B")
+  c2 = make_copy(imports, only)
+  expect(c2.status == CopyStatus::Ok && File.exists?(File.join(c2.folder, "History-wal")), "a -wal alone was not copied")
+  c2.release
+
+  # A change during the first pass is copied once more
+  changed = File.join(root, "changed", "History")
+  put(changed, "ONE")
+  calls = [0]
+  once = -> {
+    calls[0] += 1
+    File.write(changed, "TWO-CHANGED") if calls[0] == 1
+    nil
+  }
+  c3 = make_copy(imports, changed, nil, once)
+  expect(c3.status == CopyStatus::Ok, "a change once was not retried")
+  expect(File.read?(c3.path) == "TWO-CHANGED", "the retry did not copy the changed file")
+  expect(calls[0] == 2, "#{calls[0]} copy passes, not 2")
+  c3.release
+
+  # A change on every pass fails, opens nothing and leaves no folder
+  moving = File.join(root, "moving", "History")
+  put(moving, "START")
+  passes = [0]
+  # Each pass makes the file longer, so the size shows the change even within one second of write time.
+  always = -> {
+    passes[0] += 1
+    File.write(moving, "x" * (passes[0] + 5))
+    nil
+  }
+  c4 = make_copy(imports, moving, nil, always)
+  expect(c4.status == CopyStatus::Failed, "a second change did not fail")
+  expect(c4.path.empty? && c4.folder.empty?, "a failed copy has a path")
+  expect(passes[0] == 2, "#{passes[0]} copy passes for a failed copy, not 2")
+  expect(Dir.children(imports).size == 0, "a failed copy left a folder behind")
+
+  # A folder a run holds is kept by the sweep; released, it goes
+  held = make_copy(imports, src)
+  expect(held.status == CopyStatus::Ok, "the held copy was not made")
+  expect(sweep_copies(imports, 0_i64) == 0, "the sweep removed a folder a run holds")
+  expect(Dir.exists?(held.folder), "the held folder is gone")
+  held.release
+
+  # A folder with no lock, left by a crash, goes; so does one whose lock is there and not held
+  put(File.join(imports, "leftover", "x"), "left")
+  put(File.join(imports, "stale", "lock"), "")
+  expect(sweep_copies(imports, 0_i64) == 2, "the sweep did not remove the two leftovers")
+  expect(!Dir.exists?(File.join(imports, "leftover")) && !Dir.exists?(File.join(imports, "stale")), "a leftover is still there")
+
+  # A young folder is kept when the sweep has an age to keep to
+  put(File.join(imports, "young", "x"), "fresh")
+  expect(sweep_copies(imports, 600000_i64) == 0, "a young folder was removed")
+  expect(Dir.exists?(File.join(imports, "young")), "a young folder is gone")
+
+  remove_folder(root)
+  puts "import copy ok"
+  0
+end
+
+exit main

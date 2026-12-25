@@ -1,0 +1,182 @@
+# The new tab's tiles in two normal windows and a private one, in an app of its own, with injected kilim events:
+# - what one window saves shows in the other at once, so an edit there keeps it; the window that saves keeps its own tiles;
+# - a window that takes a list ends its drag, closes the card of a shortcut, and closes an open folder only when that
+#   folder is gone;
+# - a window that shows a page has the list when it shows a new tab again;
+# - a private window's tiles are its own, both ways;
+# - Reset settings empties both windows;
+# - a list that cannot be saved changes neither window, and a note says so.
+# Prints `tile windows ok` and exits 0, or the reason and 1.
+
+module tests/app/tile_windows_test
+
+import std/dir::{Dir}
+import github.com/tuntii/kilim/kilim/animation::{Motion, MotionLevel}
+import github.com/tuntii/kilim/kilim/event::*
+import github.com/tuntii/kilim/kilim/geom::{Rect}
+import github.com/tuntii/kilim/kilim/popup::{Popup}
+import src/app/app::{GoodnetApp, SHORTCUTS_NOT_SAVED}
+import src/app/browser_window::{BrowserWindow}
+import src/content/settings_page::{SettingsPage}
+import src/frame/restore_note::{RestoreNote}
+import src/frame/shortcut_card::{ShortcutCard}
+import src/settings/settings_file::{SettingsFile}
+import src/suggest/shortcuts::{Tile}
+import tests/support/private_rig::{Rig}
+import tests/support/record_rig::{Folders, make_app}
+
+def expect(ok : Bool, what : String) : Nil
+  Rig.expect(ok, what)
+end
+
+def tile(name : String) : Tile
+  Tile.new(name, "https://#{name}.test/")
+end
+
+# The tiles of a window: a name a slot, "-" for an empty one, "W(a,b)" for a folder.
+def show(bw : BrowserWindow) : String
+  words = [] of String
+  8.times do |i|
+    t = bw.tile_at(i)
+    if t.nil?
+      words << "-"
+    elsif list = t.items
+      words << "#{t.name}(#{list.map { |s| s.name }.join(",")})"
+    else
+      words << t.name
+    end
+  end
+  while words.size > 1 && words[words.size - 1] == "-"
+    words.pop
+  end
+  words.join(" ")
+end
+
+def both(one : BrowserWindow, two : BrowserWindow, want : String, what : String) : Nil
+  expect(show(one) == want && show(two) == want, "#{what}: the windows have #{show(one)} and #{show(two)}, want #{want}")
+end
+
+def mid(r : Rect) : Tuple(Float32, Float32)
+  {r.x + r.w / 2_f32, r.y + r.h / 2_f32}
+end
+
+def down(bw : BrowserWindow, at : Tuple(Float32, Float32)) : Nil
+  bw.window.inject MouseMove.new(at[0], at[1])
+  bw.window.inject MouseDown.new(at[0], at[1], MouseButton::Left)
+end
+
+def up(bw : BrowserWindow, at : Tuple(Float32, Float32)) : Nil
+  bw.window.inject MouseUp.new(at[0], at[1], MouseButton::Left)
+  bw.window.step
+end
+
+# Lifts the tile at a slot and holds it a little to the right.
+def lift(bw : BrowserWindow, slot : Int32) : Tuple(Float32, Float32)
+  at = mid(bw.new_tab_page.rect_of(slot))
+  to = {at[0] + 20_f32, at[1]}
+  down(bw, at)
+  bw.window.inject MouseMove.new(to[0], to[1])
+  expect(bw.new_tab_page.dragging_tile?, "the tile at #{slot} was not lifted")
+  to
+end
+
+def check_edits(one : BrowserWindow, two : BrowserWindow) : Nil
+  a = tile("a")
+  one.set_shortcut(0, a)
+  both(one, two, "a", "an edit in the first window")
+  expect(one.tile_at(0).as(Tile) == a, "the window that saved read its own list back")
+  two.set_shortcut(1, tile("b"))
+  both(one, two, "a b", "an edit in the second window after one in the first")
+  one.set_shortcut(2, Tile.new("W", "", [tile("c"), tile("d")]))
+  both(one, two, "a b W(c,d)", "a folder made in the first window")
+  puts "an edit in one window shows in the other, and none is lost"
+end
+
+def check_busy(one : BrowserWindow, two : BrowserWindow) : Nil
+  page = two.new_tab_page
+  to = lift(two, 0)
+  one.set_shortcut(3, tile("e"))
+  expect(!page.dragging_tile?, "a drag went on over a list from the other window")
+  up(two, to)
+  both(one, two, "a b W(c,d) e", "a list that came in a drag")
+
+  at = mid(page.rect_of(2))
+  down(two, at)
+  up(two, at)
+  expect(page.open_slot == 2, "the folder did not open")
+  one.set_shortcut(3, nil)
+  expect(page.open_slot == 2, "the open folder closed though it is still there")
+  one.set_shortcut(2, nil)
+  expect(page.open_slot == -1, "the open folder stayed though it is gone")
+  both(one, two, "a b", "a folder removed")
+
+  card = ShortcutCard.open(two, 0, two.tile_at(0), page.rect_of(0)).as(ShortcutCard)
+  one.set_shortcut(0, tile("z"))
+  expect(!card.popup.as(Popup).open?, "the card of a shortcut stayed open over another list")
+  both(one, two, "z b", "a list that came while a card was open")
+  puts "a list from the other window ends a drag and a card, and closes only a folder that is gone"
+end
+
+def check_away(one : BrowserWindow, two : BrowserWindow) : Nil
+  blank = two.active_tab.id
+  two.new_tab("https://gn.test/p.html")
+  one.set_shortcut(2, tile("c"))
+  two.activate(blank)
+  both(one, two, "z b c", "a new tab shown again")
+  puts "a window that showed a page has the list when it shows a new tab again"
+end
+
+def check_private(app : GoodnetApp, one : BrowserWindow, two : BrowserWindow) : Nil
+  opened = app.open_private(nil)
+  expect(!opened.nil?, "the private window did not open")
+  own = opened.as(BrowserWindow)
+  Rig.settle(own, 200)
+  own.set_shortcut(0, tile("mine"))
+  both(one, two, "z b c", "an edit in a private window")
+  one.set_shortcut(3, tile("d"))
+  expect(show(own) == "mine", "an edit in a normal window left the private one #{show(own)}")
+  both(one, two, "z b c d", "an edit beside a private window")
+  puts "a private window's tiles stay its own"
+end
+
+def check_not_saved(f : Folders, one : BrowserWindow, two : BrowserWindow) : Nil
+  # A folder in the place of the file a save writes first.
+  Dir.mkdir_p(f.settings + ".new")
+  one.set_shortcut(0, tile("lost"))
+  both(one, two, "z b c d", "a save that failed")
+  note = RestoreNote.shown
+  expect(!note.nil? && note.as(RestoreNote).text == SHORTCUTS_NOT_SAVED, "a save that failed says #{note.nil? ? "nothing" : note.as(RestoreNote).text}")
+  Dir.delete(f.settings + ".new")
+  one.set_shortcut(0, tile("a"))
+  both(one, two, "a b c d", "a save after one that failed")
+  puts "a list that cannot be saved changes nothing, and a note says so"
+end
+
+def main : Int32
+  Rig.name = "tile windows"
+  f = Folders.new("tile-windows")
+  f.page("p.html", "<!doctype html><title>p</title>")
+  app = make_app(f)
+  one = app.open
+  two = app.open
+  [one, two].each { |bw| Rig.pump(bw, "the first tab's view") { !bw.active_tab.page.nil? } }
+  Motion.level = MotionLevel::Off
+  one.new_tab(nil)
+  two.new_tab(nil)
+  Rig.settle(one, 300)
+  both(one, two, "-", "before an edit")
+  check_edits(one, two)
+  check_busy(one, two)
+  check_away(one, two)
+  check_private(app, one, two)
+  check_not_saved(f, one, two)
+  SettingsPage.reset(false)
+  expect(SettingsFile.new(f.settings).value_of("shortcuts").as_a?.nil?, "a reset kept the saved shortcuts")
+  # An address visited meanwhile may fill the first slot; the others can only be left from before.
+  expect([one, two].all? { |bw| bw.tile_at(1).nil? && bw.tile_at(3).nil? }, "after a reset the windows have #{show(one)} and #{show(two)}")
+  puts "Reset settings empties the shortcuts of both windows"
+  puts "tile windows ok"
+  exit 0
+end
+
+exit main

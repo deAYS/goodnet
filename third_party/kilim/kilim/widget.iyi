@@ -1,0 +1,813 @@
+# Widget base and sizing types.
+
+module kilim/widget
+
+import kilim/geom::{Rect, Size}
+import kilim/canvas::{Canvas, Color}
+import kilim/theme::{PADDING, SCROLLBAR_W, SCROLL_THUMB_MIN}
+import kilim/event::{Event}
+import kilim/clipboard::{Clipboard}
+import kilim/css::{Decl, parse_inline, StyleError, PARTS, HOVER, ACTIVE, FOCUS, CHECKED, DISABLED}
+import kilim/style::{Style, Insets, Cursor}
+import kilim/corners::{Corners}
+import kilim/report::{Report}
+
+pub enum SizeMode
+  Fit
+  Fixed
+  Fill
+end
+
+pub struct Sizing
+  getter mode : SizeMode
+  getter value : Float32
+
+  def initialize(@mode : SizeMode, @value : Float32 = 0_f32)
+  end
+
+  pub def self.fit : Sizing
+    Sizing.new(SizeMode::Fit)
+  end
+
+  pub def self.fixed(v : Float32) : Sizing
+    Sizing.new(SizeMode::Fixed, v)
+  end
+
+  # value = weight.
+  pub def self.fill(weight : Float32 = 1.0_f32) : Sizing
+    Sizing.new(SizeMode::Fill, weight)
+  end
+end
+
+# What is being dragged. `kind` is the app's own name for it ("task"); a target
+# accepts by kind. `items` are keys the app understands (ids). `label` is what the
+# ghost under the pointer shows.
+pub class DragData
+  getter kind : String
+  getter items : Array(String)
+  getter label : String
+
+  def initialize(@kind : String, @items : Array(String), @label : String)
+  end
+end
+
+# What a widget's `menu` holds: a Menu. kilim/menu is built on this module, which knows
+# only that it makes a popup.
+pub abstract class MenuSource
+  # The popup to show, its rows made anew; nil when it has none.
+  pub abstract def popup : Widget?
+end
+
+# The parts of a widget type without any; the one state set of a plain part.
+@[SafeReach("set before the first parallel task starts, then only read")]
+NO_PARTS = [] of String
+@[SafeReach("set before the first parallel task starts, then only read")]
+PLAIN_PART = [0_u8]
+
+# A widget's part styles, kept apart so a widget without parts carries one nil.
+class PartSlot
+  property resolved : Hash({String, UInt8}, Style)? = nil
+  property shown : Hash({String, UInt8}, Style)? = nil
+end
+
+pub abstract class Widget
+  # In full, as in the other defaults here: iyi 0.22.0 looks these names up once more, in the
+  # file of each generic widget (docs/contributing.md, "A new widget").
+  property bounds : Rect = Kilim::Geom::Rect.new(0, 0, 0, 0)
+  getter parent : Widget? = nil
+  getter sizing : Sizing = Kilim::Widget::Sizing.fit
+  # Only Ui writes these.
+  getter hovered : Bool = false
+  getter pressed : Bool = false
+  getter focused : Bool = false
+  # Takes no clicks, keys, focus or hover, and is `:disabled` in a stylesheet. On a
+  # container it holds for everything inside: `enabled?` says what it comes to.
+  getter disabled : Bool = false
+  # Meaningful at the root.
+  property needs_frame : Bool = false
+  # Set on an overlay root by whoever shows it: Ui hides the overlay once the owner leaves the tree.
+  getter owner : Widget? = nil
+  # The context menu a right click, the Menu key or Shift+F10 opens. Without one the
+  # container's opens, if it has one.
+  property menu : MenuSource? = nil
+
+  # ---- Styling ----
+  # A widget's name for `#id` selectors, its `.class` names and its own declarations
+  # (the `style:` of a builder), above every rule.
+  getter style_id : String? = nil
+  # What a screen reader calls it, where its own text, its label in a form or its
+  # placeholder does not say it: a list's name, a button that is only a sign.
+  property spoken_name : String? = nil
+  getter classes : Array(String) = [] of String
+  getter inline_decls : Array(Decl) = [] of Kilim::Css::Decl
+
+  # The resolved style: what the window's stylesheets say this widget looks like.
+  # Ui resolves it before layout; until then it is Style.base.
+  pub def style : Style
+    @eased_style || @style
+  end
+
+  # The parts a stylesheet can reach on this widget (`slider::thumb`). None by default,
+  # so the many widgets without parts pay nothing; a type with parts returns type_parts.
+  pub def style_parts : Array(String)
+    NO_PARTS
+  end
+
+  # The type whose parts this widget has: its style_type, but a built-in widget's own
+  # type when a subclass names a type of its own.
+  pub def part_type : String
+    style_type
+  end
+
+  # The parts kilim/css lists for this widget's part type.
+  def type_parts : Array(String)
+    PARTS[part_type]? || NO_PARTS
+  end
+
+  # The state sets an item part is drawn in (a list row: plain, hover, selected, ...);
+  # [0] for a plain part, whose states are the widget's.
+  pub def part_state_sets(part : String) : Array(UInt8)
+    PLAIN_PART
+  end
+
+  # A part's resolved style in that state set (0 for a plain part); the widget's own
+  # style for a part it does not have or before the first resolve.
+  pub def part_style(part : String, states : UInt8 = 0_u8) : Style
+    if slot = @parts
+      if sp = slot.shown
+        if s = sp[{part, states}]?
+          return s
+        end
+      end
+      if ps = slot.resolved
+        if s = ps[{part, states}]?
+          return s
+        end
+      end
+    end
+    style
+  end
+
+  # The scroll thumb in r's right edge: its part's width, colour and radius, or the
+  # theme's for a widget type without the part.
+  def scrollbar_w : Float32
+    style_parts.includes?("scrollbar") ? part_size(part_style("scrollbar").width, SCROLLBAR_W) : SCROLLBAR_W
+  end
+
+  # Where the scroll thumb is; nil unless the content (total high) is taller than what
+  # shows of it (view).
+  def scroll_thumb(offset : Float32, view : Float32, total : Float32) : Rect?
+    return nil if total <= view
+    b = bounds
+    h = b.h * view / total
+    h = SCROLL_THUMB_MIN if h < SCROLL_THUMB_MIN
+    h = b.h if h > b.h
+    w = scrollbar_w
+    Rect.new(b.x + b.w - w, b.y + offset / (total - view) * (b.h - h), w, h)
+  end
+
+  def draw_scroll_thumb(c : Canvas, offset : Float32, view : Float32, total : Float32) : Nil
+    return unless t = scroll_thumb(offset, view, total)
+    if style_parts.includes?("scrollbar")
+      sb = part_style("scrollbar")
+      sb.faded(c) { sb.paint_background(c, t, part_radius(sb.radius, t.w / 2)) }
+    else
+      c.fill_round_rect(t, t.w / 2, c.palette.scrollbar)
+    end
+  end
+
+  # The offset (to be clamped) that brings the thumb, held this far below its top, under y.
+  def drag_thumb(y : Float32, held : Float32, offset : Float32, view : Float32, total : Float32) : Float32
+    t = scroll_thumb(offset, view, total)
+    return offset unless t && t.h < bounds.h
+    (y - held - bounds.y) / (bounds.h - t.h) * (total - view)
+  end
+
+  # A text field's caret in r: one line in the caret part's colour, or a bar as wide as
+  # its width.
+  def draw_caret(c : Canvas, r : Rect) : Nil
+    cp = part_style("caret")
+    col = cp.background.a > 0 ? cp.background : style.color
+    cp.faded(c) do
+      if cp.width > 1
+        c.fill_rect(Rect.new(r.x, r.y, cp.width, r.h), col)
+      else
+        c.line(r.x, r.y, r.x, r.y + r.h, col)
+      end
+    end
+  end
+
+  # A tick in r, drawn for a 16-unit box and scaled to this one.
+  def draw_tick(c : Canvas, r : Rect, col : Color) : Nil
+    sx = r.w / 16
+    sy = r.h / 16
+    c.line(r.x + 3 * sx, r.y + 8 * sy, r.x + 7 * sx, r.y + 12 * sy, col)
+    c.line(r.x + 7 * sx, r.y + 12 * sy, r.x + 13 * sx, r.y + 4 * sy, col)
+  end
+
+  # A part's size or radius as set, or fallback when unset (a size 0, a radius below 0).
+  def part_size(v : Float32, fallback : Float32) : Float32
+    v > 0 ? v : fallback
+  end
+
+  def part_radius(v : Float32, fallback : Float32) : Float32
+    v < 0 ? fallback : v
+  end
+
+  # A part's padding as set, or fallback when it sets none (0 is a padding it set).
+  def part_padding_or(p : Insets, fallback : Insets) : Insets
+    p.t < 0 ? fallback : p
+  end
+
+  pub def part_styles : Hash({String, UInt8}, Style)?
+    (slot = @parts) ? slot.resolved : nil
+  end
+
+  pub def has_part_styles? : Bool
+    !part_styles.nil?
+  end
+
+  # Part styles worked out from the shown style while a transition runs (Ui sets it).
+  pub def shown_parts=(h : Hash({String, UInt8}, Style)?) : Nil
+    return if h.nil? && @parts.nil?
+    (@parts ||= PartSlot.new).shown = h
+  end
+
+  pub def parts_resolved(h : Hash({String, UInt8}, Style)) : Nil
+    (@parts ||= PartSlot.new).resolved = h
+  end
+
+  # The style the stylesheets resolved, which a running transition eases toward.
+  pub def resolved_style : Style
+    @style
+  end
+
+  # What a running colour transition shows instead of the resolved style (Ui sets it).
+  pub def shown_style=(s : Style?) : Nil
+    @eased_style = s
+  end
+
+  # The type a selector names (`button`, `label`, ...); "" matches only `*`, classes and ids.
+  pub def style_type : String
+    ""
+  end
+
+  # Whether `:checked` applies.
+  pub def checked_state? : Bool
+    false
+  end
+
+  # Where selectors look for ancestors: the parent, or for an overlay the widget that opened it.
+  pub def style_parent : Widget?
+    @parent || @owner
+  end
+
+  pub def state_bits : UInt8
+    b = 0_u8
+    b |= HOVER if @hovered
+    b |= ACTIVE if @pressed
+    b |= FOCUS if @focused
+    b |= CHECKED if checked_state?
+    b |= DISABLED if @style_disabled
+    b
+  end
+
+  # A new parent has not heard of this widget's stale style yet: it queues again.
+  pub def parent=(p : Widget?) : Nil
+    leave_style_queue
+    @parent = p
+    @style_queued = false
+    names_changed
+    @style_moved = true
+  end
+
+  pub def owner=(o : Widget?) : Nil
+    leave_style_queue
+    @owner = o
+    @style_queued = false
+    names_changed
+    @style_moved = true
+  end
+
+  # Put somewhere new (another parent, or a modal or popup shown again): its next
+  # style, and its children's, shows at once rather than easing from the old look.
+  pub def mark_style_moved : Nil
+    @style_moved = true
+    mark_style_stale
+  end
+
+  pub def style_moved? : Bool
+    @style_moved
+  end
+
+  pub def hovered=(v : Bool) : Nil
+    return if v == @hovered
+    @hovered = v
+    state_changed
+  end
+
+  pub def pressed=(v : Bool) : Nil
+    return if v == @pressed
+    @pressed = v
+    state_changed
+  end
+
+  pub def focused=(v : Bool) : Nil
+    return if v == @focused
+    @focused = v
+    state_changed
+  end
+
+  pub def disabled=(v : Bool) : Nil
+    return if v == @disabled
+    @disabled = v
+    state_changed
+  end
+
+  # Neither it nor a container around it is disabled.
+  pub def enabled? : Bool
+    return false if @disabled
+    w = self
+    while p = w.parent
+      return false if p.disabled
+      w = p
+    end
+    true
+  end
+
+  pub def style_id=(s : String?) : Nil
+    return if s == @style_id
+    @style_id = s
+    names_changed
+  end
+
+  pub def add_class(c : String) : Nil
+    return if @classes.includes?(c)
+    @classes << c
+    names_changed
+  end
+
+  pub def remove_class(c : String) : Nil
+    return unless @classes.includes?(c)
+    @classes.delete(c)
+    names_changed
+  end
+
+  pub def toggle_class(c : String) : Nil
+    has_class?(c) ? remove_class(c) : add_class(c)
+  end
+
+  pub def has_class?(c : String) : Bool
+    @classes.includes?(c)
+  end
+
+  # This widget's own declarations, as in CSS's style="...". A mistake in them is a
+  # mistake in the program: it prints where and exits (Kilim.css does the same).
+  pub def style=(text : String) : Nil
+    r = parse_inline(text)
+    if r.is_a?(StyleError)
+      Report.style_error(r.to_s)
+      puts "kilim: style \"#{text}\": #{r}"
+      exit 1
+    end
+    self.style_decls = r
+  end
+
+  pub def style_decls=(d : Array(Decl)) : Nil
+    @inline_decls = d
+    mark_style_stale
+  end
+
+  # Something selectors look at changed (classes, id, place in the tree).
+  def names_changed : Nil
+    @style_names_changed = true
+    mark_style_stale
+  end
+
+  # Hovered, pressed or focused changed: rules below see it only through a selector
+  # with a state on an ancestor part (`row:hover label`).
+  def state_changed : Nil
+    @style_state_changed = true
+    mark_style_stale
+  end
+
+  pub def style_state_changed? : Bool
+    @style_state_changed
+  end
+
+  # Asks for this widget's style to be resolved again before the next layout.
+  # Ui sees the mark on its root (or overlay or modal) and resolves before the next layout.
+  # Each ancestor keeps the list of its children that lead to a stale style, so the
+  # resolver walks down those paths only, not every sibling.
+  pub def mark_style_stale : Nil
+    @style_stale = true
+    w = self
+    while a = w.style_parent
+      unless w.style_queued?
+        w.style_queued = true
+        a.queue_style_kid(w)
+      end
+      return if a.style_below?
+      a.style_below = true
+      w = a
+    end
+  end
+
+  # Asks for this widget and everything below it to be resolved again (a new sheet or palette).
+  pub def mark_style_new : Nil
+    @style_new = true
+    mark_style_stale
+  end
+
+  # Ui's styler uses these.
+  pub def style_stale? : Bool
+    @style_stale
+  end
+
+  pub def style_below? : Bool
+    @style_below
+  end
+
+  pub def style_below=(v : Bool) : Nil
+    @style_below = v
+  end
+
+  pub def style_names_changed? : Bool
+    @style_names_changed
+  end
+
+  pub def style_resolved(s : Style, epoch : Int32, from : Style) : Nil
+    @style_from = from
+    @style = s
+    @style_stale = false
+    @style_names_changed = false
+    @style_state_changed = false
+    @style_new = false
+    @style_moved = false
+    @style_epoch = epoch
+  end
+
+  # The parent's (or owner's) style it inherited from: styles are shared by content,
+  # so another object means the parent's style changed.
+  pub def style_from : Style
+    @style_from
+  end
+
+  # Which sheet and palette its style was resolved under (the styler counts them):
+  # a widget out of the tree when they changed resolves from scratch when it is back.
+  pub def style_epoch : Int32
+    @style_epoch
+  end
+
+  # Not `enabled?`, as of its last resolve: the styler passes it down the tree, so no
+  # rule has to look up through the parents.
+  pub def style_disabled? : Bool
+    @style_disabled
+  end
+
+  pub def style_disabled=(v : Bool) : Nil
+    @style_disabled = v
+  end
+
+  # Never resolved (or asked to start over): everything below resolves too.
+  pub def style_new? : Bool
+    @style_new
+  end
+
+  pub def style_queued? : Bool
+    @style_queued
+  end
+
+  pub def style_queued=(v : Bool) : Nil
+    @style_queued = v
+  end
+
+  # Out of the old parent's queue, so a moved widget is not kept alive there.
+  def leave_style_queue : Nil
+    return unless @style_queued
+    if a = style_parent
+      a.unqueue_style_kid(self)
+    end
+  end
+
+  pub def unqueue_style_kid(w : Widget) : Nil
+    if k = @style_kids
+      # shortcut: a long queue keeps the entry (the resolver skips widgets that moved,
+      # and drops the queue on its next walk); deleting from it would be quadratic
+      # when many queued children move at once.
+      k.delete(w) if k.size <= 64
+    end
+  end
+
+  pub def queue_style_kid(w : Widget) : Nil
+    (@style_kids ||= [] of Widget) << w
+  end
+
+  pub def take_style_kids : Array(Widget)?
+    k = @style_kids
+    @style_kids = nil
+    k
+  end
+
+  pub def children : Array(Widget)
+    [] of Widget
+  end
+
+  # Draws it as its opacity says; what a container calls for each child. At 0 nothing is
+  # drawn, but it keeps its place and takes input.
+  pub def paint(c : Canvas) : Nil
+    style.faded(c) { draw(c) }
+  end
+
+  # The style's shadow under r, a box with corners k, or ks where they differ.
+  def draw_shadow(c : Canvas, r : Rect, k : Float32, s : Style, ks : Corners? = s.corners) : Nil
+    s.paint_shadow(c, r, k, ks)
+  end
+
+  # r's outline in col, as wide as the style says (1: the one-pixel outline, 0: none). The
+  # style's own border colour stands for all four where its sides differ.
+  def draw_border(c : Canvas, r : Rect, k : Float32, col : Color, s : Style, ks : Corners? = s.corners) : Nil
+    s.paint_border(c, r, k, col, ks)
+  end
+
+  pub abstract def preferred(c : Canvas) : Size
+  pub abstract def draw(c : Canvas) : Nil
+
+  # Only the parent's layout reads a widget's sizing.
+  pub def sizing=(s : Sizing) : Nil
+    @sizing = s
+    if p = @parent
+      p.invalidate
+    end
+  end
+
+  # `preferred`, computed once until `invalidate` (or `drop_caches`).
+  # Containers call this on their children, never `preferred` directly.
+  # shortcut: the cache assumes one canvas (one font) per tree; call drop_caches when that changes.
+  pub def cached_preferred(c : Canvas) : Size
+    if s = @preferred_cache
+      return s
+    end
+    s = preferred(c)
+    @preferred_cache = s
+    s
+  end
+
+  # Forgets the cached sizes of the whole subtree, e.g. when the font size or pixel density changes.
+  pub def drop_caches : Nil
+    @preferred_cache = nil
+    @layout_dirty = true
+    children.each { |k| k.drop_caches }
+  end
+
+  pub def layout(r : Rect, c : Canvas) : Nil
+    @bounds = r
+  end
+
+  # How a container lays out a child: a subtree that keeps its rect and has not been
+  # invalidated since its last layout is skipped. A widget overrides `layout`, not this.
+  pub def place(r : Rect, c : Canvas) : Nil
+    return if !@layout_dirty && r == @bounds
+    # Cleared first: a widget that invalidates itself during layout (a wrapping label)
+    # stays dirty for the next pass.
+    @layout_dirty = false
+    layout(r, c)
+  end
+
+  # Where the middle of its first line of text is, once it is laid out: a form puts the
+  # label there. For a widget much higher than a line, about where a text would start.
+  pub def text_middle(c : Canvas) : Float32
+    lh = c.line_height(style.font)
+    @bounds.y + (@bounds.h > 3 * lh ? PADDING + lh / 2 : @bounds.h / 2)
+  end
+
+  pub def focusable? : Bool
+    false
+  end
+
+  # Does a mouse press on this widget move the focus to it? A toolbar button says no,
+  # so a click on it leaves the caret in a text box; it can still be reached by Tab.
+  pub def focus_on_click? : Bool
+    true
+  end
+
+  pub def handle(e : Event, ui : Context) : Bool
+    false
+  end
+
+  # Does the focused widget expect text input (for IME/on-screen keyboard).
+  pub def wants_text_input? : Bool
+    false
+  end
+
+  # Where text is inserted, in logical units (the IME places its windows there).
+  pub def caret_rect : Rect?
+    nil
+  end
+
+  # Ui calls this when focus changes and on the blink timer.
+  pub def focus_changed : Nil
+  end
+
+  pub def blink : Nil
+  end
+
+  # Ui tells the widget under the pointer where it is (the window's units) on every move that
+  # is not a drag: a widget that draws parts of its own, as rows, follows the pointer here.
+  pub def pointer_over(x : Float32, y : Float32) : Nil
+  end
+
+  # The user turns to something else: a press elsewhere, a shortcut, or the focus went to
+  # another widget. One that holds back what is typed until then takes it now.
+  pub def settle(ui : Context) : Nil
+  end
+
+  # Esc is about to close this popup: it takes back what was done in it.
+  pub def escaped : Nil
+  end
+
+  # The button that pressed this widget is still down: called after HOLD_MS and then every
+  # HOLD_EVERY_MS, n counting from 1, while it answers true.
+  pub def held(n : Int32) : Bool
+    false
+  end
+
+  # The pointer moved to x, y over this widget, the hovered one, with no button
+  # held. A widget that marks what is under the pointer (a list's row) keeps it
+  # here and answers true when the mark moved: Ui then paints a frame. Ui also
+  # calls it before each frame, as content may have moved under the pointer.
+  pub def pointer_move(x : Float32, y : Float32) : Bool
+    false
+  end
+
+  # The pointer's shape over this widget: its style's. One that marks what is under the
+  # pointer can have another there.
+  pub def pointer_shape : Cursor
+    style.cursor
+  end
+
+  # A right click at x, y is about to open this widget's menu: choose what the menu is
+  # for (a list, the row there). false: none for that place, the click goes on up.
+  pub def menu_press(x : Float32, y : Float32) : Bool
+    true
+  end
+
+  # The menu opens under this from the keyboard. nil: none now, as for a list with no
+  # row selected; the key goes on up.
+  pub def menu_anchor : Rect?
+    caret_rect || @bounds
+  end
+
+  # Drag source. Asked once per press, when the pointer has moved DRAG_THRESHOLD
+  # with the button held, if this widget handled the MouseDown. x, y is where the
+  # press was. nil keeps the ordinary capture drag (text selection, scrollbars).
+  pub def drag_start(x : Float32, y : Float32) : DragData?
+    nil
+  end
+
+  # Drag source: the drag ended; dropped is true if a target took it.
+  pub def drag_end(dropped : Bool) : Nil
+  end
+
+  # Drag target. Ui offers the drag to the widget under the pointer, then to its
+  # ancestors; the first that accepts it is the target.
+  pub def accepts_drop?(d : DragData) : Bool
+    false
+  end
+
+  # Drag target: the pointer moved over it (draw an insertion mark).
+  pub def drag_over(d : DragData, x : Float32, y : Float32) : Nil
+  end
+
+  # Drag target: the pointer left it, or the drag ended (after `drop` too). Remove the mark.
+  pub def drag_leave : Nil
+  end
+
+  # During a drag the pointer is at x, y over this widget: a scroll container near its
+  # edge scrolls one step. true if it moved; Ui asks the hit widget, then its ancestors.
+  pub def drag_scroll(x : Float32, y : Float32) : Bool
+    false
+  end
+
+  # Drag target: the button was released over it. true if it took the data.
+  pub def drop(d : DragData, x : Float32, y : Float32) : Bool
+    false
+  end
+
+  pub def root : Widget
+    w = self
+    while p = w.parent
+      w = p
+    end
+    w
+  end
+
+  # Something about this widget changed: it and every ancestor measure again, and the root redraws.
+  pub def invalidate : Nil
+    w = self
+    w.forget_preferred
+    while p = w.parent
+      w = p
+      w.forget_preferred
+    end
+    w.needs_frame = true
+  end
+
+  def forget_preferred : Nil
+    @preferred_cache = nil
+    @layout_dirty = true
+  end
+
+  # The deepest widget hit; children are checked from last to first (topmost first).
+  pub def hit(x : Float32, y : Float32) : Widget?
+    return nil unless @bounds.contains?(x, y)
+    kids = children
+    i = kids.size - 1
+    while i >= 0
+      if h = kids[i].hit(x, y)
+        return h
+      end
+      i -= 1
+    end
+    self
+  end
+
+  # Asks the nearest Scroll ancestor to make r visible (Scroll overrides this).
+  pub def reveal(r : Rect) : Nil
+    if p = @parent
+      p.reveal(r)
+    end
+  end
+
+  pub def reveal : Nil
+    reveal(@bounds)
+  end
+
+  pub def attached_to?(r : Widget) : Bool
+    root == r
+  end
+
+  @style : Style = Kilim::Style::Style.base
+  @eased_style : Style? = nil
+  # Part styles: resolved, and shown while a transition runs; nil for a widget without parts.
+  @parts : PartSlot? = nil
+  @style_moved : Bool = false
+  @style_stale : Bool = true
+  # Some descendant (or overlay owned below) has a stale style.
+  @style_below : Bool = true
+  @style_names_changed : Bool = false
+  @style_state_changed : Bool = false
+  @style_from : Style = Kilim::Style::Style.base
+  @style_new : Bool = true
+  @style_disabled : Bool = false
+  # In its style parent's list of children to walk. (Kept next to the other Bools: alone
+  # it takes 8 bytes in every widget.)
+  @style_queued : Bool = false
+  @style_epoch : Int32 = -1
+  @style_kids : Array(Widget)? = nil
+  @preferred_cache : Size? = nil
+  # Set by invalidate on the widget and its ancestors; `place` skips a clean subtree.
+  @layout_dirty : Bool = true
+end
+
+# An exclamation mark on a disc that fills r: "look here", also without the colour.
+pub def draw_bang(c : Canvas, r : Rect, disc : Color, ink : Color) : Nil
+  c.fill_round_rect(r, r.h / 2, disc)
+  u = r.h / 14
+  x = r.x + r.w / 2 - u
+  c.fill_rect(Rect.new(x, r.y + 3 * u, 2 * u, 5 * u), ink)
+  c.fill_rect(Rect.new(x, r.y + 9 * u, 2 * u, 2 * u), ink)
+end
+
+# The surface widgets need from Ui. Ui implements it (avoids a widget -> ui cycle).
+pub abstract class Context
+  pub abstract def clipboard : Clipboard
+
+  # Opens an http or https address in the system's browser; false if it is neither or there
+  # is no browser to ask.
+  pub def open_url(url : String) : Bool
+    false
+  end
+
+  # A short note at w ("100 is more than 72"): seen in a bubble beside it for a while, and
+  # said to a screen reader. "" takes it away.
+  pub def tell(w : Widget, text : String) : Nil
+  end
+
+  pub abstract def focused : Widget?
+  pub abstract def focus(w : Widget?) : Nil
+  # The popup currently shown above the root, if any (one at a time).
+  pub abstract def overlay : Widget?
+  # Shows w above everything, at the bottom-left of `below` (above it if that would leave the window).
+  # A click outside it, Escape, a Wheel or a resize hides it; the click or wheel does not go further.
+  # Nothing is shown while a file dialog is open.
+  pub abstract def show_overlay(w : Widget, below : Rect) : Nil
+  pub abstract def hide_overlay : Nil
+  # The modal currently shown (one at a time); it is centred over a dimmed window and owns input and Tab.
+  # Escape and Enter that its focused widget does not handle go to the modal's own `handle`.
+  # Window shortcuts do not fire. Focus goes back to the previously focused widget on close.
+  # An overlay shown from inside the modal draws above it.
+  pub abstract def modal : Widget?
+  pub abstract def show_modal(w : Widget) : Nil
+  pub abstract def close_modal : Nil
+end

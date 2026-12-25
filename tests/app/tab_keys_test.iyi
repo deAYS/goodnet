@@ -1,0 +1,439 @@
+# The tab keys. The table holds Ctrl+T, Ctrl+W and Ctrl+F4, Ctrl+Tab and Ctrl+Shift+Tab,
+# Ctrl+PgDn and Ctrl+PgUp (these four on auto-repeat too), Ctrl+1 to Ctrl+8 and Ctrl+9
+# on both number rows, with their exact encodings. Through BrowserWindow#command:
+# NextTab wraps from the last tab to the first and PrevTab back, a numbered tab past the
+# end does nothing, LastTab shows the last, a tab command closes an open menu first, NewTab
+# shows an empty tab with its page search box focused, CloseTab returns to the opener of a
+# tab opened active from it until another tab is shown, and on the last tab closes the
+# window. A command posted by the page switches. Keys sent to the frame as messages
+# (with the modifiers faked, no input sent) return 0 and switch without motion, an
+# auto-repeated Ctrl+Tab switches and an auto-repeated Ctrl+W does not close. 30 NextTab
+# commands in a row, through a tab whose view is still being made, leave exactly one
+# view shown. The reaction from a command to the presented frame is measured and printed (median
+# of 20); it asserts a 10x ceiling.
+# Prints `tab_keys ok` and exits 0, or the reason and 1.
+
+@[Unsafe("sends key messages to its own window and reads its child windows through the Win32 API")]
+module tests/app/tab_keys_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/process::{Process}
+import std/random::{Random}
+import github.com/tuntii/kilim/kilim/animation::{Motion, MotionLevel}
+import github.com/tuntii/kilim/kilim/clock::{Clock}
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import github.com/tuntii/kilim/kilim/popup::{Popup}
+import github.com/tuntii/kilim/kilim/win32::{WM_KEYDOWN, VK_CONTROL, VK_SHIFT}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/app/shortcuts::*
+import src/frame/palette::{ThemeChoice}
+import src/tabs/tab::{Tab, TabFocus}
+import src/web/shim::{WV_EVENT_ACCELERATOR}
+
+A_URL = "data:text/html,<title>a</title>"
+B_URL = "data:text/html,<title>b</title>"
+C_URL = "data:text/html,<title>c</title>"
+D_URL = "data:text/html,<title>d</title>"
+E_URL = "data:text/html,<title>e</title>"
+
+REACTION_BUDGET_MS = 16.0
+
+# lParam bit 30: the key was already down (an auto-repeat).
+REPEAT_BIT = 1_i64 << 30
+VK_LCONTROL_T = 0xA2
+VK_LSHIFT_T   = 0xA0
+GW_HWNDNEXT_T = 2_u32
+GW_CHILD_T    = 5_u32
+
+@[Link("user32")]
+lib LibTabKeysTest
+  fun GetWindow(hwnd : Void*, cmd : UInt32) : Void*
+  fun IsWindowVisible(hwnd : Void*) : Int32
+end
+
+def fail(why : String) : NoReturn
+  puts "tab_keys FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def now_ms : Int64
+  LibWin.GetTickCount64.unsafe_to_i64
+end
+
+# Steps the loop until cond holds, up to 30 s.
+def pump(bw : BrowserWindow, what : String, &cond : -> Bool) : Nil
+  start = now_ms
+  until cond.call
+    fail("still waiting for #{what} after 30 s") if now_ms - start > 30000
+    bw.window.step
+    sleep(10)
+  end
+end
+
+# Steps the loop for ms, so late page events arrive.
+def settle(bw : BrowserWindow, ms : Int32) : Nil
+  start = now_ms
+  while now_ms - start < ms
+    bw.window.step
+    sleep(10)
+  end
+end
+
+# Steps the loop until the window has presented every change.
+def presented(bw : BrowserWindow) : Nil
+  tries = 0
+  while bw.window.ui.needs_frame?
+    fail("the window still wants a frame after 1000 steps") if tries > 1000
+    bw.window.step
+    tries += 1
+  end
+end
+
+def median(xs : Array(Float64)) : Float64
+  s = xs.sorted
+  n = s.size
+  n.odd? ? s[n // 2] : (s[n // 2 - 1] + s[n // 2]) / 2.0
+end
+
+def loaded(bw : BrowserWindow, t : Tab, title : String) : Nil
+  pump(bw, "the page titled #{title}") { t.title == title && !t.loading && t.last_nav_ok == true }
+end
+
+# The tabs whose view, made or being made, is shown.
+def shown_tabs(bw : BrowserWindow) : Array(Tab)
+  bw.tabs.tabs.select do |t|
+    v = t.page || t.creating
+    !v.nil? && !v.closed? && v.visible?
+  end
+end
+
+# How many of the window's child windows (one per page view) Windows shows.
+def visible_children(bw : BrowserWindow) : Int32
+  n = 0
+  w = LibTabKeysTest.GetWindow(bw.window.handle, GW_CHILD_T)
+  while w.address != 0
+    n += 1 if LibTabKeysTest.IsWindowVisible(w) != 0
+    w = LibTabKeysTest.GetWindow(w, GW_HWNDNEXT_T)
+  end
+  n
+end
+
+# The tab is active and its view is the only one shown.
+def showing(bw : BrowserWindow, t : Tab, what : String) : Nil
+  expect(bw.active_tab == t, "#{what}: tab #{bw.active_tab.id} (index #{bw.tabs.index_of(bw.active_tab.id)}) is active, want #{t.id} (index #{bw.tabs.index_of(t.id)})")
+  shown = shown_tabs(bw)
+  expect(shown.size == 1 && shown[0] == t, "#{what}: the views of tabs #{shown.map(&.id)} are shown, want only #{t.id}'s")
+end
+
+def ids(bw : BrowserWindow) : Array(Int32)
+  bw.tabs.tabs.map(&.id)
+end
+
+# A key message to the frame with exactly these modifier keys held; no input is sent.
+def key(bw : BrowserWindow, vk : Int32, held : Array(Int32), repeat : Bool = false) : Int64
+  HeldKeys.fake = held
+  r = LibWin.SendMessageW(bw.window.handle, WM_KEYDOWN, vk.to_u64, repeat ? REPEAT_BIT | 1_i64 : 1_i64)
+  HeldKeys.fake = [] of Int32
+  r
+end
+
+def ctrl : Array(Int32)
+  [VK_CONTROL, VK_LCONTROL_T]
+end
+
+def ctrl_shift : Array(Int32)
+  [VK_CONTROL, VK_LCONTROL_T, VK_SHIFT, VK_LSHIFT_T]
+end
+
+def check_table : Nil
+  t = shortcuts(false)
+  want = [
+    {VK_T, 1, Command::NewTab, 0x0B010054},
+    {VK_W, 1, Command::CloseTab, 0x0C010057},
+    {VK_F4, 1, Command::CloseTab, 0x0C010073},
+    {VK_TAB, 3, Command::PrevTab, 0x0E0B0009},
+    {VK_TAB, 1, Command::NextTab, 0x0D090009},
+    {VK_NEXT, 1, Command::NextTab, 0x0D090022},
+    {VK_PRIOR, 1, Command::PrevTab, 0x0E090021},
+    {0x31, 1, Command::Tab1, 0x0F010031}, {0x61, 1, Command::Tab1, 0x0F010061},
+    {0x32, 1, Command::Tab2, 0x10010032}, {0x62, 1, Command::Tab2, 0x10010062},
+    {0x33, 1, Command::Tab3, 0x11010033}, {0x63, 1, Command::Tab3, 0x11010063},
+    {0x34, 1, Command::Tab4, 0x12010034}, {0x64, 1, Command::Tab4, 0x12010064},
+    {0x35, 1, Command::Tab5, 0x13010035}, {0x65, 1, Command::Tab5, 0x13010065},
+    {0x36, 1, Command::Tab6, 0x14010036}, {0x66, 1, Command::Tab6, 0x14010066},
+    {0x37, 1, Command::Tab7, 0x15010037}, {0x67, 1, Command::Tab7, 0x15010067},
+    {0x38, 1, Command::Tab8, 0x16010038}, {0x68, 1, Command::Tab8, 0x16010068},
+    {0x39, 1, Command::LastTab, 0x17010039}, {0x69, 1, Command::LastTab, 0x17010069},
+  ]
+  encoded = t.map { |s| s.encoded }
+  want.each do |w|
+    expect(encoded.includes?(w[3]), "the table has no entry 0x#{w[3].to_s(16)} for #{w[2]}")
+    s = find_shortcut(t, w[0], w[1])
+    expect(!s.nil? && s.command == w[2] && s.encoded == w[3], "vk 0x#{w[0].to_s(16)} with modifiers #{w[1]} is not #{w[2]} encoded 0x#{w[3].to_s(16)}")
+  end
+  tab_entries = t.count { |s| tab_command?(s.command) }
+  expect(tab_entries == want.size, "the table has #{tab_entries} tab entries, want #{want.size}")
+  expect(shortcuts(true).count { |s| tab_command?(s.command) } == want.size, "the tab keys change while a popup is open")
+  # Exactly these modifiers: Ctrl+Alt+1 (AltGr) is the page's; Ctrl+Shift+T reopens a tab.
+  rk = find_shortcut(t, VK_T, 3)
+  reopen_key = rk ? rk.command : nil
+  expect(find_shortcut(t, 0x31, 5).nil? && reopen_key == Command::ReopenTab, "AltGr+1 is taken or Ctrl+Shift+T does not reopen a tab")
+  expect(find_shortcut(t, 0x31, 3).nil? && find_shortcut(t, 0x61, 5).nil? && find_shortcut(t, 0x39, 3).nil?, "Ctrl+Shift+1, AltGr+keypad 1 or Ctrl+Shift+9 is taken")
+  expect(command_for(13) == Command::NextTab && command_for(23) == Command::LastTab, "command_for(13) is #{command_for(13)}")
+  t.each { |s| expect(s.command.value <= 127, "#{s.command} has the id #{s.command.value}, over 127") }
+  puts "table: #{want.size} tab keys with their encodings; command_for(13) is NextTab"
+end
+
+def check_switching(bw : BrowserWindow, a : Tab, b : Tab, c : Tab) : Nil
+  bw.activate(c.id)
+  bw.command(Command::NextTab)
+  showing(bw, a, "NextTab from the last tab")
+  bw.command(Command::PrevTab)
+  showing(bw, c, "PrevTab from the first tab")
+  bw.command(Command::PrevTab)
+  showing(bw, b, "PrevTab from the last tab")
+  bw.command(Command::Tab1)
+  showing(bw, a, "Tab1")
+  bw.command(Command::Tab2)
+  showing(bw, b, "Tab2")
+  bw.command(Command::LastTab)
+  showing(bw, c, "LastTab")
+  bw.command(Command::Tab1)
+  [Command::Tab4, Command::Tab8].each do |cmd|
+    bw.command(cmd)
+    showing(bw, a, "#{cmd} with 3 tabs")
+  end
+  puts "commands: NextTab and PrevTab wrap, numbered tabs and LastTab, none past the end"
+end
+
+def check_posted(bw : BrowserWindow, a : Tab, b : Tab) : Nil
+  bw.activate(a.id)
+  page = a.page
+  fail("A has no page") unless page
+  page.event(WV_EVENT_ACCELERATOR, Command::NextTab.value, "")
+  showing(bw, b, "a NextTab posted by A's page")
+  bw.page_command(Command::PrevTab.value)
+  showing(bw, a, "a PrevTab posted by the page")
+  puts "posted: the page's NextTab and PrevTab switch"
+end
+
+# Keys sent to the frame: handled (0), switched, and with every motion on, nothing moves.
+def check_frame_keys(bw : BrowserWindow, a : Tab, b : Tab, c : Tab) : Nil
+  before = Motion.level
+  Motion.level = MotionLevel::Full
+  bw.activate(a.id)
+  presented(bw)
+  strip = bw.title_bar.tabs
+  steps = [
+    {VK_TAB, ctrl, false, b, "Ctrl+Tab"},
+    {VK_TAB, ctrl, true, c, "an auto-repeated Ctrl+Tab"},
+    {VK_TAB, ctrl_shift, false, b, "Ctrl+Shift+Tab"},
+    {VK_NEXT, ctrl, false, c, "Ctrl+PgDn"},
+    {VK_PRIOR, ctrl, true, b, "an auto-repeated Ctrl+PgUp"},
+    {0x31, ctrl, false, a, "Ctrl+1"},
+    {VK_NUMPAD9, ctrl, false, c, "Ctrl+keypad 9"},
+    {0x32, ctrl, false, b, "Ctrl+2"},
+  ]
+  steps.each do |s|
+    r = key(bw, s[0], s[1], s[2])
+    expect(r == 0, "#{s[4]} in the frame returned #{r}")
+    showing(bw, s[3], s[4])
+    expect(!strip.moving? && !bw.toolbar.zoom_pill.moving? && !bw.toolbar.reload.moving?, "#{s[4]} started a motion")
+    presented(bw)
+    expect(!strip.moving?, "#{s[4]}: the strip moves after the frame")
+  end
+  held = [VK_CONTROL, VK_LCONTROL_T, VK_MENU]
+  bw.activate(a.id)
+  HeldKeys.fake = held
+  r = bw.key_down(0x31, false)
+  HeldKeys.fake = [] of Int32
+  expect(r.nil? && bw.active_tab == a, "AltGr+1 in the frame returned #{r} or switched")
+  count = bw.tabs.size
+  expect(key(bw, VK_W, ctrl, true) == 0 && bw.tabs.size == count, "an auto-repeated Ctrl+W closed a tab")
+  expect(key(bw, VK_T, ctrl, true) == 0 && bw.tabs.size == count, "an auto-repeated Ctrl+T opened a tab")
+  Motion.level = before
+  puts "frame keys: handled with 0, switched without motion; Ctrl+W and Ctrl+T do not repeat"
+end
+
+def check_popup(bw : BrowserWindow, a : Tab, b : Tab) : Nil
+  bw.activate(a.id)
+  presented(bw)
+  bw.open_menu
+  expect(!Popup.current(bw.window).nil?, "the menu did not open")
+  bw.command(Command::NextTab)
+  expect(Popup.current(bw.window).nil?, "NextTab left the menu open")
+  showing(bw, b, "NextTab with the menu open")
+  presented(bw)
+  puts "popup: a tab command closes the open menu first"
+end
+
+# 30 NextTab in a row, at once and one loop step apart, through a tab
+# whose view is made on the way: one view shown at every moment the test can see.
+def check_repeat(bw : BrowserWindow) : Nil
+  d = bw.new_tab(D_URL, active: false)
+  expect(d.page.nil? && d.creating.nil?, "the inactive new tab has a view")
+  30.times do |i|
+    bw.command(Command::NextTab)
+    showing(bw, bw.active_tab, "NextTab #{i + 1} in a row")
+  end
+  pump(bw, "D's view") { !d.page.nil? }
+  loaded(bw, d, "d")
+  30.times do |i|
+    bw.command(Command::NextTab)
+    showing(bw, bw.active_tab, "NextTab #{i + 1}, a step apart")
+    bw.window.step
+  end
+  settle(bw, 300)
+  showing(bw, bw.active_tab, "after 60 NextTab")
+  n = visible_children(bw)
+  expect(n == 1, "Windows shows #{n} page windows after 60 NextTab")
+  puts "repeat: 60 NextTab leave one view shown (Windows agrees)"
+end
+
+# Key repeats over tabs without a view make none on the way, only at the end.
+def check_lazy(bw : BrowserWindow) : Nil
+  8.times { bw.new_tab(D_URL, active: false) }
+  bw.activate(bw.tabs.tabs[0].id)
+  fresh = bw.tabs.tabs.select { |t| t.page.nil? && t.creating.nil? }
+  expect(fresh.size >= 8, "only #{fresh.size} tabs are without a view")
+  8.times do
+    r = key(bw, VK_TAB, ctrl, true)
+    expect(r == 0, "a repeated Ctrl+Tab returned #{r}")
+  end
+  made = fresh.count { |t| !t.page.nil? || !t.creating.nil? }
+  expect(made <= 1, "#{made} views were made during 8 repeated Ctrl+Tab")
+  last = bw.active_tab
+  settle(bw, 400)
+  pump(bw, "the last tab's view") { !last.page.nil? }
+  puts "lazy views: #{made} made during 8 repeats, the last tab has its view after settling"
+end
+
+def check_reaction(bw : BrowserWindow) : Nil
+  times = [] of Float64
+  20.times do
+    presented(bw)
+    settle(bw, 50)
+    presented(bw)
+    start = Clock.now_ms
+    bw.command(Command::NextTab)
+    presented(bw)
+    times << Clock.now_ms - start
+  end
+  m = median(times)
+  puts "reaction from NextTab to the presented frame: median #{m.round(1)} ms (#{times.map { |t| t.round(1) }.join(", ")})"
+  expect(m < REACTION_BUDGET_MS * 10, "a tab key takes #{m.round(1)} ms (median), over ten times #{REACTION_BUDGET_MS} ms")
+end
+
+# Closing returns to the opener while no other tab was shown since, else goes right,
+# else left.
+def check_close_order(bw : BrowserWindow, a : Tab, b : Tab) : Nil
+  bw.activate(a.id)
+  e = bw.new_tab(E_URL, opener: a)
+  expect(bw.active_tab == e && e.return_to == a.id, "a tab opened active from A returns to #{e.return_to}")
+  f = bw.new_tab(E_URL, opener: e)
+  expect(bw.active_tab == f && f.return_to == e.id, "a tab opened active from E returns to #{f.return_to}")
+  bw.command(Command::CloseTab)
+  showing(bw, e, "closing a tab opened from E")
+  expect(e.return_to == a.id, "E returns to #{e.return_to} after F closed")
+  bw.command(Command::CloseTab)
+  showing(bw, a, "closing E after F")
+  e = bw.new_tab(E_URL, opener: a)
+  loaded(bw, e, "e")
+  bw.command(Command::CloseTab)
+  showing(bw, a, "closing a tab opened from A")
+  e = bw.new_tab(E_URL, opener: a, at: bw.tabs.index_of(a.id) + 1)
+  loaded(bw, e, "e")
+  bw.activate(b.id)
+  bw.activate(e.id)
+  right = bw.tabs.tabs[bw.tabs.index_of(e.id) + 1]
+  bw.command(Command::CloseTab)
+  showing(bw, right, "closing a tab opened from A after a switch")
+  last = bw.tabs.tabs[bw.tabs.size - 1]
+  left = bw.tabs.tabs[bw.tabs.size - 2]
+  bw.activate(last.id)
+  bw.command(Command::CloseTab)
+  expect(bw.tabs.find(last.id).nil?, "CloseTab left the last tab")
+  showing(bw, left, "closing the last tab of the strip")
+  puts "close order: the opener until a switch, then the right neighbour, the last tab's left one"
+end
+
+def check_new_tab(bw : BrowserWindow) : Nil
+  count = bw.tabs.size
+  bw.command(Command::NewTab)
+  n = bw.active_tab
+  expect(bw.tabs.size == count + 1 && bw.tabs.index_of(n.id) == count, "NewTab did not add a tab at the end")
+  search = bw.new_tab_page.search
+  expect(search.focused && !bw.address_box.focused && bw.address_text.empty? && n.focus == TabFocus::PageBox, "NewTab: search box focused #{search.focused}, toolbar box #{bw.address_box.focused}, text #{bw.address_text.inspect}")
+  # A new tab is drawn by the frame and has no view until the user goes somewhere.
+  expect(n.new_page && n.page.nil?, "NewTab made a view before any navigation")
+  settle(bw, 100)
+  expect(search.focused, "the new tab's search box lost the focus")
+  bw.command(Command::CloseTab)
+  expect(bw.tabs.size == count && bw.tabs.find(n.id).nil?, "CloseTab left the new tab")
+  bw.window.ui.focus(nil)
+  puts "NewTab: an empty tab at the end with its search box focused"
+end
+
+def check_last_close(app : GoodnetApp, bw : BrowserWindow) : Nil
+  while bw.tabs.size > 2
+    bw.command(Command::CloseTab)
+  end
+  first = bw.tabs.tabs[0]
+  bw.activate(first.id)
+  bw.command(Command::Tab3)
+  showing(bw, first, "Tab3 with 2 tabs")
+  bw.command(Command::CloseTab)
+  expect(bw.tabs.size == 1 && !bw.window.closed?, "closing one of two tabs left #{bw.tabs.size}")
+  bw.window.after(10000) { fail("CloseTab on the last tab did not close the window"); nil }
+  bw.command(Command::CloseTab)
+  app.run
+  expect(bw.window.closed?, "the window is open after CloseTab on its last tab")
+  puts "close: Tab3 with 2 tabs does nothing; CloseTab on the last tab closes the window"
+end
+
+def main : Int32
+  check_table
+  HeldKeys.fake = [] of Int32
+  dir = File.join(Dir.tempdir, "goodnet-test-#{Random.rand(1_000_000_000)}")
+  app = GoodnetApp.new(dir, ThemeChoice::Light, -> { false })
+  bw = app.open(A_URL)
+  a = bw.active_tab
+  loaded(bw, a, "a")
+  b = bw.new_tab(B_URL)
+  loaded(bw, b, "b")
+  c = bw.new_tab(C_URL)
+  loaded(bw, c, "c")
+  expect(ids(bw) == [a.id, b.id, c.id], "the tabs are #{ids(bw)}")
+  pump(bw, "layout") { bw.toolbar.more.bounds.w > 0 }
+  settle(bw, 200)
+
+  check_switching(bw, a, b, c)
+  check_posted(bw, a, b)
+  check_frame_keys(bw, a, b, c)
+  check_popup(bw, a, b)
+  check_repeat(bw)
+  check_lazy(bw)
+  check_reaction(bw)
+  check_close_order(bw, a, b)
+  check_new_tab(bw)
+  check_last_close(app, bw)
+  HeldKeys.fake = nil
+
+  tries = 0
+  while Dir.exists?(dir) && tries < 40
+    Process.run("cmd.exe", ["/c", "rd", "/s", "/q", dir])
+    sleep(250) if Dir.exists?(dir)
+    tries += 1
+  end
+  puts "temp folder left behind: #{dir}" if Dir.exists?(dir)
+  puts "tab_keys ok"
+  0
+end
+
+exit main

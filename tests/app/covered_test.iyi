@@ -1,0 +1,245 @@
+# A window that others cover completely draws nothing (BrowserWindow#look_covered). The windows stand off the screen; the
+# ones on top are plain ones of the test's own. The page moves a box with every frame, counts its frames and plays a clip.
+# - Covered by one window, or by two halves: its page draws no frame and is told that it is hidden; the clip's time goes on.
+#   What Windows would show of the window in a preview still has the page's colour.
+# - The window on top moves away: the page draws again within half a second, before goodnet looks by itself.
+# - A see-through window on top, one with a hole, one that covers all but a strip: the page goes on drawing.
+# - The window made the active one: its page draws at once.
+# - Another window of goodnet's own covers it like any other.
+# - Another tab shown while the window is covered: it is drawn, and rests at the next look.
+# - A page in a call, and any page with the setting off, goes on drawing.
+# Prints `covered ok` and exits 0, or the reason and 1.
+
+@[Unsafe("makes plain windows of its own off the screen and tells its window that another one is active")]
+module tests/app/covered_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import github.com/tuntii/kilim/kilim/win32::*
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow, COVER_CHECK_MS}
+import src/app/native::{tick_ms}
+import src/frame/palette::{ThemeChoice}
+import src/tabs/tab::{Tab}
+import src/web/web_view::{WebView}
+import tests/support/page_shot::{shows?}
+import tests/support/session_rig::{temp_folder, remove_folder}
+
+@[Link("user32")]
+lib LibCover
+  fun CreateWindowExW(ex : UInt32, cls : UInt16*, name : UInt16*, style : UInt32, x : Int32, y : Int32, w : Int32, h : Int32, parent : Void*, menu : Void*, inst : Void*, data : Void*) : Void*
+  fun GetWindowRect(hwnd : Void*, r : LibWin::RectI*) : Int32
+  fun ShowWindow(hwnd : Void*, cmd : Int32) : Int32
+  fun DestroyWindow(hwnd : Void*) : Int32
+  fun SetLayeredWindowAttributes(hwnd : Void*, key : UInt32, alpha : UInt8, flags : UInt32) : Int32
+  fun SetWindowRgn(hwnd : Void*, rgn : Void*, redraw : Int32) : Int32
+end
+
+@[Link("gdi32")]
+lib LibCoverGdi
+  fun CreateEllipticRgn(x1 : Int32, y1 : Int32, x2 : Int32, y2 : Int32) : Void*
+end
+
+PAGE = "<!doctype html><title>box</title><body style='margin:0;background:#336699'><video id=v width=64 height=48 loop muted src=clip.webm></video><i id=b style='position:absolute;top:0;width:9px;height:9px;background:#fff'></i><script>let n = 0; (function f() { n++; b.style.left = n % 200 + 'px'; requestAnimationFrame(f) })()</script>"
+BLUE = 0x336699_u32
+WM_ACTIVATE = 0x0006_u32
+
+def fail(why : String) : NoReturn
+  puts "covered FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def pump(bw : BrowserWindow, what : String, ms : Int32 = 30000, &cond : -> Bool) : Nil
+  start = tick_ms
+  until cond.call
+    fail("still waiting for #{what} after #{ms} ms") if tick_ms - start > ms
+    bw.window.step
+    sleep(5)
+  end
+end
+
+def settle(bw : BrowserWindow, ms : Int32) : Nil
+  start = tick_ms
+  while tick_ms - start < ms
+    bw.window.step
+    sleep(5)
+  end
+end
+
+def ask(bw : BrowserWindow, t : Tab, js : String) : String
+  p = t.page
+  fail("tab #{t.id} has no page") unless p
+  got = [] of String
+  p.run_script(js) { |r| got << r.gsub("\"", ""); nil }
+  pump(bw, js) { got.size > 0 }
+  got[0]
+end
+
+# How many frames the page draws in 300 ms.
+def frames(bw : BrowserWindow, t : Tab) : Int32
+  a = ask(bw, t, "n").to_i? || -1
+  settle(bw, 300)
+  (ask(bw, t, "n").to_i? || -1) - a
+end
+
+def drawing(bw : BrowserWindow, t : Tab, what : String) : Nil
+  n = frames(bw, t)
+  seen = ask(bw, t, "document.visibilityState")
+  expect(n > 5 && seen == "visible" && !bw.pages.unseen, "#{what}: #{n} frames, #{seen}, unseen #{bw.pages.unseen}")
+end
+
+def resting(bw : BrowserWindow, t : Tab, what : String) : Nil
+  pump(bw, "#{what} to rest", COVER_CHECK_MS + 3000) { bw.pages.unseen }
+  settle(bw, 200)
+  n = frames(bw, t)
+  seen = ask(bw, t, "document.visibilityState")
+  expect(n == 0 && seen == "hidden", "#{what}: #{n} frames, #{seen}")
+end
+
+def active(bw : BrowserWindow, on : Bool) : Nil
+  LibWin.SendMessageW(bw.window.handle, WM_ACTIVATE, on ? 1_u64 : 0_u64, 0_i64)
+  nil
+end
+
+def place(bw : BrowserWindow) : LibWin::RectI
+  r = LibWin::RectI.new
+  LibCover.GetWindowRect(bw.window.handle, pointerof(r))
+  r
+end
+
+# A plain window on top, at the shares x0 to x1 of the window's width; never active, not in the taskbar.
+def cover(bw : BrowserWindow, x0 : Float64 = 0.0, x1 : Float64 = 1.0, ex : UInt32 = 0_u32) : Void*
+  r = place(bw)
+  w = (r.right - r.left).to_f64
+  a = r.left + (w * x0).to_i
+  b = r.left + (w * x1).to_i
+  h = LibCover.CreateWindowExW(0x08000000_u32 | ex, wide("Static").to_unsafe, wide("cover").to_unsafe, 0x80000000_u32, a, r.top, b - a, r.bottom - r.top, null, null, null, null)
+  expect(h.address != 0_u64, "no window to cover with")
+  LibCover.SetLayeredWindowAttributes(h, 0_u32, 200_u8, 2_u32) if ex & 0x00080000_u32 != 0
+  LibCover.ShowWindow(h, 4)
+  LibWin.SetWindowPos(h, null, 0, 0, 0, 0, 0x13_u32)
+  h
+end
+
+def gone(bw : BrowserWindow, h : Void*) : Nil
+  LibCover.DestroyWindow(h)
+  settle(bw, 300)
+end
+
+def main : Int32
+  HeldKeys.fake = [] of Int32
+  dir = temp_folder("covered")
+  pages = File.join(dir, "pages")
+  Dir.mkdir_p(pages)
+  clip = File.read?("tests/fixtures/pip_clip.webm")
+  File.write(File.join(pages, "clip.webm"), clip.is_a?(String) ? clip : "")
+  2.times { |i| File.write(File.join(pages, "p#{i}.html"), PAGE) }
+  WebView.map_host("gn.test", pages)
+  app = GoodnetApp.new(File.join(dir, "data"), ThemeChoice::Dark, -> { true })
+  bw = app.open("https://gn.test/p1.html")
+  b = bw.active_tab
+  pump(bw, "the page") { !b.page.nil? && !b.loading && b.last_nav_ok == true && !b.committed.empty? }
+  a = bw.new_tab("https://gn.test/p0.html")
+  pump(bw, "the second page") { !a.page.nil? && !a.loading && a.last_nav_ok == true && !a.committed.empty? }
+  if p = a.page
+    p.dev_call("Runtime.evaluate", "{\"expression\":\"v.muted = false; v.play()\",\"userGesture\":true}") { |_hr, _json| nil }
+  end
+  pump(bw, "the clip to play") { (ask(bw, a, "v.currentTime").to_f? || 0.0) > 0.2 }
+  active(bw, false)
+  settle(bw, COVER_CHECK_MS + 500)
+  drawing(bw, a, "behind, with nothing on top")
+
+  top = cover(bw)
+  resting(bw, a, "covered by one window")
+  first = ask(bw, a, "v.currentTime").to_f? || 0.0
+  settle(bw, 400)
+  second = ask(bw, a, "v.currentTime").to_f? || 0.0
+  expect(second != first && ask(bw, a, "v.paused") == "false", "the clip stands still at #{first} while the window is covered")
+  picture = shows?(bw, BLUE, 1000)
+  expect(picture[0], "a covered window shows no picture of its page: #{picture[1]}")
+
+  # Away by a strip: long before the next look.
+  r = place(bw)
+  LibWin.SetWindowPos(top, null, r.left + 60, r.top, 0, 0, 0x15_u32)
+  start = tick_ms
+  pump(bw, "the page to draw again once it can be seen", 500) { !bw.pages.unseen }
+  puts "seen again after #{tick_ms - start} ms"
+  settle(bw, 100)
+  drawing(bw, a, "seen again")
+  settle(bw, COVER_CHECK_MS + 500)
+  drawing(bw, a, "covered but for a strip")
+  gone(bw, top)
+
+  left = cover(bw, 0.0, 0.5)
+  right = cover(bw, 0.5, 1.0)
+  resting(bw, a, "covered by two halves")
+  gone(bw, left)
+  pump(bw, "the page to draw once a half is gone", 500) { !bw.pages.unseen }
+  gone(bw, right)
+
+  glass = cover(bw, ex: 0x00080000_u32)
+  settle(bw, COVER_CHECK_MS + 500)
+  drawing(bw, a, "under a see-through window")
+  gone(bw, glass)
+  round = cover(bw)
+  LibCover.SetWindowRgn(round, LibCoverGdi.CreateEllipticRgn(0, 0, r.right - r.left, r.bottom - r.top), 1)
+  settle(bw, COVER_CHECK_MS + 500)
+  drawing(bw, a, "under a window that is not a rectangle")
+  gone(bw, round)
+
+  top = cover(bw)
+  resting(bw, a, "covered again")
+  bw.activate(b.id)
+  settle(bw, 200)
+  drawing(bw, b, "another tab shown while the window is covered")
+  resting(bw, b, "the other tab")
+  bw.activate(a.id)
+  resting(bw, a, "the first tab again")
+  active(bw, true)
+  expect(!bw.pages.unseen, "the active window's page rests")
+  settle(bw, 100)
+  drawing(bw, a, "active")
+
+  # Under another window of goodnet's own.
+  bw2 = app.open("https://gn.test/p1.html")
+  r = place(bw)
+  active(bw, false)
+  LibWin.SetWindowPos(top, null, r.left + 60, r.top, 0, 0, 0x15_u32)
+  LibWin.SetWindowPos(bw2.window.handle, null, r.left, r.top, r.right - r.left, r.bottom - r.top, 0x10_u32)
+  resting(bw, a, "covered by another window of goodnet's")
+  LibWin.SetWindowPos(bw2.window.handle, null, r.left + 60, r.top, 0, 0, 0x15_u32)
+  pump(bw, "the page to draw once goodnet's other window is away", 500) { !bw.pages.unseen }
+  LibWin.SetWindowPos(top, null, r.left, r.top, 0, 0, 0x15_u32)
+
+  # A page that is needed, and the setting.
+  if p = a.page
+    p.test_busy(32)
+  end
+  active(bw, false)
+  # The page took the keyboard, which brought the window to the top.
+  LibWin.SetWindowPos(top, null, 0, 0, 0, 0, 0x13_u32)
+  settle(bw, COVER_CHECK_MS + 500)
+  drawing(bw, a, "in a call")
+  if p = a.page
+    p.test_busy(0)
+  end
+  resting(bw, a, "the call over")
+  BrowserWindow.rest_covered = false
+  settle(bw, COVER_CHECK_MS + 500)
+  drawing(bw, a, "with the setting off")
+  gone(bw, top)
+
+  bw.window.after(10000) { fail("the window did not close"); nil }
+  app.live.each { |w| w.tabs.tabs.dup.each { |t| w.close_tab(t.id) } }
+  app.run
+  remove_folder(dir)
+  puts "covered ok"
+  0
+end
+
+exit main

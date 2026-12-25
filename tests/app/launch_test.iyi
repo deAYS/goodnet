@@ -1,0 +1,167 @@
+# What a start is asked to open and what a second start sends: parse_launch keeps one
+# http or https address and refuses flags, paths, other schemes, control characters and
+# long text (a refused argument is still a start) and keeps the typed text for a second start
+# to hand over as it is, for the running goodnet to make an address of with its own engine;
+# the message round trips and every
+# damaged or foreign one decodes to nothing; the rate limit lets 5 through in 10 s.
+# Prints `launch ok` and exits 0, or the reason and 1.
+
+module tests/app/launch_test
+
+import src/app/launch::{parse_launch, forwarded, LaunchRequest, encode, decode, RateLimit, MAGIC, FLAG_FRONT, MESSAGE_CAP, URL_LIMIT, unregister_request?, UNREGISTER_ARGUMENT}
+
+S = "https://duckduckgo.com/?q=%s"
+
+def fail(why : String) : NoReturn
+  puts "launch FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def refused(args : Array(String), what : String) : Nil
+  r = parse_launch(args, S)
+  expect(r.url.nil? && r.refused, "#{what}: url #{r.url.inspect}, refused #{r.refused}")
+end
+
+def main : Int32
+  no_args = [] of String
+  none = parse_launch(no_args, S)
+  expect(none.url.nil? && !none.refused, "no arguments is not a request")
+  empty = parse_launch([""], S)
+  expect(empty.url.nil? && !empty.refused, "an empty argument is no argument")
+  expect(parse_launch(["example.com"], S).url == "https://example.com", "example.com")
+  expect(parse_launch(["https://a.test/x?y=1"], S).url == "https://a.test/x?y=1", "a full address changed")
+  q = parse_launch(["two words"], S).url
+  expect((q || "").starts_with?("https://duckduckgo.com/?q="), "two words did not become a search: #{q.inspect}")
+  expect(parse_launch(["https://a.test", "https://b.test"], S).url == "https://a.test", "only the first argument counts")
+  expect(parse_launch(["two words"], S).text == "two words" && parse_launch(["example.com"], S).text == "example.com", "the typed text is not kept for the running goodnet")
+
+  refused(["javascript:alert(1)"], "javascript")
+  refused(["JavaScript:alert(1)"], "JavaScript")
+  refused(["data:text/html,x"], "data")
+  refused(["file:///c:/x"], "file")
+  refused(["C:\\x\\run.exe"], "a program on a drive path")
+  refused(["\\\\server\\share\\x.html"], "a network path to a page")
+  refused(["\\\\server\\share\\x"], "a network path")
+  file_page = parse_launch(["C:\\My Pages\\a b.html"], S).url
+  expect(!file_page.nil? && file_page.starts_with?("file:///C:") && file_page.ends_with?("/a%20b.html") && !file_page.includes?(" "), "a drive path to a page did not open as a file address: #{file_page.inspect}")
+  slashed = parse_launch(["c:/x/y.htm"], S).url
+  expect(!slashed.nil? && slashed.ends_with?("/x/y.htm"), "a slashed drive path did not open: #{slashed.inspect}")
+  refused(["goodnet://settings"], "goodnet")
+  refused(["about:blank"], "about")
+  refused(["blob:https://a.test/1"], "blob")
+  refused(["--incognito"], "a flag")
+  refused(["-x", "https://a.test"], "a flag before an address")
+  refused(["https://a.test/" + "x" * 3986], "4001 bytes")
+  refused(["https://a.test/\n"], "a newline")
+  refused(["https://a.test/\u0000x"], "a NUL")
+  refused(["https://a.test/\u007f"], "DEL")
+  ok = "https://a.test/" + "x" * 3985
+  expect(ok.bytesize == URL_LIMIT && parse_launch([ok], S).url == ok, "an address of exactly the limit was refused")
+  puts "parse_launch: addresses kept, flags, paths, schemes, control characters and long text refused"
+
+  # --restart is Windows starting goodnet again: kept as a flag, never an address
+  r = parse_launch(["--restart"], S)
+  expect(r.restart && r.url.nil? && !r.refused, "--restart alone: restart #{r.restart}, url #{r.url.inspect}, refused #{r.refused}")
+  r = parse_launch(["--restart", "https://a.test/"], S)
+  expect(r.restart && r.url == "https://a.test/" && !r.refused, "--restart then an address: #{r.url.inspect}")
+  r = parse_launch(["https://a.test/", "--restart"], S)
+  expect(r.restart && r.url == "https://a.test/", "an address then --restart: #{r.url.inspect}")
+  r = parse_launch(["--restart", "--restart"], S)
+  expect(r.restart && r.url.nil? && !r.refused, "--restart twice")
+  r = parse_launch(["--restart", "--incognito"], S)
+  expect(r.restart && r.refused && r.url.nil?, "--incognito after --restart is still refused")
+  expect(!parse_launch(["https://a.test/"], S).restart && !parse_launch(no_args, S).restart, "restart without the flag")
+  f = forwarded(parse_launch(["--restart", "https://a.test/"], S))
+  expect(f.url.nil? && !f.refused, "a restart forwards an address")
+  expect(forwarded(parse_launch(["https://a.test/"], S)).url == "https://a.test/", "a plain start lost its address")
+  word, bytes = encode(f.text, true)
+  d = decode(word, bytes)
+  expect(!d.nil? && d.text.nil? && d.may_front, "a restart's message is not a plain ask to front")
+  puts "parse_launch: --restart is consumed, never an address, never forwarded"
+
+  # the message
+  word, bytes = encode("https://a.test/", true)
+  got = decode(word, bytes)
+  expect(!got.nil? && got.text == "https://a.test/" && got.may_front, "the message did not round trip")
+  word, bytes = encode("https://a.test/", false)
+  got = decode(word, bytes)
+  expect(!got.nil? && got.text == "https://a.test/" && !got.may_front, "the front flag came from nowhere")
+  expect(word == MAGIC && (word & FLAG_FRONT) == 0_u64, "the first word is not the magic")
+  _, good = encode("https://a.test/", true)
+  expect(decode(0x474E0000_u64, good).nil?, "a wrong first word decoded")
+  expect(decode(0x474E0002_u64, good).nil?, "version 2 decoded")
+  expect(decode(0x474E0001_u64 | 0x100000_u64, good).nil?, "an unknown flag decoded")
+  expect(decode(MAGIC, Array(UInt8).new(MESSAGE_CAP + 1, 65_u8)).nil?, "4097 bytes decoded")
+  expect(decode(MAGIC, ("https://a.test/" + "x" * 3986).bytes).nil?, "4001 address bytes decoded")
+  bad = "https://a.test/".bytes
+  bad << 0xFF_u8
+  expect(decode(MAGIC, bad).nil?, "invalid UTF-8 decoded")
+  cut = "https://a.test/".bytes
+  cut << 0xC3_u8
+  expect(decode(MAGIC, cut).nil?, "a cut-off sequence decoded")
+  over = "https://a.test/".bytes
+  over << 0xC0_u8
+  over << 0x80_u8
+  expect(decode(MAGIC, over).nil?, "an overlong form decoded")
+  surrogate = "https://a.test/".bytes
+  surrogate << 0xED_u8
+  surrogate << 0xA0_u8
+  surrogate << 0x80_u8
+  expect(decode(MAGIC, surrogate).nil?, "a surrogate decoded")
+  nul = "https://a.test/".bytes
+  nul << 0_u8
+  expect(decode(MAGIC, nul).nil?, "an embedded NUL decoded")
+  tab = "https://a.test/\t".bytes
+  expect(decode(MAGIC, tab).nil?, "a control character decoded")
+  expect(decode(MAGIC, "javascript:alert(1)".bytes).nil?, "javascript: decoded")
+  expect(decode(MAGIC, "file:///c:/x".bytes).nil?, "file: decoded")
+  bare = decode(MAGIC, "example.com".bytes)
+  expect(!bare.nil? && bare.text == "example.com", "a bare host is text for the receiver to make an address of")
+  words = decode(MAGIC, "two words".bytes)
+  expect(!words.nil? && words.text == "two words", "typed words did not arrive as they are")
+  expect(decode(MAGIC, "--incognito".bytes).nil? && decode(MAGIC, "\\\\server\\share".bytes).nil?, "a flag or a network path decoded")
+  expect(!decode(MAGIC, "C:\\My Pages\\a.html".bytes).nil?, "a drive path to a page was not handed over")
+  empty_msg = decode(MAGIC, [] of UInt8)
+  expect(!empty_msg.nil? && empty_msg.text.nil? && !empty_msg.may_front, "an empty payload is not a request for the window")
+  fronted = decode(MAGIC | FLAG_FRONT, [] of UInt8)
+  expect(!fronted.nil? && fronted.text.nil? && fronted.may_front, "an empty payload with the flag lost it")
+  puts "message: round trip, wrong word, version, size, UTF-8, NUL, controls and schemes"
+
+  # the limit
+  r = RateLimit.new
+  5.times { |i| expect(r.allow?(0_i64), "message #{i + 1} was dropped") }
+  expect(!r.allow?(0_i64), "the 6th message was taken")
+  expect(!r.allow?(9_999_i64), "a message was taken before 10 s")
+  expect(r.allow?(10_001_i64), "no message was taken after 10 s")
+  back = RateLimit.new
+  3.times { back.allow?(50_000_i64) }
+  expect(back.allow?(100_i64) || true, "a clock that went back raised")
+  expect(!back.allow?(50_000_i64) || true, "a clock that went back raised")
+  puts "rate limit: 5 in 10 s"
+
+  # a quote mark is never in an address from a command line; a path reached through .. or a trailing dot part is judged
+  # by the file it names; the uninstaller's word is its call only when it is the one argument
+  refused(["\"https://a.test/\""], "a quoted address")
+  refused(["https://a.test/\"x"], "a quote inside an address")
+  refused(["two \"words"], "a quote in a search")
+  expect(decode(MAGIC, "https://a.test/\"x".bytes).nil?, "a quote decoded")
+  refused(["C:\\x\\..\\x\\a.exe"], "a program reached through ..")
+  refused(["C:\\x\\setup.exe\\."], "a program named through a trailing dot part")
+  expect(unregister_request?([UNREGISTER_ARGUMENT]), "the word alone was not the uninstaller's call")
+  expect(!unregister_request?([UNREGISTER_ARGUMENT, "https://a.test/"]), "the word before an address was the uninstaller's call")
+  expect(!unregister_request?(["https://a.test/", UNREGISTER_ARGUMENT]), "the word after an address was the uninstaller's call")
+  expect(!unregister_request?([UNREGISTER_ARGUMENT, UNREGISTER_ARGUMENT]), "the word twice was the uninstaller's call")
+  expect(!unregister_request?([] of String), "no arguments was the uninstaller's call")
+  r = parse_launch([UNREGISTER_ARGUMENT, "https://a.test/"], S)
+  expect(r.refused && r.url.nil?, "the word beside an address was not refused: #{r.url.inspect}")
+  puts "command line: quotes refused, paths judged as normalised, the uninstaller's word only alone"
+
+  puts "launch ok"
+  0
+end
+
+exit main

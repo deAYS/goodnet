@@ -1,0 +1,360 @@
+# Sound and mute in the tab strip. Nothing plays: events are injected and the shim's mute
+# call is replaced.
+# - A tab that plays sound draws a speaker after its title, a muted tab a crossed one, and
+#   a quiet tab nothing; the spoken name says "playing audio" or "muted".
+# - The speaker is hit only where it is drawn. A click on it mutes the tab (and the next
+#   unmutes it) without making the tab active, without a press on the tab and without
+#   moving the focus; a click elsewhere on the tab still switches to it.
+# - A tab with no room for it (pinned, an icon of the collapsed sidebar, narrow among many) has a small speaker at its
+#   icon, which a click works as well.
+# - With a page: the page's audio event makes the tab audible, the click calls the shim's
+#   mute with true then false, a muted tab keeps its speaker when the sound stops, and an
+#   unmuted quiet tab loses it.
+# Prints `sound ok` and exits 0, or the reason and 1.
+
+module tests/app/sound_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/process::{Process}
+import std/random::{Random}
+import github.com/tuntii/kilim/kilim/canvas::{Color}
+import github.com/tuntii/kilim/kilim/geom::{Rect}
+import github.com/tuntii/kilim/kilim/testing::{RecordCanvas}
+import github.com/tuntii/kilim/kilim/event::*
+import github.com/tuntii/kilim/kilim/animation::{Motion, MotionLevel}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/app/native::{tick_ms}
+import src/frame/icons::{Pen, Glyph, GRID}
+import src/frame/layout::{LayoutMode}
+import src/frame/palette::{ThemeChoice}
+import src/frame/tab_strip::{TabStrip, StripTab, SOUND}
+import src/tabs/tab::{Tab, MutedReason}
+import src/web/web_view::{WebView}
+
+HIGH = 600_f32
+PLAIN = "https://gn.test/plain.html"
+
+def fail(why : String) : NoReturn
+  puts "sound FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def open(count : Int32) : BrowserWindow
+  level = Motion.level
+  Motion.level = MotionLevel::Off
+  bw = BrowserWindow.new(nil)
+  bw.show(false)
+  bw.window.inject Resize.new(804_f32, HIGH)
+  (count - 1).times { bw.new_tab(active: false) }
+  # Tabs of pages with no icon: the new tab's own has lines too.
+  bw.tabs.tabs.each do |t|
+    t.new_page = false
+    bw.title_bar.tabs.update(t)
+  end
+  bw.window.step
+  Motion.level = level
+  bw
+end
+
+def drawn(s : TabStrip) : Array(String)
+  c = RecordCanvas.new
+  s.draw(c)
+  c.calls
+end
+
+def strokes(calls : Array(String)) : Array(String)
+  calls.select { |x| x.starts_with?("stroke_shape ") }
+end
+
+# What the glyph draws with its top left corner at the rect.
+def glyph_calls(r : Rect, g : Glyph) : Array(String)
+  c = RecordCanvas.new
+  Pen.new(r.x, r.y, r.w / GRID).draw(c, g, Color.new(0_u8, 0_u8, 0_u8, 255_u8))
+  c.calls
+end
+
+def strip_tab(s : TabStrip, t : Tab) : StripTab
+  st = s.tab_for(t.id)
+  fail("the strip has no widget for the tab") unless st
+  st
+end
+
+def click(bw : BrowserWindow, x : Float32, y : Float32) : Nil
+  bw.window.inject MouseDown.new(x, y, MouseButton::Left)
+  bw.window.inject MouseUp.new(x, y, MouseButton::Left)
+  bw.window.step
+end
+
+def centre(r : Rect) : Tuple(Float32, Float32)
+  {r.x + r.w / 2, r.y + r.h / 2}
+end
+
+def check_drawing : Nil
+  bw = open(3)
+  s = bw.title_bar.tabs
+  other = bw.tabs.tabs[1]
+  st = strip_tab(s, other)
+  expect(strokes(drawn(s)).empty?, "a strip of quiet tabs draws a speaker")
+  expect(st.hit(centre(st.sound_button.bounds)[0], centre(st.sound_button.bounds)[1]) == st, "a quiet tab has a hit area for the speaker")
+
+  other.audible = true
+  bw.window.step
+  expect(st.shows_sound?, "an audible tab does not show the speaker")
+  r = st.sound_in(st.bounds)
+  expect(r.w == SOUND && r.h == SOUND, "the speaker is #{r.w} x #{r.h}, not #{SOUND}")
+  calls = strokes(drawn(s))
+  want = glyph_calls(r, Glyph::Speaker).select { |x| x.starts_with?("stroke_shape ") }
+  expect(want.size == 2 && want.all? { |x| calls.includes?(x) }, "the speaker is not drawn at its place: #{calls} want #{want}")
+  expect(calls.size == 2, "#{calls.size} strokes for one speaker")
+  expect(st.spoken_name.includes?("playing audio"), "the spoken name of an audible tab is #{st.spoken_name}")
+
+  other.muted = MutedReason::User
+  bw.window.step
+  calls = strokes(drawn(s))
+  crossed = glyph_calls(r, Glyph::SpeakerMuted).select { |x| x.starts_with?("stroke_shape ") }
+  expect(crossed.all? { |x| calls.includes?(x) } && calls.size == 2, "a muted tab does not draw the crossed speaker: #{calls} want #{crossed}")
+  expect(crossed != want, "the crossed and the plain speaker draw the same")
+  expect(st.spoken_name.includes?("muted") && !st.spoken_name.includes?("playing audio"), "the spoken name of a muted tab is #{st.spoken_name}")
+
+  # Muted and quiet keeps the crossed speaker; unmuted and quiet draws none.
+  other.audible = false
+  bw.window.step
+  expect(st.shows_sound? && strokes(drawn(s)).size == 2, "a muted quiet tab lost its speaker")
+  other.muted = nil
+  bw.window.step
+  expect(!st.shows_sound? && strokes(drawn(s)).empty?, "an unmuted quiet tab still draws a speaker")
+  puts "drawing: speaker when audible, crossed when muted, none when quiet; #{SOUND} units; spoken names"
+  bw.window.close
+end
+
+# A click on the small speaker turns the sound off, and the next one on again, and leaves the shown tab.
+def mark_click(bw : BrowserWindow, st : StripTab, t : Tab, what : String) : Nil
+  shown = bw.active_tab
+  x, y = centre(st.sound_mark_rect(st.bounds))
+  expect(st.hit(x, y) == st.sound_button, "the small speaker of #{what} is not hit")
+  icon = st.icon_rect
+  expect(st.hit(icon.x + 2, icon.y + 2) == st, "the icon of #{what} is the speaker's")
+  click(bw, x, y)
+  expect(t.muted == MutedReason::User && bw.active_tab == shown, "a click on the small speaker of #{what}: muted #{t.muted}, the shown tab stayed #{bw.active_tab == shown}")
+  click(bw, x, y)
+  expect(t.muted.nil? && bw.active_tab == shown, "the second click on the small speaker of #{what}: muted #{t.muted}, the shown tab stayed #{bw.active_tab == shown}")
+end
+
+# Many tabs are too narrow for a title and the speaker: the small one stands at the icon.
+def check_narrow : Nil
+  bw = open(24)
+  s = bw.title_bar.tabs
+  other = bw.tabs.tabs[3]
+  st = strip_tab(s, other)
+  expect(!st.shows_title? && strokes(drawn(s)).empty?, "the tab is not narrow, or quiet ones draw a speaker")
+  other.audible = true
+  bw.window.step
+  want = glyph_calls(st.sound_mark_rect(st.shown || st.bounds), Glyph::Speaker).select { |x| x.starts_with?("stroke_shape ") }
+  calls = strokes(drawn(s))
+  expect(calls == want, "a narrow tab that plays sound draws #{calls}, want #{want}")
+  mark_click(bw, st, other, "a narrow tab")
+  puts "narrow: a small speaker on a tab among many"
+  bw.window.close
+end
+
+# A pinned tab, and an icon of the collapsed sidebar, have no room for the speaker: a small one stands at the icon.
+def check_mark : Nil
+  bw = open(3)
+  s = bw.title_bar.tabs
+  other = bw.tabs.tabs[1]
+  other.pinned = true
+  other.audible = true
+  bw.window.step
+  st = strip_tab(s, other)
+  want = glyph_calls(st.sound_mark_rect(st.shown || st.bounds), Glyph::Speaker).select { |x| x.starts_with?("stroke_shape ") }
+  calls = strokes(drawn(s))
+  expect(st.sound_mark? && calls == want, "a pinned tab that plays sound draws #{calls}, want #{want}")
+  mark_click(bw, st, other, "a pinned tab")
+  other.audible = false
+  bw.window.step
+  expect(!st.sound_mark? && strokes(drawn(s)).empty?, "a quiet pinned tab draws a speaker")
+  other.pinned = false
+  bw.layout = LayoutMode::Vertical
+  bw.sidebar_collapsed = true
+  bw.window.step
+  side = bw.sidebar
+  fail("no sidebar") unless side
+  icon = side.tabs.find { |x| x.id == other.id }
+  fail("the sidebar has no icon for the tab") unless icon
+  expect(!icon.sound_mark?, "a quiet icon has a speaker")
+  other.muted = MutedReason::User
+  bw.window.step
+  c = RecordCanvas.new
+  side.draw(c)
+  want = glyph_calls(icon.sound_mark_rect(icon.bounds), Glyph::SpeakerMuted).select { |x| x.starts_with?("stroke_shape ") }
+  calls = strokes(c.calls)
+  expect(want.all? { |x| calls.includes?(x) }, "a muted icon of the collapsed sidebar draws #{calls}, want #{want}")
+  other.muted = nil
+  other.audible = true
+  bw.window.step
+  mark_click(bw, icon, other, "an icon of the collapsed sidebar")
+  other.audible = false
+  other.muted = MutedReason::User
+  bw.sidebar_collapsed = false
+  bw.window.step
+  expect(!icon.sound_mark? && icon.shows_sound?, "an open row has the small speaker")
+  puts "marks: a small speaker on a pinned tab and on an icon of the collapsed sidebar"
+  bw.window.close
+end
+
+def check_click : Nil
+  bw = open(3)
+  s = bw.title_bar.tabs
+  first = bw.active_tab
+  other = bw.tabs.tabs[1]
+  st = strip_tab(s, other)
+  other.audible = true
+  bw.window.step
+  presses = 0
+  s.on_press { presses += 1; nil }
+
+  b = st.sound_button.bounds
+  x, y = centre(b)
+  expect(st.hit(x, y) == st.sound_button, "the drawn speaker is not hit")
+  expect(st.hit(b.x - 1, y) == st && st.hit(b.x + b.w + 1, y) == st, "the speaker is hit outside its drawing")
+  expect(st.hit(x, b.y - 1) == st && st.hit(x, b.y + b.h + 1) == st, "the speaker is hit above or below its drawing")
+
+  click(bw, x, y)
+  expect(other.muted == MutedReason::User, "the click did not mute the tab")
+  expect(bw.active_tab == first, "the click on the speaker switched tabs")
+  expect(presses == 0, "the click on the speaker pressed the tab")
+  bw.window.step
+  expect(strokes(drawn(s)).size == 2 && strip_tab(s, other).muted, "the strip does not show the tab muted")
+  click(bw, x, y)
+  expect(other.muted.nil?, "the second click did not unmute the tab")
+  expect(bw.active_tab == first && presses == 0, "the second click switched tabs or pressed")
+
+  # A click next to the speaker, on the tab, does switch.
+  click(bw, b.x - 12_f32, y)
+  expect(bw.active_tab == other && presses == 1, "a click on the tab beside the speaker did not switch to it")
+  puts "click: the speaker mutes and unmutes, without a press or a switch; the tab beside it still switches"
+  bw.window.close
+end
+
+def page_of(t : Tab) : WebView
+  p = t.page
+  fail("the tab has no page") unless p
+  p
+end
+
+def pump(bw : BrowserWindow, what : String, &cond : -> Bool) : Nil
+  start = tick_ms
+  until cond.call
+    fail("still waiting for #{what} after 30 s") if tick_ms - start > 30000
+    bw.window.step
+    sleep(10)
+  end
+end
+
+def check_page(bw : BrowserWindow) : Nil
+  tab = bw.active_tab
+  page = page_of(tab)
+  calls = [] of Bool
+  WebView.muter = ->(_v : WebView, on : Bool) { calls << on; nil }
+  s = bw.title_bar.tabs
+  st = strip_tab(s, tab)
+
+  page.test_audio(true)
+  expect(tab.audible, "the audio event did not make the tab audible")
+  bw.window.step
+  expect(st.shows_sound?, "the audible page's tab shows no speaker")
+  b = st.sound_button.bounds
+  x, y = centre(b)
+  click(bw, x, y)
+  expect(calls == [true] && tab.muted == MutedReason::User && page.muted?, "the click called the shim #{calls}, the tab is #{tab.muted}")
+  page.test_audio(false)
+  bw.window.step
+  expect(!tab.audible && st.shows_sound?, "a muted tab lost its speaker when the sound stopped")
+  click(bw, x, y)
+  expect(calls == [true, false] && tab.muted.nil? && !page.muted?, "the second click called the shim #{calls}")
+  bw.window.step
+  expect(!st.shows_sound?, "an unmuted quiet tab shows a speaker")
+  WebView.muter = nil
+  puts "page: audio event, the shim's mute called with true then false, the speaker follows"
+end
+
+def rebuild(bw : BrowserWindow) : Nil
+  env = bw.pages.env
+  fail("no environment") unless env
+  bw.restart(env)
+end
+
+def check_gone(app : GoodnetApp, bw : BrowserWindow) : Nil
+  tab = bw.active_tab
+  page_of(tab).test_audio(true)
+  expect(tab.audible, "the audio event did not make the tab audible")
+  rebuild(bw)
+  expect(!tab.audible, "a tab is still audible after its view was rebuilt")
+
+  pump(bw, "the rebuilt page") { !tab.page.nil? }
+  page_of(tab).test_audio(true)
+  expect(tab.audible, "the audio event did not make the tab audible again")
+  page_of(tab).test_failure(1)
+  expect(tab.crashed && !tab.audible, "a tab is still audible after its page crashed")
+  bw.pages.reload_crashed(tab)
+  pump(bw, "the recovered page") { !tab.crashed && !tab.page.nil? }
+
+  # A tab muted before it has a view, or through a rebuild, mutes the view it gets.
+  calls = [] of Bool
+  WebView.muter = ->(_v : WebView, on : Bool) { calls << on; nil }
+  other = bw.new_tab("data:text/html,<title>other</title>", active: false)
+  expect(other.page.nil?, "the new background tab already has a view")
+  bw.pages.mute(other, true)
+  expect(calls.empty?, "a tab without a view called the shim")
+  bw.pages.ensure(other)
+  pump(bw, "the new tab's view") { !other.page.nil? }
+  expect(calls == [true] && page_of(other).muted?, "the new view was not muted: #{calls}")
+  calls.clear
+  rebuild(bw)
+  bw.pages.ensure(other)
+  pump(bw, "the rebuilt view") { !other.page.nil? }
+  expect(calls == [true] && page_of(other).muted?, "the rebuilt view was not muted: #{calls}")
+  WebView.muter = nil
+  puts "gone: rebuild and crash clear the sound; a muted tab mutes the view it gets later and after a rebuild"
+end
+
+def main : Int32
+  check_drawing
+  check_mark
+  check_narrow
+  check_click
+
+  dir = File.join(Dir.tempdir, "goodnet-test-#{Random.rand(1_000_000_000)}")
+  pages = File.join(dir, "pages")
+  Dir.mkdir_p(pages)
+  File.write(File.join(pages, "plain.html"), "<!doctype html><title>plain</title>")
+  WebView.map_host("gn.test", pages)
+  app = GoodnetApp.new(File.join(dir, "data"), ThemeChoice::Light, -> { false })
+  bw = app.open(PLAIN)
+  tab = bw.active_tab
+  pump(bw, PLAIN) { tab.committed == PLAIN && !tab.loading && tab.last_nav_ok == true }
+  check_page(bw)
+  check_gone(app, bw)
+
+  bw.window.after(10000) { fail("the window did not close"); nil }
+  bw.tabs.tabs.dup.each { |t| bw.close_tab(t.id) }
+  app.run
+
+  tries = 0
+  while Dir.exists?(dir) && tries < 40
+    Process.run("cmd.exe", ["/c", "rd", "/s", "/q", dir])
+    sleep(250) if Dir.exists?(dir)
+    tries += 1
+  end
+  puts "temp folder left behind: #{dir}" if Dir.exists?(dir)
+  puts "sound ok"
+  0
+end
+
+exit main

@@ -1,0 +1,129 @@
+# What the history recording tests share: an app whose data, session, settings and temporary
+# folders are all inside one temporary folder, pages served from it as https://gn.test/, the
+# store's rows read back, and every file under some folders read for a word.
+module tests/support/record_rig
+
+import std/dir::{Dir}
+import std/file::{File}
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/app/placement::{Monitor, Place}
+import src/frame/palette::{ThemeChoice}
+import src/store/history_store::{HistoryRow, QueryMode}
+import src/tabs/tab::{Tab}
+import src/web/web_view::{WebView}
+import tests/support/folder_listing::{list_folder, gone?, ERROR_ACCESS_DENIED, DENIED_TRIES, DENIED_PAUSE}
+import tests/support/private_rig::{Rig}
+import tests/support/session_rig::{temp_folder}
+import tests/support/store_rig::{ask, bytes_of, contains?}
+
+pub HOST = "https://gn.test/"
+
+# The folders of one test, all under one root.
+pub class Folders
+  getter root : String
+  getter pages : String
+  getter store : String
+  getter session : String
+  property settings : String
+  getter temp : String
+  getter agents : String
+
+  def initialize(what : String)
+    @root = temp_folder(what)
+    @pages = File.join(@root, "pages")
+    @store = File.join(@root, "data")
+    @session = File.join(@root, "keep", "session.json")
+    @settings = File.join(@root, "keep", "settings.json")
+    @temp = File.join(@root, "temp")
+    @agents = File.join(@root, "agents")
+    [@pages, @temp, @agents, File.join(@root, "keep")].each { |d| Dir.mkdir_p(d) }
+  end
+
+  pub def page(name : String, html : String) : Nil
+    File.write(File.join(@pages, name), html)
+  end
+end
+
+# An app on the folders, with a store folder; nothing is shown and nothing is placed.
+pub def make_app(f : Folders, name : String = "", downloads : String = "") : GoodnetApp
+  downloads = File.join(f.root, "downloads") if downloads.empty?
+  Dir.mkdir_p(downloads)
+  HeldKeys.fake = [] of Int32
+  WebView.map_host("gn.test", f.pages)
+  app = GoodnetApp.new(File.join(f.root, "webview#{name}"), ThemeChoice::Light, -> { false }, agent_root: f.agents, agent_downloads: File.join(f.root, "agent-downloads"), private_root: f.temp,
+    state_path: File.join(f.root, "keep", "state.json"), session_path: f.session, store_dir: f.store, settings_path: f.settings, downloads_folder: downloads)
+  app.notice = ->(_text : String) { nil }
+  app.monitor_source = -> { [Monitor.new("D1", 96, 0, 0, 1920, 1040, true)] }
+  app.place_applier = ->(_bw : BrowserWindow, _p : Place) { nil }
+  app
+end
+
+# The tab's page has loaded the address and its navigation ended.
+pub def arrived(bw : BrowserWindow, t : Tab, url : String, what : String) : Nil
+  Rig.pump(bw, what) { t.committed == url && !t.loading && t.last_nav_ok == true }
+end
+
+# What the store holds: every address with its visits and typed counts.
+pub def rows(bw : BrowserWindow, app : GoodnetApp) : Hash(String, HistoryRow)
+  found = {} of String => HistoryRow
+  ask(app.store, "", QueryMode::Recent).rows.each { |r| found[r.url] = r }
+  found
+end
+
+# Writes what the recorder holds and waits until the store has this many visits, then a
+# moment more to see that no further one comes.
+pub def written(bw : BrowserWindow, app : GoodnetApp, visits : Int32, what : String) : Nil
+  app.recorder.flush
+  Rig.pump(bw, what, 10000) { app.store.stats.visits >= visits }
+  Rig.settle(bw, 250)
+  Rig.expect(app.store.stats.visits == visits, "#{what}: the store has #{app.store.stats.visits} visits, wanted #{visits}")
+end
+
+# The files under the folder that hold the word (the folder may not exist, and what goes during the scan is not there).
+pub def files_holding(dir : String, word : String) : Array(String)
+  found = [] of String
+  list_folder(dir).each do |e|
+    path = File.join(dir, e.name)
+    if e.folder
+      files_holding(path, word).each { |x| found << x }
+    elsif holds?(path, word)
+      found << path
+    end
+  end
+  found
+end
+
+# The Win32 errors of a file, or a part of it, that another program holds for itself.
+SHARING_VIOLATION = 32
+LOCK_VIOLATION = 33
+
+# Whether the file holds the word; one that is gone does not. A running page engine holds some of its files for itself,
+# and no test can read those: each is named in the output. Any other error fails the test.
+def holds?(path : String, word : String) : Bool
+  text = File.read?(path)
+  tries = 0
+  while !text.is_a?(String) && text.code == ERROR_ACCESS_DENIED && tries < DENIED_TRIES
+    tries += 1
+    sleep(DENIED_PAUSE)
+    text = File.read?(path)
+  end
+  return contains?(bytes_of(text), word) if text.is_a?(String)
+  error = text.code
+  return false if gone?(error)
+  Rig.fail("the file #{path} could not be read (error #{error})") unless error == SHARING_VIOLATION || error == LOCK_VIOLATION
+  HeldFiles.tell(path, error)
+  false
+end
+
+# The files a scan could not read as another program held them, each printed once.
+class HeldFiles
+  @@told = [] of String
+
+  def self.tell(path : String, error : Int32) : Nil
+    return if @@told.includes?(path)
+    @@told << path
+    puts "not scanned, held by another program (error #{error}): #{path}"
+  end
+end

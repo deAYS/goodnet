@@ -1,0 +1,234 @@
+# A tab that is not the shown one costs nothing for its movement: whatever was done to it, its page
+# counts no frames (requestAnimationFrame) and is told that it is hidden. Pages are served from a
+# temporary folder as https://gn.test/ (no network).
+# Prints `unseen ok` and exits 0, or the reasons and 1.
+
+module tests/app/unseen_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/process::{Process}
+import std/random::{Random}
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/app/native::{tick_ms}
+import src/frame/layout::{LayoutMode}
+import src/frame/palette::{ThemeChoice}
+import src/tabs/tab::{Tab}
+import src/web/web_view::{WebView}
+
+HOST = "https://gn.test/"
+RAF = "<!doctype html><title>raf</title><a href=p5.html target=_blank style='position:fixed;left:0;top:0;width:200px;height:100px'>page</a><script>let n = 0; (function f() { n++; requestAnimationFrame(f) })()</script>"
+
+class Rows
+  property bad : Int32 = 0
+end
+
+ROWS = Rows.new
+
+def fail(why : String) : NoReturn
+  puts "unseen FAIL: #{why}"
+  exit 1
+end
+
+def pump(bw : BrowserWindow, what : String, ms : Int32 = 30000, &cond : -> Bool) : Nil
+  start = tick_ms
+  until cond.call
+    fail("still waiting for #{what} after #{ms} ms") if tick_ms - start > ms
+    bw.window.step
+    sleep(5)
+  end
+end
+
+def settle(bw : BrowserWindow, ms : Int32) : Nil
+  start = tick_ms
+  while tick_ms - start < ms
+    bw.window.step
+    sleep(5)
+  end
+end
+
+def loaded(bw : BrowserWindow, t : Tab, what : String) : Nil
+  pump(bw, what) { !t.page.nil? && !t.loading && t.last_nav_ok == true && !t.committed.empty? }
+end
+
+def ask(bw : BrowserWindow, t : Tab, js : String) : String
+  p = t.page
+  return "no page" unless p
+  got = [] of String
+  p.run_script(js) { |r| got << r.gsub("\"", ""); nil }
+  pump(bw, js) { got.size > 0 }
+  got[0]
+end
+
+def press(bw : BrowserWindow, t : Tab, js : String) : Nil
+  if p = t.page
+    p.dev_call("Runtime.evaluate", "{\"expression\":\"#{js}\",\"userGesture\":true,\"awaitPromise\":true}") { |_hr, _json| nil }
+  end
+end
+
+# A click on the page's link, with the modifiers held (2: Ctrl).
+def click(t : Tab, held : Int32) : Nil
+  if p = t.page
+    ["mousePressed", "mouseReleased"].each do |kind|
+      p.dev_call("Input.dispatchMouseEvent", "{\"type\":\"#{kind}\",\"x\":50,\"y\":50,\"button\":\"left\",\"clickCount\":1,\"modifiers\":#{held}}") { |_hr, _json| nil }
+    end
+  end
+end
+
+# Every tab that is not the shown one of its window: no frames, and hidden for the page.
+def check(app : GoodnetApp, what : String) : Nil
+  bw = app.live.first
+  settle(bw, 400)
+  app.live.each do |w|
+    w.tabs.tabs.each do |t|
+      next if t.page.nil?
+      first = ask(bw, t, "n").to_i? || -1
+      settle(bw, 250)
+      more = (ask(bw, t, "n").to_i? || -1) - first
+      seen = ask(bw, t, "document.visibilityState")
+      shown = t == w.active_tab
+      good = shown ? more > 5 && seen == "visible" : more == 0 && seen == "hidden"
+      ROWS.bad += 1 unless good
+      puts "#{good ? "ok " : "BAD"} #{what}: tab #{t.id} #{shown ? "shown" : "not shown"}, #{more} frames, #{seen}"
+    end
+  end
+end
+
+def main : Int32
+  HeldKeys.fake = [] of Int32
+  dir = File.join(Dir.tempdir, "goodnet-test-#{Random.rand(1_000_000_000)}")
+  pages = File.join(dir, "pages")
+  Dir.mkdir_p(pages)
+  8.times { |i| File.write(File.join(pages, "p#{i}.html"), RAF) }
+  clip = File.read?("tests/fixtures/pip_clip.webm")
+  File.write(File.join(pages, "clip.webm"), clip.is_a?(String) ? clip : "")
+  File.write(File.join(pages, "v.html"), RAF.gsub("<script>", "<video id=v width=320 height=240 loop src=clip.webm></video><script>"))
+  WebView.map_host("gn.test", pages)
+  app = GoodnetApp.new(File.join(dir, "data"), ThemeChoice::Light, -> { false })
+  bw = app.open(HOST + "p0.html")
+  a = bw.active_tab
+  loaded(bw, a, "the first page")
+  b = bw.new_tab(HOST + "p1.html")
+  loaded(bw, b, "the second page")
+  check(app, "a second tab")
+
+  # Left before its view is there, and at each stage of its loading.
+  [0, 60, 250].each_with_index do |ms, i|
+    c = bw.new_tab(HOST + "p2.html")
+    settle(bw, ms) if ms > 0
+    bw.activate(b.id)
+    loaded(bw, c, "the page left while it loads")
+    check(app, "left #{ms} ms after it began")
+    bw.close_tab(c.id)
+  end
+
+  # Loaded in the background, reloaded there, and navigated there.
+  c = bw.new_tab(HOST + "p3.html", active: false)
+  bw.pages.ensure(c)
+  loaded(bw, c, "the page in the background")
+  check(app, "loaded in the background")
+  bw.pages.reload(c)
+  settle(bw, 300)
+  loaded(bw, c, "the reloaded page")
+  check(app, "reloaded in the background")
+  press(bw, c, "location.href = '#{HOST}p4.html'; 0")
+  settle(bw, 600)
+  check(app, "gone on in the background")
+
+  # A page opened by a page.
+  [0, 2].each do |held|
+    click(b, held)
+    pump(bw, "the page's window") { bw.tabs.tabs.size == 4 }
+    made = bw.tabs.tabs.find { |t| t != a && t != b && t != c }
+    settle(bw, 800)
+    check(app, "from a page's link, #{held == 2 ? "with Ctrl" : "with a click"}")
+    bw.activate(b.id)
+    check(app, "back from it")
+    bw.close_tab(made.id) if made
+  end
+
+  # Layout switches.
+  bw.layout = LayoutMode::Vertical
+  check(app, "layout vertical")
+  bw.activate(a.id)
+  bw.layout = LayoutMode::Standard
+  bw.activate(b.id)
+  check(app, "layout horizontal, switched on the way")
+
+  # The page has full screen, and the user leaves the tab.
+  press(bw, b, "document.body.requestFullscreen()")
+  settle(bw, 1500)
+  bw.activate(a.id)
+  check(app, "left in full screen")
+  bw.activate(b.id)
+  check(app, "back to it")
+  bw.toggle_full_screen
+  bw.activate(a.id)
+  check(app, "F11 and a switch")
+  bw.toggle_full_screen
+  check(app, "F11 again")
+
+  # A picture out: the video goes on in its small window, the page behind it does not.
+  v = bw.new_tab(HOST + "v.html")
+  loaded(bw, v, "the page with the video")
+  press(bw, v, "document.getElementById('v').play()")
+  if p = v.page
+    p.test_audio(true)
+  end
+  settle(bw, 1200)
+  bw.activate(a.id)
+  pump(bw, "the picture in picture") { v.pip? }
+  settle(bw, 500)
+  puts "video: #{ask(bw, v, "document.getElementById('v').currentTime")}"
+  check(app, "a picture is out")
+  puts "video: #{ask(bw, v, "document.getElementById('v').currentTime + ' ' + document.getElementById('v').getVideoPlaybackQuality().totalVideoFrames")}"
+  bw.activate(v.id)
+  pump(bw, "the picture to leave") { !v.pip? }
+  bw.close_tab(v.id)
+
+  # A new tab in front, a crash in front.
+  n = bw.new_tab
+  check(app, "a new tab in front")
+  bw.close_tab(n.id)
+  check(app, "the new tab closed")
+
+  # A tab with a view that moves to another window, and back.
+  w2 = app.move_to_new_window(c, bw)
+  if w2
+    settle(bw, 500)
+    check(app, "moved to a window of its own")
+    app.move_tab(a, bw, w2, 0)
+    check(app, "a tab that is not shown moved to another window")
+    app.move_tab(c, w2, bw, 0)
+    check(app, "the shown tab moved to another window")
+  else
+    puts "BAD no window of its own"
+  end
+
+  # Closed and brought back, in front and left at once.
+  bw.close_tab(c.id)
+  bw.reopen_tab
+  settle(bw, 30)
+  back = bw.active_tab
+  bw.activate(b.id)
+  settle(bw, 800)
+  check(app, "brought back and left at once")
+
+  puts "#{ROWS.bad} bad"
+  bw.window.after(10000) { fail("the window did not close"); nil }
+  app.live.each { |w| w.tabs.tabs.dup.each { |t| w.close_tab(t.id) } }
+  app.run
+  tries = 0
+  while Dir.exists?(dir) && tries < 40
+    Process.run("cmd.exe", ["/c", "rd", "/s", "/q", dir])
+    sleep(250) if Dir.exists?(dir)
+    tries += 1
+  end
+  return 1 if ROWS.bad > 0
+  puts "unseen ok"
+  0
+end
+
+exit main

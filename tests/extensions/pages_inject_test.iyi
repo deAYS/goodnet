@@ -1,0 +1,150 @@
+# Where extensions never run (sections 20, 24 and 25): with a test extension in the normal profile whose content
+# script runs on every website, the four goodnet:// pages (settings, history, downloads, bookmarks) carry no mark
+# while a web page of the same profile does; an agent's environment has no extension flag, refuses an add, a list
+# and a remove, and its web page carries no mark; an extension page cannot start a navigation to goodnet://; and
+# an agent's open refuses a chrome-extension:// address (and a goodnet:// one) while it still opens a web page.
+# Runs in a kilim window that is never shown, with the engine's data in a temp folder, a local page served as
+# gn.test (no network). Prints `extension pages ok` and exits 0, or the reason and 1.
+
+module tests/extensions/pages_inject_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import github.com/tuntii/kilim
+import src/web/shim::{hwnd_of}
+import src/web/web_view::{WebEnv, WebView}
+import src/app/browser_window::{BrowserWindow}
+import src/agent/agent_session::{AgentSession}
+import src/agent/environment::{AgentEnvironment}
+import tests/support/extension_rig::{make_env, E_INVALIDARG}
+import tests/support/mark_extension::{unpacked_marked, add_folder, loaded, mark_of, run, MARKED, UNMARKED}
+import tests/support/content_seams::{allow_internal}
+import tests/support/record_rig::{files_holding}
+import tests/support/session_rig::{temp_folder, remove_folder}
+import tests/support/store_rig::{expect, wait}
+
+NO_SUCH_ID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+PAGE = "https://gn.test/page.html"
+GOODNET_PAGES = ["settings", "history", "downloads", "bookmarks"]
+
+# The titles and addresses a view reports: what it showed and where its navigations ended.
+class Record
+  getter sources : Array(String) = [] of String
+  getter ends : Array(String) = [] of String
+
+  def watch(v : WebView) : Nil
+    v.on_source { |s| @sources << s; nil }
+    v.on_nav_done { |ok, u, id, status| @ends << u; nil }
+    nil
+  end
+
+  def reached_goodnet? : Bool
+    @sources.any? { |s| s.starts_with?("goodnet") } || @ends.any? { |u| u.starts_with?("goodnet") }
+  end
+end
+
+def new_view(win : Kilim::Window::Window, env : WebEnv) : WebView
+  views = [] of WebView
+  WebView.create(env, hwnd_of(win)) do |v|
+    views << v if v
+    nil
+  end
+  expect(wait(20000) { !views.empty? }, "no view")
+  views[0]
+end
+
+# The engine's answers to an add, a list and a remove on an environment that takes no extensions.
+def refusals(env : WebEnv, folder : String) : Array(Int32)
+  codes = [] of Int32
+  env.add_extension(folder) do |id, hr|
+    codes << hr
+    nil
+  end
+  env.list_extensions do |found, hr|
+    codes << hr
+    nil
+  end
+  env.remove_extension(NO_SUCH_ID) do |hr|
+    codes << hr
+    nil
+  end
+  expect(wait(20000) { codes.size == 3 }, "the refusals did not all answer: #{codes}")
+  codes
+end
+
+def main : Int32
+  win = Kilim.window("extension_pages_test", 900, 700, Kilim.column)
+  dir = temp_folder("ext-pages")
+  pages = File.join(dir, "pages")
+  Dir.mkdir_p(pages)
+  File.write(File.join(pages, "page.html"), "<!doctype html><title>page</title><p>page</p>")
+  WebView.map_host("gn.test", pages)
+
+  # The normal profile: the mark extension, and a second extension whose page tries to reach goodnet://.
+  normal = make_env(File.join(dir, "normal"), true)
+  mark_id = add_folder(normal, unpacked_marked(dir, "mark"))
+  escape_files = {} of String => String
+  escape_files["page.html"] = "<!doctype html><title>escape</title><script>location.replace('goodnet://settings')</script>"
+  escape_id = add_folder(normal, unpacked_marked(dir, "escape", escape_files))
+
+  normal_view = new_view(win, normal)
+  expect(normal_view.navigate(PAGE), "the web page did not start")
+  loaded(normal_view, "the web page")
+  expect(mark_of(normal_view) == MARKED, "the extension did not mark a web page (the control)")
+
+  # The four goodnet pages carry no mark, though each one loads and renders.
+  GOODNET_PAGES.each do |name|
+    address = "goodnet://#{name}"
+    allow_internal(normal_view, address)
+    expect(normal_view.navigate(address), "#{address} did not start")
+    loaded(normal_view, address)
+    expect(run(normal_view, "location.href").starts_with?("\"goodnet://"), "#{address} is not the page shown")
+    expect(mark_of(normal_view) == UNMARKED, "the extension marked #{address}")
+  end
+  puts "the four goodnet pages carry no extension mark"
+
+  # An extension page cannot start a navigation to goodnet://: the page's own script is refused.
+  rec = Record.new
+  rec.watch(normal_view)
+  extension_page = "chrome-extension://#{escape_id}/page.html"
+  normal_view.allow_extension(extension_page)
+  expect(normal_view.navigate(extension_page), "the extension page did not start")
+  wait(4000) { false }
+  expect(rec.sources.any? { |s| s.starts_with?("chrome-extension:") } || rec.ends.any? { |u| u.starts_with?("chrome-extension:") }, "the extension page did not start (the control): sources #{rec.sources}, ends #{rec.ends}")
+  expect(!rec.reached_goodnet?, "an extension page reached goodnet: sources #{rec.sources}, ends #{rec.ends}")
+  puts "an extension page cannot reach goodnet://"
+
+  # The agent's environment: no extension flag, every extension call refused, and its web page unmarked.
+  agent = make_env(File.join(dir, "agent"), false, true)
+  expect(agent.test_flags == 2, "the agent environment's flags are #{agent.test_flags}, not 2")
+  codes = refusals(agent, unpacked_marked(dir, "refused"))
+  expect(codes.all? { |c| c == E_INVALIDARG }, "the agent environment answered #{codes}, not all refused")
+  agent_view = new_view(win, agent)
+  expect(agent_view.navigate(PAGE), "the agent's web page did not start")
+  loaded(agent_view, "the agent's web page")
+  expect(mark_of(agent_view) == UNMARKED, "the extension marked an agent's web page")
+  # The agent profile's folder holds no trace of the normal profile's extensions.
+  [mark_id, escape_id].each do |ext|
+    holding = files_holding(File.join(dir, "agent"), ext)
+    expect(holding.empty?, "the agent profile holds the extension's ID #{ext} in #{holding}")
+  end
+  puts "an agent's environment has no extension flag, refuses the calls and marks nothing"
+
+  # An agent's open refuses an extension address and a goodnet address, and still opens a web page.
+  # open_tab refuses first by this gate, before it makes anything (no window, no environment), so the gate is asked directly.
+  agent_session = AgentSession.new("pages test", -> { [] of BrowserWindow }, AgentEnvironment.new(File.join(dir, "agent-root")))
+  expect(agent_session.allowed_url?(PAGE), "the agent's gate refuses a web page (the control)")
+  expect(!agent_session.allowed_url?(extension_page), "the agent's gate allows an extension page")
+  expect(!agent_session.allowed_url?("goodnet://settings"), "the agent's gate allows a goodnet page")
+  puts "an agent's open refuses extension and goodnet addresses"
+
+  agent_view.close
+  agent.release
+  normal_view.close
+  normal.release
+  remove_folder(dir)
+  puts "extension pages ok"
+  0
+end
+
+exit main

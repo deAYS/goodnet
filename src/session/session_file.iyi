@@ -1,0 +1,759 @@
+# The session file on disk: read once at start (main, then the backup, a damaged one set
+# aside) and written by a new copy swapped in with the old one kept as the backup, on a
+# thread of its own so the window never waits for the disk. Only the user can read it.
+#
+# The thread is a plain Windows thread that makes its own Win32 calls and touches nothing
+# of iyi's: no object, no allocation. Everything it uses is one block of memory the caller
+# made before it started (the paths, the text, the answer), which the caller keeps until
+# the answer is there. The caller polls `done?`.
+#
+# Every write has a new copy of its own (`.tmp1`, `.tmp2`, ...), so two writes at once never
+# fight over one file: the one made on the calling thread at the end of a run always works,
+# also while an older write is stuck. That older write is told to give up (`cancel`); it
+# checks just before it swaps, and then deletes its copy and leaves the newer file alone.
+
+@[Unsafe("a Windows thread, raw file calls, security descriptors and a block of memory shared with it (kernel32, advapi32)")]
+module src/session/session_file
+
+import std/dir::{Dir}
+import std/file::{File}
+import github.com/tuntii/kilim/kilim/win32::{wide}
+import src/agent/pipe::{my_sid}
+import src/settings/file_swap::{FileSwap}
+import src/session/session_model::{SessionData, Problem, Decoded, decode, SESSION_MAX_BYTES}
+
+@[Link("kernel32")]
+lib LibSession
+  fun CreateThread(attributes : Void*, stack : UInt64, start : Void*, parameter : Void*, flags : Int32, id : Int32*) : Void*
+  fun CloseHandle(handle : Void*) : Int32
+  fun WaitForSingleObject(h_handle : Void*, dw_milliseconds : Int32) : Int32
+  fun CreateFileW(name : UInt16*, access : Int32, share : Int32, security : Void*, disposition : Int32, flags : Int32, template : Void*) : Void*
+  fun WriteFile(handle : Void*, buffer : Void*, number_of_bytes_to_write : Int32, number_of_bytes_written : Int32*, overlapped : Void*) : Int32
+  fun FlushFileBuffers(handle : Void*) : Int32
+  fun DeleteFileW(name : UInt16*) : Int32
+  fun Sleep(milliseconds : Int32) : Void
+  fun MoveFileExW(from : UInt16*, to : UInt16*, flags : UInt32) : Int32
+  fun ReplaceFileW(replaced : UInt16*, replacement : UInt16*, backup : UInt16*, flags : UInt32, exclude : Void*, reserved : Void*) : Int32
+  fun GetFileAttributesW(name : UInt16*) : Int32
+  fun LocalFree(mem : Void*) : Void*
+  fun SHCreateDirectoryExW(hwnd : Void*, path : UInt16*, sa : Void*) : Int32
+  fun ReadFile(handle : Void*, buffer : Void*, number_of_bytes_to_read : Int32, number_of_bytes_read : Int32*, overlapped : Void*) : Int32
+  fun GetFileSizeEx(handle : Void*, size : Int64*) : Int32
+  fun VirtualAlloc(address : Void*, size : UInt64, kind : Int32, protect : Int32) : Void*
+  fun VirtualFree(address : Void*, size : UInt64, kind : Int32) : Int32
+  fun GetLastError : Int32
+end
+
+@[Link("advapi32")]
+lib LibSessionSec
+  fun ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl : UInt16*, rev : UInt32, psd : Void**, size : UInt32*) : Int32
+  fun ConvertStringSidToSidW(text : UInt16*, sid : Void**) : Int32
+  fun SetFileSecurityW(name : UInt16*, info : UInt32, sd : Void*) : Int32
+  fun GetNamedSecurityInfoW(name : UInt16*, kind : Int32, info : UInt32, owner : Void**, group : Void**, dacl : Void**, sacl : Void**, sd : Void**) : UInt32
+  fun GetSecurityDescriptorControl(sd : Void*, control : UInt16*, revision : UInt32*) : Int32
+  fun GetAclInformation(acl : Void*, info : Void*, size : UInt32, kind : Int32) : Int32
+  fun GetAce(acl : Void*, index : UInt32, ace : Void**) : Int32
+  fun EqualSid(a : Void*, b : Void*) : Int32
+end
+
+# The longest path (UTF-16 units, with the end mark) the thread works on.
+PATH_UNITS = 1024
+SDDL_UNITS = 128
+# The block: the answer (0 going, 1 written, 2 failed or given up), the text's length, a
+# security attributes record, the cancel word (not 0: give up before the swap), the pause
+# (milliseconds, a test's way to make a slow disk), the three paths, the descriptor text,
+# then the text.
+OFFSET_LENGTH = 8
+OFFSET_ATTRS  = 16
+# The Windows error a write ended with; a test may put one there before the thread starts,
+# which then ends the write with it at once.
+OFFSET_ERROR  = 40
+OFFSET_CANCEL = 48
+OFFSET_PAUSE  = 56
+OFFSET_MAIN   = 64
+OFFSET_TMP    = OFFSET_MAIN + PATH_UNITS * 2
+OFFSET_BAK    = OFFSET_TMP + PATH_UNITS * 2
+OFFSET_SDDL   = OFFSET_BAK + PATH_UNITS * 2
+OFFSET_TEXT   = OFFSET_SDDL + SDDL_UNITS * 2
+CHUNK = 1_048_576
+
+# A read's block: the answer (0 going, 1 over), the size above which a file is not read, the
+# number of files, then a slot for each: its status (0 not there, 1 read, 2 too big, 3 could
+# not be opened), the memory holding its bytes, their count and the path.
+OFFSET_MAX     = 8
+OFFSET_COUNT   = 16
+READ_SLOTS     = 64
+READ_SLOT      = 24 + PATH_UNITS * 2
+READ_MAX_FILES = 4
+GENERIC_READ   = -2147483648
+SHARE_ALL      = 7
+OPEN_EXISTING  = 3
+
+GENERIC_WRITE        = 0x40000000
+CREATE_ALWAYS        = 2
+ATTRIBUTE_NORMAL     = 0x80
+MOVE_REPLACE         = 1_u32
+MOVE_WRITE_THROUGH   = 8_u32
+DACL_PROTECTED_SET   = 0x80000004_u32
+DACL_INFO            = 4_u32
+FILE_OBJECT          = 1
+CONTROL_DACL_PROTECTED = 0x1000_u16
+ACL_SIZE_INFORMATION = 2
+INVALID              = 0xFFFFFFFFFFFFFFFF_u64
+
+pub enum Source
+  Main
+  Backup
+  None
+end
+
+# What reading found: the data and where it came from, whether a damaged file was set
+# aside as `.bad`, and what was wrong with the first file that was.
+pub struct Loaded
+  getter data : SessionData?
+  getter source : Source
+  getter set_aside : Bool
+  getter problem : Problem?
+  # A file that is there could not be opened (locked, denied) even after a second try: nothing
+  # was read, nothing was moved, and the caller must not write over it.
+  getter locked : Bool
+
+  def initialize(@data : SessionData?, @source : Source, @set_aside : Bool, @problem : Problem?, @locked : Bool = false)
+  end
+end
+
+# What a read of the main file and the backup came to, once each file was judged: which one
+# is good (0 main, 1 backup, -1 none), whether a damaged file was set aside, what was wrong
+# with the first file that was, and whether a file that is there could not be opened.
+pub struct Settled
+  getter index : Int32
+  getter set_aside : Bool
+  getter problem : Problem?
+  getter locked : Bool
+
+  def initialize(@index : Int32, @set_aside : Bool, @problem : Problem?, @locked : Bool)
+  end
+end
+
+# Files being read on a thread of their own; the caller polls `done?`, then takes the texts.
+pub class FileRead
+  @block : Pointer(UInt8)
+  @thread : Void*?
+
+  def initialize(@block : Pointer(UInt8), @thread : Void*?)
+  end
+
+  pub def done? : Bool
+    return true if @block.as(UInt64*).value != 0_u64
+    false
+  end
+
+  def slot(i : Int32) : Pointer(UInt8)
+    @block + (READ_SLOTS + i * READ_SLOT)
+  end
+
+  # 0 not there, 1 read, 2 too big, 3 could not be opened.
+  pub def status(i : Int32) : Int32
+    return 0 if i < 0 || i >= (@block + OFFSET_COUNT).as(UInt64*).value.to_i32
+    slot(i).as(UInt64*).value.to_i32
+  end
+
+  # The bytes of file i as text, once; nil when it was not read.
+  pub def text(i : Int32) : String?
+    return nil unless status(i) == 1
+    s = slot(i)
+    mem = (s + 8).as(UInt64*).value
+    n = (s + 16).as(UInt64*).value.to_i32
+    (s + 8).as(UInt64*).value = 0_u64
+    s.as(UInt64*).value = 0_u64
+    return nil if mem == 0_u64
+    src = Pointer(UInt8).new(mem)
+    out = String.new(n) { |t| t.copy_from(src, n) }
+    LibSession.VirtualFree(Pointer(Void).new(mem), 0_u64, 0x8000)
+    out
+  end
+
+  # Waits up to ms for the thread to end; whether the read is over.
+  pub def wait(ms : Int32) : Bool
+    release if done?
+    if h = @thread
+      LibSession.WaitForSingleObject(h, ms)
+      release if done?
+    end
+    done?
+  end
+
+  # Lets go of the thread's handle and of any file not taken.
+  pub def release : Nil
+    if h = @thread
+      return unless done?
+      LibSession.CloseHandle(h)
+      @thread = nil
+    end
+    nil
+  end
+
+  # Frees the memory of files nobody took; only once the read is over.
+  pub def discard : Nil
+    return unless done?
+    n = (@block + OFFSET_COUNT).as(UInt64*).value.to_i32
+    i = 0
+    while i < n
+      mem = (slot(i) + 8).as(UInt64*).value
+      LibSession.VirtualFree(Pointer(Void).new(mem), 0_u64, 0x8000) if mem != 0_u64
+      (slot(i) + 8).as(UInt64*).value = 0_u64
+      i += 1
+    end
+    release
+  end
+end
+
+# A write under way on its thread, or one that is over.
+pub class SessionWrite
+  @block : Pointer(UInt8)
+  @thread : Void*?
+  @thread_id : UInt32
+
+  def initialize(@block : Pointer(UInt8), @thread : Void*?, @thread_id : UInt32)
+  end
+
+  # The write is over, with either answer.
+  pub def done? : Bool
+    return true if @block.as(UInt64*).value != 0_u64
+    false
+  end
+
+  pub def ok? : Bool
+    @block.as(UInt64*).value == 1_u64
+  end
+
+  # The id of the thread that writes; 0 for a write that needed none.
+  pub def thread_id : UInt32
+    @thread_id
+  end
+
+  # The Windows error number a failed write ended with; 0 for one that did not fail.
+  pub def error : Int32
+    (@block + OFFSET_ERROR).as(UInt64*).value.to_i32
+  end
+
+  # Tells the write to give up: if it has not swapped yet it deletes its copy and ends
+  # with the answer "failed", leaving the file as it is.
+  pub def cancel : Nil
+    (@block + OFFSET_CANCEL).as(UInt64*).value = 1_u64
+  end
+
+  # Waits up to ms for the thread to end; whether the write is over.
+  pub def wait(ms : Int32) : Bool
+    release if done?
+    if h = @thread
+      LibSession.WaitForSingleObject(h, ms)
+      release if done?
+    end
+    done?
+  end
+
+  # Lets go of the thread's handle once the answer is there.
+  pub def release : Nil
+    if h = @thread
+      LibSession.CloseHandle(h)
+      @thread = nil
+    end
+    nil
+  end
+end
+
+pub class SessionFile
+  # Make the folder when it is not there; the app does, tests leave it to see a write fail.
+  property make_folder : Bool = false
+  # Tests only: how long a thread's write stalls with its copy still open, as a slow disk.
+  property stall_ms : Int32 = 0
+  # Tests only: a Windows error number (112 is a full disk) that every write ends with,
+  # touching no file.
+  property fail_writes : Int32 = 0
+  # The biggest file read_async and read_text take in; the session keeper writes no more than
+  # that either (write_limit).
+  property max_bytes : Int64 = SESSION_MAX_BYTES.to_i64
+  # Tests only: read_async finds no thread to read on, so the caller reads in place.
+  property no_read_thread : Bool = false
+  # How long `read` waits before it looks a second time at a file that is there but could
+  # not be opened.
+  property lock_wait_ms : Int32 = 2000
+  # The error the last write_sync ended with.
+  getter last_error : Int32 = 0
+  # The last file load_one found there but could not read.
+  @unreadable : Bool = false
+  # The number of the last write's copy.
+  @serial : Int32 = 0
+
+  def initialize(@path : String)
+  end
+
+  pub def path : String
+    @path
+  end
+
+  # Whether there is a file at all: with "" nothing is read or written.
+  pub def enabled? : Bool
+    !@path.empty?
+  end
+
+  # The longest session text every way of reading the file takes in: `read` and `decode` go by
+  # SESSION_MAX_BYTES, the others by max_bytes.
+  pub def write_limit : Int32
+    @max_bytes < SESSION_MAX_BYTES.to_i64 ? @max_bytes.to_i32 : SESSION_MAX_BYTES
+  end
+
+  # Reads the main file, else the backup, else nothing. A file that is damaged (over the
+  # size limit, not ours, a wrong sum, a shape that does not fit) is renamed to `.bad`,
+  # replacing an older one; the backup is read when it is. A damaged backup is set aside the
+  # same way, as `.bak.bad`, so neither is read as damaged on every start. The copies a run
+  # that ended in the middle of a write left behind are deleted.
+  pub def read : Loaded
+    return Loaded.new(nil, Source::None, false, nil) if @path.empty?
+    remove_leftovers
+    set_aside = false
+    problem : Problem? = nil
+    main = load_one_again(@path)
+    return Loaded.new(nil, Source::None, false, nil, true) if @unreadable
+    unless main.nil?
+      if data = main.data
+        return Loaded.new(data, Source::Main, false, nil)
+      end
+      problem = main.problem
+      set_aside = aside(@path, @path + ".bad")
+    end
+    backup = load_one_again(@path + ".bak")
+    return Loaded.new(nil, Source::None, set_aside, problem, true) if @unreadable
+    unless backup.nil?
+      if data = backup.data
+        return Loaded.new(data, Source::Backup, set_aside, problem)
+      end
+      if problem.nil?
+        problem = backup.problem
+      end
+      set_aside = true if aside(@path + ".bak", @path + ".bak.bad")
+    end
+    Loaded.new(nil, Source::None, set_aside, problem)
+  end
+
+  # load_one, and once more after lock_wait_ms when the file is there but cannot be opened.
+  # A file that cannot be opened is never taken for a damaged one, so it is never set aside.
+  def load_one_again(path : String) : Decoded?
+    r = load_one(path)
+    if @unreadable
+      sleep(@lock_wait_ms) if @lock_wait_ms > 0
+      r = load_one(path)
+    end
+    r
+  end
+
+  # Writes on a thread of its own; nil when the thread cannot be made (the caller then
+  # writes itself with write_sync). With no path the answer is a finished write.
+  pub def write_async(text : String) : SessionWrite?
+    block = prepare(text)
+    if block.nil?
+      return nil if enabled?
+      empty = Pointer(UInt8).malloc(OFFSET_TEXT.to_u64)
+      empty.as(UInt64*).value = 1_u64
+      return SessionWrite.new(empty, nil, 0_u32)
+    end
+    # The thread starts at the proc's code address, the first word of the proc. That is a
+    # plain function only while the proc captures nothing (here it takes all it needs from
+    # `argument`): a closure's code also wants its captured data, which a thread start
+    # does not pass.
+    entry = ->(argument : UInt64) { SessionFile.work(argument) }
+    id = 0
+    thread = LibSession.CreateThread(Pointer(Void).new(0_u64), 0_u64, Pointer(Void).new(Pointer(UInt64).new(pointerof(entry).address).value),
+      Pointer(Void).new(block.address), 0, pointerof(id))
+    return nil if thread.address == 0_u64
+    SessionWrite.new(block, thread, id.to_u32)
+  end
+
+  # Writes on the calling thread; whether it worked. With no path it does nothing and is true.
+  pub def write_sync(text : String) : Bool
+    return true unless enabled?
+    block = prepare(text)
+    return false if block.nil?
+    SessionFile.work(block.address)
+    @last_error = (block + OFFSET_ERROR).as(UInt64*).value.to_i32
+    block.as(UInt64*).value == 1_u64
+  end
+
+  # Reads up to READ_MAX_FILES files (a path each) on a thread of its own; the bytes wait in
+  # memory the thread got from Windows until `text` takes them. nil when no thread can be made.
+  pub def read_async(paths : Array(String)) : FileRead?
+    return nil if @no_read_thread
+    block = read_block(paths)
+    return nil if block.nil?
+    entry = ->(argument : UInt64) { SessionFile.read_work(argument) }
+    id = 0
+    thread = LibSession.CreateThread(Pointer(Void).new(0_u64), 0_u64, Pointer(Void).new(Pointer(UInt64).new(pointerof(entry).address).value),
+      Pointer(Void).new(block.address), 0, pointerof(id))
+    return nil if thread.address == 0_u64
+    FileRead.new(block, thread)
+  end
+
+  # The same read made here, on the calling thread, for when no thread can be made; it is
+  # over when it returns. nil when the paths do not fit.
+  pub def read_inline(paths : Array(String)) : FileRead?
+    block = read_block(paths)
+    return nil if block.nil?
+    SessionFile.read_work(block.address)
+    FileRead.new(block, nil)
+  end
+
+  def read_block(paths : Array(String)) : Pointer(UInt8)?
+    return nil if paths.size > READ_MAX_FILES
+    n = paths.size
+    block = Pointer(UInt8).malloc((READ_SLOTS + n * READ_SLOT).to_u64)
+    i = 0
+    while i < READ_SLOTS + n * READ_SLOT
+      block[i] = 0_u8
+      i += 1
+    end
+    (block + OFFSET_MAX).as(UInt64*).value = @max_bytes.to_u64
+    (block + OFFSET_COUNT).as(UInt64*).value = n.to_u64
+    paths.each_with_index do |p, k|
+      w = wide(p)
+      return nil if w.size >= PATH_UNITS - 1
+      put(block + (READ_SLOTS + k * READ_SLOT + 24), w)
+    end
+    block
+  end
+
+  # What a finished read of [main, backup] came to, given the status of each file and, for a
+  # file that was read, what was wrong with it (nil when it is good). The first good file wins.
+  # A damaged one is moved aside as `.bad` (the backup as `.bak.bad`): older ones are kept as
+  # `.bad1` and `.bad2`, the oldest of those gone, so nothing newer than three is lost.
+  # A file that is there but could not be opened ends it at once as `locked`: nothing is moved,
+  # nothing after it is used, and the caller must not write. The write copies an earlier run
+  # left are deleted.
+  pub def settle_judged(statuses : Array(Int32), problems : Array(Problem?)) : Settled
+    return Settled.new(-1, false, nil, false) if @path.empty?
+    remove_leftovers
+    set_aside = false
+    problem : Problem? = nil
+    names = [@path, @path + ".bak"]
+    bads = [@path + ".bad", @path + ".bak.bad"]
+    i = 0
+    while i < 2
+      s = statuses[i]
+      return Settled.new(-1, set_aside, problem, true) if s == 3
+      if s != 0
+        p = s == 1 ? problems[i] : Problem::TooBig
+        return Settled.new(i, set_aside, problem, false) if p.nil?
+        problem = p if problem.nil?
+        set_aside = true if move_aside(names[i], bads[i])
+      end
+      i += 1
+    end
+    Settled.new(-1, set_aside, problem, false)
+  end
+
+  # The text of a file that is there, not too big and readable; nil otherwise. Nothing is
+  # renamed.
+  pub def read_text(path : String) : String?
+    info = File.info?(path)
+    return nil if info.nil? || !info.type.file? || info.size > @max_bytes
+    text = FileSwap.read_text(path)
+    text.is_a?(String) ? text : nil
+  end
+
+  # Deletes a file, taking a read-only mark off first; true when it is gone.
+  pub def remove(path : String) : Bool
+    w = wide(path)
+    return true if LibSession.DeleteFileW(w.to_unsafe) != 0
+    return !File.exists?(path)
+  end
+
+  # Moves a damaged file to `bad`. What was at `bad` goes to `bad1`, and that to `bad2`; the
+  # one at `bad2` is deleted, so three damaged files stay at most.
+  def move_aside(path : String, bad : String) : Bool
+    remove(bad + "2")
+    shift(bad + "1", bad + "2")
+    shift(bad, bad + "1")
+    FileSwap.rename(path, bad, MOVE_REPLACE)
+  end
+
+  def shift(from : String, to : String) : Nil
+    LibSession.MoveFileExW(wide(from).to_unsafe, wide(to).to_unsafe, MOVE_REPLACE)
+    nil
+  end
+
+  # Whether main and the backup (those that are there; main at least) can be read by
+  # nobody but the user: a protected list of access with one entry, the user's.
+  pub def acl_ok? : Bool
+    return true unless enabled?
+    sid = Pointer(Void).new(0_u64)
+    return false if LibSessionSec.ConvertStringSidToSidW(wide(my_sid).to_unsafe, pointerof(sid)) == 0
+    ok = file_here?(@path) && private_to?(@path, sid)
+    ok = ok && private_to?(@path + ".bak", sid) if file_here?(@path + ".bak")
+    LibSession.LocalFree(sid)
+    ok
+  end
+
+  def file_here?(path : String) : Bool
+    LibSession.GetFileAttributesW(wide(path).to_unsafe) != -1
+  end
+
+  def private_to?(path : String, sid : Void*) : Bool
+    sd = Pointer(Void).new(0_u64)
+    dacl = Pointer(Void).new(0_u64)
+    nothing = Pointer(Void*).new(0_u64)
+    r = LibSessionSec.GetNamedSecurityInfoW(wide(path).to_unsafe, FILE_OBJECT, DACL_INFO, nothing, nothing, pointerof(dacl), nothing, pointerof(sd))
+    return false if r != 0_u32 || sd.address == 0_u64
+    ok = false
+    control = 0_u16
+    rev = 0_u32
+    if dacl.address != 0_u64 && LibSessionSec.GetSecurityDescriptorControl(sd, pointerof(control), pointerof(rev)) != 0 && control & CONTROL_DACL_PROTECTED != 0_u16
+      info = Pointer(UInt8).malloc(16_u64)
+      if LibSessionSec.GetAclInformation(dacl, info.as(Void*), 12_u32, ACL_SIZE_INFORMATION) != 0 && info.as(UInt32*).value == 1_u32
+        ace = Pointer(Void).new(0_u64)
+        if LibSessionSec.GetAce(dacl, 0_u32, pointerof(ace)) != 0 && ace.address != 0_u64
+          bytes = ace.as(UInt8*)
+          # An access allowed entry for the user: its type is 0 and the SID follows the mask.
+          ok = bytes[0] == 0_u8 && LibSessionSec.EqualSid(Pointer(Void).new(ace.address + 8_u64), sid) != 0
+        end
+      end
+    end
+    LibSession.LocalFree(sd)
+    ok
+  end
+
+  # The block for a write, or nil when the paths do not fit or there is no path.
+  def prepare(text : String) : Pointer(UInt8)?
+    return nil if @path.empty?
+    sid = my_sid
+    return nil if sid.empty?
+    main = wide(@path)
+    @serial += 1
+    tmp = wide(@path + ".tmp#{@serial}")
+    bak = wide(@path + ".bak")
+    sddl = wide("D:P(A;;FA;;;#{sid})")
+    return nil if tmp.size >= PATH_UNITS - 4 || sddl.size >= SDDL_UNITS
+    if @make_folder
+      dir = File.dirname(@path)
+      LibSession.SHCreateDirectoryExW(Pointer(Void).new(0_u64), wide(dir).to_unsafe, Pointer(Void).new(0_u64)) unless dir.empty?
+    end
+    n = text.bytesize
+    block = Pointer(UInt8).malloc((OFFSET_TEXT + n + 1).to_u64)
+    i = 0
+    while i < OFFSET_TEXT
+      block[i] = 0_u8
+      i += 1
+    end
+    (block + OFFSET_LENGTH).as(UInt64*).value = n.to_u64
+    (block + OFFSET_PAUSE).as(UInt64*).value = @stall_ms.to_u64 if @stall_ms > 0
+    (block + OFFSET_ERROR).as(UInt64*).value = @fail_writes.to_u64 if @fail_writes != 0
+    put(block + OFFSET_MAIN, main)
+    put(block + OFFSET_TMP, tmp)
+    put(block + OFFSET_BAK, bak)
+    put(block + OFFSET_SDDL, sddl)
+    (block + OFFSET_TEXT).copy_from(text.to_unsafe, n) if n > 0
+    block
+  end
+
+  def put(to : Pointer(UInt8), w : Array(UInt16)) : Nil
+    p = to.as(UInt16*)
+    w.each_with_index { |u, k| p[k] = u }
+    nil
+  end
+
+  # The thread's whole life: touches no iyi object and allocates nothing.
+  def self.work(argument : UInt64) : Nil
+    block = Pointer(UInt8).new(argument)
+    if (block + OFFSET_ERROR).as(UInt64*).value != 0_u64
+      block.as(UInt64*).value = 2_u64
+      return
+    end
+    block.as(UInt64*).value = write_all(block) ? 1_u64 : 2_u64
+    nil
+  end
+
+  # A read thread's whole life: Windows calls only.
+  def self.read_work(argument : UInt64) : Nil
+    block = Pointer(UInt8).new(argument)
+    count = (block + OFFSET_COUNT).as(UInt64*).value.to_i32
+    limit = (block + OFFSET_MAX).as(UInt64*).value.to_i64
+    i = 0
+    while i < count
+      read_slot(block + (READ_SLOTS + i * READ_SLOT), limit)
+      i += 1
+    end
+    block.as(UInt64*).value = 1_u64
+    nil
+  end
+
+  def self.read_slot(slot : Pointer(UInt8), limit : Int64) : Nil
+    h = LibSession.CreateFileW((slot + 24).as(UInt16*), GENERIC_READ, SHARE_ALL, Pointer(Void).new(0_u64), OPEN_EXISTING, ATTRIBUTE_NORMAL, Pointer(Void).new(0_u64))
+    err = LibSession.GetLastError
+    attempt = 0
+    while h.address == 0_u64 || h.address == INVALID
+      ms = FileSwap.retry_ms(err, attempt)
+      break if ms == 0
+      LibSession.Sleep(ms)
+      attempt += 1
+      h = LibSession.CreateFileW((slot + 24).as(UInt16*), GENERIC_READ, SHARE_ALL, Pointer(Void).new(0_u64), OPEN_EXISTING, ATTRIBUTE_NORMAL, Pointer(Void).new(0_u64))
+      err = LibSession.GetLastError
+    end
+    if h.address == 0_u64 || h.address == INVALID
+      slot.as(UInt64*).value = (err == 2 || err == 3) ? 0_u64 : 3_u64
+      return
+    end
+    size = 0_i64
+    if LibSession.GetFileSizeEx(h, pointerof(size)) == 0
+      slot.as(UInt64*).value = 3_u64
+    elsif size > limit
+      slot.as(UInt64*).value = 2_u64
+    else
+      mem = LibSession.VirtualAlloc(Pointer(Void).new(0_u64), (size + 1_i64).to_u64, 0x3000, 4)
+      if mem.address == 0_u64
+        slot.as(UInt64*).value = 3_u64
+      else
+        ok = true
+        at = 0_i64
+        while ok && at < size
+          want = size - at > CHUNK.to_i64 ? CHUNK : (size - at).to_i32
+          got = 0
+          ok = LibSession.ReadFile(h, Pointer(Void).new(mem.address + at.to_u64), want, pointerof(got), Pointer(Void).new(0_u64)) != 0 && got == want
+          at += want.to_i64
+        end
+        if ok
+          (slot + 8).as(UInt64*).value = mem.address
+          (slot + 16).as(UInt64*).value = size.to_u64
+          slot.as(UInt64*).value = 1_u64
+        else
+          LibSession.VirtualFree(mem, 0_u64, 0x8000)
+          slot.as(UInt64*).value = 3_u64
+        end
+      end
+    end
+    LibSession.CloseHandle(h)
+    nil
+  end
+
+  def self.write_all(block : Pointer(UInt8)) : Bool
+    main = (block + OFFSET_MAIN).as(UInt16*)
+    tmp = (block + OFFSET_TMP).as(UInt16*)
+    bak = (block + OFFSET_BAK).as(UInt16*)
+    length = (block + OFFSET_LENGTH).as(UInt64*).value.to_i32
+    psd = Pointer(Void).new(0_u64)
+    return false if LibSessionSec.ConvertStringSecurityDescriptorToSecurityDescriptorW((block + OFFSET_SDDL).as(UInt16*), 1_u32, pointerof(psd), Pointer(UInt32).new(0_u64)) == 0
+    attrs = block + OFFSET_ATTRS
+    attrs.as(UInt32*).value = 24_u32
+    (attrs + 8).as(Void**).value = psd
+    h = LibSession.CreateFileW(tmp, GENERIC_WRITE, 0, attrs.as(Void*), CREATE_ALWAYS, ATTRIBUTE_NORMAL, Pointer(Void).new(0_u64))
+    if h.address == 0_u64 || h.address == INVALID
+      note_error(block)
+      LibSession.LocalFree(psd)
+      return false
+    end
+    ok = true
+    text = block + OFFSET_TEXT
+    at = 0
+    while ok && at < length
+      n = length - at > CHUNK ? CHUNK : length - at
+      wrote = 0
+      ok = LibSession.WriteFile(h, (text + at).as(Void*), n, pointerof(wrote), Pointer(Void).new(0_u64)) != 0 && wrote == n
+      at += n
+    end
+    note_error(block) unless ok
+    pause = (block + OFFSET_PAUSE).as(UInt64*).value
+    LibSession.Sleep(pause.to_i32) if pause > 0_u64
+    ok = LibSession.FlushFileBuffers(h) != 0 if ok
+    note_error(block) unless ok
+    closed = LibSession.CloseHandle(h) != 0
+    ok = ok && closed
+    # Given up (a newer write was made meanwhile): the file stays as that write left it.
+    if ok && (block + OFFSET_CANCEL).as(UInt64*).value != 0_u64
+      LibSession.DeleteFileW(tmp)
+      LibSession.LocalFree(psd)
+      return false
+    end
+    ok = swap_in(block, main, tmp, bak) if ok
+    LibSession.DeleteFileW(tmp) unless ok
+    if ok
+      # A swap may leave the old file's list of access on the new one: set it again.
+      LibSessionSec.SetFileSecurityW(main, DACL_PROTECTED_SET, psd)
+      LibSessionSec.SetFileSecurityW(bak, DACL_PROTECTED_SET, psd) if LibSession.GetFileAttributesW(bak) != -1
+    end
+    LibSession.LocalFree(psd)
+    ok
+  end
+
+  # The swap of the copy over the file, or into its place when there is none. A hold by another
+  # program is tried again within the FileSwap pauses, but not once the write was given up: a
+  # cancelled write must not put its copy in place. True when it worked.
+  def self.swap_in(block : Pointer(UInt8), main : UInt16*, tmp : UInt16*, bak : UInt16*) : Bool
+    ok = swap_once(main, tmp, bak)
+    note_error(block) unless ok
+    attempt = 0
+    while !ok
+      break if (block + OFFSET_CANCEL).as(UInt64*).value != 0_u64
+      ms = FileSwap.retry_ms(error_of(block), attempt)
+      break if ms == 0
+      LibSession.Sleep(ms)
+      attempt += 1
+      ok = swap_once(main, tmp, bak)
+      note_error(block) unless ok
+    end
+    ok
+  end
+
+  def self.swap_once(main : UInt16*, tmp : UInt16*, bak : UInt16*) : Bool
+    if LibSession.GetFileAttributesW(main) == -1
+      return LibSession.MoveFileExW(tmp, main, MOVE_REPLACE | MOVE_WRITE_THROUGH) != 0
+    end
+    LibSession.ReplaceFileW(main, tmp, bak, 0_u32, Pointer(Void).new(0_u64), Pointer(Void).new(0_u64)) != 0
+  end
+
+  def self.error_of(block : Pointer(UInt8)) : Int32
+    (block + OFFSET_ERROR).as(UInt64*).value.to_i32
+  end
+
+  def self.note_error(block : Pointer(UInt8)) : Nil
+    (block + OFFSET_ERROR).as(UInt64*).value = LibSession.GetLastError.to_u64
+    nil
+  end
+
+  # Deletes the write copies (`.tmp1`, `.tmp2`, ...) beside the file. A copy still open for
+  # a write cannot be deleted and stays.
+  def remove_leftovers : Nil
+    dir = File.dirname(@path)
+    return unless Dir.exists?(dir)
+    mark = File.basename(@path) + ".tmp"
+    Dir.children(dir).each do |name|
+      next unless name.starts_with?(mark)
+      rest = name[mark.size, name.size - mark.size]
+      digits = !rest.empty?
+      rest.each_char { |c| digits = false unless c >= '0' && c <= '9' }
+      next unless digits
+      LibSession.DeleteFileW(wide(File.join(dir, name)).to_unsafe)
+    end
+    nil
+  end
+
+  # What reading one file gave; nil when there is no such file.
+  def load_one(path : String) : Decoded?
+    @unreadable = false
+    info = File.info?(path)
+    return nil if info.nil?
+    return Decoded.new(nil, Problem::NoHeader) unless info.type.file?
+    return Decoded.new(nil, Problem::TooBig) if info.size > SESSION_MAX_BYTES.to_i64
+    text = FileSwap.read_text(path)
+    unless text.is_a?(String)
+      @unreadable = true
+      return Decoded.new(nil, Problem::NoHeader)
+    end
+    decode(text)
+  end
+
+  # Renames a damaged file to the `.bad` name given, replacing an older one; whether it was
+  # set aside.
+  def aside(path : String, bad : String) : Bool
+    return true if FileSwap.rename(path, bad, MOVE_REPLACE)
+    LibSession.DeleteFileW(wide(path).to_unsafe)
+    false
+  end
+end

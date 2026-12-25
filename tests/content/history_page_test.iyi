@@ -1,0 +1,219 @@
+# The history page in a real view (goodnet://history) over a store of 100,000 visits: the first 100
+# rows are drawn (printed, asserted under 1000 ms) with under 2,000 DOM nodes; scrolling to the end
+# loads the next 100; a title with a script shows as text; a removal hides its row, Undo keeps it,
+# and a removal that stays takes the visit out of the store after 10 seconds; a search finds nothing
+# once its only visit is gone; a private window lists no rows and offers no clearing. Runs in a kilim
+# window that is never shown, with the store in a temp folder and no network. Prints
+# `history page ok` and exits 0, or the reason and 1.
+
+module tests/content/history_page_test
+
+import github.com/tuntii/kilim
+import src/app/native::{tick_ms}
+import src/web/shim::{hwnd_of}
+import src/web/web_view::{WebEnv, WebView}
+import std/json::{Any}
+import src/content/answer::{Answer}
+import src/content/history_page::{HistoryPage}
+import src/store/history_store::{HistoryStore, VisitRow, Transition, VISIT_PAGE_MAX}
+import tests/support/content_seams::{allow_internal}
+import tests/support/store_rig::{wait, seeded, open_in, NOW}
+import tests/support/session_rig::{remove_folder}
+
+DRAW_CEILING_MS = 1000_i64
+HOSTILE = "https://hostile.test/x/T%C3%BCrk%20%D8%A7"
+HOSTILE_TITLE = "<script>alert(1)</script>"
+
+def fail(why : String) : NoReturn
+  puts "history page FAIL: #{why}"
+  exit 1
+end
+
+# The search box's placeholder fits its text room: the box is empty, and the placeholder is no wider than the room.
+PLACEHOLDER_FITS = "(() => { const q = document.getElementById('q'); const s = getComputedStyle(q); const c = document.createElement('canvas').getContext('2d'); c.font = s.fontWeight + ' ' + s.fontSize + ' ' + s.fontFamily; const room = q.clientWidth - parseFloat(s.paddingLeft) - parseFloat(s.paddingRight); return q.value === '' && q.scrollWidth <= q.clientWidth && c.measureText(q.placeholder).width <= room; })()"
+
+def check(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def make_env(dir : String, private_mode : Bool) : WebEnv
+  got = [] of WebEnv
+  failed = [] of String
+  WebEnv.create(dir, extensions: false, private_mode: private_mode) do |env, err|
+    if env
+      got << env
+    else
+      failed << (err || "no environment")
+    end
+    nil
+  end
+  check(wait(60000) { !got.empty? || !failed.empty? }, "no environment in #{dir}")
+  check(failed.empty?, "environment in #{dir}: #{failed}")
+  got[0]
+end
+
+def new_view(win : Kilim::Window::Window, env : WebEnv) : WebView
+  views = [] of WebView
+  WebView.create(env, hwnd_of(win)) do |v|
+    views << v if v
+    nil
+  end
+  check(wait(20000) { !views.empty? }, "no view")
+  views[0]
+end
+
+# The result of a script in the page, as the engine gives it (JSON text).
+def run(v : WebView, js : String) : String
+  got = [] of String
+  v.run_script(js) { |r| got << r; nil }
+  check(wait(10000) { !got.empty? }, "the script did not finish: #{js}")
+  got[0]
+end
+
+# The newest visits of the store, waited for.
+def newest(store : HistoryStore) : Array(VisitRow)
+  got = [] of Array(VisitRow)
+  store.visits(1) { |rows, _epoch| got << rows; nil }
+  check(wait { !got.empty? }, "no answer for the newest visit")
+  got[0]
+end
+
+# The keys ("address time") of the newest n visits of the store, waited for.
+def newest_keys(store : HistoryStore, n : Int32) : Array(String)
+  got = [] of Array(VisitRow)
+  store.visits(n) { |rows, _epoch| got << rows; nil }
+  check(wait { !got.empty? }, "no answer for the newest visits")
+  got[0].map { |r| "#{r.url} #{r.time}" }
+end
+
+def main : Int32
+  win = Kilim.window("history_page_test", 320, 240, Kilim.column)
+  dir = seeded("history-page", 20000, 100000)
+  store = HistoryStore.new(dir)
+  open_in(store)
+  # The newest visit is a page title with a script in it; it sits at the top of the list.
+  store.visit(HOSTILE, HOSTILE_TITLE, NOW + 3_600_000_i64, Transition::Link)
+  clears = [] of Int32
+  HistoryPage.attach(store, -> { clears << 1; nil })
+
+  env = make_env(File.join(dir, "normal"), false)
+  # The first view starts the engine, which is not the page's work: it loads the page once, and the
+  # timed view, in the same engine, loads it after.
+  warm = new_view(win, env)
+  allow_internal(warm, "goodnet://history")
+  warm_titles = [] of String
+  warm.on_title { |t| warm_titles << t; nil }
+  check(warm.navigate("goodnet://history"), "the history page did not start")
+  check(wait(20000) { run(warm, "document.querySelectorAll('.hrow').length") == "100" }, "the warm-up rows were not drawn: #{warm_titles}")
+  v = new_view(win, env)
+  titles = [] of String
+  v.on_title { |t| titles << t; nil }
+  allow_internal(v, "goodnet://history")
+  started = tick_ms
+  check(v.navigate("goodnet://history"), "the history page did not start")
+  check(wait(20000) { titles.includes?("History") }, "the history page did not show: #{titles}")
+  check(wait(20000) { run(v, "document.querySelectorAll('.hrow').length") == "100" }, "the first 100 rows were not drawn")
+  ms = tick_ms - started
+  puts "history page, first 100 rows of 100,000 visits: #{ms} ms (budget 100 ms, asserted #{DRAW_CEILING_MS} ms)"
+  check(ms < DRAW_CEILING_MS, "the first 100 rows took #{ms} ms")
+  nodes = run(v, "document.getElementsByTagName('*').length").to_i
+  puts "DOM nodes after the first 100 rows: #{nodes} (budget 2,000)"
+  check(nodes < 2000, "the page has #{nodes} DOM nodes")
+  check(run(v, "[...document.querySelectorAll('.hrow .ht')].every((t) => /^[0-9]{2}:[0-9]{2}$/.test(t.textContent))") == "true", "a time is not 24-hour HH:mm")
+  puts "every visit time is 24-hour HH:mm"
+  check(run(v, "document.querySelector('.hrow .t').textContent.includes('#{HOSTILE_TITLE}')") == "true", "a title with a script is not shown as text")
+  check(run(v, "document.querySelectorAll('.hrow script').length") == "0", "a title made a script element")
+  check(run(v, "document.querySelector('.hrow .a').textContent.endsWith('/Türk%20%D8%A7')") == "true", "the address is shown as #{run(v, "document.querySelector('.hrow .a').textContent")}")
+  puts "a title with a script shows as text"
+
+  # Scrolling to the end asks for the next 100.
+  check(run(v, "(() => { const s = document.getElementById('scroll'); s.scrollTop = s.scrollHeight; return 'ok'; })()") == "\"ok\"", "the list could not be scrolled")
+  check(wait(20000) { run(v, "document.querySelectorAll('.hrow').length") == "200" }, "the second page of rows did not load")
+  puts "the second page of 100 rows loads on scroll"
+
+  # A removal hides its row at once; Undo brings it back; a removal that stays leaves the store.
+  check(run(v, "(() => { document.querySelector('.hrow .more').click(); document.querySelector('.mpop [data-act=visit]').click(); return 'ok'; })()") == "\"ok\"", "the row menu could not be used")
+  check(run(v, "document.querySelectorAll('.hrow[hidden]').length") == "1", "the removed row is still shown")
+  check(run(v, "(() => { document.getElementById('undo').click(); return 'ok'; })()") == "\"ok\"", "Undo could not be clicked")
+  check(run(v, "document.querySelectorAll('.hrow[hidden]').length") == "0", "Undo did not bring the row back")
+  puts "Undo within 10 s brings the row back"
+  check(run(v, "(() => { document.querySelector('.hrow .more').click(); document.querySelector('.mpop [data-act=visit]').click(); return 'ok'; })()") == "\"ok\"", "the row menu could not be used the second time")
+  check(wait(20000) { newest(store)[0].url != HOSTILE }, "the removal did not reach the store after 10 s")
+  check(run(v, "document.querySelectorAll('.hrow[hidden]').length") == "1", "the removed row came back after 10 s")
+  puts "a removal that stays takes the visit out of the store after 10 s"
+
+  # Two adjacent rows removed one after the other both go: the second one's place was made stale by
+  # the first one's rewrite, so the page reads the list again and asks once more by its address and time.
+  pair = run(v, "[...document.querySelectorAll('.hrow:not([hidden])')].slice(0, 2).map((r) => r.dataset.url + ' ' + r.dataset.time).join('|')")
+  pair_keys = pair[1, pair.size - 2].split("|")
+  check(pair_keys.size == 2, "the two rows to remove are #{pair_keys}")
+  2.times do
+    check(run(v, "(() => { const r = [...document.querySelectorAll('.hrow:not([hidden])')][0]; r.querySelector('.more').click(); document.querySelector('.mpop [data-act=visit]').click(); return 'ok'; })()") == "\"ok\"", "an adjacent row's menu could not be used")
+  end
+  unless wait(30000) { newest_keys(store, VISIT_PAGE_MAX).none? { |k| pair_keys.includes?(k) } }
+    page_state = run(v, "[document.getElementById('note-text').textContent, document.getElementById('note').hidden, document.querySelectorAll('.hrow[hidden]').length, document.getElementById('count').textContent].join(' | ')")
+    fail("an adjacent removal did not reach the store: rows #{pair_keys}, newest #{newest_keys(store, 3)}, page #{page_state}")
+  end
+  puts "two adjacent rows removed one after the other both go"
+
+  # A search finds nothing once the only visit of its address is gone.
+  check(run(v, "(() => { const q = document.getElementById('q'); q.value = 'hostile'; q.dispatchEvent(new Event('input')); return 'ok'; })()") == "\"ok\"", "the search could not be typed")
+  check(wait(20000) { run(v, "document.getElementById('empty').hidden") == "false" }, "the search showed no answer")
+  check(run(v, "document.getElementById('empty').textContent") == "\"No history matches \\\"hostile\\\".\"", "the empty search does not say so")
+  puts "a search with no match says so"
+  v.close
+
+  # A private window lists no rows, says why, and offers no clearing.
+  penv = make_env(File.join(dir, "private"), true)
+  pv = new_view(win, penv)
+  ptitles = [] of String
+  pv.on_title { |t| ptitles << t; nil }
+  allow_internal(pv, "goodnet://history")
+  check(pv.navigate("goodnet://history"), "the private history page did not start")
+  check(wait(20000) { ptitles.includes?("History") }, "the private history page did not show")
+  check(wait(20000) { run(pv, "document.getElementById('ro').hidden") == "false" }, "the private page does not say why it is empty")
+  check(run(pv, "document.getElementById('ro').textContent") == "\"Private windows keep no history\"", "the private line is not the one given")
+  check(run(pv, "document.querySelectorAll('.hrow').length") == "0", "a private window lists history rows")
+  check(run(pv, "document.getElementById('clear').hidden") == "true", "a private window offers clearing")
+  puts "a private window lists no rows"
+  pv.close
+
+  # A page of long rows is trimmed to fit a reply, and says more follow; the reply is not refused.
+  long_title = "é" * 512
+  200.times do |i|
+    store.visit("https://long.test/#{i}/#{"p" * 8000}", long_title, NOW + 7_200_000_i64 + i.to_i64 * 1000_i64, Transition::Link)
+  end
+  answers = [] of Answer
+  HistoryPage.page({} of String => Any, false, ->(a : Answer) { answers << a; nil })
+  check(wait(20000) { !answers.empty? }, "no answer for the long page")
+  reply = answers[0]
+  check(reply.ok, "the long page was refused: #{reply.code}")
+  data = reply.data.as_h? || ({} of String => Any)
+  rows_v = data["rows"]?
+  rows_list = rows_v.nil? ? ([] of Any) : (rows_v.as_a? || ([] of Any))
+  more_v = data["more"]?
+  check(!more_v.nil? && more_v.as_bool? == true, "the long page does not say more follow")
+  text = reply.data.to_json
+  check(text.bytesize <= 262144, "the long page is #{text.bytesize} bytes, over the reply limit")
+  check(rows_list.size > 0 && rows_list.size < VISIT_PAGE_MAX, "the long page lists #{rows_list.size} rows")
+  puts "a page of long rows is trimmed to fit (#{rows_list.size} rows, #{text.bytesize} bytes)"
+
+  fv = new_view(win, env)
+  allow_internal(fv, "goodnet://history")
+  check(fv.navigate("goodnet://history"), "the history page did not start at 650 px")
+  fv.place(0, 0, 650, 720)
+  check(wait(20000) { run(fv, "document.querySelectorAll('.hrow').length") != "0" }, "the rows were not drawn at 650 px")
+  fit = run(fv, PLACEHOLDER_FITS)
+  check(fit == "true", "the search placeholder is cut at 650 px: #{fit}")
+  fv.close
+  puts "at 650 px the search placeholder fits"
+
+  check(clears.empty?, "the page opened a card without a click on clearing")
+  HistoryPage.attach(nil, nil)
+  store.close
+  remove_folder(dir)
+  puts "history page ok"
+  0
+end
+
+exit main

@@ -1,0 +1,235 @@
+# The Import section in a real view (goodnet://settings/import), so its messages go through the page's bridge and the
+# app's: a tick reaches the plan and stays as the user left it; a run's progress and its summary reach the page without
+# the page being asked again, also when the state changes far more often than a page may send messages; an extension's
+# row shows its name. The browser's side is a plan and ports of the test: no other browser's file is read. Runs in a
+# kilim window that is never shown. Prints `import view ok` and exits 0, or the reason and 1.
+
+module tests/content/import_view_test
+
+import std/file::{File}
+import github.com/tuntii/kilim
+import src/web/shim::{hwnd_of}
+import src/web/web_view::{WebEnv, WebView}
+import src/content/extensions_page::{ExtensionsPage}
+import src/content/import_page::{ImportPage, ImportPorts, ReinstallRow}
+import src/content/settings_page::{SettingsPage}
+import src/import/import_plan::{ImportPlan, ImportState, PlanProfile}
+import src/settings/settings_file::{SettingsFile}
+import tests/support/content_seams::{allow_internal}
+import tests/support/store_rig::{wait}
+import tests/support/session_rig::{temp_folder, remove_folder}
+
+URL = "goodnet://settings/import"
+STATUS = "document.querySelector('.istat').textContent"
+TITLE = "document.querySelector('.ititle').textContent"
+
+def fail(why : String) : NoReturn
+  puts "import view FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def make_env(dir : String, private_mode : Bool) : WebEnv
+  got = [] of WebEnv
+  failed = [] of String
+  WebEnv.create(dir, extensions: false, private_mode: private_mode) do |env, err|
+    if env
+      got << env
+    else
+      failed << (err || "no environment")
+    end
+    nil
+  end
+  expect(wait(60000) { !got.empty? || !failed.empty? }, "no environment in #{dir}")
+  expect(failed.empty?, "environment in #{dir}: #{failed}")
+  got[0]
+end
+
+# The titles the view showed, and how many navigations ended.
+class Record
+  getter titles : Array(String) = [] of String
+  getter dones : Int32 = 0
+
+  def watch(v : WebView) : Nil
+    v.on_title { |t| @titles << t; nil }
+    v.on_nav_done { |ok, u, id, status| @dones += 1; nil }
+  end
+end
+
+def new_view(win : Kilim::Window::Window, env : WebEnv, rec : Record) : WebView
+  views = [] of WebView
+  WebView.create(env, hwnd_of(win)) do |v|
+    views << v if v
+    nil
+  end
+  expect(wait(20000) { !views.empty? }, "no view")
+  rec.watch(views[0])
+  views[0]
+end
+
+# The result of a script in the page, as the engine gives it (JSON text).
+def run(v : WebView, js : String) : String
+  got = [] of String
+  v.run_script(js) { |r| got << r; nil }
+  expect(wait(10000) { !got.empty? }, "the script did not finish: #{js}")
+  got[0]
+end
+
+# The tick of one kind (bookmarks or history) in a profile's row.
+def box_js(row : Int32, kind : String) : String
+  "document.querySelectorAll('.iticks')[#{row}].querySelector('[data-kind=#{kind}]')"
+end
+
+def pressed(v : WebView, row : Int32) : String
+  run(v, "[...document.querySelectorAll('.iticks')[#{row}].children].map((b) => b.dataset.kind + ' ' + b.getAttribute('aria-pressed')).join()")
+end
+
+def click(v : WebView, js : String) : Nil
+  expect(run(v, "(() => { #{js}.click(); return 'sent'; })()") == "\"sent\"", "#{js} could not be clicked")
+end
+
+def main : Int32
+  win = Kilim.window("import_view_test", 300, 200, Kilim.column)
+  dir = temp_folder("import-view")
+  path = File.join(dir, "settings.json")
+  File.write(path, "{}")
+  SettingsPage.attach(SettingsFile.new(path), nil)
+
+  state = ImportState.new
+  plan = ImportPlan.new([PlanProfile.new("s1p0", "Edge", "Default", 252_i64, 12_i64, ""), PlanProfile.new("s1p1", "Dia", "Default", 33659_i64, 6_i64, ""), PlanProfile.new("s1p2", "Chrome", "Work", -1_i64, 1_i64, "")])
+  ImportPage.attach_icons(->(browser : String) { browser == "Edge" ? "data:image/png;base64,iVBORw0KGgo=" : browser == "Dia" ? "https://gn.test/x.png" : nil })
+  scan = ->(done : Proc(Nil)) { state.plan = plan; done.call; nil }
+  tick = ->(token : String, kind : String, on : Bool) { ok = plan.tick(token, kind, on); ImportPage.changed if ok; ok }
+  looking = [false]
+  start = -> do
+    if looking[0]
+      false
+    else
+      state.running = true
+      state.line = "Dia, Default: reading."
+      ImportPage.changed
+      true
+    end
+  end
+  ImportPage.attach(ImportPorts.new(scan, tick, start, -> { nil }, -> { state }))
+  missing = [ReinstallRow.new("a" * 32, "Dia, Default", "Notes")]
+  ImportPage.attach_reinstall(-> { missing }, ->(id : String) { true })
+
+  env = make_env(File.join(dir, "normal"), false)
+  rec = Record.new
+  views = [] of WebView
+  WebView.create(env, hwnd_of(win)) do |made|
+    views << made if made
+    nil
+  end
+  expect(wait(20000) { !views.empty? }, "no view")
+  v = views[0]
+  rec.watch(v)
+  allow_internal(v, URL)
+  expect(v.navigate(URL), "the page did not start")
+  expect(wait(20000) { rec.dones > 0 && run(v, "document.querySelectorAll('.iticks').length") == "3" }, "the three profiles were not drawn")
+
+  # The rows: a browser's icon only from a PNG data address, else its letter; a profile that is not the usual one by its
+  # name; no tick for what a profile has none of. The foot adds up what is ticked.
+  expect(run(v, "[...document.querySelectorAll('.ilist .irow')].map((r) => r.firstChild.tagName + ' ' + r.querySelector('.sn').textContent).join()") == "\"IMG Edge,SPAN Dia,SPAN ChromeWork\"", "the rows are #{run(v, "document.querySelector('.ilist').innerHTML")}")
+  expect(pressed(v, 2) == "\"bookmarks true\"", "Chrome has a tick for the history it has none of: #{pressed(v, 2)}")
+  expect(run(v, STATUS) == "\"19 bookmarks and 33,911 visits\"", "the foot says #{run(v, STATUS)}")
+  expect(run(v, "document.querySelectorAll('input[type=checkbox], select').length") == "0", "the page has a stock tick box or list")
+  puts "each browser is a row with its icon and a tick for what it has"
+
+  # A tick: Edge's two off, Dia's bookmarks off, and Dia's bookmarks on again.
+  click(v, box_js(0, "bookmarks"))
+  click(v, box_js(0, "history"))
+  expect(wait(10000) { !plan.profiles[0].any? }, "unticking Edge did not reach the plan: #{run(v, STATUS)}")
+  expect(wait(10000) { pressed(v, 0) == "\"bookmarks false,history false\"" }, "Edge's ticks are not off: #{pressed(v, 0)}")
+  expect(wait(10000) { run(v, STATUS) == "\"7 bookmarks and 33,659 visits\"" }, "the foot does not follow the ticks: #{run(v, STATUS)}")
+  click(v, box_js(1, "bookmarks"))
+  expect(wait(10000) { !plan.profiles[1].bookmarks_on && plan.profiles[1].history_on }, "unticking Dia's bookmarks did not reach the plan")
+  expect(wait(10000) { pressed(v, 1) == "\"bookmarks false,history true\"" }, "Dia's ticks do not follow the plan: #{pressed(v, 1)}")
+  click(v, box_js(1, "bookmarks"))
+  expect(wait(10000) { plan.profiles[1].bookmarks_on }, "ticking Dia's bookmarks again did not reach the plan")
+  expect(!run(v, STATUS).includes?("out of date"), "the page says #{run(v, STATUS)}")
+  puts "a tick reaches the plan, and the ticks and the total follow it"
+
+  # A run: its lines and its summary come by themselves, after 300 changes in a row.
+  click(v, "[...document.querySelectorAll('.ifoot button')].find((b) => b.textContent === 'Import')")
+  expect(wait(10000) { run(v, STATUS) == "\"Dia: reading.\"" }, "the run's first line is #{run(v, STATUS)}")
+  i = 0
+  while i < 300
+    i += 1
+    state.line = "Dia, Default: #{i} of 300 visits"
+    state.part = i // 3
+    ImportPage.changed
+  end
+  expect(wait(10000) { run(v, STATUS) == "\"Dia: 300 of 300 visits\"" }, "the last progress line is #{run(v, STATUS)}")
+  expect(run(v, "document.querySelector('.ibar').getAttribute('aria-valuenow') + document.querySelector('.ibar i').style.width") == "\"100100%\"", "the bar is not full")
+  expect(run(v, "[...document.querySelectorAll('.ifoot button:not([hidden])')].map((b) => b.textContent).join()") == "\"Cancel\"", "the run does not have Cancel as its one button")
+  state.running = false
+  state.line = ""
+  state.summary = "Imported 300 visits from Dia, Default. Skipped 0."
+  ImportPage.changed
+  expect(wait(10000) { run(v, TITLE) == "\"All here\"" && run(v, STATUS) == "\"Imported 300 visits from Dia.\"" }, "the summary is not shown: #{run(v, STATUS)}")
+  expect(run(v, "[...document.querySelectorAll('.shead button')].find((b) => b.textContent === 'Look again').disabled") == "false", "Look again stays off after the run")
+  click(v, box_js(0, "bookmarks"))
+  expect(wait(10000) { run(v, STATUS) == "\"19 bookmarks and 33,659 visits\"" && run(v, TITLE) == "\"\"" }, "a tick after the run does not say what is ticked now: #{run(v, STATUS)}")
+  puts "the progress and the summary reach the page"
+
+  # A run that could not read a history: no tick and no "All here", and the reason.
+  state.running = true
+  ImportPage.changed
+  expect(wait(10000) { run(v, TITLE) == "\"Bringing it over\"" }, "the next run does not show")
+  state.running = false
+  state.missed = true
+  state.summary = "Imported 0 visits from Dia, Default. Skipped 0. Dia, Default: skipped. The file could not be copied."
+  ImportPage.changed
+  expect(wait(10000) { run(v, STATUS) == "\"Imported 0 visits from Dia. Dia: skipped. The file could not be copied.\"" }, "the summary of the half failed run is #{run(v, STATUS)}")
+  expect(run(v, TITLE) == "\"Not all of it came over\"" && run(v, "document.querySelector('.okdot').hidden") == "true", "a run that missed a history says #{run(v, TITLE)}, tick #{run(v, "!document.querySelector('.okdot').hidden")}")
+  puts "a run that missed something does not say that all is here"
+
+  # Look again after a run: the foot says what is there to import, not what came over before.
+  click(v, "[...document.querySelectorAll('.shead button')].find((b) => b.textContent === 'Look again')")
+  expect(wait(10000) { run(v, STATUS) == "\"19 bookmarks and 33,659 visits\"" && run(v, TITLE) == "\"\"" }, "after Look again the foot still says #{run(v, TITLE)}, #{run(v, STATUS)}")
+  puts "Look again says what was found now"
+
+  # Another window looked again: its scan names the profiles anew, and this page's rows are the ones of that scan.
+  plan = ImportPlan.new([PlanProfile.new("s2p0", "Edge", "Default", 252_i64, 12_i64, ""), PlanProfile.new("s2p1", "Brave", "Default", 5_i64, 6_i64, "")])
+  state.plan = plan
+  ImportPage.changed
+  expect(wait(10000) { run(v, "[...document.querySelectorAll('.ilist .irow .sn')].map((n) => n.textContent).join()") == "\"Edge,Brave\"" }, "the rows are not those of the new scan: #{run(v, "[...document.querySelectorAll('.ilist .irow .sn')].map((n) => n.textContent).join()")}")
+  expect(run(v, "document.querySelector('.ilist .irow').firstChild.tagName") == "\"IMG\"", "Edge lost its icon")
+  click(v, box_js(1, "bookmarks"))
+  expect(wait(10000) { !plan.profiles[1].bookmarks_on && pressed(v, 1) == "\"bookmarks false,history true\"" }, "a tick in the new rows does not count: #{run(v, STATUS)}")
+  puts "the rows follow a scan another window made"
+
+  expect(run(v, "document.querySelector('.iext .sn').textContent + '|' + document.querySelector('.iext .snote').textContent") == "\"Notes|In Dia\"", "the extension's row does not show its name")
+  expect(!run(v, "document.querySelector('.iext').textContent").includes?("a" * 32), "the extension's row shows its ID")
+  puts "an extension is shown by its name"
+
+  # It is installed: its row, which offers to install it, goes without another look at the browsers.
+  missing.clear
+  ExtensionsPage.changed
+  expect(wait(10000) { run(v, "document.querySelectorAll('.iext').length") == "0" }, "an extension that is installed now is still offered")
+  puts "an extension that was installed is offered no more"
+
+  # Import while another window looks at the browsers: nothing starts, and the line does not say that nothing is ticked.
+  # The page reads the status once more a moment after the tick above, which would write over the line.
+  wait(500) { false }
+  looking[0] = true
+  click(v, "[...document.querySelectorAll('.ifoot button')].find((b) => b.textContent === 'Import')")
+  expect(wait(10000) { run(v, STATUS) == "\"Still looking at the browsers. Try again in a moment.\"" }, "an import that cannot start now says #{run(v, STATUS)}")
+  looking[0] = false
+  puts "an import that cannot start yet says so"
+
+  v.close
+  ImportPage.attach(nil)
+  ImportPage.attach_icons(nil)
+  SettingsPage.attach(nil, nil)
+  remove_folder(dir)
+  puts "import view ok"
+  0
+end
+
+exit main

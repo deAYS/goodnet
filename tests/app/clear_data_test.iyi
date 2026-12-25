@@ -1,0 +1,312 @@
+# Clearing browsing data in a real window, with a real store, session file and page engine in
+# temporary folders (pages from https://gn.test/, no real input: window messages and the
+# widgets' own calls; no network):
+# - "last hour" takes the recent history rows, downloads row and closed tab out of the data folder,
+#   the session file and its backup, and leaves the older ones; "all time" leaves no marker address
+#   from the history, the closed list or the downloads list in any file of the data folder, in
+#   session.json or session.bak (the scan sees them before, so it can fail);
+# - the open tab and its Back list are the same after, and the tab can still go back;
+# - a cookie of gn.test survives a clear without the cookies box and is gone with it;
+# - the line the clear ends with names what was removed, and waits for a window that is minimised;
+# - Ctrl+Shift+Del, the app menu and the command bar all open the card, and the ⋯ menu has no clear
+#   row; a private window offers none of them and clears nothing.
+# Prints `clear data ok` and exits 0, or the reason and 1.
+
+@[Unsafe("sends window messages to the test windows")]
+module tests/app/clear_data_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/time::{Time}
+import github.com/tuntii/kilim/kilim/event::*
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import github.com/tuntii/kilim/kilim/popup::{Popup}
+import github.com/tuntii/kilim/kilim/win32
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/app/shortcuts::{Command}
+import src/frame/app_menu::{AppMenu, AppMenuRow}
+import src/frame/clear_card::{ClearCard}
+import src/frame/command_bar::{CommandBar}
+import src/frame/main_menu::{MainMenu}
+import src/frame/restore_note::{RestoreNote}
+import src/downloads/download_list::{DlState, ShimRow}
+import src/store/clearing::{Range, ClearChoice}
+import src/store/history_store::{Transition}
+import src/tabs/closed_tabs::{ClosedTab}
+import src/tabs/tab::{Tab}
+import src/tabs/tab_history::{HistoryEntry}
+import tests/support/private_rig::{Rig}
+import tests/support/record_rig::{HOST, Folders, make_app, arrived, files_holding}
+import tests/support/store_rig::{ask}
+
+MIN = 60_000_i64
+HOUR = 3_600_000_i64
+DAY = 86_400_000_i64
+
+HIST_NEW = "history-new-m1"
+HIST_DAY = "history-day-m2"
+HIST_OLD = "history-old-m3"
+DOWN_NEW = "download-new-m4"
+DOWN_OLD = "download-old-m5"
+CLOSED_NEW = "closed-new-m6"
+CLOSED_OLD = "closed-old-m7"
+MARKERS = [HIST_NEW, HIST_DAY, HIST_OLD, DOWN_NEW, DOWN_OLD, CLOSED_NEW, CLOSED_OLD]
+CLOCK = [0_i64]
+WM_SIZE_T = 0x0005_u32
+
+def expect(ok : Bool, what : String) : Nil
+  Rig.expect(ok, what)
+end
+
+def press(bw : BrowserWindow, vk : Int32, held : Array(Int32) = [] of Int32) : Nil
+  HeldKeys.fake = held
+  LibWin.SendMessageW(bw.window.handle, 0x0100_u32, vk.to_u64, 1_i64)
+  HeldKeys.fake = [] of Int32
+end
+
+def text_row(text : String) : Array(UInt8)
+  found = [] of UInt8
+  text.each_char { |c| found << c.ord.to_u8 }
+  found
+end
+
+def closed_tab(url : String) : ClosedTab
+  ClosedTab.new(url, "Closed", 0, false, nil, [HistoryEntry.new(url, "Closed")], 0)
+end
+
+# The session file and its backup are readable while the app runs; the history file is held open
+# by the store, so it is read after the run and asked with queries until then.
+def in_session(f : Folders, word : String) : Array(String)
+  files_holding(File.dirname(f.session), word)
+end
+
+def in_store(app : GoodnetApp, word : String) : Bool
+  !ask(app.store, word).rows.empty?
+end
+
+def session_has(f : Folders, word : String, what : String) : Nil
+  found = in_session(f, word)
+  expect(found.includes?(f.session) && found.includes?(f.session + ".bak"), "#{word} is not in the session file and its backup #{what}: #{found}")
+end
+
+def session_lacks(f : Folders, word : String, what : String) : Nil
+  found = in_session(f, word)
+  expect(found.empty?, "#{word} is in #{found} #{what}")
+end
+
+def close_notes : Nil
+  if n = RestoreNote.shown
+    if p = n.popup
+      p.close("test")
+    end
+  end
+end
+
+# Clears and waits for the end line.
+def clear_and_wait(app : GoodnetApp, bw : BrowserWindow, choice : ClearChoice, what : String) : String
+  before = app.clears_done
+  app.clear_data(bw, choice)
+  Rig.pump(bw, what, 30000) { app.clears_done > before }
+  close_notes
+  app.clear_line
+end
+
+# A clear that ends while the window is minimised says so once the window is back.
+def told_when_back(app : GoodnetApp, bw : BrowserWindow) : Nil
+  before = app.clears_done
+  app.clear_data(bw, ClearChoice.new(Range::Hour, false, false, false, false, true))
+  bw.message(WM_SIZE_T, 1_u64, 0_i64)
+  Rig.pump(bw, "the clear of a minimised window", 30000) { app.clears_done > before }
+  Rig.settle(bw, 600)
+  expect(RestoreNote.shown.nil?, "a note opened in a minimised window")
+  bw.message(WM_SIZE_T, 0_u64, 0_i64)
+  Rig.settle(bw, 600)
+  note = RestoreNote.shown
+  expect(!note.nil? && note.text == app.clear_line, "back from the taskbar the window says #{note ? note.text : "nothing"}, want #{app.clear_line}")
+  close_notes
+  puts "minimised: the line comes once the window is back"
+end
+
+def card_open? : Bool
+  !ClearCard.shown.nil?
+end
+
+def close_card : Nil
+  if c = ClearCard.shown
+    c.cancel
+  end
+end
+
+def seed(app : GoodnetApp, bw : BrowserWindow, f : Folders, now : Int64) : Nil
+  st = app.store
+  st.visit("https://#{HIST_NEW}.test/p", "New", now - 10 * MIN, Transition::Link)
+  st.visit("https://#{HIST_DAY}.test/p", "Day", now - 5 * HOUR, Transition::Link)
+  st.visit("https://#{HIST_OLD}.test/p", "Old", now - 3 * DAY, Transition::Link)
+  st.download(1, now - 20 * MIN, text_row("https://#{DOWN_NEW}.test/a.zip"))
+  st.download(2, now - 3 * DAY, text_row("https://#{DOWN_OLD}.test/b.zip"))
+  Rig.pump(bw, "the rows to reach the store", 10000) { app.store.stats.downloads == 2 && app.store.stats.urls >= 3 }
+  CLOCK[0] = now - 15 * MIN
+  app.closed.push(closed_tab("https://#{CLOSED_NEW}.test/"))
+  CLOCK[0] = now - 3 * DAY
+  app.closed.push(closed_tab("https://#{CLOSED_OLD}.test/"))
+  # The session file and its backup are written with the closed list in them.
+  done = [] of Bool
+  app.session.clear_closed(0_i64, 0_i64) { |n, ok| done << ok; nil }
+  Rig.pump(bw, "the session file to be written twice", 15000) { !done.empty? }
+  expect(done[0], "the session file could not be written")
+end
+
+def main : Int32
+  Rig.name = "clear_data"
+  f = Folders.new("clear-data")
+  f.page("start.html", "<!doctype html><title>start</title>")
+  f.page("two.html", "<!doctype html><title>two</title>")
+  f.page("cookie.html", "<!doctype html><title>cookie</title>")
+  HeldKeys.fake = [] of Int32
+  app = make_app(f)
+  now = Time.utc.to_unix_ms
+  app.clear_clock = -> { now }
+  app.closed.clock = -> { CLOCK[0] }
+  bw = app.open(HOST + "start.html")
+  t = bw.active_tab
+  Rig.pump(bw, "the first page", 60000) { !t.page.nil? && !t.loading && t.last_nav_ok == true && app.store.open? }
+  bw.submit("gn.test/two.html")
+  arrived(bw, t, HOST + "two.html", "the second page")
+  Rig.pump(bw, "the back button", 10000) { bw.back_button.enabled }
+  tabs_before = bw.tabs.tabs.map { |x| {x.id, x.committed} }
+  back_before = t.history.entries.map { |e| e.url }
+
+  seed(app, bw, f, now)
+  [HIST_NEW, HIST_DAY, HIST_OLD].each { |m| expect(in_store(app, m), "#{m} is not in the store before the clear") }
+  expect(app.store.stats.downloads == 2, "the store has #{app.store.stats.downloads} downloads")
+  [CLOSED_NEW, CLOSED_OLD].each { |m| session_has(f, m, "before the clear") }
+  # The same two downloads are rows of the list in memory too.
+  app.downloads.apply(901, ShimRow.new(now - 20 * MIN, now - 19 * MIN, 10_i64, 10_i64, DlState::Complete, 0, "https://#{DOWN_NEW}.test/a.zip", "", "C:\d\a.zip", ""))
+  app.downloads.apply(902, ShimRow.new(now - 3 * DAY, now - 3 * DAY + MIN, 10_i64, 10_i64, DlState::Complete, 0, "https://#{DOWN_OLD}.test/b.zip", "", "C:\d\b.zip", ""))
+  expect(app.downloads.rows.size == 2, "the list holds #{app.downloads.rows.size} rows before the clear")
+  puts "before: the history and downloads are in the store; the closed tabs are in session.json and session.bak"
+
+  # Last hour: the recent rows go, the older stay, in every file.
+  line = clear_and_wait(app, bw, ClearChoice.standard(Range::Hour), "the clear of the last hour")
+  expect(!in_store(app, HIST_NEW) && in_store(app, HIST_DAY) && in_store(app, HIST_OLD), "the history after the last hour is wrong")
+  expect(app.store.stats.downloads == 1, "the store has #{app.store.stats.downloads} downloads after the last hour")
+  expect(app.downloads.rows.size == 1 && app.downloads.rows[0].url.includes?(DOWN_OLD), "the list in memory holds #{app.downloads.rows.map { |d| d.url }} after the last hour")
+  session_lacks(f, CLOSED_NEW, "after clearing the last hour")
+  session_has(f, CLOSED_OLD, "after clearing the last hour")
+  expect(line.starts_with?("Removed ") && line.includes?(" visit") && line.includes?("1 download from the list") && line.includes?("1 closed tab"), "the line is #{line.inspect}")
+  expect(!line.includes?("cookies") && !line.includes?("cached"), "the line names what was not cleared: #{line}")
+  puts "last hour: #{line}"
+
+  # The open tab and its Back list are the same.
+  expect(bw.tabs.tabs.map { |x| {x.id, x.committed} } == tabs_before, "the open tabs changed")
+  expect(t.history.entries.map { |e| e.url } == back_before && bw.back_button.enabled, "the Back list changed: #{t.history.entries.map { |e| e.url }}")
+  puts "the open tab and its Back list stay"
+
+  # A range beyond the oldest keeps nothing of the day either.
+  line = clear_and_wait(app, bw, ClearChoice.standard(Range::Week), "the clear of the last 7 days")
+  expect(!in_store(app, HIST_DAY) && !in_store(app, HIST_OLD) && app.store.stats.downloads == 0, "the store after the last 7 days is wrong")
+  session_lacks(f, CLOSED_OLD, "after clearing the last 7 days")
+  puts "last 7 days: #{line}"
+
+  # All time, with rows put back: no file holds any marker.
+  seed(app, bw, f, now)
+  line = clear_and_wait(app, bw, ClearChoice.standard(Range::All), "the clear of all time")
+  [HIST_NEW, HIST_DAY, HIST_OLD].each { |m| expect(!in_store(app, m), "#{m} is still in the store after all time") }
+  MARKERS.each { |m| session_lacks(f, m, "after clearing all time") }
+  expect(!File.exists?(File.join(f.store, "history.log.bak")) && !File.exists?(File.join(f.store, "history.log.bad")), "a backup of the log is left: #{Dir.children(f.store)}")
+  expect(app.store.stats.downloads == 0 && app.store.stats.visits == 0 && app.closed.empty?, "downloads, visits or closed entries are left")
+  expect(bw.tabs.tabs.map { |x| {x.id, x.committed} } == tabs_before && t.history.entries.map { |e| e.url } == back_before, "all time changed the open tabs or their Back list")
+  puts "all time: #{line}"
+
+  # Cookies: kept without the box, gone with it.
+  bw.submit("gn.test/cookie.html")
+  arrived(bw, t, HOST + "cookie.html", "the cookie page")
+  Rig.ask(bw, t, "document.cookie = 'gnc=1; path=/; max-age=3600'; 1", "the cookie to be set")
+  expect(Rig.ask(bw, t, "document.cookie", "the cookie").includes?("gnc=1"), "the cookie was not set")
+  line = clear_and_wait(app, bw, ClearChoice.standard(Range::All), "a clear without cookies")
+  expect(Rig.ask(bw, t, "document.cookie", "the cookie after").includes?("gnc=1"), "the cookie went without the cookies box")
+  line = clear_and_wait(app, bw, ClearChoice.new(Range::All, false, false, false, true, false), "the clear of cookies")
+  expect(!Rig.ask(bw, t, "document.cookie", "the cookie after").includes?("gnc=1"), "the cookie stayed with the cookies box")
+  expect(line == "Removed cookies and site data.", "the line is #{line.inspect}")
+  told_when_back(app, bw)
+  line = clear_and_wait(app, bw, ClearChoice.new(Range::Hour, false, false, false, false, true), "the clear of cached files")
+  expect(line == "Removed cached files.", "the line is #{line.inspect}")
+  puts "a cookie survives a clear without the box and is gone with it"
+
+  # The four ways in.
+  press(bw, 0x2E, [0x11, 0x10])
+  expect(card_open?, "Ctrl+Shift+Del did not open the card")
+  close_card
+  AppMenu.open(bw)
+  r = AppMenu.shown.as(AppMenu).row("Clear browsing data…")
+  expect(!r.nil? && r.shortcut == "Ctrl+Shift+Del", "the app menu has no clear row: #{r ? r.shortcut : "none"}")
+  r.as(AppMenuRow).choose
+  Rig.pump(bw, "the card from the app menu", 5000) { card_open? }
+  close_card
+  # The ⋯ menu has no clear row any more: the menu does not reach the card.
+  MainMenu.open(bw)
+  expect(MainMenu.shown.as(MainMenu).row("Clear browsing data…").nil?, "the ⋯ menu still has a clear row")
+  expect(MainMenu.shown.as(MainMenu).row("Search history").nil?, "the ⋯ menu still has a Search history row")
+  Popup.current(bw.window).as(Popup).close("test")
+  bw.open_command_bar
+  bar = CommandBar.shown.as(CommandBar)
+  bar.key(0x41, false, true, false, false)
+  bar.key(0x08, false, false, false, false)
+  bar.text("clear browsing")
+  expect(bar.rows[0].command == Command::ClearData, "the first row of the bar is #{bar.rows.map { |x| x.section }}")
+  bar.key(0x0D, false, false, false, false)
+  expect(card_open?, "the command bar did not open the card")
+  close_card
+  # The card opened with the bar up closes the bar.
+  bw.open_command_bar
+  expect(bw.command_bar_open?, "the command bar did not open")
+  bw.open_clear_card
+  expect(card_open? && !bw.command_bar_open?, "the card did not close the command bar")
+  close_card
+  puts "Ctrl+Shift+Del, the app menu, the ⋯ menu and the command bar open the card"
+
+  # A private window offers none.
+  priv = app.open_private(HOST + "start.html")
+  expect(!priv.nil?, "no private window")
+  pw = priv.as(BrowserWindow)
+  Rig.pump(pw, "the private window", 30000) { pw.active_tab.title == "start" && !pw.active_tab.loading && pw.window.visible? }
+  press(pw, 0x2E, [0x11, 0x10])
+  expect(!card_open?, "Ctrl+Shift+Del opened the card in a private window")
+  AppMenu.open(pw)
+  expect(AppMenu.shown.as(AppMenu).row("Clear browsing data…").nil?, "the app menu of a private window has the clear row")
+  Popup.current(pw.window).as(Popup).close("test")
+  MainMenu.open(pw)
+  expect(MainMenu.shown.as(MainMenu).row("Clear browsing data…").nil?, "the ⋯ menu of a private window has the clear row")
+  Popup.current(pw.window).as(Popup).close("test")
+  pw.open_command_bar
+  pbar = CommandBar.shown.as(CommandBar)
+  pbar.text("clear browsing")
+  expect(pbar.rows.none? { |x| x.command == Command::ClearData }, "the bar of a private window offers the clear")
+  pbar.close
+  done = app.clears_done
+  app.clear_data(pw, ClearChoice.standard(Range::All))
+  Rig.settle(bw, 300)
+  expect(app.clears_done == done, "a private window cleared")
+  puts "a private window offers no way in and clears nothing"
+
+  pw.close_window
+  Rig.pump(bw, "the private window to go", 10000) { app.live.size == 1 }
+  app.quit
+  bw.window.after(20000) { Rig.fail("the window did not close"); nil }
+  app.run
+  # The history file is free now: no file of the data folder, session.json or session.bak holds
+  # a marker. The scan must be able to see one.
+  File.write(File.join(f.store, "probe.txt"), HIST_NEW)
+  expect(files_holding(f.store, HIST_NEW) == [File.join(f.store, "probe.txt")], "the scan does not see a marker: #{files_holding(f.store, HIST_NEW)}")
+  File.delete(File.join(f.store, "probe.txt"))
+  MARKERS.each do |m|
+    expect(files_holding(f.store, m).empty? && in_session(f, m).empty?, "#{m} is in #{files_holding(f.store, m)} #{in_session(f, m)} after the run")
+  end
+  puts "after the run: no marker in the data folder, session.json or session.bak"
+  Rig.remove(f.root)
+  puts "clear data ok"
+  0
+end
+
+exit main

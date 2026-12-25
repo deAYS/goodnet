@@ -1,0 +1,209 @@
+# When goodnet unloads a tab by itself (the setting "Unload tabs you don't use"), and which one first. Pure: the
+# app's tab saver (src/app/tab_saver) brings the facts and does it, and TabPages#restful? says which tabs may go
+# at all.
+#
+# A chosen time is just that: a tab hidden for so long goes. Smart follows the memory the PC has free. With
+# plenty nothing is won by hurrying, and coming back to a loaded tab is faster, so tabs stay for hours. When
+# memory runs short tabs go until enough is free, the least missed and biggest first.
+
+module src/tabs/tab_rest
+
+import std/math::{Math}
+
+pub enum UnloadAfter
+  Smart
+  Minutes15
+  Minutes30
+  Hour1
+  Hours3
+  Hours12
+  Never
+end
+
+# How much memory the PC has left.
+pub enum FreeMemory
+  Plenty
+  Some
+  Little
+end
+
+MIN = 60_000_i64
+HOUR = 3_600_000_i64
+MB = 1_048_576_u64
+GB = 1_073_741_824_u64
+
+# The names in settings.json and on the settings page, in the enum's order.
+pub UNLOAD_NAMES = ["smart", "15m", "30m", "1h", "3h", "12h", "never"]
+
+# How long Smart lets a hidden tab be, with plenty of memory and with less.
+PLENTY_STAY = 12_i64 * HOUR
+SOME_STAY = 3_i64 * HOUR
+# The user cares more for a tab that is pinned, that has something typed in it, or that is often gone back to: it stays
+# this many times as long, and goes after all others.
+HELD_TIMES = 4
+OFTEN = 3_f64
+# A page that keeps the processor busy while nobody looks at it goes after this long.
+HOT_STAY = 30_i64 * MIN
+# It does so when it takes this share of a core in each of so many looks, one a minute.
+pub HOT_SHARE = 0.1
+pub HOT_LOOKS = 5
+# No tab goes sooner than this after the user left it, however little memory there is.
+GRACE = 5_i64 * MIN
+# Going back to a tab counts half as much after this long.
+RETURN_HALF = 3_i64 * HOUR
+# The user gave the page a file: it may be uploading for this long.
+pub UPLOAD_MS = 6_i64 * HOUR
+# A tab that could not go (its page objected, or had something typed in it) is asked again after this long.
+pub ASK_AGAIN_MS = 30_i64 * MIN
+
+def least(a : UInt64, b : UInt64) : UInt64
+  a < b ? a : b
+end
+
+# What the PC has left: the memory Windows could give a program now, all it has, and what it may still promise to
+# programs, with the page file; zeros where Windows did not say.
+pub struct MemoryNow
+  getter available : UInt64
+  getter total : UInt64
+  getter promise : UInt64
+
+  def initialize(@available : UInt64, @total : UInt64, @promise : UInt64)
+  end
+
+  # Below this the PC is short of memory: an eighth of it, but no more than 2 GB.
+  def short : UInt64
+    least(@total // 8, 2_u64 * GB)
+  end
+
+  # What may still be promised, below which new pages may fail.
+  def short_promise : UInt64
+    least(@total // 8, 3_u64 * GB)
+  end
+
+  pub def level : FreeMemory
+    return FreeMemory::Plenty if @available == 0 || @total == 0
+    return FreeMemory::Little if @available < short || (@promise > 0 && @promise < short_promise)
+    @available < least(@total // 3, 6_u64 * GB) ? FreeMemory::Some : FreeMemory::Plenty
+  end
+
+  # How much is to be given back before the PC is no longer short, with half as much again so that it is not short
+  # again at once; 0 when it is not.
+  pub def wanted : UInt64
+    return 0_u64 unless level.little?
+    a = short + short // 2
+    b = short_promise + short_promise // 2
+    lack = a > @available ? a - @available : 0_u64
+    promise = @promise > 0 && b > @promise ? b - @promise : 0_u64
+    lack > promise ? lack : promise
+  end
+end
+
+# One hidden tab that may go. hidden: for how long, in milliseconds. bytes: what its page holds, 0 when that is not
+# known. returns: how often the user went back to it lately. typed: a field of its page was changed by the user.
+pub struct TabUse
+  getter id : Int32
+  getter hidden : Int64
+  getter bytes : UInt64
+  getter returns : Float64
+  getter pinned : Bool
+  getter typed : Bool
+  getter hot : Bool
+
+  def initialize(@id : Int32, @hidden : Int64, @bytes : UInt64 = 0_u64, @returns : Float64 = 0.0, @pinned : Bool = false, @typed : Bool = false, @hot : Bool = false)
+  end
+
+  pub def held? : Bool
+    @pinned || @typed || @returns >= OFTEN
+  end
+
+  # How little it would be missed for what it gives back. A tab hidden for long is one the user is less likely to come
+  # back to; one of an unknown size counts as a small one.
+  pub def worth : Float64
+    mb = @bytes == 0 ? 50.0 : @bytes.to_f64 / MB.to_f64
+    mb * (10.0 + @hidden.to_f64 / MIN.to_f64) / (1.0 + @returns)
+  end
+
+  # Those that go first have the lowest.
+  def turn : Int32
+    return 0 if @hot && !held?
+    held? ? 2 : 1
+  end
+
+  # The order in which tabs go when memory is short.
+  pub def <=>(o : TabUse) : Int32
+    return turn <=> o.turn if turn != o.turn
+    a = worth
+    b = o.worth
+    a == b ? @id <=> o.id : (a > b ? -1 : 1)
+  end
+end
+
+# How often the user went back to a tab, by what it was `since` milliseconds ago.
+pub def faded(returns : Float64, since : Int64) : Float64
+  return returns if since <= 0
+  returns * Math.pow(0.5, since.to_f64 / RETURN_HALF.to_f64)
+end
+
+# The time a tab may be hidden with a chosen time; nil for Smart and Never.
+pub def limit_of(how : UnloadAfter) : Int64?
+  case how
+  when UnloadAfter::Minutes15 then 15_i64 * MIN
+  when UnloadAfter::Minutes30 then 30_i64 * MIN
+  when UnloadAfter::Hour1     then HOUR
+  when UnloadAfter::Hours3    then 3_i64 * HOUR
+  when UnloadAfter::Hours12   then 12_i64 * HOUR
+  else                             nil
+  end
+end
+
+pub def unload_after(name : String) : UnloadAfter
+  i = UNLOAD_NAMES.index(name) || 0
+  UnloadAfter.values[i]
+end
+
+# How long Smart lets this tab be hidden.
+def smart_stay(t : TabUse, free : FreeMemory) : Int64
+  stay = free.plenty? ? PLENTY_STAY : SOME_STAY
+  stay *= HELD_TIMES if t.held?
+  t.hot && stay > HOT_STAY ? HOT_STAY : stay
+end
+
+# The tabs whose time is over, the longest hidden first.
+pub def overdue(how : UnloadAfter, free : FreeMemory, tabs : Array(TabUse)) : Array(TabUse)
+  return [] of TabUse if how.never?
+  limit = limit_of(how)
+  tabs.select { |t| t.hidden >= (limit || smart_stay(t, free)) }.sorted { |a, b| b.hidden <=> a.hidden }
+end
+
+# The tabs Smart may take to win memory, in the order it takes them.
+pub def in_turn(tabs : Array(TabUse)) : Array(TabUse)
+  tabs.select { |t| t.hidden >= GRACE }.sorted { |a, b| a <=> b }
+end
+
+# ---- the sites that stay loaded ----
+
+# The most that are kept.
+pub SITES_MAX = 200
+HOST_MAX = 253
+
+# The site of a host, as the list has it: lower case, without "www." and without a port. nil for text that is no host.
+pub def site_of(host : String) : String?
+  s = host.downcase
+  # The colons in the brackets of an address in numbers are its own.
+  stop = s.starts_with?("[") ? s.index(']') : s.index(':')
+  s = s[0, s.starts_with?("[") ? stop + 1 : stop] if stop
+  s = s[4, s.bytesize - 4] if s.starts_with?("www.") && s.bytesize > 4
+  return nil if s.empty? || s.bytesize > HOST_MAX || s.starts_with?(".") || s.ends_with?(".") || s.includes?("..")
+  s.each_char do |c|
+    # Letters, digits, - and . of a name, and [ ] : of an address in numbers.
+    return nil unless (c >= 'a' && c <= 'z') || (c >= '0' && c <= ':') || c == '-' || c == '.' || c == '[' || c == ']'
+  end
+  s
+end
+
+# Whether the host is one of the sites, or is part of one: mail.example.com is part of example.com.
+pub def in_sites?(host : String, sites : Array(String)) : Bool
+  s = site_of(host)
+  return false unless s
+  sites.any? { |site| s == site || s.ends_with?(".#{site}") }
+end

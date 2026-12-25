@@ -1,0 +1,97 @@
+# Downloads an extension's Chrome Web Store package on a thread of its own, then verifies it there.
+# The window never waits for the network. The job object is its own until done? says the thread
+# ended, and only then are its results taken. The staging file is removed once it is verified.
+
+@[Unsafe("starts a thread of the runtime and hands it the job by its address; the thread calls the shim's download")]
+module src/extensions/download
+
+import std/atomic
+import std/box::{Box}
+import src/extensions/download_policy::{FetchOutcome}
+import src/extensions/files::{ExtFiles}
+import src/web/extension_shim::{crx_fetch, verify_package, CrxPackage, CrxRefusal}
+
+PHASE_DOWNLOADING = 0
+PHASE_CHECKING = 1
+PHASE_DONE = 2
+
+pub class DownloadJob
+  getter id : String
+  getter outcome : FetchOutcome = FetchOutcome::Failed
+  getter package : CrxPackage? = nil
+  getter refusal : CrxRefusal? = nil
+  @runtime : String
+  @file : String
+  @phase : Atomic(Int32) = Atomic(Int32).new(0)
+  # The cancel flag the shim reads between chunks: element 0, 1 when the download is to stop.
+  @flag : Array(Int32) = [0]
+  # How much of the package is here, in percent, as the shim writes it between chunks.
+  @percent : Array(Int32) = [0]
+  @thread : IyiThread? = nil
+  # What the thread takes the job from. The thread has only its address, which the garbage collector
+  # does not see, so it is held here.
+  @box : Void*? = nil
+
+  # file is a path under the staging folder that does not exist yet.
+  def initialize(@id : String, @runtime : String, @file : String)
+  end
+
+  # Whether the thread is verifying the package now (the download is over).
+  pub def checking? : Bool
+    @phase.get_acquire == PHASE_CHECKING
+  end
+
+  # The work is over, whatever came of it.
+  pub def done? : Bool
+    @phase.get_acquire == PHASE_DONE
+  end
+
+  # How much of the package is here, in percent; 0 while that is not known.
+  pub def percent : Int32
+    @percent[0]
+  end
+
+  # Stops the download between two chunks; the file is removed.
+  pub def cancel : Nil
+    @flag[0] = 1
+    nil
+  end
+
+  # Starts the thread. The job must stay referenced until it is over.
+  pub def start : Nil
+    box = Box(DownloadJob).box(self)
+    @box = box
+    addr = box.address
+    @thread = IyiThread.start(-> { DownloadJob.run_at(addr); nil })
+    nil
+  end
+
+  # Lets the thread's end be seen; call once it is done.
+  pub def join : Nil
+    if t = @thread
+      t.join
+      @thread = nil
+    end
+    nil
+  end
+
+  def self.run_at(addr : UInt64) : Nil
+    Box(DownloadJob).unbox(Pointer(Void).new(addr)).run
+  end
+
+  def run : Nil
+    @outcome = crx_fetch(@id, @runtime, @file, @flag, @percent)
+    if @outcome == FetchOutcome::Ok
+      @phase.set_release(PHASE_CHECKING)
+      verdict = verify_package(@file, @id)
+      ExtFiles.remove_file(@file)
+      if verdict.is_a?(CrxPackage)
+        @package = verdict.as(CrxPackage)
+      else
+        @refusal = verdict.as(CrxRefusal)
+      end
+    end
+    @phase.set_release(PHASE_DONE)
+    nil
+  end
+end

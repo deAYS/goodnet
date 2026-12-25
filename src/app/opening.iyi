@@ -1,0 +1,537 @@
+# The opening, "Wake": what the first browser window of the process shows as goodnet starts. The window shows at once in the
+# frame colour with only its window controls, and WAKE_MS later the globe rises into the middle of it, draws its smile and
+# stands for a blink. Then it flies into the goodnet button's logo place, redrawn at each size, while the tabs, the toolbar
+# and the page area drop into place or fade in. A page view that takes longer is waited for: the globe stands until then.
+#
+# Until the view is ready the frame is veiled: only the controls and dragging the title row take the mouse. From ready on the
+# frame is there and takes everything, though it is not drawn before the globe has finished (the frame is bare, and the pages
+# wait beside it). So the opening never holds up what the user does: a key, a press or the wheel ends it at once, with the
+# frame in place, and then goes where it belongs (BrowserWindow#message).
+#
+# The page (a child window) covers the browser window's own drawing, so in the flight the globe is drawn in a window of its
+# own above it (src/app/globe_window), made while the globe rises; if that window cannot show it, the browser window draws it.
+# Reduced motion has none of this: it fades the globe in where it is if the view is not ready after SLOW_MS, and out at ready.
+# Off has no opening at all, and neither has a start with the setting "Opening animation" off.
+
+module src/app/opening
+
+import github.com/tuntii/kilim/kilim/canvas::{Canvas, Color}
+import github.com/tuntii/kilim/kilim/geom::{Rect}
+import github.com/tuntii/kilim/kilim/window::{Window}
+import github.com/tuntii/kilim/kilim/animation::{Tween, Ease, Motion, REDUCED_FADE_MS}
+import github.com/tuntii/kilim/kilim/clock::{Clock}
+import github.com/tuntii/kilim/kilim/popup::{Popup}
+import github.com/tuntii/kilim/kilim/theme::{Theme}
+import github.com/tuntii/kilim/kilim/timers::{Mover}
+import github.com/tuntii/kilim/kilim/trace::{Trace}
+import src/app/globe_window::{GlobeWindow}
+import src/frame/layout::{FrameLayout}
+import src/frame/logo::{draw_logo}
+import src/frame/palette::{lerp}
+
+# How long after the window shows the globe wakes: the window's first frame is on the screen by then.
+pub WAKE_MS = 40
+# At Reduced, how long the view may take before the globe is shown at all.
+pub SLOW_MS = 150
+# The globe's side in the middle of the window.
+pub GLOBE = 120_f32
+# The rise: a fade in while it comes up this far.
+RISE_MS = 260_f32
+RISE = 10_f32
+# The smile draws from this long after the rise starts, while the globe comes to rest.
+SMILE_AT = 190_f32
+SMILE_MS = 240_f32
+WAKE_END = SMILE_AT + SMILE_MS
+# The finished globe stands this long at least before it flies.
+STAND_MS = 70_f32
+# From the wake to the flight, when the view is ready by then.
+pub SHOW_MS = WAKE_END + STAND_MS
+pub FLIGHT_MS = 380_f32
+# A frame that comes late does not skip a part of the opening: it counts as this long at most, in the rise and in the flight
+# (over which the frame is there already, so it takes no more than a few long steps). But a view that is ready waits no longer
+# than HOLD_MOST for the flight, however slowly the PC draws.
+LATE_RISE = 34.0
+LATE_FLIGHT = 76.0
+pub HOLD_MOST = 700.0
+# The tabs and the toolbar drop this far into place; the toolbar starts a little later.
+DROP = 10_f32
+DROP_MS = 320_f32
+TOOLBAR_LAG = 40_f32
+# The page area fades in over this long.
+PAGE_MS = 220_f32
+# In the flight the inside of the ring is the frame's colour, so the globe stays clear over a page of any colour. It comes in
+# this long, and goes again as the globe lands: at both ends the globe is over the frame itself.
+GROUND_MS = 60_f32
+
+pub enum Stage
+  # Not shown yet, or no opening.
+  Idle
+  # Shown in the frame colour; the globe is not up.
+  Waiting
+  # The globe rises, or stands once up.
+  Up
+  # The globe flies to the goodnet button, or fades out.
+  Leaving
+  Done
+end
+
+# A part of the opening, run by the window's loop on its display frames. The step is told how many of its ms have played; a
+# late frame counts as `late` ms at most. over runs when it ends, unless it is cancelled.
+class Part < Mover
+  @at : Float64
+  @played : Float64 = 0.0
+  @live : Bool = true
+
+  def initialize(@ms : Float32, @late : Float64, @step : Float32 -> Nil, @over : -> Nil)
+    @at = Clock.now_ms
+    @step.call(0_f32)
+  end
+
+  pub def frame(now : Float64, period : Float64, presented : Bool) : Bool
+    return false unless @live
+    most = period * 2 > @late ? period * 2 : @late
+    @played += (now - @at).clamp(0.0, most)
+    @at = now
+    if @played >= @ms.to_f64
+      finish
+    else
+      @step.call(@played.to_f32)
+    end
+    @live
+  end
+
+  pub def finish : Nil
+    return unless @live
+    @live = false
+    @step.call(@ms)
+    @over.call
+  end
+
+  pub def cancel : Nil
+    @live = false
+  end
+
+  pub def live? : Bool
+    @live
+  end
+
+  @ms : Float32
+  @late : Float64
+  @step : Float32 -> Nil
+  @over : -> Nil
+end
+
+pub class Opening
+  getter stage : Stage
+  # Whether the globe has been drawn, and where it was drawn last.
+  getter drawn : Bool
+  getter globe : Rect
+  # The globe's opacity and how much of its smile is drawn (0 to 1).
+  getter alpha : Float32
+  getter smile : Float32
+  # The globe's own window, made hidden when the globe wakes and shown from ready on.
+  getter globe_window : GlobeWindow?
+  # Whether the globe is drawn in its own window, not in the browser window.
+  getter lifted : Bool
+  # The view is ready and the globe has not finished: the frame takes everything and is not drawn yet.
+  getter held : Bool = false
+  # Told true while the pages are to wait out of sight, and false when they are to be seen.
+  property on_wait : Proc(Bool, Nil)? = nil
+  # Asked at each frame of the opening whether the user presses a key that this window does not hear of (the page has the
+  # keyboard).
+  property key_elsewhere : Proc(Bool)? = nil
+
+  @tween : Tween?
+  @part : Part? = nil
+  # The globe has risen, smiled and stood, or was made to skip that.
+  @shown : Bool = false
+  # When the view was ready (Clock ms).
+  @ready_at : Float64 = 0.0
+  # The user has done something since the window showed: they are not kept waiting.
+  @hurried : Bool = false
+  @waiting_pages : Bool = false
+  # How much of the ground inside the ring shows.
+  @ground : Float32 = 0_f32
+  @t0 : Float64 = 0.0
+  @flying : Bool
+  # How far below the middle the rising globe is.
+  @low : Float32
+  @timer : Proc(Int32, Proc(Nil), Nil)?
+  # The window's timer that wakes the globe, or -1.
+  @wake_timer : Int32
+  # This is the process's first window and the goodnet button's smile has not drawn.
+  @first : Bool
+  # The globe's own window could not show it: the browser window draws it to the end.
+  @no_window : Bool
+
+  def initialize(@window : Window, @frame : FrameLayout)
+    @stage = Stage::Idle
+    @drawn = false
+    @globe = Rect.new(0_f32, 0_f32, 0_f32, 0_f32)
+    @alpha = 0_f32
+    @smile = 0_f32
+    @globe_window = nil
+    @lifted = false
+    @tween = nil
+    @flying = false
+    @low = RISE
+    @timer = nil
+    @wake_timer = -1
+    @no_window = false
+    @first = false
+    @frame.on_overlay { |c| draw(c); nil }
+  end
+
+  # Runs a block ms from now: the window's timers, or a test's on its own clock.
+  pub def timer=(fn : Proc(Int32, Proc(Nil), Nil)) : Nil
+    @timer = fn
+  end
+
+  # Shows the window, veiled for the opening if it plays and motion is not Off.
+  pub def show(plays : Bool = true, activate : Bool = true) : Nil
+    @first = plays
+    if plays && @stage.idle? && !Motion.level.off?
+      @stage = Stage::Waiting
+      @frame.veiled = true
+      pages_wait(true) if Motion.level.full?
+    end
+    @window.show(activate)
+    # After the show: tweens started on a hidden window end at once.
+    return unless @stage.waiting?
+    @t0 = Clock.now_ms
+    ms = Motion.level.full? ? WAKE_MS : SLOW_MS
+    if t = @timer
+      t.call(ms, -> { wake; nil })
+    else
+      @wake_timer = @window.after(ms) { @wake_timer = -1; wake; nil }
+    end
+  end
+
+  # Whether the opening is on its way: it began and has not ended.
+  pub def plays? : Bool
+    !@stage.idle? && !@stage.done?
+  end
+
+  def said(what : String) : Nil
+    Trace.log("goodnet opening: #{what} at #{(Clock.now_ms - @t0).round(1)} ms") if Trace.on? && @t0 > 0
+  end
+
+  def pages_wait(on : Bool) : Nil
+    return if on == @waiting_pages
+    @waiting_pages = on
+    if f = @on_wait
+      f.call(on)
+    end
+  end
+
+  def wake : Nil
+    return unless @stage.waiting? && !Motion.level.off?
+    @stage = Stage::Up
+    # Now, while the view is still being made: the window, its bitmap and what draws
+    # into it are ready, so ready makes nothing new.
+    make_globe_window
+    said("wakes")
+    if Motion.level.full?
+      @smile = 0_f32
+      play(SHOW_MS, LATE_RISE, ->(t : Float32) { rise(t); nil }, -> { shown; nil })
+    else
+      @low = 0_f32
+      @smile = 1_f32
+      @tween = Tween.run(@window, 0_f32, 1_f32, REDUCED_FADE_MS, Ease::Linear) { |v| @alpha = v; changed; nil }
+    end
+  end
+
+  # t ms into the rise.
+  def rise(t : Float32) : Nil
+    k = Ease::Out.at(t / RISE_MS)
+    @alpha = k
+    @low = RISE * (1 - k)
+    @smile = Ease::InOut.at((t - SMILE_AT) / SMILE_MS)
+    changed
+    return unless @held
+    # A question or a note that came meanwhile does not hang over a bare window.
+    return hurry if acts_elsewhere? || !Popup.current(@window).nil?
+    leave if Clock.now_ms - @ready_at > HOLD_MOST
+  end
+
+  # Runs a part of the opening in ms of the window's frames, or ends it at once where a window shows no frames.
+  def play(ms : Float32, late : Float64, step : Proc(Float32, Nil), over : Proc(Nil)) : Nil
+    p = Part.new(ms, late, step, over)
+    @part = p
+    if @window.animatable?
+      @window.animate(p)
+    else
+      p.finish
+    end
+  end
+
+  def acts_elsewhere? : Bool
+    f = @key_elsewhere
+    f.nil? ? false : f.call
+  end
+
+  # The globe has risen, smiled and stood: it leaves if the view is ready, else it stands until then.
+  def shown : Nil
+    @part = nil
+    @shown = true
+    leave if @held
+  end
+
+  # The page view exists: the frame takes what the user does from now on. It is drawn when the globe has finished, or now if
+  # there is nothing to finish.
+  pub def ready : Nil
+    return if @held || @stage.leaving? || @stage.done?
+    said("the view is ready")
+    @ready_at = Clock.now_ms
+    @frame.veiled = false
+    if Motion.level.full? && !@hurried && !@shown && (@stage.waiting? || @stage.up?) && @window.animatable?
+      @held = true
+      @frame.bare = true
+      return unless @stage.waiting?
+      # The globe wakes now, before anything else asks for the graphics card: its window would wait for that.
+      cancel_wake
+      return wake
+    end
+    leave
+  end
+
+  # The frame is drawn from now on, and the globe, if it was drawn, leaves in its own window.
+  def leave : Nil
+    cancel_wake
+    first = @first
+    @first = false
+    @held = false
+    case @stage
+    when Stage::Idle, Stage::Waiting
+      @stage = Stage::Done
+      uncover
+      wake_logo if first
+    when Stage::Up
+      stop_tween
+      # Woken but not drawn yet: as if it had not woken. Off since, or the user is doing something: nothing fades, the
+      # globe goes at once.
+      if !@drawn || @hurried || Motion.duration(REDUCED_FADE_MS, false) <= 0_f32
+        drop_globe_window
+        @stage = Stage::Done
+        uncover
+        changed
+        wake_logo if first && !@drawn
+        return
+      end
+      @stage = Stage::Leaving
+      lift
+      if Motion.level.full?
+        fly
+      else
+        fade_out
+      end
+      uncover
+    end
+    said(@stage.done? ? "over" : "the globe leaves")
+  end
+
+  def uncover : Nil
+    @frame.bare = false
+    pages_wait(false)
+  end
+
+  # The user pressed a key, a button or turned the wheel: the frame is in its place at once. Before the view is ready there
+  # is nothing to show yet, and the globe is then not waited for.
+  pub def hurry : Nil
+    return if !plays? || @hurried || !Motion.level.full?
+    @hurried = true
+    if @held
+      leave
+    elsif @stage.leaving? && (p = @part)
+      p.finish
+    end
+  end
+
+  # The globe was not shown: the goodnet button draws its smile.
+  def wake_logo : Nil
+    @frame.title_bar.app_button.wake(@window)
+  end
+
+  # From where the globe is to the goodnet button's logo place; it is read again at each
+  # step so a window resized meanwhile still lands right. The smile and the fade in
+  # finish on the way; the tabs and the toolbar drop in at the same time.
+  def fly : Nil
+    from = home
+    a0 = @alpha
+    s0 = @smile
+    @flying = true
+    row = @frame.title_bar
+    row.app_button.logo_hidden = true
+    fresh = true
+    step = ->(ms : Float32) do
+      p = Ease::Flight.at(ms / FLIGHT_MS)
+      @globe = mix(from, row.app_slot, p)
+      @alpha = lerp(a0, 1_f32, p)
+      @smile = lerp(s0, 1_f32, p)
+      @ground = (ms < FLIGHT_MS - ms ? ms : FLIGHT_MS - ms).clamp(0_f32, GROUND_MS) / GROUND_MS
+      title = Ease::Out.at(ms / DROP_MS)
+      bar = Ease::Out.at((ms - TOOLBAR_LAG) / DROP_MS)
+      @frame.reveal(DROP * (1 - title), title, DROP * (1 - bar), bar)
+      @frame.page_shown = Ease::Out.at(ms / PAGE_MS)
+      changed
+      # Not in the step the flight begins with, which is still in the press or the frame that let it go.
+      hurry if !fresh && acts_elsewhere?
+      fresh = false
+      nil
+    end
+    play(FLIGHT_MS, LATE_FLIGHT, step, -> { land; nil })
+  end
+
+  def land : Nil
+    @part = nil
+    drop_globe_window
+    @stage = Stage::Done
+    in_place
+    changed
+    said("over")
+  end
+
+  # The frame where it belongs, fully shown, with its logo.
+  def in_place : Nil
+    @flying = false
+    @frame.title_bar.app_button.logo_hidden = false
+    @frame.reveal(0_f32, 1_f32, 0_f32, 1_f32)
+    @frame.page_shown = 1_f32
+  end
+
+  def fade_out : Nil
+    t = Tween.run(@window, @alpha, 0_f32, REDUCED_FADE_MS, Ease::Linear) { |v| @alpha = v; changed; nil }
+    @tween = t
+    t.on_done do
+      @tween = nil
+      drop_globe_window
+      @stage = Stage::Done
+      changed
+      nil
+    end
+  end
+
+  # The start failed: the globe goes at once and the window stays in the frame colour.
+  pub def stop : Nil
+    cancel_wake
+    return if @stage.idle? || @stage.done?
+    stop_tween
+    drop_globe_window
+    in_place if @flying
+    @held = false
+    @stage = Stage::Done
+    uncover
+    changed
+  end
+
+  # The browser window is minimised, hidden or closing: the globe's own window goes.
+  # A globe still up gets one again at ready.
+  pub def hidden : Nil
+    drop_globe_window
+  end
+
+  # The browser window moved: tweens do not step inside the title bar's drag loop, so
+  # the globe's own window is put where the window is now.
+  pub def moved : Nil
+    changed if @lifted
+  end
+
+  def cancel_wake : Nil
+    return if @wake_timer < 0
+    @window.cancel_timer(@wake_timer)
+    @wake_timer = -1
+  end
+
+  def stop_tween : Nil
+    if t = @tween
+      t.cancel
+      @tween = nil
+    end
+    if p = @part
+      p.cancel
+      @part = nil
+    end
+  end
+
+  def make_globe_window : Nil
+    return if @globe_window || @no_window || @window.closed?
+    g = GlobeWindow.new(@window, (GLOBE * @window.density).ceil.to_i)
+    if g.ok?
+      @globe_window = g
+    else
+      g.close
+      @no_window = true
+    end
+  end
+
+  # The globe goes into its own window, shown where the browser window drew it; the
+  # browser window stops drawing it in the same frame.
+  def lift : Nil
+    make_globe_window
+    g = @globe_window
+    return unless g
+    @globe = home
+    if g.update(@globe, ink, brand, @smile, ground)
+      g.show
+      @lifted = true
+    else
+      give_up_window
+    end
+  end
+
+  def drop_globe_window : Nil
+    @lifted = false
+    if g = @globe_window
+      g.close
+      @globe_window = nil
+    end
+  end
+
+  # The browser window draws the globe from here to the end.
+  def give_up_window : Nil
+    drop_globe_window
+    @no_window = true
+  end
+
+  def changed : Nil
+    @window.ui.request_paint
+    return unless @lifted
+    @globe = home unless @flying
+    g = @globe_window
+    give_up_window unless g && g.update(@globe, ink, brand, @smile, ground)
+  end
+
+  # The globe's place in the middle of the window, @low below it.
+  def home : Rect
+    b = @frame.bounds
+    Rect.new(b.x + (b.w - GLOBE) / 2, b.y + (b.h - GLOBE) / 2 + @low, GLOBE, GLOBE)
+  end
+
+  # The frame's text colour at the globe's opacity.
+  def ink : Color
+    Theme.faded(@frame.title_bar.palette.text, @alpha)
+  end
+
+  def ground : Color
+    Theme.faded(@frame.title_bar.palette.frame, @ground)
+  end
+
+  # The frame's brand colour, for the smile.
+  def brand : Color
+    @frame.title_bar.palette.brand
+  end
+
+  def draw(c : Canvas) : Nil
+    return unless @stage.up? || @stage.leaving?
+    return if @alpha <= 0
+    @globe = home unless @flying
+    return if @lifted
+    draw_logo(c, @globe, ink, brand, @window.density, @smile)
+    @drawn = true
+  end
+end
+
+# a moved p of the way to b; exactly a at 0 and b at 1.
+def mix(a : Rect, b : Rect, p : Float32) : Rect
+  Rect.new(lerp(a.x, b.x, p), lerp(a.y, b.y, p), lerp(a.w, b.w, p), lerp(a.h, b.h, p))
+end

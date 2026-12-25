@@ -1,0 +1,247 @@
+# The tabs and windows that were closed, kept so that the latest can be opened again. One
+# stack holds both; each entry has a stamp that is above every one before it.
+
+module src/tabs/closed_tabs
+
+import std/time::{Time}
+import src/nav/url_parts::{host_of}
+import src/session/session_model::{ClosedKind, places_of}
+import src/tabs/closed_windows::{ClosedWindow}
+import src/tabs/tab_history::{HistoryEntry}
+
+# The stack remembers this many closed tabs and windows together; the oldest is forgotten first.
+pub CLOSED_CAP = 25
+
+# What it takes to open a closed tab again.
+pub struct ClosedTab
+  getter url : String
+  getter title : String
+  getter index : Int32
+  getter pinned : Bool
+  getter opener_id : Int32?
+  getter stamp : Int64
+  # The places the tab had been to, and the one it showed.
+  getter history : Array(HistoryEntry)
+  getter history_index : Int32
+  # The window it was closed in.
+  getter window_id : Int32?
+  # The page came from sending a form: the file must not keep its address.
+  getter posted : Bool
+  # The page's zoom in percent.
+  getter zoom : Int32
+  # What it was one half of, when it stood side by side with another tab.
+  getter half : ClosedHalf?
+
+  def initialize(@url : String, @title : String, @index : Int32, @pinned : Bool, @opener_id : Int32? = nil,
+                 @history : Array(HistoryEntry) = [] of HistoryEntry, @history_index : Int32 = 0, @window_id : Int32? = nil,
+                 @stamp : Int64 = 0_i64, @posted : Bool = false, @zoom : Int32 = 100, @half : ClosedHalf? = nil)
+  end
+
+  pub def stamped(stamp : Int64) : ClosedTab
+    ClosedTab.new(@url, @title, @index, @pinned, @opener_id, @history, @history_index, @window_id, stamp, @posted, @zoom, @half)
+  end
+end
+
+# One of two tabs that were shown side by side. Both closed as one: they have the same number, not 0. It closed alone: the
+# other one stayed and is `mate`.
+pub struct ClosedHalf
+  getter number : Int64
+  getter mate : Int32?
+  getter right : Bool
+  # The left one's part of the width.
+  getter share : Float32
+
+  def initialize(@number : Int64, @mate : Int32?, @right : Bool, @share : Float32)
+  end
+end
+
+# One entry of the stack, a tab or a window, with the words the menu shows for it.
+pub struct ClosedEntry
+  getter kind : ClosedKind
+  getter stamp : Int64
+  getter tab : ClosedTab?
+  getter window : ClosedWindow?
+  # When it was closed, in ms since 1970; 0 when that is not known.
+  getter closed_at : Int64
+
+  def initialize(@kind : ClosedKind, @stamp : Int64, @tab : ClosedTab?, @window : ClosedWindow?, @closed_at : Int64 = 0_i64)
+  end
+
+  # The tab's title, else its host, else its address; for a window, the same of the tab it
+  # showed, and " and 1 more tab" or " and 3 more tabs" after it when it held more.
+  pub def label : String
+    name + more
+  end
+
+  # The part of the label that names the tab, or the tab the window showed; the menu may cut it.
+  pub def name : String
+    if t = @tab
+      return tab_name(t.title, t.url)
+    end
+    w = @window
+    return "Window" if w.nil? || w.tabs.empty?
+    i = w.active
+    i = 0 if i < 0 || i >= w.tabs.size
+    tab_name(w.tabs[i].title, w.tabs[i].url)
+  end
+
+  # What follows the name for a window that held more than one tab; the menu never cuts it.
+  pub def more : String
+    w = @window
+    return "" if w.nil?
+    n = places_of(w.tabs) - 1
+    return "" if n < 1
+    n == 1 ? " and 1 more tab" : " and #{n} more tabs"
+  end
+
+  def tab_name(title : String, url : String) : String
+    return title unless title.empty?
+    h = host_of(url)
+    h.empty? ? url : h
+  end
+end
+
+pub class ClosedTabs
+  @entries : Array(ClosedEntry)
+  @last_stamp : Int64 = 0_i64
+  # How many entries it keeps over CLOSED_CAP for now.
+  @spare : Int32 = 0
+  # Where the stamps of tabs pushed here come from; the app gives it the session's, a
+  # window of its own counts by itself.
+  property stamper : Proc(Int64)?
+  # The time an entry is closed at, in ms since 1970; tests replace it.
+  property clock : Proc(Int64) = -> { Time.utc.to_unix_ms }
+
+  def initialize
+    @entries = [] of ClosedEntry
+    @stamper = nil
+  end
+
+  pub def size : Int32
+    @entries.size
+  end
+
+  pub def empty? : Bool
+    @entries.empty?
+  end
+
+  # The closed tabs, the latest last.
+  pub def items : Array(ClosedTab)
+    out = [] of ClosedTab
+    @entries.each do |e|
+      if t = e.tab
+        out << t
+      end
+    end
+    out
+  end
+
+  # Tabs and windows together, the newest first.
+  pub def entries : Array(ClosedEntry)
+    @entries.reversed
+  end
+
+  def next_stamp : Int64
+    if f = @stamper
+      s = f.call
+      @last_stamp = s if s > @last_stamp
+      return s
+    end
+    @last_stamp += 1_i64
+    @last_stamp
+  end
+
+  # The stamp it got.
+  pub def push(t : ClosedTab) : Int64
+    s = next_stamp
+    put(ClosedEntry.new(ClosedKind::Tab, s, t.stamped(s), nil, @clock.call))
+    s
+  end
+
+  pub def push_window(w : ClosedWindow, stamp : Int64) : Nil
+    @last_stamp = stamp if stamp > @last_stamp
+    put(ClosedEntry.new(ClosedKind::Window, stamp, nil, w, @clock.call))
+  end
+
+  # An entry that has its stamp already (an earlier run's, or a window's that closed in an end),
+  # at its place in the order of stamps.
+  pub def restore(e : ClosedEntry) : Nil
+    @last_stamp = e.stamp if e.stamp > @last_stamp
+    put(e)
+  end
+
+  def put(e : ClosedEntry) : Nil
+    at = @entries.size
+    while at > 0 && @entries[at - 1].stamp > e.stamp
+      at -= 1
+    end
+    @entries.insert(at, e)
+    trim
+  end
+
+  def trim : Nil
+    while @entries.size > CLOSED_CAP + @spare
+      @entries.shift
+    end
+  end
+
+  # Room for n more tabs, so that the Undo of a command that closes many finds them all; negative gives it back.
+  pub def make_room(n : Int32) : Nil
+    @spare += n
+    trim
+  end
+
+  # The entries closed from from_ms to to_ms (both in) go; how many went. An entry with no close
+  # time (kept by a file from before the times were saved) goes with any clear, whatever its
+  # range: it cannot be shown to be older.
+  pub def clear_range(from_ms : Int64, to_ms : Int64) : Int32
+    before = @entries.size
+    @entries = @entries.reject { |e| e.closed_at == 0_i64 || (e.closed_at >= from_ms && e.closed_at <= to_ms) }
+    before - @entries.size
+  end
+
+  # Which kind closed last.
+  pub def latest_kind : ClosedKind?
+    if e = @entries.last?
+      return e.kind
+    end
+    nil
+  end
+
+  # The latest closed tab, taken out; nil when there is none.
+  pub def pop : ClosedTab?
+    i = @entries.rindex { |e| e.kind == ClosedKind::Tab }
+    return nil unless i
+    @entries.delete_at(i).tab
+  end
+
+  # The latest closed window, taken out; nil when there is none.
+  pub def pop_window : ClosedWindow?
+    i = @entries.rindex { |e| e.kind == ClosedKind::Window }
+    return nil unless i
+    @entries.delete_at(i).window
+  end
+
+  # A number for two tabs that close together (ClosedHalf), which no other two have, those of earlier runs among them.
+  pub def pair_number : Int64
+    next_stamp
+  end
+
+  # The tab that closed together with this one, taken out; nil when there is none.
+  pub def take_mate(rec : ClosedTab) : ClosedTab?
+    h = rec.half
+    return nil if h.nil? || h.number == 0_i64
+    i = @entries.index do |e|
+      other = (t = e.tab) ? t.half : nil
+      !other.nil? && other.number == h.number && other.right != h.right
+    end
+    i ? @entries.delete_at(i).tab : nil
+  end
+
+  # The entry with this stamp, taken out; nil when there is none.
+  pub def take(stamp : Int64) : ClosedEntry?
+    i = @entries.index { |e| e.stamp == stamp }
+    return nil unless i
+    @entries.delete_at(i)
+  end
+end

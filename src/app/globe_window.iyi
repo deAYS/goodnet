@@ -1,0 +1,180 @@
+# The opening's globe in a window of its own, above the browser window: the page is a
+# child window that covers whatever the browser window draws under it. The window is
+# owned by the browser window, never activated and never hit by the mouse (layered and
+# transparent), and shows the globe with per-pixel alpha (UpdateLayeredWindow). The
+# globe is drawn again at each size into one bitmap kept for the window. In quiet mode
+# it is never shown where a monitor is.
+
+@[Unsafe("makes a layered Win32 window and hands it a bitmap through raw handles")]
+module src/app/globe_window
+
+import github.com/tuntii/kilim/kilim/win32::*
+import github.com/tuntii/kilim/kilim/canvas::{Color}
+import github.com/tuntii/kilim/kilim/geom::{Rect}
+import github.com/tuntii/kilim/kilim/d2d_canvas::{D2dCanvas, AlphaBitmap}
+import github.com/tuntii/kilim/kilim/win_window::{WinWindow, quiet_mode?}
+import src/frame/logo::{draw_logo}
+
+@[Link("user32")]
+lib LibGlobe
+  fun UpdateLayeredWindow(hwnd : Void*, screen : Void*, at : LibWin::Point*, size : LibWin::Point*, src : Void*, src_at : LibWin::Point*, key : UInt32, blend : UInt32*, flags : UInt32) : Int32
+  fun IsWindow(hwnd : Void*) : Int32
+  fun GetWindow(hwnd : Void*, cmd : UInt32) : Void*
+end
+
+GLOBE_CLASS = wide("goodnet globe")
+ULW_ALPHA = 2_u32
+# BLENDFUNCTION { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA } as its four bytes.
+BLEND = 0x01FF0000_u32
+MONITOR_DEFAULTTONULL = 0_u32
+SWP_SHOWWINDOW = 0x0040_u32
+GW_HWNDPREV = 3_u32
+# The radius of the ground inside the ring, as a share of the globe's side.
+GROUND_SHARE = 0.38_f32
+
+class GlobeClass
+  @@made = false
+
+  def self.register : Nil
+    return if @@made
+    @@made = true
+    wc = LibWin::WndClassExW.new
+    wc.cb_size = sizeof(LibWin::WndClassExW).to_u32
+    wc.wnd_proc = ->(hwnd : Void*, msg : UInt32, wp : UInt64, lp : Int64) { LibWin.DefWindowProcW(hwnd, msg, wp, lp) }
+    wc.instance = LibWin.GetModuleHandleW(Pointer(UInt16).new(0_u64))
+    wc.class_name = GLOBE_CLASS.to_unsafe
+    LibWin.RegisterClassExW(pointerof(wc))
+  end
+end
+
+pub class GlobeWindow
+  getter handle : Void*
+  # Where the window was put last, in screen pixels: x, y, width, height.
+  getter at : Tuple(Int32, Int32, Int32, Int32)
+
+  @canvas : D2dCanvas
+  @bitmap : AlphaBitmap
+  # The canvas has drawn into the bitmap once: its render target and brush exist.
+  @primed : Bool
+
+  # Hidden, with a bitmap for a globe of up to side pixels and what draws into it, so
+  # that showing the globe later makes nothing new; check ok?.
+  def initialize(@owner : WinWindow, side : Int32)
+    @at = {0, 0, 0, 0}
+    @canvas = D2dCanvas.new
+    # One pixel more for the globe's fraction of a pixel.
+    @bitmap = AlphaBitmap.new(side + 1, side + 1)
+    @primed = false
+    GlobeClass.register
+    @handle = LibWin.CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+      GLOBE_CLASS.to_unsafe, GLOBE_CLASS.to_unsafe, WS_POPUP, 0, 0, 0, 0, @owner.handle, null,
+      LibWin.GetModuleHandleW(Pointer(UInt16).new(0_u64)), null)
+    # An empty draw makes the render target and its brush; nothing is shown.
+    @primed = @handle.address != 0 && @bitmap.ok? && @canvas.draw_alpha(@bitmap, 1, 1) { nil }
+  end
+
+  pub def ok? : Bool
+    @handle.address != 0 && @bitmap.ok? && @primed
+  end
+
+  pub def visible? : Bool
+    ok? && LibWin.IsWindowVisible(@handle) != 0
+  end
+
+  # Draws the globe at r (the owner's client units) with its ink and brand-coloured smile, and ground inside its ring, where it
+  # is over the owner now. False when the globe cannot be shown this way.
+  pub def update(r : Rect, ink : Color, brand : Color, smile : Float32, ground : Color) : Bool
+    return false unless ok? && !@owner.closed?
+    d = @owner.density
+    o = LibWin::Point.new
+    LibWin.ClientToScreen(@owner.handle, pointerof(o))
+    left = r.x * d
+    top = r.y * d
+    x = left.floor
+    y = top.floor
+    side_w = r.w * d
+    side_h = r.h * d
+    pw = (left - x + side_w).ceil.to_i
+    ph = (top - y + side_h).ceil.to_i
+    pw = 1 if pw < 1
+    ph = 1 if ph < 1
+    # A larger scale than the bitmap was made for (the window moved to another display).
+    if pw > @bitmap.width || ph > @bitmap.height
+      side = pw > ph ? pw : ph
+      @bitmap.close
+      @bitmap = AlphaBitmap.new(side + 1, side + 1)
+      return false unless @bitmap.ok?
+    end
+    drawn = @canvas.draw_alpha(@bitmap, pw, ph) do
+      if ground.a > 0
+        # Its edge lies under the middle of the ring.
+        radius = side_w * GROUND_SHARE
+        @canvas.fill_round_rect(Rect.new(left - x + side_w / 2 - radius, top - y + side_h / 2 - radius, radius * 2, radius * 2), radius, ground)
+      end
+      draw_logo(@canvas, Rect.new(left - x, top - y, side_w, side_h), ink, brand, 1_f32, smile)
+      nil
+    end
+    return false unless drawn
+    @at = {o.x + x.to_i, o.y + y.to_i, pw, ph}
+    unless placeable?
+      LibWin.ShowWindow(@handle, SW_HIDE)
+      return true
+    end
+    at = LibWin::Point.new
+    at.x = @at[0]
+    at.y = @at[1]
+    size = LibWin::Point.new
+    size.x = pw
+    size.y = ph
+    src = LibWin::Point.new
+    blend = BLEND
+    done = LibGlobe.UpdateLayeredWindow(@handle, null, pointerof(at), pointerof(size), @bitmap.dc, pointerof(src), 0_u32, pointerof(blend), ULW_ALPHA) != 0
+    place(0_u32) if visible?
+    done
+  end
+
+  # Shown without activation, where `update` put it last, directly above its owner in
+  # the Z order (never topmost), so it cannot cover another application's window.
+  pub def show : Nil
+    return unless ok? && placeable?
+    place(SWP_SHOWWINDOW)
+  end
+
+  # Puts the window directly above its owner, with extra flags.
+  def place(flags : UInt32) : Nil
+    prev = LibGlobe.GetWindow(@owner.handle, GW_HWNDPREV)
+    if prev == @handle
+      # Directly above the owner already.
+      return if flags == 0
+      LibWin.SetWindowPos(@handle, null, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | flags)
+    else
+      # HWND_TOP (null) when nothing is above the owner.
+      LibWin.SetWindowPos(@handle, prev, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | flags)
+    end
+    nil
+  end
+
+  # Quiet mode (tests) keeps every window off the screen: none of the window may be on
+  # a monitor.
+  def placeable? : Bool
+    return true unless quiet_mode?
+    x, y, w, h = @at
+    {x, x + w - 1}.each do |px|
+      {y, y + h - 1}.each do |py|
+        at = (px.to_i64 & 0xFFFFFFFF_i64) | (py.to_i64 << 32)
+        return false if LibWin.MonitorFromPoint(at, MONITOR_DEFAULTTONULL).address != 0
+      end
+    end
+    true
+  end
+
+  # Destroyed, unless the owner took it along already; the bitmap goes too.
+  pub def close : Nil
+    if @handle.address != 0
+      LibWin.DestroyWindow(@handle) if LibGlobe.IsWindow(@handle) != 0
+      @handle = null
+    end
+    @canvas.close
+    @bitmap.close
+  end
+end

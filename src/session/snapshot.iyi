@@ -1,0 +1,207 @@
+# The one place that turns open windows into what a session file keeps. It takes normal
+# windows and the tabs of the user's own pages only: a private window, an agent's tab and
+# which tab was shared never get past it, and neither does anything typed.
+
+module src/session/snapshot
+
+import src/app/browser_window::{BrowserWindow}
+import src/app/placement::{Place, Monitor, monitor_at}
+import src/session/session_model::{SessionData, SavedWindow, SavedTab, SavedEntry, SavedClosed, ClosedKind, MAX_WINDOWS, MAX_TABS, clean_title}
+import src/session/url_filter::{session_page_url}
+import src/tabs/closed_tabs::{ClosedEntry, ClosedTab}
+import src/tabs/closed_windows::{ClosedWindow}
+import src/tabs/tab::{Tab}
+import src/tabs/tab_history::{MAX_ENTRIES, TabHistory, window_start}
+
+# The tab as the file keeps it, or nil when it is not kept: not the user's own page, no
+# address at all, an address that is not a plain web page, or a page reached by sending a form
+# with no earlier place to go back to. The tab is saved at the page it committed, never at
+# what was typed over it; its list of places is cleaned the same way. A tab with no page yet
+# is saved at the address of its first one (Tab#first_load).
+pub def saved_tab(tab : Tab) : SavedTab?
+  return nil unless tab.recordable?
+  committed = tab.committed
+  if committed.empty?
+    first = tab.first_load
+    return nil if first.nil?
+    return saved_page(first[0], first[1], tab.pinned, tab.history, false, tab.zoom_percent)
+  end
+  return nil if committed == "about:blank"
+  saved_page(committed, tab.title, tab.pinned, tab.history, tab.posted, tab.zoom_percent)
+end
+
+# The page at this address as the file keeps it, with its list of places; nil when the
+# address is not kept.
+def saved_page(committed : String, page_title : String, pinned : Bool, hist : TabHistory, posted : Bool, zoom : Int32) : SavedTab?
+  shown = session_page_url(committed)
+  return nil if shown.nil?
+  cur = hist.current
+  posted_now = posted
+  if c = cur
+    posted_now = true if c.posted
+  end
+  matches = false
+  if c = cur
+    matches = session_page_url(c.url) == shown
+  end
+  entries = [] of SavedEntry
+  index = 0
+  if hist.empty? || (!posted_now && !matches)
+    return nil if posted_now
+    entries << SavedEntry.new(shown, clean_title(page_title))
+  else
+    here = hist.index
+    index = -1
+    hist.entries.each_with_index do |e, i|
+      keep = i == here ? !posted_now : !e.posted
+      u = keep ? session_page_url(e.url) : nil
+      next if u.nil?
+      title = (i == here && e.title.empty?) ? page_title : e.title
+      entries << SavedEntry.new(u, clean_title(title))
+      index = entries.size - 1 if i <= here
+    end
+    return nil if index < 0
+    if entries.size > MAX_ENTRIES
+      start = window_start(entries.size, index)
+      entries = entries[start, MAX_ENTRIES]
+      index -= start
+    end
+  end
+  title = posted_now ? entries[index].title : clean_title(page_title)
+  SavedTab.new(entries[index].url, title, pinned, entries, index, zoom)
+end
+
+# A closed tab as the file keeps it, or nil when its address is not kept.
+def saved_closed_tab(t : ClosedTab) : SavedTab?
+  hist = TabHistory.new
+  hist.load(t.history, t.history_index)
+  s = saved_page(t.url, t.title, t.pinned, hist, t.posted, t.zoom)
+  h = t.half
+  return s if s.nil? || h.nil? || h.number == 0_i64
+  s.with_pair(h.number, h.right ? 0 : thousandths(h.share))
+end
+
+def thousandths(share : Float32) : Int32
+  (share * 1000_f32).round.to_i.clamp(1, 999)
+end
+
+# The tab with the mark of the pair it is half of.
+def with_mate(s : SavedTab, t : Tab) : SavedTab
+  p = t.pair
+  p ? s.with_pair(p.left.id.to_i64, t == p.left ? thousandths(p.share) : 0) : s
+end
+
+# The closed list as the file keeps it, the oldest first. Tabs and windows with nothing
+# the file may keep are left out.
+pub def saved_closed(list : Array(ClosedEntry)) : Array(SavedClosed)
+  out = [] of SavedClosed
+  list.reversed.each do |e|
+    if t = e.tab
+      if s = saved_closed_tab(t)
+        out << SavedClosed.new(ClosedKind::Tab, e.stamp, t.index, s, nil, e.closed_at)
+      end
+    elsif w = e.window
+      out << SavedClosed.new(ClosedKind::Window, e.stamp, 0, nil, SavedWindow.new(w.place, w.monitor, w.tabs, w.active), e.closed_at)
+    end
+  end
+  out
+end
+
+# One window's saved form, or nil for a window that is not kept (a private one).
+pub def saved_window(bw : BrowserWindow, read_place : Proc(BrowserWindow, Place?), monitors : Array(Monitor)) : SavedWindow?
+  return nil if bw.private?
+  tabs = [] of SavedTab
+  origin = [] of Int32
+  all = bw.tabs.tabs
+  all.each_with_index do |t, i|
+    if s = saved_tab(t)
+      tabs << with_mate(s, t)
+      origin << i
+    end
+  end
+  active_at = 0
+  active_id = bw.active_tab.id
+  all.each_with_index { |t, i| active_at = i if t.id == active_id }
+  if tabs.size > MAX_TABS
+    take = [] of Bool
+    tabs.size.times { take << false }
+    count = 0
+    tabs.each_with_index do |t, i|
+      if t.pinned && count < MAX_TABS
+        take[i] = true
+        count += 1
+      end
+    end
+    tabs.each_with_index do |t, i|
+      if !take[i] && count < MAX_TABS
+        take[i] = true
+        count += 1
+      end
+    end
+    # The tab shown is always kept: it takes the place of the last one kept.
+    ai = origin.index(active_at)
+    if ai && !take[ai]
+      j = tabs.size - 1
+      while j >= 0
+        if take[j] && j != ai
+          take[j] = false
+          break
+        end
+        j -= 1
+      end
+      take[ai] = true
+    end
+    kept = [] of SavedTab
+    kept_origin = [] of Int32
+    tabs.each_with_index do |t, i|
+      next unless take[i]
+      kept << t
+      kept_origin << origin[i]
+    end
+    tabs = kept
+    origin = kept_origin
+  end
+  active = 0
+  if !tabs.empty?
+    active = tabs.size - 1
+    origin.each_with_index do |o, i|
+      if o >= active_at
+        active = i
+        break
+      end
+    end
+  end
+  place = read_place.call(bw)
+  key : String? = nil
+  if pl = place
+    key = monitor_at(pl, monitors).key unless monitors.empty?
+  end
+  SavedWindow.new(place, key, tabs, active)
+end
+
+# What the session file keeps: the normal windows in the order given (at most MAX_WINDOWS,
+# the active one always among them; one with no tab to keep is left out), their tabs in
+# strip order, the recently closed list as it is. Nothing here reads a page's state, a draft, an address box or a share.
+pub def build_snapshot(windows : Array(BrowserWindow), active : BrowserWindow?, closed : Array(SavedClosed), seq : Int64, running : Bool, read_place : Proc(BrowserWindow, Place?), monitors : Array(Monitor)) : SessionData
+  normal = windows.select { |w| !w.private? }
+  chosen = normal
+  if normal.size > MAX_WINDOWS
+    chosen = normal[0, MAX_WINDOWS]
+    if a = active
+      if normal.includes?(a) && !chosen.includes?(a)
+        chosen[MAX_WINDOWS - 1] = a
+      end
+    end
+  end
+  saved = [] of SavedWindow
+  at = 0
+  chosen.each do |w|
+    # A window with no tab to keep is left out.
+    if s = saved_window(w, read_place, monitors)
+      next if s.tabs.empty?
+      at = saved.size if w == active
+      saved << s
+    end
+  end
+  SessionData.new(saved, at, closed, seq, running)
+end

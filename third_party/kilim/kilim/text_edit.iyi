@@ -1,0 +1,351 @@
+# Single-line text editing model. The cursor is a character index (not a byte), and moves
+# and deletes by graphemes: a flag or an accented letter is one step.
+
+module kilim/text_edit
+
+import std/indexable
+import kilim/canvas::{Canvas}
+import kilim/graphemes::*
+
+# One undoable edit: at index `at`, `removed` was replaced by `added`. `cursor` and `anchor`
+# are the caret and selection before it, so an undo restores them.
+class EditStep
+  property at : Int32
+  property removed : Array(Char)
+  property added : Array(Char)
+  getter cursor : Int32
+  getter anchor : Int32?
+  getter kind : Int32
+
+  def initialize(@at : Int32, @removed : Array(Char), @added : Array(Char), @cursor : Int32, @anchor : Int32?, @kind : Int32)
+  end
+end
+
+pub class TextEdit
+  getter cursor : Int32 = 0
+  getter anchor : Int32? = nil
+  # Counts changes to the text, so a widget can tell whether an event changed it.
+  getter version : Int32 = 0
+  # The last change as {from, old length, new length}; nil after set (all of it changed).
+  getter last_change : Tuple(Int32, Int32, Int32)? = nil
+
+  # Steps kept for undo; the oldest goes first.
+  pub UNDO_LIMIT = 200
+
+  # Step kinds: only steps of the same kind that touch each other merge into one.
+  KIND_OTHER = 0
+  KIND_TYPE  = 1
+  KIND_BACK  = 2
+  KIND_FWD   = 3
+
+  def initialize
+    @chars = [] of Char
+    @undo = [] of EditStep
+    @redo = [] of EditStep
+    # false after anything but an edit (a caret move, set, undo): the next edit starts a new step.
+    @merge = false
+  end
+
+  pub def text : String
+    join(0, @chars.size)
+  end
+
+  # Text to the left of the cursor.
+  pub def before_cursor : String
+    join(0, @cursor)
+  end
+
+  pub def size : Int32
+    @chars.size
+  end
+
+  pub def set(s : String) : Nil
+    @chars.clear
+    s.each_char { |ch| @chars << ch }
+    @cursor = @chars.size
+    @anchor = nil
+    @version += 1
+    @last_change = nil
+    # The steps refer to the old text.
+    @undo.clear
+    @redo.clear
+    @merge = false
+  end
+
+  pub def insert(s : String) : Nil
+    # An empty paste (nothing or no text on the clipboard) keeps the selection.
+    return if s.empty?
+    # One splice: inserting character by character is O(n²) for a large paste.
+    add = [] of Char
+    s.each_char { |ch| add << ch }
+    if sel = selection
+      replace(sel[0], sel[1], add, KIND_OTHER)
+    else
+      replace(@cursor, @cursor, add, add.size == 1 ? KIND_TYPE : KIND_OTHER)
+    end
+  end
+
+  pub def backspace : Nil
+    return if delete_selection
+    return if @cursor == 0
+    from = grapheme_before(@chars, @cursor)
+    from = @cursor - 1 if sign_by_sign?(@chars[from])
+    replace(from, @cursor, Array(Char).new, KIND_BACK)
+  end
+
+  # Scripts that type a syllable as a letter and its signs (Hebrew to Khmer, Hangul from
+  # jamo, Indic supplements): Backspace corrects the last sign, not the syllable.
+  def sign_by_sign?(ch : Char) : Bool
+    o = ch.ord
+    (o >= 0x590 && o < 0x1c80) || (o >= 0xa800 && o < 0xac00) || (o >= 0x11000 && o < 0x12000)
+  end
+
+  pub def delete : Nil
+    return if delete_selection
+    return if @cursor >= @chars.size
+    replace(@cursor, grapheme_after(@chars, @cursor), Array(Char).new, KIND_FWD)
+  end
+
+  # Takes back the last edit and restores the caret and selection from before it.
+  # false when there is nothing to undo.
+  pub def undo : Bool
+    st = @undo.pop?
+    return false unless st
+    @chars[st.at, st.added.size] = st.removed
+    changed(st.at, st.added.size, st.removed.size)
+    @cursor = st.cursor
+    @anchor = st.anchor
+    @redo << st
+    @merge = false
+    true
+  end
+
+  # Does the last undone edit again. false when there is nothing to redo.
+  pub def redo : Bool
+    st = @redo.pop?
+    return false unless st
+    @chars[st.at, st.removed.size] = st.added
+    changed(st.at, st.removed.size, st.added.size)
+    @cursor = st.at + st.added.size
+    @anchor = nil
+    @undo << st
+    @merge = false
+    true
+  end
+
+  # Every change to the text goes through here: characters [from, upto) become add and
+  # the step is recorded, merged into the last one when it continues it (a typed word,
+  # a run of Backspace or Delete).
+  def replace(from : Int32, upto : Int32, add : Array(Char), kind : Int32) : Nil
+    return if from == upto && add.empty?
+    removed = @chars[from, upto - from]
+    last = @undo.last?
+    if last && @merge && kind != KIND_OTHER && kind == last.kind && continues?(last, from, upto, add)
+      case kind
+      when KIND_TYPE
+        last.added.concat(add)
+      when KIND_BACK
+        last.removed = removed + last.removed
+        last.at = from
+      else
+        last.removed.concat(removed)
+      end
+    else
+      @undo << EditStep.new(from, removed, add, @cursor, @anchor, kind)
+      @undo.shift if @undo.size > UNDO_LIMIT
+    end
+    @redo.clear
+    @chars[from, upto - from] = add
+    changed(from, upto - from, add.size)
+    @cursor = from + add.size
+    @anchor = nil
+    @merge = true
+  end
+
+  def changed(from : Int32, old_len : Int32, new_len : Int32) : Nil
+    @version += 1
+    @last_change = {from, old_len, new_len}
+  end
+
+  # Whether an edit of the same kind at [from, upto) carries on step `last`.
+  def continues?(last : EditStep, from : Int32, upto : Int32, add : Array(Char)) : Bool
+    case last.kind
+    when KIND_TYPE
+      # A word ends at the first character typed after a space.
+      return false if last.added.last.whitespace? && !add[0].whitespace?
+      from == last.at + last.added.size
+    when KIND_BACK
+      upto == last.at
+    else
+      from == last.at
+    end
+  end
+
+  # (start, end) with start < end; nil when nothing is selected.
+  pub def selection : Tuple(Int32, Int32)?
+    if a = @anchor
+      return nil if a == @cursor
+      return a < @cursor ? {a, @cursor} : {@cursor, a}
+    end
+    nil
+  end
+
+  pub def selected_text : String
+    if s = selection
+      return join(s[0], s[1])
+    end
+    ""
+  end
+
+  # The start of the grapheme that ends at i.
+  pub def before(i : Int32) : Int32
+    grapheme_before(@chars, i)
+  end
+
+  # Text of the first n characters.
+  pub def prefix(n : Int32) : String
+    join(0, n)
+  end
+
+  # Moves the cursor; with `grow` the selection grows from where it started.
+  pub def move_to(i : Int32, grow : Bool) : Nil
+    @merge = false
+    i = 0 if i < 0
+    i = @chars.size if i > @chars.size
+    i = grapheme_floor(@chars, i)
+    if grow
+      @anchor = @cursor if @anchor.nil?
+    else
+      @anchor = nil
+    end
+    @cursor = i
+  end
+
+  pub def select_all : Nil
+    @merge = false
+    @anchor = 0
+    @cursor = @chars.size
+  end
+
+  pub def delete_selection : Bool
+    s = selection
+    @anchor = nil unless s
+    return false unless s
+    replace(s[0], s[1], Array(Char).new, KIND_OTHER)
+    true
+  end
+
+  # Without Shift, a selection collapses to its near edge instead of moving.
+  pub def left(grow : Bool = false) : Nil
+    if !grow && (s = selection)
+      move_to(s[0], false)
+    else
+      move_to(grapheme_before(@chars, @cursor), grow)
+    end
+  end
+
+  pub def right(grow : Bool = false) : Nil
+    if !grow && (s = selection)
+      move_to(s[1], false)
+    else
+      move_to(grapheme_after(@chars, @cursor), grow)
+    end
+  end
+
+  pub def home(grow : Bool = false) : Nil
+    move_to(0, grow)
+  end
+
+  pub def end_(grow : Bool = false) : Nil
+    move_to(@chars.size, grow)
+  end
+
+  # To the start of the word before the cursor (spaces and punctuation in between are skipped).
+  pub def word_left(grow : Bool = false) : Nil
+    i = skip_left(@cursor) { |ch| !word_char?(ch) }
+    move_to(skip_left(i) { |ch| word_char?(ch) }, grow)
+  end
+
+  # To the end of the word after the cursor.
+  pub def word_right(grow : Bool = false) : Nil
+    i = skip_right(@cursor) { |ch| !word_char?(ch) }
+    move_to(skip_right(i) { |ch| word_char?(ch) }, grow)
+  end
+
+  # Left from i over the graphemes whose first character passes.
+  def skip_left(i : Int32, & : Char -> Bool) : Int32
+    while i > 0
+      j = grapheme_before(@chars, i)
+      break unless yield @chars[j]
+      i = j
+    end
+    i
+  end
+
+  def skip_right(i : Int32, & : Char -> Bool) : Int32
+    while i < @chars.size && yield @chars[i]
+      i = grapheme_after(@chars, i)
+    end
+    i
+  end
+
+  # Selects the run around index i whose characters are all of one kind: a word, spaces,
+  # one line break, or other characters (a double-click). Past the end: the last run.
+  pub def select_word(i : Int32) : Nil
+    n = @chars.size
+    return move_to(0, false) if n == 0
+    i = n - 1 if i >= n
+    i = 0 if i < 0
+    i = grapheme_floor(@chars, i)
+    kind = char_kind(@chars[i])
+    a = i
+    b = grapheme_after(@chars, i)
+    # A line break is a run of its own: a double-click on an empty line selects only it.
+    unless kind == 2
+      a = skip_left(a) { |ch| char_kind(ch) == kind }
+      b = skip_right(b) { |ch| char_kind(ch) == kind }
+    end
+    @anchor = a
+    @cursor = b
+    @merge = false
+  end
+
+  # 0 word, 1 space, 2 line break, 3 other.
+  def char_kind(ch : Char) : Int32
+    return 2 if ch == '\n'
+    return 1 if ch.whitespace?
+    word_char?(ch) ? 0 : 3
+  end
+
+  # shortcut: iyi's Char#letter? and #alphanumeric? know only ASCII, so every non-ASCII
+  # character outside the common punctuation blocks counts as a word character (Turkish,
+  # accented and other letters work; rarer symbols do too). Use a real Unicode letter test once iyi has one.
+  def word_char?(ch : Char) : Bool
+    return true if ch.alphanumeric? || ch == '_'
+    o = ch.ord
+    return false if o < 0x80
+    return false if ch.whitespace?
+    # Latin-1 punctuation and symbols, General Punctuation, CJK punctuation.
+    return false if (o >= 0xa0 && o <= 0xbf) || o == 0xd7 || o == 0xf7
+    return false if (o >= 0x2000 && o <= 0x206f) || (o >= 0x3000 && o <= 0x303f)
+    true
+  end
+
+  # The index in [from, upto] whose x, measured from the character at from, is nearest x.
+  pub def index_near(c : Canvas, from : Int32, upto : Int32, x : Float32) : Int32
+    i = last_fit(@chars, from, upto) { |k| c.measure(join(from, k)).w <= x }
+    return i if i >= upto
+    k = grapheme_after(@chars, i)
+    x - c.measure(join(from, i)).w < c.measure(join(from, k)).w - x ? i : k
+  end
+
+  # Text of characters [from, upto).
+  pub def join(from : Int32, upto : Int32) : String
+    chars_between(@chars, from, upto)
+  end
+
+  @chars : Array(Char)
+  @undo : Array(EditStep)
+  @redo : Array(EditStep)
+  @merge : Bool
+end

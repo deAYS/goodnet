@@ -1,0 +1,334 @@
+# The suggester with a store that answers when the test says: memory rows come at once; an
+# answer for an older text is dropped and the newest is delivered; before the store opens there
+# are no history rows and Enter's row follows the rules; the search row is named for the
+# engine; titles are plain text of at most 100 characters; typing in a private window changes
+# no counter of the store; inline completion follows its rules; an address removed from history
+# comes back with a new visit to it. Prints `suggester ok` and exits 0, or the reason and 1.
+
+module tests/suggest/suggester_test
+
+import std/time::{Time}
+import src/search/engines::{Engine, ENGINES}
+import src/store/bookmarks::{Bookmarks}
+import src/store/history_store::{HistoryStore, HistoryRow, Frecency, QueryMode}
+import src/suggest/ranker::{Row, RowKind, TITLE_SHOWN, inline_completion, matched_ranges, clean_title}
+import src/suggest/suggester::{Suggester}
+import src/tabs/tab::{Tab}
+import tests/support/store_rig::{NOW, expect, wait, settle}
+import tests/support/suggest_rig::{World, describe, described}
+
+class FakeStore < HistoryStore
+  getter asked : Array(String) = [] of String
+  @waiting : Array(Proc(Int32, Array(HistoryRow), Array(Frecency), Nil)) = [] of Proc(Int32, Array(HistoryRow), Array(Frecency), Nil)
+  @extra : Array(Array(String)) = [] of Array(String)
+
+  def initialize
+    super("")
+  end
+
+  pub def query(text : String, mode : QueryMode, extra : Array(String), &done : Int32, Array(HistoryRow), Array(Frecency) -> Nil) : Int32
+    @asked << text
+    @extra << extra
+    @waiting << done
+    @waiting.size
+  end
+
+  pub def extra_of(request : Int32) : Array(String)
+    @extra[request - 1]
+  end
+
+  pub def answer(request : Int32, rows : Array(HistoryRow), asked : Array(Frecency) = [] of Frecency) : Nil
+    @waiting[request - 1].call(request, rows, asked)
+  end
+end
+
+def history(url : String, title : String, group : Int32, frecency : Float64, host_visits : Int32 = 1) : HistoryRow
+  HistoryRow.new(1_i64, url, title, group, frecency, 1, 0, host_visits, NOW)
+end
+
+def suggester_over(store : HistoryStore, tabs : Array(Tab), bookmarks : Bookmarks, engine : Engine = ENGINES[0]) : Suggester
+  Suggester.new(-> { tabs }, bookmarks, store, -> { engine })
+end
+
+def check_stale : Nil
+  store = FakeStore.new
+  bookmarks = Bookmarks.new
+  bookmarks.add("https://gx.test/", "Gx")
+  tabs = [Tab.new(1, "https://gi.test/", nil, false)]
+  s = suggester_over(store, tabs, bookmarks)
+  delivered = [] of Array(Row)
+  s.on_rows { |r| delivered << r; nil }
+  first = s.update("gx")
+  expect(described(first) == ["Bookmark https://gx.test/", "Search"], "memory rows at once: #{described(first)}")
+  expect(s.request == 1 && store.asked == ["gx"], "the first request: #{s.request} #{store.asked}")
+  second = s.update("gi")
+  expect(s.request == 2 && store.asked == ["gx", "gi"], "the second request")
+  expect(store.extra_of(2).includes?("https://gi.test/") && !store.extra_of(2).includes?("https://gx.test/"), "the addresses asked about: #{store.extra_of(2)}")
+  store.answer(1, [history("https://g1.test/", "Old", 2, 3.0)])
+  expect(delivered.empty?, "the answer for request 1 was delivered after request 2")
+  store.answer(2, [history("https://gi-docs.test/", "Docs", 2, 3.0, 5)], [Frecency.new("https://gi.test/", 4.0, 4)])
+  expect(delivered.size == 1, "the answer for request 2 was delivered #{delivered.size} times")
+  got = described(delivered[0])
+  expect(got.first(2) == ["Tab https://gi.test/", "History https://gi-docs.test/"] && got.last == "Search", "the delivered rows: #{got}")
+  expect(delivered[0][0].score == 4.0 * 1.25 && delivered[0][0].host_visits == 4, "the tab's frecency came from the answer: #{delivered[0][0].score}")
+  # A later answer of an older request, after the newest was delivered, is dropped too.
+  store.answer(1, [history("https://g1.test/", "Old", 2, 3.0)])
+  expect(delivered.size == 1, "a late answer was delivered")
+  puts "stale answers are dropped and the newest is delivered"
+end
+
+# Enter acts on what the user could see: the rows of the last update, replaced by the store's
+# answer once it came, never by an older request's.
+def check_latest : Nil
+  store = FakeStore.new
+  s = suggester_over(store, [] of Tab, Bookmarks.new)
+  expect(s.latest.empty?, "rows before any typing")
+  s.on_rows { |_r| nil }
+  first = s.update("gi")
+  expect(described(s.latest) == described(first) && described(first) == ["Search"], "latest after update: #{described(s.latest)}")
+  s.update("git")
+  store.answer(1, [history("https://git.test/", "Git", 2, 3.0)])
+  expect(described(s.latest) == ["Search"], "an old answer changed what Enter opens: #{described(s.latest)}")
+  store.answer(2, [history("https://git.test/", "Git", 2, 3.0)])
+  expect(described(s.latest) == ["History https://git.test/", "Search"], "the answer did not become the latest rows: #{described(s.latest)}")
+  s.update("   ")
+  expect(s.latest.empty?, "blank text left rows")
+  puts "the latest rows are the ones the user could see"
+end
+
+# The store knows an address by its exact text, so both forms of each address are asked
+# about, once for a tab and a bookmark that are one address; the answer for either form counts.
+def check_extra_forms : Nil
+  store = FakeStore.new
+  bookmarks = Bookmarks.new
+  bookmarks.add("https://ex.test", "Ex")
+  s = suggester_over(store, [Tab.new(1, "https://ex.test/", nil, false)], bookmarks)
+  delivered = [] of Array(Row)
+  s.on_rows { |r| delivered << r; nil }
+  s.update("ex")
+  expect(store.extra_of(1) == ["https://ex.test", "https://ex.test/"], "the addresses asked about: #{store.extra_of(1)}")
+  store.answer(1, [] of HistoryRow, [Frecency.new("https://ex.test/", 5.0, 3)])
+  expect(delivered.size == 1 && delivered[0][0].score == 5.0 * 1.25 * 1.5, "the frecency of the other form was lost: #{delivered[0][0].score}")
+  puts "both forms of an address are asked about and matched"
+end
+
+# A one-word host is known from an open tab this window may offer, a bookmark, or a visited
+# address the newest answer found.
+def check_known_host : Nil
+  w = World.new("suggest-known")
+  w.bookmark("Wiki", "https://wikihost/")
+  w.tab("https://tabhost:8080/x", "T")
+  w.tab("https://privhost/", "P", true)
+  w.tab("https://agenthost/", "A", false, true)
+  w.visit("https://visitedhost/deep", "V", 2)
+  s = w.suggester
+  expect(s.known_host?("wikihost") && s.known_host?("tabhost"), "a bookmark or a tab host was not known")
+  expect(!s.known_host?("privhost") && !s.known_host?("agenthost") && !s.known_host?("nohost"), "a private tab, an agent tab or no host was known")
+  expect(!s.known_host?("visitedhost"), "a visited host was known before it was asked about")
+  w.rows("visitedhost")
+  expect(s.known_host?("visitedhost"), "a visited host was not known after its rows came")
+  w.close
+  w = World.new("suggest-known-private")
+  w.private_window = true
+  w.tab("https://privhost/", "P", true)
+  expect(w.suggester.known_host?("privhost"), "a private window did not know its own tab's host")
+  w.close
+  puts "known hosts come from tabs, bookmarks and visited addresses"
+end
+
+# The cost of one key over 5,000 bookmarks: printed, with a ceiling at 10 times the budget.
+def check_many_bookmarks : Nil
+  budget_ms = 5
+  bookmarks = Bookmarks.new
+  5000.times { |i| bookmarks.add("https://site#{i}.test/page/#{i}", "Bookmark number #{i} of the list") }
+  s = suggester_over(FakeStore.new, [] of Tab, bookmarks)
+  s.update("number 4")
+  times = [] of Int64
+  ["number 49", "site4", "bookmark number 4999", "list 4998", "number 1234"].each do |text|
+    started = Time.monotonic
+    rows = s.update(text)
+    times << (Time.monotonic - started).total_milliseconds.to_i64
+    expect(!rows.empty?, "no rows for #{text}")
+  end
+  worst = times.max
+  puts "5,000 bookmarks: #{times.join(", ")} ms a key (budget #{budget_ms} ms, ceiling #{budget_ms * 10} ms)"
+  expect(worst <= budget_ms * 10, "a key took #{worst} ms over 5,000 bookmarks")
+  # A change shows at once: the cache is dropped.
+  bookmarks.add("https://fresh.test/", "Brand new entry")
+  fresh = described(s.update("brand"))
+  expect(fresh.includes?("Bookmark https://fresh.test/"), "a new bookmark was not offered: #{fresh}")
+  puts "a key over 5,000 bookmarks stays within the ceiling"
+end
+
+def check_before_open : Nil
+  store = HistoryStore.new("")
+  s = suggester_over(store, [Tab.new(1, "https://open.test/", nil, false)], Bookmarks.new)
+  calls = [] of Int32
+  s.on_rows { |_r| calls << 1; nil }
+  rows = s.update("op")
+  expect(described(rows) == ["Tab https://open.test/", "Search"], "before the store opens: #{described(rows)}")
+  rows = s.update("open.test")
+  expect(described(rows) == ["Tab https://open.test/"], "an address before the store opens: #{described(rows)}")
+  rows = s.update("zzz.test")
+  expect(described(rows) == ["GoTo https://zzz.test"], "an unknown address: #{described(rows)}")
+  expect(calls.empty?, "an empty answer was delivered as a change")
+  expect(s.update("   ").empty? && s.update("").empty?, "blank text has rows")
+  puts "no history rows before the store opens; Enter's row follows the rules"
+end
+
+def check_engine_and_titles : Nil
+  store = FakeStore.new
+  bookmarks = Bookmarks.new
+  long = "T" * 300
+  bookmarks.add("https://long.test/", long)
+  bookmarks.add("https://plain.test/", "Tab" + "\u0001" + "bed" + "\n" + "title")
+  tabs = [] of Tab
+  bing = ENGINES[2]
+  s = suggester_over(store, tabs, bookmarks, bing)
+  rows = s.update("long")
+  expect(rows.first.kind == RowKind::Bookmark && rows.first.title.size == TITLE_SHOWN, "a title of 300 characters is #{rows.first.title.size} long")
+  expect(rows.last.kind == RowKind::Search && rows.last.engine == "Bing" && rows.last.url == "https://www.bing.com/search?q=long", "the search row is named for the engine: #{rows.last.engine.inspect}")
+  rows = s.update("plain")
+  expect(rows.first.title == "Tabbedtitle", "control characters are removed: #{rows.first.title.inspect}")
+  expect(clean_title("a\tb\u007Fc") == "abc", "clean_title")
+  expect(clean_title("é" * 150).size == TITLE_SHOWN, "a long title of letters above ASCII")
+  puts "the search row names its engine; titles are plain and at most #{TITLE_SHOWN} characters"
+end
+
+def check_private_counters : Nil
+  w = World.new("suggest-private")
+  w.private_window = true
+  w.visit("https://pv.test/", "PV", 3)
+  before = w.store.stats
+  s = w.suggester
+  "pv.test".chars.each_with_index do |_c, i|
+    rows = w.rows("pv.test"[0, i + 1])
+    # The history answers a private window all the same.
+    expect(described(rows).includes?("History https://pv.test/"), "no history row for #{"pv.test"[0, i + 1]}: #{described(rows)}") if i >= 1
+  end
+  settle(100)
+  after = w.store.stats
+  expect(before.urls == after.urls && before.visits == after.visits && before.downloads == after.downloads, "typing changed the store: #{before.visits} to #{after.visits}")
+  w.close
+  puts "typed text in a private window changes no counter of the store"
+end
+
+def check_completion : Nil
+  host = Row.new(RowKind::History, "GitHub", "https://github.com/", nil, 2, 3.0, [] of Tuple(Int32, Int32), nil, nil, 2)
+  www = Row.new(RowKind::History, "Google", "https://www.google.com/", nil, 2, 3.0, [] of Tuple(Int32, Int32), nil, nil, 5)
+  expect(inline_completion("git", host, true, false) == "github.com", "git: #{inline_completion("git", host, true, false).inspect}")
+  expect(inline_completion("Git", host, true, false) == "Github.com", "the typed case is kept")
+  expect(inline_completion("git", host, false, false).nil?, "completed after a paste or Backspace")
+  expect(inline_completion("git", host, true, true).nil?, "completed after it was turned off")
+  expect(inline_completion("github.com", host, true, false).nil?, "completed a whole host")
+  expect(inline_completion("https://git", host, true, false) == "https://github.com", "with a scheme")
+  expect(inline_completion("goo", www, true, false) == "google.com", "a www. host answers without it: #{inline_completion("goo", www, true, false).inspect}")
+  expect(inline_completion("www.go", www, true, false) == "www.google.com", "with www.")
+  expect(inline_completion("www.git", host, true, false).nil?, "www. on a host that has none")
+  once = Row.new(RowKind::History, "GitHub", "https://github.com/", nil, 2, 3.0, [] of Tuple(Int32, Int32), nil, nil, 1)
+  expect(inline_completion("git", once, true, false).nil?, "a host visited once")
+  word = Row.new(RowKind::History, "Docs", "https://docs.test/git", nil, 3, 3.0, [] of Tuple(Int32, Int32), nil, nil, 9)
+  expect(inline_completion("git", word, true, false).nil?, "a row that is not a host prefix")
+  search = Row.new(RowKind::Search, "git", "https://duckduckgo.com/?q=git", nil, 0, 0.0)
+  expect(inline_completion("git", search, true, false).nil? && inline_completion("git", nil, true, false).nil?, "no host row")
+  expect(inline_completion("git hub", host, true, false).nil?, "text with a space")
+  puts "inline completion follows its rules"
+end
+
+# A host visited twice with a tab open on it: the tab row that replaced the history row carries
+# the host's visits, so the box still fills the host in. Both for the tab at the visited address
+# and for a tab on another page of the host, whose own address the store has no visit of.
+def check_tab_completion : Nil
+  [["https://github.com/", "https://github.com/"], ["https://github.com/issues", "https://github.com/"]].each do |pair|
+    store = FakeStore.new
+    tabs = [Tab.new(1, pair[0], nil, false)]
+    s = suggester_over(store, tabs, Bookmarks.new)
+    delivered = [] of Array(Row)
+    s.on_rows { |r| delivered << r; nil }
+    s.update("git")
+    store.answer(1, [history("https://github.com/", "GitHub", 2, 3.0, 2)], [Frecency.new("https://github.com/", 3.0, 2), Frecency.new("https://github.com", 0.0, 0)])
+    expect(delivered.size == 1, "no answer delivered for the tab at #{pair[0]}")
+    first = delivered[0][0]
+    expect((pair[0] != pair[1] || first.kind == RowKind::SwitchTab) && first.host_visits >= 2, "the first row is #{first.kind} with #{first.host_visits} host visits")
+    expect(inline_completion("git", first, true, false) == "github.com", "the tab at #{pair[0]} fills in #{inline_completion("git", first, true, false).inspect}")
+  end
+  puts "an open tab on a host visited twice still fills the host in"
+end
+
+# A user name in an address that poses as a host: it neither matches as one, nor fills in, nor shows,
+# in an open tab or a bookmark; the row still opens the whole address.
+def check_user_name : Nil
+  lure = "https://www.google.com:x@evil.example/"
+  store = FakeStore.new
+  marks = Bookmarks.new
+  marks.add("https://google.com@evil.example/marked", "")
+  s = suggester_over(store, [Tab.new(1, lure, nil, false)], marks)
+  delivered = [] of Array(Row)
+  s.on_rows { |r| delivered << r; nil }
+  s.update("google")
+  store.answer(1, [history("https://www.google.com/", "Google", 2, 3.0, 9)], [Frecency.new(lure, 0.0, 0)])
+  rows = delivered.last
+  expect(!described(rows).any? { |d| d.includes?("evil") }, "typed google offers #{described(rows)}")
+  rows.each { |r| expect((inline_completion("google", r, true, false) || "").index("evil").nil?, "google fills in #{inline_completion("google", r, true, false).inspect}") }
+  s.update("evil")
+  store.answer(2, [] of HistoryRow, [] of Frecency)
+  rows = delivered.last
+  titles = rows.map { |r| r.title }
+  expect(titles.includes?("https://evil.example/") && titles.includes?("https://evil.example/marked"), "the rows are titled #{titles}")
+  expect(rows.any? { |r| r.url == lure } && rows.any? { |r| r.url == "https://google.com@evil.example/marked" }, "the rows open #{described(rows)}")
+  puts "a user name in an address is no host, fills nothing in and is not shown"
+end
+
+def check_matched : Nil
+  expect(matched_ranges("git", "Using git well") == [{6, 3}], "a word start: #{matched_ranges("git", "Using git well")}")
+  expect(matched_ranges("ing", "Using git well") == [{2, 3}], "a piece: #{matched_ranges("ing", "Using git well")}")
+  expect(matched_ranges("zz", "Using git well").empty? && matched_ranges("", "x").empty?, "no match")
+  expect(matched_ranges("ÜBER", "Das über Ding") == [{4, 4}], "a capital above ASCII: #{matched_ranges("ÜBER", "Das über Ding")}")
+  puts "matched letters are found by character"
+end
+
+# An address removed from history is not brought back by an answer the store began before the
+# removal; a new visit to it ends that, and a detached suggester is told nothing more.
+def check_removed_then_visited : Nil
+  store = FakeStore.new
+  s = suggester_over(store, [] of Tab, Bookmarks.new)
+  delivered = [] of Array(Row)
+  s.on_rows { |r| delivered << r; nil }
+  gx = "https://gx.test/page"
+  s.update("gx")
+  s.remove(gx) { |_ok| nil }
+  store.answer(1, [history(gx, "Gx page", 2, 3.0), history("https://gx.test/other", "Gx other", 3, 2.0)])
+  expect(delivered.size == 1 && !described(delivered[0]).includes?("History #{gx}") && described(delivered[0]).includes?("History https://gx.test/other"), "a removed address came back: #{described(delivered[0])}")
+  s.visited(gx + "/")
+  s.update("gx")
+  store.answer(2, [history(gx, "Gx page", 2, 3.0)])
+  expect(delivered.size == 2 && described(delivered[1]).includes?("History #{gx}"), "a visited address stayed hidden: #{described(delivered[1])}")
+  # Another address's visit does not bring it back.
+  s.remove(gx) { |_ok| nil }
+  s.visited("https://gx.test/other")
+  s.update("gx")
+  store.answer(3, [history(gx, "Gx page", 2, 3.0)])
+  expect(delivered.size == 3 && !described(delivered[2]).includes?("History #{gx}"), "a visit to another address brought it back: #{described(delivered[2])}")
+  s.detach
+  puts "a new visit to a removed address ends its removal"
+end
+
+def main : Int32
+  check_stale
+  check_removed_then_visited
+  check_latest
+  check_extra_forms
+  check_known_host
+  check_many_bookmarks
+  check_before_open
+  check_engine_and_titles
+  check_private_counters
+  check_completion
+  check_tab_completion
+  check_user_name
+  check_matched
+  puts "suggester ok"
+  0
+end
+
+exit main

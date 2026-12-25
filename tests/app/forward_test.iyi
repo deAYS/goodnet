@@ -1,0 +1,151 @@
+# What the running goodnet does with a second start's request, in real windows with a
+# recording fronter and restorer (nothing is brought forward). An address opens a new
+# active tab in the window used last; whether the window may come to the front reaches the
+# fronter; with only private windows a new normal window takes the address and no private
+# window gains a tab; a minimised target is restored and not activated; six messages in
+# 10 s open five tabs; an empty or refused request opens nothing and still calls the
+# fronter; with every window closing the request is ignored. Prints `forward ok` and
+# exits 0, or the reason and 1.
+
+module tests/app/forward_test
+
+import std/dir::{Dir}
+import std/process::{Process}
+import std/random::{Random}
+import github.com/tuntii/kilim/kilim/win_window::{WinApp}
+import github.com/tuntii/kilim/kilim/win32::{WM_ACTIVATE, WM_SIZE}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/app/placement::{Place}
+import src/app/launch::{Forward, LaunchRequest}
+import src/app/single_instance::{SingleInstance, Outcome}
+import src/frame/palette::{ThemeChoice}
+import src/tabs/tab_events::{WindowKind}
+
+SIZE_MINIMIZED = 1_u64
+
+def fail(why : String) : NoReturn
+  puts "forward FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def pump(times : Int32 = 4) : Nil
+  times.times do
+    WinApp.step
+    sleep(5)
+  end
+end
+
+def tabs_of(bw : BrowserWindow) : Int32
+  bw.tabs.tabs.size
+end
+
+def make_app(dir : String, name : String) : GoodnetApp
+  app = GoodnetApp.new(File.join(dir, name), ThemeChoice::Light, -> { false }, state_path: File.join(dir, "#{name}.json"))
+  app.place_applier = ->(_bw : BrowserWindow, _p : Place) { nil }
+  app
+end
+
+def main : Int32
+  dir = File.join(Dir.tempdir, "goodnet-forward-#{Random.rand(1_000_000_000)}")
+  Dir.mkdir_p(dir)
+  app = make_app(dir, "a")
+  fronted = [] of Tuple(Int32, Bool)
+  restored = [] of Int32
+  app.fronter = ->(bw : BrowserWindow, front : Bool) { fronted << {bw.id, front}; nil }
+  app.restorer = ->(bw : BrowserWindow) { restored << bw.id; nil }
+
+  one = app.open
+  two = app.open
+  two.message(WM_ACTIVATE, 1_u64, 0_i64)
+  one_tabs = tabs_of(one)
+  two_tabs = tabs_of(two)
+
+  # An address opens in a new active tab of the window used last.
+  app.forwarded(Forward.new("https://gn.test/a", false))
+  expect(tabs_of(two) == two_tabs + 1 && tabs_of(one) == one_tabs, "the address did not open one tab in the window used last")
+  expect(two.active_tab.url == "https://gn.test/a", "the new tab is not active: #{two.active_tab.url.inspect}")
+  expect(fronted == [{two.id, false}], "the fronter got #{fronted.inspect} for a message that may not front")
+  app.forwarded(Forward.new("https://gn.test/b", true))
+  expect(fronted.last == {two.id, true}, "the fronter was not told it may front")
+  expect(tabs_of(two) == two_tabs + 2, "the second address did not open a tab")
+  puts "address: a new active tab in the window used last, front flag passed on"
+
+  # Nothing to open still brings the window up.
+  count = fronted.size
+  tabs = tabs_of(two)
+  app.forwarded(Forward.new(nil, false))
+  app.forwarded(Forward.new(nil, true))
+  expect(tabs_of(two) == tabs && fronted.size == count + 2, "an empty request opened a tab or skipped the fronter")
+  puts "empty: no tab, fronter called"
+
+  # A minimised window is restored and not activated.
+  one.message(WM_ACTIVATE, 1_u64, 0_i64)
+  one.message(WM_SIZE, SIZE_MINIMIZED, 0_i64)
+  expect(one.minimized?, "the window did not count as minimised")
+  tabs = tabs_of(one)
+  app.forwarded(Forward.new("https://gn.test/min", false))
+  expect(restored == [one.id], "the minimised window was not restored: #{restored.inspect}")
+  expect(tabs_of(one) == tabs + 1, "the minimised window got no tab")
+  one.message(WM_SIZE, 0_u64, 0_i64)
+  puts "minimised: restored through the seam"
+
+  # Six in ten seconds: five tabs, through the real message.
+  server = SingleInstance.new("f#{Process.pid}")
+  expect(server.begin(LaunchRequest.new(nil), false, 100) == Outcome::First, "the instance was not first")
+  expect(app.serve(server), "the app could not serve")
+  sender = SingleInstance.new("f#{Process.pid}")
+  host = app.last_active || two
+  tabs = tabs_of(host)
+  fronts = fronted.size
+  6.times { |i| sender.forward(Forward.new("https://gn.test/r#{i}"), 500) }
+  pump
+  expect(tabs_of(host) == tabs + 5, "#{tabs_of(host) - tabs} tabs from 6 quick messages, want 5")
+  expect(fronted.size == fronts + 6 && fronted.last == {host.id, false}, "the dropped message did not flash the window: #{fronted.size - fronts} calls")
+  server.stop
+  puts "rate: 6 messages, 5 tabs, the dropped one flashes"
+
+  # Only private windows: a new normal window takes the address.
+  app2 = make_app(dir, "b")
+  seen2 = [] of Int32
+  app2.fronter = ->(bw : BrowserWindow, _front : Bool) { seen2 << bw.id; nil }
+  app2.restorer = ->(_bw : BrowserWindow) { nil }
+  priv = app2.open(nil, WindowKind::Private)
+  priv.message(WM_ACTIVATE, 1_u64, 0_i64)
+  ptabs = tabs_of(priv)
+  expect(app2.normal_windows.empty?, "the second app has a normal window")
+  app2.forwarded(Forward.new("https://gn.test/p", false))
+  expect(app2.normal_windows.size == 1, "no normal window opened for the address")
+  expect(tabs_of(priv) == ptabs, "a private window gained a tab")
+  expect(tabs_of(app2.normal_windows[0]) == 1 && app2.normal_windows[0].active_tab.url == "https://gn.test/p", "the new normal window has not got the address")
+  expect(seen2 == [app2.normal_windows[0].id], "the fronter was not given the new window")
+  puts "private only: a new normal window, no private tab"
+
+  # Every window closing: nothing happens.
+  app3 = make_app(dir, "c")
+  seen3 = [] of Int32
+  app3.fronter = ->(bw : BrowserWindow, _front : Bool) { seen3 << bw.id; nil }
+  last = app3.open
+  last.shut_down
+  app3.forwarded(Forward.new("https://gn.test/x", true))
+  expect(seen3.empty? && app3.window_count == 1 && tabs_of(last) <= 1, "a request was served by a closing window")
+  puts "closing: ignored"
+
+  [app, app2, app3].each { |a| a.live.each { |w| w.window.close } }
+  last.window.close
+  tries = 0
+  while Dir.exists?(dir) && tries < 40
+    Process.run("cmd.exe", ["/c", "rd", "/s", "/q", dir])
+    sleep(250) if Dir.exists?(dir)
+    tries += 1
+  end
+  puts "temp folder left behind: #{dir}" if Dir.exists?(dir)
+  puts "forward ok"
+  0
+end
+
+exit main

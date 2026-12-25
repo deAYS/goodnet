@@ -1,0 +1,125 @@
+# The Linux file dialogs without a desktop: D-Bus messages against the bytes GLib writes,
+# and what zenity and kdialog are started with. Pure functions, run on every platform.
+
+module test/linux_dialogs_test
+
+import kilim/dbus::*
+import kilim/file_dialog::{FileAsk, FileRequest, file_types}
+import kilim/linux_dialogs::{portal_call, portal_answer, zenity_args, kdialog_args}
+import kilim/testing::*
+
+# The body of OpenFile("x11:600001", "Resim seç", {handle_token, multiple, filters, current_folder}).
+OPEN_MANY = "0a0000007831313a36303030303100000a000000526573696d207365c3a70000f0000000000000000c00000068616e64
+6c655f746f6b656e00017300050000006b696c696d000000080000006d756c7469706c65000162000100000000000000
+0700000066696c74657273000961287361287573292900006a0000000000000008000000526573696d6c657200000000
+2f00000000000000000000000e0000002a2e5b70505d5b6e4e5d5b67475d0000000000000e0000002a2e5b6a4a5d5b70
+505d5b67475d00000d00000054c3bc6d20646f7379616c61720000000a00000000000000010000002a00000000000000
+0e00000063757272656e745f666f6c6465720002617900000c0000002f746d702fc3a7c4b1c49f00"
+
+# Response(0, {choices, x, uris, current_filter, writable}); x is of type (ya{sv}ad).
+RESPONSE = "6c0401010c0100004d000000a900000007017300040000003a312e340000000001016f00310000002f6f72672f667265
+656465736b746f702f706f7274616c2f6465736b746f702f726571756573742f315f392f6b696c696d00000000000000
+020173001e0000006f72672e667265656465736b746f702e706f7274616c2e5265717565737400000601730004000000
+3a312e3900000000080167000675617b73767d00000000000301730008000000526573706f6e73650000000000000000
+00000000040100000700000063686f696365730005612873732900000e00000001000000610000000100000062000000
+0100000078000a2879617b73767d61642900000000000000070000000c000000010000006b00016e0000feff08000000
+000000000000f83f040000007572697300026173000000002e0000001a00000066696c653a2f2f2f746d702f25433525
+3946253230612e706e6700000900000066696c653a2f2f2f62000000000000000e00000063757272656e745f66696c74
+657200082873612875732929000000000d00000054c3bc6d20646f7379616c61720000000a0000000000000001000000
+2a00000000000000080000007772697461626c650001620001000000"
+
+# org.freedesktop.DBus.Error.ServiceUnknown("no"), answering call 5.
+FAILED = "6c03010107000000030000005800000004017300290000006f72672e667265656465736b746f702e444275732e457272
+6f722e53657276696365556e6b6e6f776e0000000000000006017300040000003a312e39000000000801670001730000
+0501750005000000020000006e6f00"
+
+def unhex(s : String) : Array(UInt8)
+  bytes = [] of UInt8
+  high = -1
+  s.each_char do |c|
+    next if c == '\n'
+    d = c <= '9' ? c.ord - '0'.ord : c.ord - 'a'.ord + 10
+    if high < 0
+      high = d
+    else
+      bytes << (high * 16 + d).to_u8
+      high = -1
+    end
+  end
+  bytes
+end
+
+def request(ask : FileAsk, types : Hash(String, Array(String)) = {} of String => Array(String), title : String = "", folder : String = "", name : String = "") : FileRequest
+  FileRequest.new(ask, title, file_types(types), folder, name)
+end
+
+def bus_messages : Nil
+  images = {"Resimler" => ["png", "jpg"], "Tüm dosyalar" => ["*"]}
+  call = portal_call(5_u32, 0x600001_u64, request(FileAsk::OpenMany, images, "Resim seç", "/tmp/çığ"))
+  body = unhex(OPEN_MANY)
+  expect_eq message_size(call), call.size, "the call's length"
+  expect_eq call[call.size - body.size, body.size], body, "the call's arguments"
+  m = DbusMessage.new(call)
+  expect_eq({m.type, m.path, m.member}, {METHOD_CALL, "/org/freedesktop/portal/desktop", "OpenFile"}, "the call's header")
+  save = DbusMessage.new(portal_call(5_u32, 1_u64, request(FileAsk::Save, name: "a.txt")))
+  expect_eq save.member, "SaveFile", "saving has its own call"
+
+  signal = unhex(RESPONSE)
+  signal.size.times { |n| expect_eq message_size(signal[0, n]), 0, "#{n} bytes are not all of it" }
+  # The start of the next message changes nothing.
+  expect_eq message_size(signal + [108_u8]), signal.size, "the signal's length"
+  m = DbusMessage.new(signal)
+  expect_eq({m.type, m.path, m.member}, {SIGNAL, "/org/freedesktop/portal/desktop/request/1_9/kilim", "Response"}, "the signal's header")
+  expect_eq portal_answer(m.body), {["/tmp/ş a.png", "/b"], "Tüm dosyalar"}, "the answer"
+  expect !m.body.bad, "all of the answer is read"
+
+  signal[signal.size - 268] = 1_u8
+  paths, _type = portal_answer(DbusMessage.new(signal).body)
+  expect paths.empty?, "cancelled"
+
+  m = DbusMessage.new(unhex(FAILED))
+  expect_eq({m.type, m.reply_to, m.error}, {ERROR, 5_u32, "org.freedesktop.DBus.Error.ServiceUnknown"}, "an error")
+
+  # Lengths that run past the end stop the reading.
+  signal = unhex(RESPONSE)
+  (signal.size - 268...signal.size).each do |i|
+    broken = signal.dup
+    broken[i] = 0xFF_u8
+    portal_answer(DbusMessage.new(broken).body)
+  end
+  expect_eq message_size([66_u8] + signal[1, signal.size]), -1, "big-endian"
+end
+
+def addresses : Nil
+  expect_eq bus_sockets("unix:path=/run/user/1000/bus"), ["/run/user/1000/bus"], "a path"
+  expect_eq bus_sockets("unix:abstract=/tmp/dbus-a%2cb,guid=12;tcp:host=x;unix:guid=1,path=/b"), ["\0/tmp/dbus-a,b", "/b"], "a list"
+  expect_eq bus_sockets(""), [] of String, "none"
+end
+
+def programs : Nil
+  texts = {"Metin | düz" => ["txt"]}
+  zenity = ["zenity", "--file-selection", "--modal", "--attach=42", "--separator=\n"]
+  expect_eq zenity_args(request(FileAsk::Open), 42_u64), zenity, "zenity"
+  expect_eq zenity_args(request(FileAsk::Save, texts, "Kaydet", "/tmp", "a.txt"), 42_u64),
+    zenity + ["--save", "--confirm-overwrite", "--title=Kaydet", "--filename=/tmp/a.txt", "--file-filter=Metin / düz | *.[tT][xX][tT]"], "zenity saves"
+  expect_eq zenity_args(request(FileAsk::OpenMany, folder: "/tmp"), 42_u64), zenity + ["--multiple", "--filename=/tmp/-"], "zenity opens many"
+  expect_eq zenity_args(request(FileAsk::Folder, folder: "/tmp"), 42_u64), zenity + ["--directory", "--filename=/tmp/"], "zenity picks a folder"
+
+  kdialog = ["kdialog", "--attach", "42"]
+  expect_eq kdialog_args(request(FileAsk::Open), 42_u64, "/home/a"), kdialog + ["--getopenfilename", ""], "kdialog"
+  expect_eq kdialog_args(request(FileAsk::Save, texts, name: "a.txt"), 42_u64, "/home/a"),
+    kdialog + ["--getsavefilename", "/home/a/a.txt", "Metin / düz (*.txt)"], "kdialog saves"
+  expect_eq kdialog_args(request(FileAsk::OpenMany, title: "Aç", folder: "/tmp"), 42_u64, "/home/a"),
+    kdialog + ["--title", "Aç", "--multiple", "--separate-output", "--getopenfilename", "/tmp/"], "kdialog opens many"
+  expect_eq kdialog_args(request(FileAsk::Folder), 42_u64, "/home/a"), kdialog + ["--getexistingdirectory", ""], "kdialog picks a folder"
+end
+
+def main : Int32
+  bus_messages
+  addresses
+  programs
+  puts "linux dialogs ok"
+  0
+end
+
+exit main

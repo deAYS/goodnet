@@ -1,0 +1,165 @@
+# The ZIP reader and unpacker (src/extensions/zip_reader.iyi, unpack.iyi) on archives built in the
+# test process: hostile names, links, duplicates in any case, methods other than stored and deflate,
+# the entry and size caps, and a deflated file whose data runs past its declared size. Stored and
+# deflated files that are valid come out as written. Prints `unpack ok` and exits 0, or the reason and 1.
+
+module tests/extensions/unpack_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/random::{Random}
+import src/extensions/files::{ExtFiles}
+import src/extensions/zip_reader::{read_entries, ArchiveEntry, MAX_FILE}
+import src/extensions/unpack::{unpack_archive, inside?}
+import tests/support/zip_writer::{zip_part, zip_of, filled, ZipPart}
+import tests/support/crx_fixture::{text_of, le32, replace_at}
+
+def fail(why : String) : NoReturn
+  puts "unpack FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+# An archive with the parts; a refused one reads as nil.
+def refused?(parts : Array(ZipPart)) : Bool
+  read_entries(zip_of(parts), "d").nil?
+end
+
+def one(name : String, data : String = "x") : Array(ZipPart)
+  [zip_part(name, data)]
+end
+
+# Names: a short 8.3 name, a $, a superscript device name and a non-ASCII name are refused; a ~ not
+# before a digit is not.
+def check_names : Nil
+  expect(refused?(one("PROGRA~1/x.js")), "an 8.3 short name is accepted")
+  expect(refused?(one("a/b~2.txt")), "a ~ before a digit is accepted")
+  expect(!refused?(one("a~b.txt")), "a ~ not before a digit is refused")
+  expect(refused?(one("cash$.txt")), "a $ is accepted")
+  expect(refused?(one("CONIN$")), "CONIN$ is accepted")
+  expect(refused?(one("COM¹.txt")), "COM with a superscript one is accepted")
+  expect(refused?(one("lpt³")), "LPT with a superscript three is accepted")
+  expect(refused?(one("café.txt")), "a non-ASCII name is accepted")
+  expect(refused?(one("tab\tname")), "a control byte in a name is accepted")
+  nil
+end
+
+# Structure: a local header that differs from its central entry, a ZIP64 locator, a zero-count
+# or zip64 count, and bytes after the central directory's entries are refused.
+def check_structure : Nil
+  base_z = zip_of(one("a.txt", "x"))
+  expect(!refused?(one("a.txt", "x")), "a plain archive is refused")
+  expect(read_entries(replace_at(base_z, 6, [8_u8]), "d").nil?, "a local flag that differs is accepted")
+  expect(read_entries(replace_at(base_z, 8, [8_u8]), "d").nil?, "a local method that differs is accepted")
+  expect(read_entries(replace_at(base_z, 30, [98_u8]), "d").nil?, "a local name that differs is accepted")
+  eocd = base_z.bytesize - 22
+  with_locator = base_z[0, eocd] + text_of(le32(0x07064b50_u32) + Array(UInt8).new(16, 0_u8)) + base_z[eocd, 22]
+  expect(read_entries(with_locator, "d").nil?, "a zip64 locator is accepted")
+  expect(read_entries(replace_at(base_z, eocd + 10, [255_u8, 255_u8]), "d").nil?, "a count of 0xFFFF is accepted")
+  # The central directory declares 4 bytes more than its one entry (51 bytes for a.txt): refused.
+  padded = base_z[0, eocd] + "JUNK" + base_z[eocd, 22]
+  expect(read_entries(replace_at(padded, eocd + 16, le32(55_u32)), "d").nil?, "bytes after the entries are accepted")
+  nil
+end
+
+# Paths: a path with its folder must fit in 240 characters; inside? refuses a path that leaves its
+# folder.
+def check_paths : Nil
+  dest = ""
+  while dest.bytesize < 225
+    dest = dest + "d"
+  end
+  z = zip_of(one("abcdefghij.txt"))
+  expect(read_entries(z, dest).is_a?(Array(ArchiveEntry)), "a path of 240 characters is refused")
+  expect(read_entries(z, dest + "d").nil?, "a path of 241 characters is accepted")
+  expect(inside?("d", "d\\a\\b.txt"), "a path under the folder is refused")
+  expect(!inside?("d", "d\\..\\x"), "a .. path is accepted")
+  expect(!inside?("d", "e\\a.txt"), "a path outside the folder is accepted")
+  expect(!inside?("d\\x", "d\\x\\..\\..\\y"), "a path that climbs out of its folder is accepted")
+  nil
+end
+
+def main : Int32
+  check_names
+  check_structure
+  check_paths
+
+  # Hostile names: each is refused.
+  expect(refused?(one("../x")), "../x is accepted")
+  expect(refused?(one("/abs")), "/abs is accepted")
+  expect(refused?(one("C:x")), "C:x is accepted")
+  expect(refused?(one("..\\x")), "..\\x is accepted")
+  expect(refused?(one("a/../../x")), "a/../../x is accepted")
+  expect(refused?(one("a//b")), "a//b is accepted")
+  expect(refused?(one("CON.txt")), "CON.txt is accepted")
+  expect(refused?(one("a:stream")), "a name with a colon is accepted")
+  expect(refused?(one("trailing.")), "a name ending in a dot is accepted")
+
+  # A symbolic link (file type 0xA000 in the external attributes) is refused; a plain file is not.
+  link = ZipPart.new("link.js", "target", 0, 0xA1FF0000_u32)
+  expect(refused?([link]), "a symbolic link is accepted")
+  expect(!refused?([ZipPart.new("plain.js", "x", 0, 0x81A40000_u32)]), "a plain file is refused")
+
+  # A duplicate name in another case is refused, and a folder and a file of the same path too.
+  expect(refused?([zip_part("a.js", "1"), zip_part("A.js", "2")]), "A.js beside a.js is accepted")
+  expect(refused?([zip_part("dir/", ""), zip_part("Dir", "x")]), "a folder and a file of one path are accepted")
+
+  # A method other than stored (0) or deflate (8) is refused.
+  expect(refused?([zip_part("b.js", "data", 12)]), "method 12 is accepted")
+  expect(refused?([zip_part("b.js", "data", 14)]), "method 14 is accepted")
+
+  # More entries than the cap: 5,001 is refused.
+  many = [] of ZipPart
+  n = 0
+  while n < 5001
+    many << zip_part("f#{n}.txt", "")
+    n += 1
+  end
+  expect(refused?(many), "5,001 entries are accepted")
+  many.pop
+  expect(!refused?(many), "5,000 entries are refused")
+
+  # A declared size over the total cap is refused before anything is inflated.
+  big = [] of ZipPart
+  k = 0
+  while k < 6
+    big << ZipPart.new("big#{k}.bin", "x", 0, 0_u32, 20_000_000_i64)
+    k += 1
+  end
+  expect(refused?(big), "120 MB declared is accepted")
+
+  # A stored file of one byte more than the per-file cap is refused.
+  oversize = [zip_part("huge.bin", filled(MAX_FILE.to_i32 + 1, 97_u8))]
+  expect(refused?(oversize), "a file over 20 MB is accepted")
+
+  # A deflated file whose data is bigger than its declared size is refused while it inflates.
+  lying = ZipPart.new("lie.bin", filled(2_000_000, 0_u8), 8, 0_u32, 1000_i64)
+  dir = File.join(Dir.tempdir, "goodnet-test-unpack-#{Random.hex(6)}")
+  Dir.mkdir_p(dir)
+  z = zip_of([lying])
+  entries = read_entries(z, dir)
+  expect(entries.nil? == false, "the reader refuses the lying archive")
+  expect(!unpack_archive(z, entries.as(Array(ArchiveEntry)), dir), "a lying size unpacks")
+
+  # A valid deflated file and a stored one come out as written, in folders.
+  text = "function run() { return 42 }\n" * 40
+  good = zip_of([zip_part("lib/run.js", text, 8), zip_part("a.txt", "plain")])
+  entries = read_entries(good, dir)
+  expect(entries.nil? == false, "a valid archive is refused")
+  out_dir = dir + "\\good"
+  Dir.mkdir_p(out_dir)
+  expect(unpack_archive(good, entries.as(Array(ArchiveEntry)), out_dir), "a valid archive does not unpack")
+  got = File.read?(out_dir + "\\lib\\run.js")
+  expect(got.is_a?(String) && got.as(String) == text, "the deflated file is not the same")
+  got = File.read?(out_dir + "\\a.txt")
+  expect(got.is_a?(String) && got.as(String) == "plain", "the stored file is not the same")
+
+  ExtFiles.remove_tree(dir)
+  puts "unpack ok"
+  0
+end
+
+exit main

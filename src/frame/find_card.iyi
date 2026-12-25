@@ -1,0 +1,412 @@
+# The card of "Find in all tabs" (Ctrl+Shift+F, or Ctrl+K): a word typed in its field is looked for in
+# the page of every open tab, and each tab that has it gets a row with its title, the line round the
+# first place and how many places there are. Rows come as the pages answer. A sleeping tab has no page: it
+# gets a row when its title or address has the word. Under them a row offers to look in the sleeping
+# tabs too, which wakes them for a moment, and the tabs that were not searched are listed, and why. Enter
+# or a click goes to the tab and to the place. A normal window looks in the tabs of all normal windows, a
+# private one in its own; src/tabs/find_tabs asks the pages.
+
+module src/frame/find_card
+
+import github.com/tuntii/kilim/kilim/canvas::{Canvas}
+import github.com/tuntii/kilim/kilim/geom::{Rect}
+import src/app/browser_window::{BrowserWindow}
+import src/frame/card_keys::{VK_RETURN}
+import src/frame/logo::{draw_horizon}
+import src/frame/icons::{Pen, RowGlyph, GRID}
+import src/frame/palette::{Palette}
+import src/frame/popup_bar::{readable_rest}
+import src/frame/search_card::{SearchCard, TEXT_X, END_X}
+import src/frame/site_icon::{SiteIcon}
+import src/frame/text_fit::{fit_text, fit_runs, draw_runs, shown_address}
+import src/frame/ui_size::{UiSize}
+import src/agent/program::{clean}
+import src/store/store_native::{search_form}
+import src/tabs/find_script::{FIND_COUNT}
+import src/tabs/find_tabs::{FindTabs, FoundTab, TYPE_MS, words_for}
+import src/tabs/tab::{Tab, Woken}
+
+pub FIND_HINT = "Find in all tabs"
+pub FIND_START = "Type a word to look for it in the pages of your open tabs"
+pub FIND_NONE = "No open page has it"
+pub FIND_NONE_AWAKE = "Not in the loaded tabs"
+pub LOOK_LINE = "Loads each page for a moment, without sound"
+pub FIND_LOOKING = "Looking…"
+pub NOT_SEARCHED = "Not searched"
+ICON = 16_f32
+ICON_GAP = 11_f32
+ROW_RADIUS = 7_f32
+ROW_BLEED = 2_f32
+COUNT_GAP = 12_f32
+# How many characters stay before the match in a line that is cut at its beginning.
+LEAD_KEPT = 12
+# How long the card waits for the text selected in the page before it looks for the last one again, and the longest
+# selection it takes.
+BEGIN_MS = 60
+SELECTED_MOST = 100
+# New rows are drawn together, not one by one.
+SHOW_MS = 40
+
+pub class FindCard < SearchCard
+  getter find : FindTabs
+  getter rows : Array(FoundTab) = [] of FoundTab
+  @typed_at : Int32 = 0
+  @fresh : Bool = false
+  @moved : Bool = false
+  # Nothing was typed since the card came up.
+  @untouched : Bool = false
+  # The rows to come are those of a new search.
+  @anew : Bool = false
+  # Where the row stands that offers to look in the sleeping tabs, or tells how far that is; -1 for none.
+  getter offer_at : Int32 = -1
+
+  # The card comes up with what the user has selected in the page, else with what was looked for last, looked for again:
+  # so the next of several tabs is one key and Enter away. All of it is selected, and the first letter replaces it.
+  pub def self.open(window : BrowserWindow) : FindCard
+    card = FindCard.new(window)
+    SearchCard.show(window, card)
+    card.begin_with(window.private? ? window.last_sought : @@last)
+    card
+  end
+
+  # What the normal windows looked for last; a private window keeps its own.
+  @@last : String = ""
+
+  def begin_with(last : String) : Nil
+    @untouched = true
+    fill(last)
+    if @window.bar_over_page?
+      @window.pages.selection(@window.active_tab, ->(s : String) {
+        # A sentence or less, as a search is; a longer one was not selected for it.
+        words = s.split.join(" ")
+        if @untouched && !@closed && FindTabs.enough?(words) && words.size <= SELECTED_MOST
+          fill(words)
+          look
+        end
+        nil
+      })
+    end
+    return if last.empty?
+    # The page's answer comes first if it is quick.
+    @window.window.after(BEGIN_MS) do
+      look if @untouched && !@closed && @find.text != text_value.strip
+      nil
+    end
+  end
+
+  def fill(text : String) : Nil
+    return if text.empty?
+    @field.text = text
+    @field.select_all
+  end
+
+  def remember(text : String) : Nil
+    if @window.private?
+      @window.last_sought = text
+    else
+      @@last = text
+    end
+  end
+
+  def initialize(window : BrowserWindow)
+    super(window, FIND_HINT)
+    @find = FindTabs.new(
+      -> { FindCard.tabs_for(window) },
+      ->(t : Tab, text : String, done : Proc(String, Nil)) { window.pages.find_text(t, text, done); nil },
+      ->(ms : Int32, fn : Proc(Nil)) { window.window.after(ms) { fn.call; nil }; nil },
+      -> { show_soon; nil })
+    @find.wake = ->(t : Tab) { (h = window.home_of(t)) ? h.pages.look_in(t) : nil; nil }
+    @find.woken = ->(t : Tab) { (h = window.home_of(t)) ? h.pages.look_state(t) : Woken::Gone }
+    @find.let_go = ->(t : Tab, keep : Bool) { (h = window.home_of(t)) ? h.pages.look_over(t, keep) : nil; nil }
+  end
+
+  # The tabs the window may look in, the ones used last first, its own before those of the others.
+  def self.tabs_for(window : BrowserWindow) : Array(Tab)
+    f = window.every_tab
+    all = f ? f.call : window.tabs.tabs
+    all = all.select { |t| window.private? ? t.window_id == window.id : !t.private? }
+    all.sorted do |a, b|
+      mine = a.window_id == window.id
+      mine == (b.window_id == window.id) ? b.last_used <=> a.last_used : (mine ? -1 : 1)
+    end
+  end
+
+  pub def typed(text : String) : Nil
+    @untouched = false
+    @typed_at += 1
+    now = @typed_at
+    unless FindTabs.enough?(text)
+      @anew = true
+      @find.start("")
+      show_now
+      return
+    end
+    @window.window.after(TYPE_MS) do
+      look if now == @typed_at && !@closed
+      nil
+    end
+  end
+
+  # Looks for the text there is now.
+  def look : Nil
+    @typed_at += 1
+    @moved = false
+    @anew = true
+    remember(text_value.strip) if FindTabs.enough?(text_value)
+    @find.start(text_value)
+    show_now
+  end
+
+  def show_soon : Nil
+    return if @fresh || @closed
+    @fresh = true
+    @window.window.after(SHOW_MS) do
+      show_now if @fresh && !@closed
+      nil
+    end
+  end
+
+  # Takes the rows there are. The lit row stays the same tab's.
+  pub def show_now : Nil
+    @fresh = false
+    under = @hover
+    there = @anew ? nil : row_of(under)
+    lit = @moved ? row_of(@highlight) : nil
+    offered = @moved && @highlight == @offer_at
+    # The tabs that were not searched wait for the end, so that nothing is put above a row that is there.
+    busy = @find.searching? || @find.looking?
+    @rows = busy ? @find.found.dup : @find.found + @find.unsearched
+    @offer_at = @find.looking? || (!busy && !@find.sleepers.empty?) ? @find.found.size : -1
+    keep = lit ? @rows.index { |r| r.tab == lit.tab } : nil
+    keep = @offer_at if offered && @offer_at >= 0
+    keep += 1 if keep && lit && @offer_at >= 0 && keep >= @offer_at
+    # Rows that come while the user scrolls or points leave the list where it is.
+    rows_changed(!@anew)
+    @anew = false
+    @highlight = keep || first_lit
+    now_there = row_of(under)
+    @hover = under if there && now_there && there.tab == now_there.tab
+  end
+
+  # The tab's row at the place in the list; nil for the row that offers to look in the sleeping tabs.
+  def row_of(i : Int32) : FoundTab?
+    return nil if i < 0 || i == @offer_at
+    @rows[@offer_at >= 0 && i > @offer_at ? i - 1 : i]?
+  end
+
+  pub def move(down : Bool) : Nil
+    super
+    @moved = true
+  end
+
+  def page(down : Bool) : Nil
+    super
+    @moved = true
+  end
+
+  def over(i : Int32) : Nil
+    super
+    @moved = true if i >= 0
+  end
+
+  def ended : Nil
+    @find.stop
+  end
+
+  # ---- the list ----
+
+  pub def count : Int32
+    @rows.size + (@offer_at >= 0 ? 1 : 0)
+  end
+
+  def row_h : Float32
+    UiSize.grow(50_f32)
+  end
+
+  def chooses? : Bool
+    true
+  end
+
+  # Enter on a text no page has goes nowhere, unless the user chose one of the tabs that were not searched; with
+  # sleeping tabs left it looks in them.
+  def first_lit : Int32
+    @find.found.empty? ? @offer_at : 0
+  end
+
+  def head(i : Int32) : String
+    i == @find.found.size && i < count && !@find.looking? ? NOT_SEARCHED : ""
+  end
+
+  def note : String
+    return FIND_START unless FindTabs.enough?(text_value)
+    @find.searching? || @find.text != text_value.strip ? FIND_LOOKING : FIND_NONE
+  end
+
+  def hints : Array(Tuple(String, String))
+    [{"↑ ↓", "move"}, {"Enter", @offer_at >= 0 && @highlight == @offer_at ? "look in them" : "go there"}, {"Esc", "close"}]
+  end
+
+  def status : String
+    return "#{@find.done} of #{@find.total} tabs" if @find.searching?
+    n = @find.found.size
+    return "" if n == 0 && (count == 0 || (@find.total == 0 && @find.look_total == 0))
+    return @find.sleepers.empty? ? FIND_NONE : FIND_NONE_AWAKE if n == 0
+    n == 1 ? "In 1 tab" : "In #{n} tabs"
+  end
+
+  # Enter before the pages were asked for the text there is now asks them at once: the rows are still those of the text
+  # before.
+  pub def key(vk : Int32, shift : Bool, ctrl : Bool, alt : Bool, repeat : Bool) : Bool
+    if vk == VK_RETURN && FindTabs.enough?(text_value) && @find.text != text_value.strip
+      look unless repeat
+      return true
+    end
+    super
+  end
+
+  def choose(i : Int32, alt : Bool) : Nil
+    if i == @offer_at
+      @moved = false
+      @find.look_asleep
+      show_now
+      return
+    end
+    r = row_of(i)
+    return if r.nil?
+    text = @find.text
+    window = @window
+    close
+    window.go_to_text(r.tab, r.by_name && r.why.nil? ? "" : text, r.line)
+  end
+
+  def draw_row(c : Canvas, p : Palette, i : Int32, r : Rect, lit : Bool) : Nil
+    row = row_of(i)
+    if lit
+      c.fill_round_rect(Rect.new(r.x - ROW_BLEED, r.y + 1_f32, r.w + 2 * ROW_BLEED, r.h - 2_f32), ROW_RADIUS, p.menu_selection)
+      p = p.chosen
+    end
+    lh = c.line_height
+    top = r.y + ((r.h - 2 * lh - 2_f32) / 2).round
+    under = top + lh + 2_f32
+    if row.nil?
+      draw_offer(c, p, r, top, under)
+      return
+    end
+    if img = row.tab.favicon
+      SiteIcon.draw(c, p, img, Rect.new(r.x + TEXT_X, top + ((lh - ICON) / 2).round, ICON, ICON), lit ? p.menu_selection : p.menu)
+    elsif row.tab.new_page
+      draw_horizon(c, Rect.new(r.x + TEXT_X, top + ((lh - ICON) / 2).round, ICON, ICON), p.text, lit ? p.text : p.brand)
+    else
+      Pen.new(r.x + TEXT_X, top + ((lh - ICON) / 2).round, ICON / GRID).draw_row(c, RowGlyph::Tab, p.muted)
+    end
+    left = r.x + TEXT_X + ICON + ICON_GAP
+    right = r.x + r.w - END_X
+    said = side(row)
+    w = c.measure(said).w
+    c.text(right - w, top, said, p.muted)
+    address = address_of(row)
+    title = title_of(row)
+    room = right - w - COUNT_GAP - left
+    if room > 0 && row.by_name
+      draw_line(c, p, title, place_in(title), left, top, room, true)
+    elsif room > 0
+      c.text(left, top, fit_text(c, title, room), p.text)
+    end
+    line = row.why || row.by_name ? address : row.line
+    draw_line(c, p, line, row.at >= 0 ? {row.at, row.size} : place_in(line), left, under, right - left)
+  end
+
+  def draw_offer(c : Canvas, p : Palette, r : Rect, top : Float32, under : Float32) : Nil
+    left = r.x + TEXT_X + ICON + ICON_GAP
+    room = r.x + r.w - END_X - left
+    Pen.new(r.x + TEXT_X, top + ((c.line_height - ICON) / 2).round, ICON / GRID).draw_row(c, RowGlyph::Search, p.muted)
+    c.text(left, top, fit_text(c, offer_text, room), p.text)
+    c.text(left, under, fit_text(c, LOOK_LINE, room), p.muted)
+  end
+
+  def offer_text : String
+    return "Looking in the unloaded tabs, #{@find.look_done} of #{@find.look_total}" if @find.looking?
+    n = @find.sleepers.size
+    n == 1 ? "Look in the unloaded tab too" : "Look in the #{n} unloaded tabs too"
+  end
+
+  def address_of(row : FoundTab) : String
+    clean(readable_rest(shown_address(row.tab.committed.empty? ? row.tab.url : row.tab.committed)), 200)
+  end
+
+  def title_of(row : FoundTab) : String
+    title = clean(row.tab.title, 200)
+    title.empty? ? address_of(row) : title
+  end
+
+  pub def spoken : String
+    return "" if !FindTabs.enough?(text_value) || (@rows.empty? && @find.searching?)
+    row_words(@highlight).empty? ? note : row_words(@highlight)
+  end
+
+  pub def row_words(i : Int32) : String
+    return offer_text if @offer_at >= 0 && i == @offer_at
+    row = row_of(i)
+    return "" if row.nil?
+    [title_of(row), side(row), row.line].reject { |s| s.empty? }.join(", ")
+  end
+
+  pub def presses? : Bool
+    true
+  end
+
+  # What stands at the right of a row: how many places, or why there are none.
+  def side(row : FoundTab) : String
+    if why = row.why
+      return words_for(why)
+    end
+    return "In the title" if row.by_name
+    return "" if row.count == 1
+    row.count >= FIND_COUNT ? "#{FIND_COUNT}+ places" : "#{row.count} places"
+  end
+
+  # The line, muted, with what was looked for (its start and length) in full ink and bold. A line whose end would be cut
+  # before it loses its beginning instead. title: all of it is in full ink.
+  def draw_line(c : Canvas, p : Palette, line : String, at : Tuple(Int32, Int32)?, x : Float32, y : Float32, room : Float32, title : Bool = false) : Nil
+    ink = title ? p.text : p.muted
+    if at && c.measure(part(line, 0, at[0])).w + c.measure(part(line, at[0], at[1]), true).w > room * 0.8_f32
+      lost = at[0] - LEAD_KEPT
+      if lost > 0
+        line = "…" + part(line, lost, line.size)
+        at = {LEAD_KEPT + 1, at[1]}
+      end
+    end
+    ranges = at ? [at] : [] of Tuple(Int32, Int32)
+    draw_runs(c, x, y, fit_runs(c, line, ranges, room), ranges, ink, p.text)
+  end
+
+  # Where the line has the text (start and length in characters), compared as the page does; nil when the cut hides it.
+  def place_in(line : String) : Tuple(Int32, Int32)?
+    want = signs(search_form(@find.text))
+    have = signs(search_form(line))
+    return nil if want.empty? || have.size != line.size
+    i = 0
+    while i + want.size <= have.size
+      return {i, want.size} if have[i, want.size] == want
+      i += 1
+    end
+    nil
+  end
+
+  def signs(s : String) : Array(Char)
+    list = [] of Char
+    s.each_char { |ch| list << ch }
+    list
+  end
+
+  # n characters of the text from the i-th on.
+  def part(s : String, i : Int32, n : Int32) : String
+    String.build do |b|
+      k = 0
+      s.each_char do |ch|
+        b << ch if k >= i && k < i + n
+        k += 1
+      end
+    end
+  end
+end

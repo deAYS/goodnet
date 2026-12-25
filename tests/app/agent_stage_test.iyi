@@ -1,0 +1,218 @@
+# The agent stage, in a real window with real pages served from a temporary folder as
+# https://gn.test/ (no network, no real input):
+# - an agent's tab the user is not looking at lives on the stage (a window off every screen)
+#   and still renders: animation frames run at over 30 a second, and its page answers
+#   scripts, as they would on screen;
+# - it never draws over the user's page: with the agent's blue page busy on the stage, the
+#   window's page area (captured with PrintWindow) shows only the user's red page;
+# - showing the tab moves it into the window's page frame (the area shows blue and its
+#   frames keep running); leaving it moves it back to the stage, where it keeps rendering,
+#   and the area is red again;
+# - the stage goes with the last agent view.
+# Prints `agent_stage ok` and exits 0, or the reason and 1.
+
+@[Unsafe("reads the test window's pixels through GDI and PrintWindow")]
+module tests/app/agent_stage_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/random::{Random}
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import github.com/tuntii/kilim/kilim/win32::*
+import src/agent/mcp::{Session, Grant}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/app/native::{tick_ms}
+import src/frame/palette::{ThemeChoice}
+import src/tabs/tab::{Tab}
+import src/web/web_view::{WebView}
+
+HOST = "https://gn.test/"
+RED = 0xd02020_u32
+BLUE = 0x2040d0_u32
+SPIN = "<script>window.__raf=0;(function f(){window.__raf++;requestAnimationFrame(f)})()</script>"
+
+PAGES = [
+  {"red.html", "<!doctype html><title>red</title><body style='margin:0;background:#d02020'></body>"},
+  {"blue.html", "<!doctype html><title>blue</title><body style='margin:0;background:#2040d0'>#{SPIN}</body>"},
+]
+
+@[Link("user32")]
+lib LibStageShot
+  fun PrintWindow(hwnd : Void*, dc : Void*, flags : UInt32) : Int32
+end
+
+def fail(why : String) : NoReturn
+  puts "agent_stage FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def pump(bw : BrowserWindow, what : String, ms : Int32 = 30000, &cond : -> Bool) : Nil
+  start = tick_ms
+  until cond.call
+    fail("still waiting for #{what} after #{ms // 1000} s") if tick_ms - start > ms
+    bw.window.step
+    sleep(10)
+  end
+end
+
+def settle(bw : BrowserWindow, ms : Int32) : Nil
+  start = tick_ms
+  while tick_ms - start < ms
+    bw.window.step
+    sleep(10)
+  end
+end
+
+def page_of(t : Tab) : WebView
+  p = t.page
+  fail("tab #{t.id} has no page") unless p
+  p
+end
+
+def ask(bw : BrowserWindow, t : Tab, js : String, what : String) : String
+  got = [] of String
+  page_of(t).run_script(js) { |r| got << r; nil }
+  pump(bw, what, 10000) { got.size > 0 }
+  got[0]
+end
+
+# Animation frames the page ran in about a second.
+def frames_per_second(bw : BrowserWindow, t : Tab) : Int32
+  before = ask(bw, t, "window.__raf", "the frame count").to_i
+  start = tick_ms
+  settle(bw, 1000)
+  after = ask(bw, t, "window.__raf", "the frame count").to_i
+  ((after - before) * 1000 // (tick_ms - start).to_i32).to_i32
+end
+
+def hex(p : UInt32) : String
+  "#" + p.to_s(16).rjust(6, '0')
+end
+
+# The window's client area as composed, child windows included: the pixels (0xRRGGBB) in the
+# page rect, sampled on a grid of 5 x 5 points inside it.
+def page_samples(bw : BrowserWindow) : Array(UInt32)
+  rect = bw.placed
+  fail("the page is not placed") unless rect
+  x, y, w, h = rect
+  hwnd = bw.window.handle
+  r = LibWin::RectI.new
+  LibWin.GetClientRect(hwnd, pointerof(r))
+  cw = r.right - r.left
+  ch = r.bottom - r.top
+  screen = LibWin.GetDC(null)
+  mem = LibWin.CreateCompatibleDC(screen)
+  LibWin.ReleaseDC(null, screen)
+  bmi = LibWin::BitmapInfoHeader.new
+  bmi.size = 40_u32
+  bmi.width = cw
+  bmi.height = -ch
+  bmi.planes = 1_u16
+  bmi.bit_count = 32_u16
+  bits = null
+  dib = LibWin.CreateDIBSection(mem, pointerof(bmi), 0_u32, pointerof(bits), null, 0_u32)
+  fail("CreateDIBSection") if dib.address == 0
+  old = LibWin.SelectObject(mem, dib)
+  fail("PrintWindow") if LibStageShot.PrintWindow(hwnd, mem, 3_u32) == 0
+  src = bits.as(UInt32*)
+  out = [] of UInt32
+  (1..5).each do |i|
+    (1..5).each do |j|
+      px = x + w * i // 6
+      py = y + h * j // 6
+      out << (src[py * cw + px] & 0xFFFFFF_u32)
+    end
+  end
+  LibWin.SelectObject(mem, old)
+  LibWin.DeleteObject(dib)
+  LibWin.DeleteDC(mem)
+  out
+end
+
+# Steps the loop until every sample of the page area is the colour, up to 20 s.
+def shows(bw : BrowserWindow, want : UInt32, what : String) : Nil
+  start = tick_ms
+  loop do
+    s = page_samples(bw)
+    return if s.all? { |p| p == want }
+    fail("#{what}: the page area has #{s.map { |p| hex(p) }.uniq}, want #{hex(want)}") if tick_ms - start > 20000
+    bw.window.step
+    sleep(20)
+  end
+end
+
+def main : Int32
+  HeldKeys.fake = [] of Int32
+  dir = File.join(Dir.tempdir, "goodnet-test-#{Random.rand(1_000_000_000)}")
+  pages = File.join(dir, "pages")
+  Dir.mkdir_p(pages)
+  PAGES.each { |p| File.write(File.join(pages, p[0]), p[1]) }
+  WebView.map_host("gn.test", pages)
+  app = GoodnetApp.new(File.join(dir, "data"), ThemeChoice::Light, -> { false }, agent_root: File.join(dir, "agents"), agent_downloads: File.join(dir, "dl"))
+  GoodnetApp.restart_window_ms = 3_600_000_i64
+  bw = app.open(HOST + "red.html")
+  user = bw.active_tab
+  pump(bw, "the user's page", 60000) { user.title == "red" && !user.loading && user.last_nav_ok == true }
+  shows(bw, RED, "the user's page")
+
+  s = Session.new(7)
+  s.client_name = "Helper"
+  s.grant = Grant::Allowed
+  app.mcp.sessions[7] = s
+  agent = app.agent_session(s)
+  expect(!bw.pages.stage?, "a stage exists before an agent tab")
+  a = agent.open_tab(HOST + "blue.html")
+  fail("no agent tab") unless a
+  pump(bw, "the agent's page", 60000) { a.title == "blue" && !a.loading && a.last_nav_ok == true }
+  expect(a.staged && bw.pages.stage? && bw.active_tab == user, "the agent's tab is not on the stage")
+
+  fps = frames_per_second(bw, a)
+  puts "the agent's page on the stage ran #{fps} animation frames a second"
+  expect(fps > 30, "the page on the stage ran #{fps} frames a second")
+  expect(ask(bw, a, "document.visibilityState", "visibility") == "\"visible\"", "the page on the stage is hidden to the engine")
+  expect(ask(bw, a, "6 * 7", "a script") == "42", "the staged page does not answer")
+
+  # It never draws over the user's page, while it works.
+  4.times do
+    page_of(a).run_script("document.body.appendChild(document.createElement('div')).textContent = 'busy'") { |_r| nil }
+    settle(bw, 120)
+    s5 = page_samples(bw)
+    expect(s5.all? { |p| p == RED }, "the agent's page drew over the user's: #{s5.map { |p| hex(p) }.uniq}")
+  end
+  puts "with the agent's page busy on the stage the user's page area stayed red (25 points, 4 times)"
+
+  # Showing it moves it into the frame.
+  expect(agent.show_tab(a.id) && bw.active_tab == a, "show_tab did not show the tab")
+  expect(!a.staged, "a shown tab is still on the stage")
+  shows(bw, BLUE, "the shown agent tab")
+  fps = frames_per_second(bw, a)
+  expect(fps > 30, "the shown page ran #{fps} frames a second")
+  puts "shown, the tab is in the window's page frame (the area is blue) and runs #{fps} frames a second"
+
+  # Leaving it moves it back.
+  bw.activate(user.id)
+  expect(a.staged, "a tab the user left is not on the stage")
+  shows(bw, RED, "the user's page after leaving")
+  fps = frames_per_second(bw, a)
+  expect(fps > 30, "the page back on the stage ran #{fps} frames a second")
+  expect(ask(bw, a, "6 * 7", "a script") == "42", "the page back on the stage does not answer")
+  puts "left, it is back on the stage (area red again), running #{fps} frames a second"
+
+  # The stage goes with the last agent view.
+  expect(agent.close_tab(a.id), "close_tab")
+  settle(bw, 200)
+  expect(!bw.pages.stage?, "the stage outlived the last agent view")
+  puts "closing the last agent tab takes the stage away"
+
+  app.mcp.stop
+  settle(bw, 300)
+  puts "agent_stage ok"
+  0
+end
+
+exit main

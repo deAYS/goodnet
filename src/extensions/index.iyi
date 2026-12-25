@@ -1,0 +1,387 @@
+# The extension list, index.json in the extensions folder: one record per installed extension, in
+# install order. Every write goes through a new copy swapped in, the old file is kept as .bak, and
+# the files stay with the user alone. A damaged file is set aside as .bad (or .bad1, .bad2); the
+# backup is used when it is valid, and with neither the list starts empty and one line says so. A
+# file that is there but cannot be read is not replaced: the list is held as it is, every write is
+# refused, and one line says so.
+
+module src/extensions/index
+
+import std/file::{File}
+import std/json::{JSON, Any}
+import src/extensions/files::{ExtFiles}
+import src/extensions/ids::{valid_id?}
+import src/extensions/manifest::{valid_version?}
+import src/settings/file_swap::{FileSwap}
+import src/settings/owner_only::{owner_only}
+
+pub INDEX_SCHEMA = 1_i64
+pub MAX_INDEX_BYTES = 1048576_i64
+pub MAX_INDEX_ENTRIES = 500
+# The largest number a record holds: a time in milliseconds far past any date.
+NUMBER_MAX = 9_000_000_000_000_000_i64
+pub DAMAGED_LINE = "extensions: the extension list was damaged and no extensions were kept; the damaged file was set aside as index.json.bad"
+pub RECOVERED_LINE = "extensions: the extension list was damaged; it was set aside as index.json.bad and its backup was used"
+pub UNREADABLE_LINE = "extensions: the extension list could not be read, so it was left as it is and nothing was changed."
+pub DROPPED_LINE = "extensions: an entry in the extension list was not valid and was dropped."
+
+FILE_MISSING = 0
+FILE_READ = 1
+FILE_UNREADABLE = 2
+FILE_TOO_LARGE = 3
+
+# One installed extension. previous_version is the version kept beside this one until the new one
+# loads; pending is a newer version waiting for a yes.
+pub class ExtRecord
+  property id : String
+  property name : String
+  property version : String
+  property previous_version : String? = nil
+  property enabled : Bool = true
+  property pinned : Bool = false
+  # The order the extension was pinned in (1 is the first); 0 when it is not pinned. The toolbar
+  # shows the pins in this order.
+  property pin_seq : Int64 = 0_i64
+  property allow_private : Bool = false
+  property permissions : Array(String) = [] of String
+  property files_hash : String = ""
+  property installed_at : Int64 = 0_i64
+  property last_check : Int64? = nil
+  property failures : Int64 = 0_i64
+  property pending : String? = nil
+  # A newer version the user turned down: it is not offered again, a newer one is.
+  property declined : String? = nil
+
+  def initialize(@id : String, @name : String, @version : String)
+  end
+
+  # A copy with the same fields, so a write can change the copy and keep the list if it fails.
+  pub def copy : ExtRecord
+    rec = ExtRecord.new(@id, @name, @version)
+    rec.previous_version = @previous_version
+    rec.enabled = @enabled
+    rec.pinned = @pinned
+    rec.pin_seq = @pin_seq
+    rec.allow_private = @allow_private
+    rec.permissions = @permissions.dup
+    rec.files_hash = @files_hash
+    rec.installed_at = @installed_at
+    rec.last_check = @last_check
+    rec.failures = @failures
+    rec.pending = @pending
+    rec.declined = @declined
+    rec
+  end
+end
+
+# A file as it was read: FILE_MISSING (not there), FILE_UNREADABLE (there, and refused),
+# FILE_TOO_LARGE (over the cap, not read) or FILE_READ with its text.
+class IndexFile
+  getter state : Int32
+  getter text : String
+
+  def initialize(@state : Int32, @text : String)
+  end
+end
+
+pub class ExtensionIndex
+  @path : String
+  @records : Array(ExtRecord) = [] of ExtRecord
+  @lines : Array(String) = [] of String
+  @locked : Bool = false
+
+  def initialize(@path : String)
+    load
+  end
+
+  pub def path : String
+    @path
+  end
+
+  pub def records : Array(ExtRecord)
+    @records
+  end
+
+  # What the last load found wrong, one line each.
+  pub def lines : Array(String)
+    @lines
+  end
+
+  # True when the file is there and could not be read: its records are not trusted for cleanup, and
+  # no write is made.
+  pub def locked? : Bool
+    @locked
+  end
+
+  # Writes the list as the new file, the old one kept as .bak. True when the new list is in place;
+  # then it is the list this index holds. Refused when the file is locked, when the list is over a
+  # cap or repeats an ID, and when the old file cannot be copied to .bak.
+  pub def write(list : Array(ExtRecord)) : Bool
+    return false if @locked
+    return false unless list_fits?(list)
+    text = Any.new(to_document(list)).to_json + "\n"
+    fresh = @path + ".new"
+    unless File.write?(fresh, text).nil?
+      FileSwap.discard(fresh)
+      return false
+    end
+    previous = read_file(@path)
+    if previous.state == FILE_UNREADABLE || previous.state == FILE_TOO_LARGE
+      FileSwap.discard(fresh)
+      return false
+    end
+    if previous.state == FILE_READ && !parse_index(previous.text, [] of String).nil?
+      # The backup is written through its own .new and checked before the list is swapped.
+      backup_fresh = @path + ".bak.new"
+      unless File.write?(backup_fresh, previous.text).nil?
+        FileSwap.discard(backup_fresh)
+        FileSwap.discard(fresh)
+        return false
+      end
+      unless FileSwap.replace(backup_fresh, @path + ".bak")
+        FileSwap.discard(fresh)
+        return false
+      end
+    end
+    ok = FileSwap.replace(fresh, @path)
+    if ok
+      @records = list
+      owner_only(@path)
+    end
+    ok
+  end
+
+  def load : Nil
+    main = read_file(@path)
+    if main.state == FILE_UNREADABLE
+      # Not a missing file: it is there and refused. Nothing is read in its place and nothing is
+      # written over it.
+      @locked = true
+      @lines << UNREADABLE_LINE
+      return nil
+    end
+    if main.state == FILE_READ
+      notes = [] of String
+      found = parse_index(main.text, notes)
+      unless found.nil?
+        @records = found.as(Array(ExtRecord))
+        notes.each { |line| @lines << line }
+        return nil
+      end
+    end
+    damaged = main.state != FILE_MISSING
+    if damaged && !set_aside(@path)
+      # The damaged file could not be moved, so a write would copy it over the backup.
+      @locked = true
+      @lines << UNREADABLE_LINE
+      return nil
+    end
+    backup = read_file(@path + ".bak")
+    notes = [] of String
+    found = backup.state == FILE_READ ? parse_index(backup.text, notes) : nil
+    if !damaged
+      @records = found.as(Array(ExtRecord)) unless found.nil?
+      notes.each { |line| @lines << line }
+      return nil
+    end
+    if found.nil?
+      @lines << DAMAGED_LINE
+    else
+      @records = found.as(Array(ExtRecord))
+      @lines << RECOVERED_LINE
+      notes.each { |line| @lines << line }
+    end
+    nil
+  end
+
+  def to_document(list : Array(ExtRecord)) : Hash(String, Any)
+    items = [] of Any
+    i = 0
+    while i < list.size
+      items << Any.new(record_document(list[i]))
+      i += 1
+    end
+    root = {} of String => Any
+    root["schema"] = Any.new(INDEX_SCHEMA)
+    root["extensions"] = Any.new(items)
+    root
+  end
+
+  def record_document(rec : ExtRecord) : Hash(String, Any)
+    doc = {} of String => Any
+    doc["id"] = Any.new(rec.id)
+    doc["name"] = Any.new(rec.name)
+    doc["version"] = Any.new(rec.version)
+    prev = rec.previous_version
+    doc["previous_version"] = Any.new(prev) unless prev.nil?
+    doc["enabled"] = Any.new(rec.enabled)
+    doc["pinned"] = Any.new(rec.pinned)
+    doc["pin_seq"] = Any.new(rec.pin_seq)
+    doc["allow_private"] = Any.new(rec.allow_private)
+    names = [] of Any
+    rec.permissions.each { |p| names << Any.new(p) }
+    doc["permissions"] = Any.new(names)
+    doc["files_hash"] = Any.new(rec.files_hash)
+    doc["installed_at"] = Any.new(rec.installed_at)
+    last = rec.last_check
+    doc["last_check"] = Any.new(last) unless last.nil?
+    doc["failures"] = Any.new(rec.failures)
+    pending = rec.pending
+    doc["pending"] = Any.new(pending) unless pending.nil?
+    declined = rec.declined
+    doc["declined"] = Any.new(declined) unless declined.nil?
+    doc
+  end
+
+  # Moves a damaged file to the first free name of .bad, .bad1 and .bad2 (the last is replaced when
+  # all three are taken), and makes it owner-only. False when it could not be moved.
+  def set_aside(path : String) : Bool
+    names = [path + ".bad", path + ".bad1", path + ".bad2"]
+    target = names[2]
+    i = 0
+    while i < 3
+      unless ExtFiles.here?(names[i])
+        target = names[i]
+        break
+      end
+      i += 1
+    end
+    return false unless FileSwap.move(path, target)
+    owner_only(target)
+    true
+  end
+end
+
+# True when a list may be written: at most MAX_INDEX_ENTRIES records, no ID twice, and the text
+# within MAX_INDEX_BYTES (the same limits the reader holds a file to).
+def list_fits?(list : Array(ExtRecord)) : Bool
+  return false if list.size > MAX_INDEX_ENTRIES
+  seen = {} of String => Bool
+  i = 0
+  while i < list.size
+    return false if seen[list[i].id]?
+    seen[list[i].id] = true
+    i += 1
+  end
+  true
+end
+
+# The list read from text, or nil when it is not an index this version can read: a file over the
+# size cap, a wrong schema, more than MAX_INDEX_ENTRIES entries, or an ID given twice. An entry
+# that is not valid is dropped and one line says so in notes.
+def parse_index(text : String, notes : Array(String)) : Array(ExtRecord)?
+  return nil if text.bytesize > MAX_INDEX_BYTES
+  doc = JSON.parse?(text)
+  return nil if doc.nil?
+  root = doc.as_h?
+  return nil if root.nil?
+  schema = root["schema"]?
+  return nil if schema.nil? || schema.as_i64? != INDEX_SCHEMA
+  list = root["extensions"]?
+  return nil if list.nil?
+  items = list.as_a?
+  return nil if items.nil?
+  return nil if items.size > MAX_INDEX_ENTRIES
+  buf = [] of ExtRecord
+  seen = {} of String => Bool
+  dropped = false
+  i = 0
+  while i < items.size
+    rec = record_of(items[i])
+    if rec.nil?
+      dropped = true
+    else
+      r = rec.as(ExtRecord)
+      return nil if seen[r.id]?
+      seen[r.id] = true
+      buf << r
+    end
+    i += 1
+  end
+  notes << DROPPED_LINE if dropped
+  buf
+end
+
+def record_of(item : Any) : ExtRecord?
+  h = item.as_h?
+  return nil if h.nil?
+  id = text_of(h, "id")
+  name = text_of(h, "name")
+  version = text_of(h, "version")
+  return nil if id.nil? || name.nil? || version.nil?
+  return nil if !valid_id?(id.as(String)) || !valid_version?(version.as(String))
+  return nil unless optional_version_ok?(h, "previous_version") && optional_version_ok?(h, "pending") && optional_version_ok?(h, "declined")
+  rec = ExtRecord.new(id.as(String), name.as(String), version.as(String))
+  rec.previous_version = text_of(h, "previous_version")
+  rec.pending = text_of(h, "pending")
+  rec.declined = text_of(h, "declined")
+  rec.enabled = flag_of(h, "enabled", true)
+  rec.pinned = flag_of(h, "pinned", false)
+  rec.pin_seq = number_of(h, "pin_seq")
+  rec.allow_private = flag_of(h, "allow_private", false)
+  granted = strings_of(h, "permissions")
+  return nil if granted.nil?
+  rec.permissions = granted.as(Array(String))
+  rec.files_hash = text_of(h, "files_hash") || ""
+  rec.installed_at = number_of(h, "installed_at")
+  rec.last_check = h["last_check"]?.nil? ? nil : number_of(h, "last_check")
+  rec.failures = number_of(h, "failures")
+  rec
+end
+
+# An optional version field: true when it is missing, or present and a version.
+def optional_version_ok?(h : Hash(String, Any), key : String) : Bool
+  value = h[key]?
+  return true if value.nil?
+  text = value.as_s?
+  !text.nil? && valid_version?(text.as(String))
+end
+
+def text_of(h : Hash(String, Any), key : String) : String?
+  value = h[key]?
+  return nil if value.nil?
+  value.as_s?
+end
+
+def flag_of(h : Hash(String, Any), key : String, default : Bool) : Bool
+  value = h[key]?
+  return default if value.nil?
+  flag = value.as_bool?
+  flag.nil? ? default : flag.as(Bool)
+end
+
+def number_of(h : Hash(String, Any), key : String) : Int64
+  value = h[key]?
+  return 0_i64 if value.nil?
+  n = value.as_i64?
+  # A number goodnet never writes is damage.
+  n.nil? || n.as(Int64) < 0_i64 || n.as(Int64) > NUMBER_MAX ? 0_i64 : n.as(Int64)
+end
+
+def strings_of(h : Hash(String, Any), key : String) : Array(String)?
+  value = h[key]?
+  return [] of String if value.nil?
+  items = value.as_a?
+  return nil if items.nil?
+  buf = [] of String
+  i = 0
+  while i < items.size
+    s = items[i].as_s?
+    return nil if s.nil?
+    buf << s.as(String)
+    i += 1
+  end
+  buf
+end
+
+# A file as it is: missing, unreadable (there, and refused by the system), over the size cap, or
+# read. Existence is asked with the attributes, which a locked file still answers.
+def read_file(path : String) : IndexFile
+  return IndexFile.new(FILE_MISSING, "") unless ExtFiles.here?(path)
+  info = File.info?(path)
+  return IndexFile.new(FILE_UNREADABLE, "") if info.nil?
+  return IndexFile.new(FILE_TOO_LARGE, "") if info.size > MAX_INDEX_BYTES
+  text = FileSwap.read_text(path)
+  return IndexFile.new(FILE_UNREADABLE, "") unless text.is_a?(String)
+  IndexFile.new(FILE_READ, text.as(String))
+end

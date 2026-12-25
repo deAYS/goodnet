@@ -1,0 +1,372 @@
+# The one table of commands, in windows without pages and no real input:
+# - every entry has a name, a key text that is the shortcuts table's own (and the keys the
+#   spec names), and the guard of the spec's table;
+# - the app menu and the ⋯ menu show the names and keys the table has;
+# - a private window offers neither Import nor, later, Clear, and its tabs are not undoable:
+#   closing them asks;
+# - Enter on Close tab, Close other tabs and Delete this bookmark runs and leaves an Undo note
+#   that brings the thing back, on Close window and Quit goodnet it asks with Cancel first, and
+#   Quit runs only after its question is answered;
+# - 1,000 random strings typed into the bar and Enter: a command runs only when its row was the
+#   first row and is in the table, no command that asks ever runs without an answer, and every
+#   Undo command that ran left its note.
+# Prints `command table ok` and exits 0, or the reason and 1.
+
+module tests/app/command_table_test
+
+import github.com/tuntii/kilim/kilim/animation::{Motion, MotionLevel}
+import github.com/tuntii/kilim/kilim/clock::{Clock}
+import github.com/tuntii/kilim/kilim/event::*
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import github.com/tuntii/kilim/kilim/popup::{Popup}
+import src/app/browser_window::{BrowserWindow}
+import src/app/commands::{Guard, CommandInfo, command_table, command_info, info_of}
+import src/app/shortcuts::{Command, shortcuts, key_text}
+import src/frame/app_menu::{AppMenu}
+import src/frame/card_keys::{VK_RETURN, VK_ESCAPE, VK_BACK, VK_A}
+import src/frame/command_bar::{CommandBar}
+import src/frame/main_menu::{MainMenu}
+import src/frame/restore_note::{RestoreNote}
+import src/search/engines::{ENGINES}
+import src/suggest/suggester::{Suggester}
+import src/tabs/tab_events::{WindowKind}
+import tests/support/suggest_rig::{World}
+
+NOW = [0_i64]
+URL = "https://front.test/"
+
+def fail(why : String) : NoReturn
+  puts "command table FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+class Rng
+  def initialize(@s : UInt32)
+  end
+
+  pub def next(n : Int32) : Int32
+    @s ^= @s << 13
+    @s ^= @s >> 17
+    @s ^= @s << 5
+    (@s % n.to_u32).to_i32
+  end
+end
+
+def window(world : World, kind : WindowKind = WindowKind::Normal) : BrowserWindow
+  bw = BrowserWindow.new(nil, kind)
+  bw.show(false)
+  bw.window.inject Resize.new(1000_f32, 700_f32)
+  bw.window.step
+  bw.bookmarks = world.bookmarks
+  bw.on_command_bar { |mode| CommandBar.open(bw, mode); nil }
+  bw.on_note = ->(text : String, undo : Proc(BrowserWindow, Nil), elsewhere : Bool) { RestoreNote.open(bw, text, -> { undo.call(bw); nil }); nil }
+  store = world.store
+  books = world.bookmarks
+  bw.bar_suggester = -> {
+    s = Suggester.new(-> { bw.tabs.tabs }, books, store, -> { ENGINES[0] })
+    s.private_window = bw.private?
+    s.window_id = bw.id
+    s
+  }
+  bw
+end
+
+# Tabs with an address each, so closing one is a thing that can be reopened.
+def fill_tabs(bw : BrowserWindow, n : Int32) : Nil
+  bw.active_tab.committed = URL
+  bw.active_tab.url = URL
+  while bw.tabs.tabs.size < n
+    i = bw.tabs.tabs.size
+    t = bw.new_tab("https://tab#{i}.test/", false)
+    t.committed = "https://tab#{i}.test/"
+    t.title = "Tab #{i}"
+  end
+end
+
+def keep_bookmark(bw : BrowserWindow, world : World) : Nil
+  bw.active_tab.committed = URL
+  world.bookmark("Front", URL) if world.bookmarks.by_url(URL).empty?
+end
+
+def typed(bw : BrowserWindow, text : String) : CommandBar
+  bw.open_command_bar unless CommandBar.shown
+  bar = CommandBar.shown.as(CommandBar)
+  bar.key(VK_A, false, true, false, false)
+  bar.key(VK_BACK, false, false, false, false)
+  bar.text(text) unless text.empty?
+  bar
+end
+
+def enter(bar : CommandBar) : Nil
+  bar.key(VK_RETURN, false, false, false, false)
+end
+
+def drop_notes : Nil
+  if n = RestoreNote.shown
+    if p = n.popup
+      p.close("test")
+    end
+  end
+end
+
+def settle(bw : BrowserWindow) : Nil
+  bw.window.step
+end
+
+def check_table : Nil
+  table = command_table(->(c : Command) { true })
+  names = table.map { |e| e.name }
+  expect(names.size == names.uniq.size, "two commands share a name")
+  list = shortcuts(false)
+  table.each do |e|
+    expect(!e.name.empty?, "#{e.command} has no name")
+    expect(e.key == key_text(e.command), "#{e.name} has the key #{e.key.inspect}, the shortcuts table says #{key_text(e.command).inspect}")
+    unless e.key.empty?
+      expect(list.any? { |s| s.command == e.command }, "#{e.name} shows #{e.key} but no shortcut runs it")
+    end
+  end
+  want = {
+    Command::NewTab => "Ctrl+T", Command::NewWindow => "Ctrl+N", Command::NewPrivateWindow => "Ctrl+Shift+N",
+    Command::ReopenTab => "Ctrl+Shift+T", Command::Reload => "Ctrl+R", Command::Bookmark => "Ctrl+D",
+    Command::History => "Ctrl+H", Command::ZoomIn => "Ctrl+=", Command::ZoomOut => "Ctrl+-",
+    Command::ZoomReset => "Ctrl+0", Command::Print => "Ctrl+P", Command::CloseTab => "Ctrl+W",
+    Command::CloseWindow => "Ctrl+Shift+W", Command::Quit => "Ctrl+Shift+Q", Command::CommandBar => "Ctrl+Shift+K",
+    Command::CloseOtherTabs => "", Command::DeleteBookmark => "", Command::SearchEngine => "", Command::ImportBookmarks => "",
+  }
+  want.each do |c, k|
+    e = info_of(table, c)
+    expect(!e.nil? && e.key == k, "#{c} has the key #{e ? e.key : "none"}, want #{k.inspect}")
+  end
+  guards = {
+    Command::NewTab => Guard::None, Command::Reload => Guard::None, Command::Bookmark => Guard::None,
+    Command::SearchEngine => Guard::Card, Command::ImportBookmarks => Guard::Card,
+    Command::CloseTab => Guard::Undo, Command::CloseOtherTabs => Guard::Undo, Command::CloseWindow => Guard::Undo,
+    Command::DeleteBookmark => Guard::Undo, Command::Quit => Guard::Ask,
+  }
+  guards.each do |c, g|
+    e = info_of(table, c)
+    expect(!e.nil? && e.guard == g, "#{c} has the guard #{e ? e.guard : "none"}, want #{g}")
+  end
+  expect(!info_of(table, Command::ImportBookmarks).as(CommandInfo).in_private, "Import is offered in a private window")
+  expect(command_table(->(c : Command) { c != Command::Quit }).size == table.size - 1, "a command the window does not offer is listed")
+  puts "table: #{table.size} commands with names, keys of the shortcuts table and the guards of the spec"
+end
+
+def check_menus(world : World) : Nil
+  bw = window(world)
+  app_rows = [["New tab", Command::NewTab], ["New window", Command::NewWindow], ["New private window", Command::NewPrivateWindow], ["Close window", Command::CloseWindow], ["Quit goodnet", Command::Quit]]
+  p = AppMenu.open(bw)
+  menu = AppMenu.shown.as(AppMenu)
+  app_rows.each do |a|
+    info = command_info(a[1].as(Command))
+    r = menu.row(a[0].as(String))
+    expect(!r.nil? && r.label == info.name && r.shortcut == info.key, "the app menu's #{a[0]} says #{r ? r.shortcut : "nothing"}, the table #{info.key}")
+  end
+  p.close("test")
+  p = MainMenu.open(bw)
+  main = MainMenu.shown.as(MainMenu)
+  [Command::CommandBar, Command::Print, Command::Quit].each do |c|
+    info = command_info(c)
+    r = main.row(info.name)
+    expect(!r.nil? && r.shortcut == info.key, "the ⋯ menu's #{info.name} says #{r ? r.shortcut : "nothing"}, the table #{info.key}")
+  end
+  p.close("test")
+  bw.window.close
+  puts "menus: the ⋯ and app menus show the table's names and keys"
+end
+
+def check_private(world : World) : Nil
+  normal = window(world)
+  expect(normal.command_list.any? { |e| e.command == Command::ImportBookmarks }, "a normal window does not offer Import")
+  priv = window(world, WindowKind::Private)
+  expect(!priv.command_list.any? { |e| e.command == Command::ImportBookmarks }, "a private window offers Import")
+  expect(priv.command_list.any? { |e| e.command == Command::SearchEngine }, "a private window does not offer the engine card")
+  fill_tabs(priv, 3)
+  expect(priv.guard_of(Command::CloseTab) == Guard::Ask, "closing a private tab is #{priv.guard_of(Command::CloseTab)}")
+  expect(priv.guard_of(Command::CloseOtherTabs) == Guard::Ask, "closing the other private tabs is #{priv.guard_of(Command::CloseOtherTabs)}")
+  expect(priv.guard_of(Command::CloseWindow) == Guard::Ask, "closing a private window is #{priv.guard_of(Command::CloseWindow)}")
+  bar = typed(priv, "close other")
+  expect(bar.rows[0].command == Command::CloseOtherTabs, "the first row is #{bar.rows.map { |r| r.section }}")
+  enter(bar)
+  expect(bar.asking != nil && priv.ran.empty? && priv.tabs.tabs.size == 3, "Enter on a private window's Close other tabs did not ask")
+  q = bar.question.as(Tuple(String, Array(String), String))
+  expect(q[0] == "Close 2 other tabs?" && q[1][0].includes?("cannot be reopened"), "the question is #{q}")
+  bar.close
+  priv.window.close
+  normal.window.close
+  puts "private: no Import, closing asks because nothing can be reopened"
+end
+
+def check_guards(world : World) : Nil
+  bw = window(world)
+  fill_tabs(bw, 4)
+  keep_bookmark(bw, world)
+  NOW[0] = 100_000_i64
+
+  # Close other tabs: runs, leaves a note, Undo brings the tabs back.
+  bar = typed(bw, "close other")
+  expect(bar.rows[0].command == Command::CloseOtherTabs, "the first row is #{bar.rows.map { |r| r.section }}")
+  enter(bar)
+  expect(bw.ran == [Command::CloseOtherTabs] && bw.tabs.tabs.size == 1, "Close other tabs left #{bw.tabs.tabs.size} tabs, ran #{bw.ran}")
+  note = RestoreNote.shown
+  expect(!note.nil? && note.text == "Closed 3 other tabs.", "the note is #{note ? note.text : "none"}")
+  NOW[0] += 1000_i64
+  note.as(RestoreNote).button.choose
+  expect(bw.tabs.tabs.size == 4, "Undo left #{bw.tabs.tabs.size} tabs, want 4")
+  puts "Close other tabs: ran, #{note.as(RestoreNote).text.inspect}, Undo brought the 3 back"
+
+  # Close tab.
+  bw.ran.clear
+  drop_notes
+  keep_bookmark(bw, world)
+  before = bw.tabs.tabs.size
+  bar = typed(bw, "close tab")
+  expect(bar.rows[0].command == Command::CloseTab, "the first row for close tab is #{bar.rows.map { |r| r.section }}")
+  enter(bar)
+  expect(bw.tabs.tabs.size == before - 1, "Close tab left #{bw.tabs.tabs.size} tabs")
+  note = RestoreNote.shown
+  expect(!note.nil? && note.text == "Tab closed", "no note after Close tab (closed #{bw.closed.size}, ran #{bw.ran}, active #{bw.active_tab.committed.inspect})")
+  NOW[0] += 1000_i64
+  note.as(RestoreNote).button.choose
+  expect(bw.tabs.tabs.size == before, "Undo left #{bw.tabs.tabs.size} tabs, want #{before}")
+  puts "Close tab: ran, noted, Undo reopened it"
+
+  # Delete this bookmark.
+  drop_notes
+  keep_bookmark(bw, world)
+  bar = typed(bw, "delete this")
+  expect(bar.rows[0].command == Command::DeleteBookmark, "the first row for delete is #{bar.rows.map { |r| r.section }}")
+  enter(bar)
+  expect(world.bookmarks.by_url(URL).empty?, "the bookmark is still there")
+  note = RestoreNote.shown
+  expect(!note.nil? && note.text == "Bookmark deleted", "no note after Delete this bookmark")
+  NOW[0] += 1000_i64
+  note.as(RestoreNote).button.choose
+  expect(!world.bookmarks.by_url(URL).empty?, "Undo did not bring the bookmark back")
+  puts "Delete this bookmark: ran, noted, Undo brought it back"
+
+  # Close window and Quit ask.
+  drop_notes
+  bw.ran.clear
+  bar = typed(bw, "close window")
+  expect(bar.rows[0].command == Command::CloseWindow, "the first row for close window is #{bar.rows.map { |r| r.section }}")
+  enter(bar)
+  expect(bar.asking != nil && bw.ran.empty?, "Enter on Close window did not ask")
+  expect(bar.question.as(Tuple(String, Array(String), String))[0] == "Close this window?", "the question is #{bar.question}")
+  bar.close
+  bw.other_windows = -> { 1 }
+  expect(bw.guard_of(Command::CloseWindow) == Guard::Undo, "with another window Close window is #{bw.guard_of(Command::CloseWindow)}")
+  bw.other_windows = nil
+  bar = typed(bw, "quit")
+  NOW[0] += 1000_i64
+  enter(bar)
+  expect(bar.asking != nil && bw.ran.empty?, "Enter on Quit did not ask")
+  NOW[0] += 1000_i64
+  bar.key(VK_RETURN, false, false, false, false)
+  expect(bar.asking.nil? && bw.ran.empty?, "Enter on the lit Cancel ran Quit")
+  enter(bar)
+  NOW[0] += 1000_i64
+  bar.choose(1)
+  expect(bw.ran == [Command::Quit], "the answer Quit ran #{bw.ran}")
+  expect(!bw.run_command(Command::Quit) && bw.ran == [Command::Quit], "run_command ran Quit with no answer")
+  puts "Close window and Quit ask with Cancel first; Quit ran only after the answer"
+  bw.window.close
+end
+
+def check_fuzz(world : World) : Nil
+  bw = window(world)
+  table = command_table(->(c : Command) { true })
+  rng = Rng.new(20261216_u32)
+  alphabet = "abcdefghijklmnopqrstuvwxyz0123456789 .-/:ÉéÖ…"
+  chars = [] of Char
+  alphabet.each_char { |ch| chars << ch }
+  seeds = [] of String
+  table.each do |e|
+    seeds << e.name
+    e.words.each { |w| seeds << w }
+  end
+  runs = 0
+  asked = 0
+  noted = 0
+  1000.times do |n|
+    fill_tabs(bw, 4)
+    keep_bookmark(bw, world)
+    drop_notes
+    text = String.build do |io|
+      case rng.next(3)
+      when 0
+        (rng.next(12)).times { io << chars[rng.next(chars.size)] }
+      when 1
+        s = seeds[rng.next(seeds.size)]
+        cut = 1 + rng.next(s.size)
+        k = 0
+        s.each_char do |ch|
+          break if k >= cut
+          io << ch
+          k += 1
+        end
+      else
+        s = seeds[rng.next(seeds.size)]
+        io << s
+        (rng.next(3)).times { io << chars[rng.next(chars.size)] }
+      end
+    end
+    bar = typed(bw, text)
+    first = bar.rows.first?
+    was = bw.ran.size
+    old = RestoreNote.shown
+    enter(bar)
+    fresh = bw.ran[was, bw.ran.size - was]
+    expect(fresh.size <= 1, "#{text.inspect} ran #{fresh.size} commands")
+    if fresh.size == 1
+      c = fresh[0]
+      info = info_of(table, c)
+      expect(!info.nil?, "#{text.inspect} ran #{c}, which the table does not have")
+      expect(!first.nil? && first.command == c, "#{text.inspect} ran #{c}, but its row was not the first")
+      expect(c != Command::Quit && c != Command::CloseWindow, "#{text.inspect} ran #{c} with no answer")
+      if info.as(CommandInfo).guard == Guard::Undo
+        expect(!RestoreNote.shown.nil? && RestoreNote.shown != old, "#{text.inspect} ran #{c} and left no note")
+        noted += 1
+      end
+      runs += 1
+    elsif first && (i = first.info) && bw.guard_of(i.command) == Guard::Ask
+      expect(bar.asking != nil, "#{text.inspect}: Enter on #{i.command} did not ask")
+      asked += 1
+    end
+    if bar.asking
+      bar.key(VK_ESCAPE, false, false, false, false)
+    end
+    bar.close
+    bw.window.step
+  end
+  expect(runs > 100 && asked > 0 && noted > 0, "the fuzz ran #{runs} commands, asked #{asked}, noted #{noted}")
+  puts "fuzz: 1000 strings, #{runs} commands ran each from its first row, #{noted} left a note, #{asked} asked"
+  bw.window.close
+end
+
+def main : Int32
+  HeldKeys.fake = [] of Int32
+  Motion.level = MotionLevel::Off
+  Clock.fake = 1000.0
+  CommandBar.clock = -> { NOW[0] }
+  RestoreNote.clock = -> { NOW[0] }
+  world = World.new("command-table")
+  world.visit("https://rust.test/release", "Rust release notes", 2)
+  world.bookmark("Reactor docs", "https://react.test/")
+  check_table
+  check_menus(world)
+  check_private(world)
+  check_guards(world)
+  check_fuzz(world)
+  world.close
+  Clock.fake = nil
+  HeldKeys.fake = nil
+  puts "command table ok"
+  0
+end
+
+exit main

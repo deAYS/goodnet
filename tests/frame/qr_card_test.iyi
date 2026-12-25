@@ -1,0 +1,208 @@
+# The card with a page's address as a QR code. "Show QR code" opens it from the command and from the page menu, with
+# the address without its trackers. Its code as drawn, read back from the window's own pixels, is the code of that
+# address, module by module, dark on light in both themes, and a module is whole pixels at every scale. The grids
+# themselves are held by their digests: a reader written apart from the encoder read them back when they were made;
+# their format bits are the standard's. It closes on Escape, when the page goes on and when another tab is shown,
+# opens at every motion level, says so when an address is too long, and is not there for a tab with no address. A
+# private window has it too. Prints `qr card ok` and exits 0, or the reason and 1.
+
+@[Unsafe("reads the card's pixels through GDI and PrintWindow")]
+module tests/frame/qr_card_test
+
+import std/json::{Any}
+import github.com/tuntii/kilim/kilim/animation::{Motion, MotionLevel}
+import github.com/tuntii/kilim/kilim/event::*
+import github.com/tuntii/kilim/kilim/popup::{Popup}
+import github.com/tuntii/kilim/kilim/win32::*
+import src/app/browser_window::{BrowserWindow}
+import src/app/commands::{info_of}
+import src/app/shortcuts::{Command}
+import src/frame/page_menu::{PageMenu, PageMenuRow}
+import src/frame/qr_card::{QrCard}
+import src/nav/qr_code::{QrCode, VERSION_MAX}
+import src/web/page_context::{PageContext, MenuItem}
+import tests/support/private_rig::{Rig}
+import tests/support/record_rig::{Folders, make_app, arrived}
+
+@[Link("user32")]
+lib LibQrTest
+  fun PrintWindow(hwnd : Void*, dc : Void*, flags : UInt32) : Int32
+end
+
+PAGE = "https://gn.test/one.html?id=7&utm_source=mail"
+CLEAN = "https://gn.test/one.html?id=7"
+
+# A digest of a code's modules (FNV-1a): the grids were read back by a reader written apart from this encoder.
+def digest(q : QrCode) : UInt32
+  h = 2166136261_u32
+  q.size.times do |y|
+    q.size.times do |x|
+      h = (h ^ (q.dark?(x, y) ? 49_u32 : 48_u32)) &* 16777619_u32
+    end
+  end
+  h
+end
+
+def check_codes : Nil
+  {"a" => {1, 2869514145_u32}, "https://gn.test/" => {2, 2408268815_u32}, "x" * 100 => {6, 2962787735_u32}, "y" * 500 => {17, 3546685411_u32}, "z" * 1100 => {24, 3230215742_u32}}.each do |text, want|
+    q = QrCode.of(text).as(QrCode)
+    Rig.expect(q.version == want[0] && digest(q) == want[1], "#{text.bytesize} bytes make version #{q.version}, digest #{digest(q)}")
+    Rig.expect(q.size == 17 + 4 * q.version, "version #{q.version} is #{q.size} wide")
+    # The format beside the first eye, level M or L and the mask, as the standard's table has it.
+    bits = String.build { |b| [{0, 8}, {1, 8}, {2, 8}, {3, 8}, {4, 8}, {5, 8}, {7, 8}, {8, 8}, {8, 7}, {8, 5}, {8, 4}, {8, 3}, {8, 2}, {8, 1}, {8, 0}].each { |p| b << (q.dark?(p[0], p[1]) ? '1' : '0') } }
+    table = ["101010000010010", "101000100100101", "101111001111100", "101101101001011", "100010111111001", "100000011001110", "100111110010111", "100101010100000"]
+    low = ["111011111000100", "111001011110011", "111110110101010", "111100010011101", "110011000101111", "110001100011000", "110110001000001", "110100101110110"]
+    Rig.expect(bits == table[q.mask] || bits == low[q.mask], "mask #{q.mask} has the format #{bits}")
+  end
+  Rig.expect(QrCode.of("").nil? && QrCode.of("z" * 1300).nil?, "nothing, or too much, makes a code")
+  Rig.expect(QrCode.of("z" * 1270).as(QrCode).version == VERSION_MAX, "the longest text is not in the largest version")
+end
+
+# The first x of a stretch the block is true for; -1 for none.
+def first_x(from : Int32, to : Int32, & : Int32 -> Bool) : Int32
+  x = from
+  while x < to
+    return x if yield x
+    x += 1
+  end
+  -1
+end
+
+# Whether the row is one of the plate alone: light from side to side but for the card's edges.
+def plate?(green : Proc(Int32, Int32, Int32), w : Int32, y : Int32) : Bool
+  first_x(w // 4, w * 3 // 4) { |x| green.call(x, y) != 0xF3 } < 0
+end
+
+# The card's code from its window's pixels: whether each module of the code is dark or light where it is drawn.
+def check_pixels(c : QrCard, what : String) : Nil
+  hwnd = c.popup.as(Popup).window.handle
+  d = c.popup.as(Popup).window.density
+  r = LibWin::RectI.new
+  LibWin.GetClientRect(hwnd, pointerof(r))
+  screen = LibWin.GetDC(null)
+  mem = LibWin.CreateCompatibleDC(screen)
+  LibWin.ReleaseDC(null, screen)
+  bmi = LibWin::BitmapInfoHeader.new
+  bmi.size = 40_u32
+  bmi.width = r.right
+  bmi.height = -r.bottom
+  bmi.planes = 1_u16
+  bmi.bit_count = 32_u16
+  bits = null
+  dib = LibWin.CreateDIBSection(mem, pointerof(bmi), 0_u32, pointerof(bits), null, 0_u32)
+  old = LibWin.SelectObject(mem, dib)
+  LibQrTest.PrintWindow(hwnd, mem, 3_u32)
+  # The brightness (green) of a pixel; -1 outside the card.
+  px = bits.as(UInt32*)
+  green = ->(x : Int32, y : Int32) { x >= 0 && y >= 0 && x < r.right && y < r.bottom ? ((px[y * r.right + x] >> 8) & 0xFF_u32).to_i32 : -1 }
+  ink = ->(x : Int32, y : Int32) { g = green.call(x, y); g >= 0 && g <= 30 }
+  code = c.code.as(QrCode)
+  m = c.module_px
+  # The code's first row is the first below the plate's top (a light row) with ink in it, and its first column the first
+  # with ink in the middle of the first eye.
+  y = (50 * d).to_i
+  while y < r.bottom && !(plate?(green, r.right, y) && plate?(green, r.right, y + 1))
+    y += 1
+  end
+  while y < r.bottom && first_x(0, r.right) { |i| ink.call(i, y) && ink.call(i + m, y) } < 0
+    y += 1
+  end
+  top = y
+  left = first_x(0, r.right) { |i| ink.call(i, top + m * 7 // 2) }
+  Rig.expect(top < r.bottom && left >= 0, "#{what}: no code is drawn")
+  wrong = 0
+  code.size.times do |row|
+    code.size.times do |col|
+      g = green.call(left + col * m + m // 2, top + row * m + m // 2)
+      wrong += 1 unless code.dark?(col, row) ? g >= 0 && g <= 100 : g > 200
+    end
+  end
+  LibWin.SelectObject(mem, old)
+  LibWin.DeleteObject(dib)
+  LibWin.DeleteDC(mem)
+  Rig.expect(wrong == 0, "#{what}: #{wrong} of #{code.size * code.size} modules are not as the code has them (#{m} px each)")
+  puts "#{what}: #{code.size} x #{code.size} modules of #{m} px, all as the code has them"
+end
+
+def shown(bw : BrowserWindow, what : String) : QrCard
+  bw.command(Command::ShowCode)
+  c = QrCard.shown
+  Rig.fail("#{what}: no card") unless c
+  Rig.settle(bw, 300)
+  c
+end
+
+def gone(bw : BrowserWindow, what : String) : Nil
+  Rig.expect(QrCard.shown.nil?, "the card stayed after #{what}")
+  Rig.pump(bw, "the card to go") { Popup.current(bw.window).nil? }
+  Rig.settle(bw, 200)
+end
+
+def main : Int32
+  Rig.name = "qr card"
+  check_codes
+  f = Folders.new("qr-card")
+  f.page("one.html", "<!doctype html><title>one</title>one")
+  app = make_app(f)
+  bw = app.open
+  Rig.pump(bw, "the first tab's view") { !bw.active_tab.page.nil? }
+  bw.command(Command::ShowCode)
+  Rig.expect(QrCard.shown.nil? && info_of(bw.command_list, Command::ShowCode).nil?, "a new tab has a code")
+
+  bw.submit(PAGE)
+  arrived(bw, bw.active_tab, PAGE, "the page")
+  ["dark", "light"].each do |mode|
+    app.choose_setting("theme", Any.new(mode))
+    Rig.settle(bw, 500)
+    c = shown(bw, mode)
+    Rig.expect(c.url == CLEAN, "the code holds #{c.url}")
+    check_pixels(c, mode)
+    Popup.current(bw.window).as(Popup).key(KeyDown.new(Key::Escape, Mods.new))
+    gone(bw, "Escape")
+  end
+  [1.25_f32, 1.5_f32, 2_f32, 3_f32].each do |scale|
+    c = QrCard.new(CLEAN, -> { bw.title_bar.palette }, scale)
+    side = (c.side * scale).round.to_i
+    Rig.expect(c.module_px >= (7 * scale).to_i && 37 * c.module_px <= side, "at #{scale} a module is #{c.module_px} px of a plate of #{side}")
+  end
+
+  [MotionLevel::Full, MotionLevel::Reduced, MotionLevel::Off].each do |level|
+    Motion.level = level
+    shown(bw, level.to_s).popup.as(Popup).close("test")
+    gone(bw, "closing at #{level}")
+    Rig.expect(!bw.window.animating?, "the window still moves at #{level}")
+  end
+
+  # The page goes on, and another tab is shown.
+  first = bw.active_tab
+  shown(bw, "before the page goes on")
+  Rig.page_of(first).run_script("location.href = 'https://gn.test/one.html?next'") { |_r| nil }
+  Rig.pump(bw, "the card to go with its page") { QrCard.shown.nil? }
+  arrived(bw, first, "https://gn.test/one.html?next", "the next page")
+  shown(bw, "before another tab")
+  bw.new_tab(nil)
+  gone(bw, "another tab was shown")
+  bw.activate(first.id)
+
+  items = [MenuItem.new("print", "", "", 1, true, false, 0, [] of MenuItem)]
+  bw.open_page_menu(first, 40, 40, false, PageContext.new(0, 40, 40, false, false, PAGE, PAGE, nil, nil, nil, nil, items), ->(_c : Int32) { nil })
+  PageMenu.shown.as(PageMenu).row("Show QR code").as(PageMenuRow).choose
+  Rig.expect(!QrCard.shown.nil?, "the page menu's row opened no card")
+  QrCard.shown.as(QrCard).popup.as(Popup).close("test")
+  gone(bw, "closing")
+
+  first.committed = "https://gn.test/?q=" + "c" * 1500
+  c = shown(bw, "a long address")
+  Rig.expect(c.code.nil?, "an address of 1500 letters has a code")
+  c.popup.as(Popup).close("test")
+  gone(bw, "closing")
+
+  w = app.open_private(PAGE).as(BrowserWindow)
+  Rig.pump(w, "the private page", 20000) { w.active_tab.committed == PAGE }
+  w.command(Command::ShowCode)
+  Rig.expect(QrCard.shown.as(QrCard).url == CLEAN, "a private window has no code")
+  puts "qr card ok"
+  exit 0
+end
+
+exit main

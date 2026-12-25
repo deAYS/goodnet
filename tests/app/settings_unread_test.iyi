@@ -1,0 +1,178 @@
+# A start that cannot read settings.json (a real window, pages served from a temporary folder as
+# https://gn.test/, no real input): with a damaged file that a read before the app set aside, as
+# the program's start does, and with a file another program holds, no address goes for its age and
+# one note tells the user; once a length is chosen it acts. A file that was read acts at once and
+# shows no note. A damaged file that still holds the length has it act at once, with the one note. The note also says that saving
+# passwords and filling in forms are off, where the file was damaged and told nothing of them.
+# Prints `settings unread ok` and exits 0, or the reason and 1.
+
+module tests/app/settings_unread_test
+
+import std/file::{File}
+import std/json::{Any}
+import std/time::{Time}
+import src/app/app::{GoodnetApp, SETTINGS_UNREAD, FILL_LOST}
+import src/app/browser_window::{BrowserWindow}
+import src/frame/restore_note::{RestoreNote}
+import src/settings/settings_file::{SettingsFile, KeepHistory}
+import src/store/history_store::{HistoryStore, Transition}
+import tests/support/file_lock::{FileLock, lock_file}
+import tests/support/private_rig::{Rig}
+import tests/support/record_rig::{HOST, Folders, make_app, arrived, rows}
+import tests/support/store_rig::{DAY, open_in, wait}
+import tests/support/store_seams::{test_ahead}
+
+OLD = "https://old.test/"
+FRESH = "https://fresh.test/"
+
+def expect(ok : Bool, what : String) : Nil
+  Rig.expect(ok, what)
+end
+
+# A history of an earlier run: an address last visited 200 days ago and one of yesterday.
+def seed(f : Folders) : Nil
+  now = Time.utc.to_unix_ms
+  store = HistoryStore.new(f.store)
+  open_in(store)
+  store.visit(OLD, "Old", now - 200_i64 * DAY, Transition::Link)
+  store.visit(FRESH, "Fresh", now - DAY, Transition::Link)
+  expect(wait { store.stats.visits == 2 }, "the seed visits were not written")
+  store.close
+end
+
+def start(f : Folders, app : GoodnetApp) : BrowserWindow
+  bw = app.open(HOST + "start.html")
+  Rig.pump(bw, "the store to open", 20000) { app.store.open? }
+  bw
+end
+
+# The store's clock passes the first minute, after which it looks for what is too old.
+def pass_a_minute(app : GoodnetApp) : Nil
+  test_ahead(61_000_i64)
+  app.store.idle = true
+end
+
+def dropped(bw : BrowserWindow, app : GoodnetApp, what : String) : Nil
+  Rig.pump(bw, "the clean-up: #{what}", 20000) { app.store.stats.compactions >= 1 }
+  found = rows(bw, app)
+  expect(!found.has_key?(OLD) && found.has_key?(FRESH), "#{what}: the store holds #{found.keys}")
+end
+
+def finish(f : Folders, app : GoodnetApp, bw : BrowserWindow) : Nil
+  test_ahead(0_i64)
+  bw.window.after(10000) { Rig.fail("the window did not close"); nil }
+  app.live.dup.each { |w| w.tabs.tabs.dup.each { |x| w.close_tab(x.id, ask: false) } }
+  app.run
+  Rig.remove(f.root)
+end
+
+# Waits for the note about the settings and closes it.
+def close_note(bw : BrowserWindow, name : String, damaged : Bool = true) : Nil
+  Rig.pump(bw, "the note", 20000) { !RestoreNote.shown.nil? }
+  note = RestoreNote.shown.as(RestoreNote)
+  expect(note.text == (damaged ? SETTINGS_UNREAD + FILL_LOST : SETTINGS_UNREAD), "#{name}: the note says #{note.text.inspect}")
+  if p = note.popup
+    p.close("test")
+  end
+  nil
+end
+
+# A damaged file (a stray comma) that holds the length: this run and the next use it. early: a read
+# before the app meets the damage, as the program's start does; else the app's own read does.
+def found(value : String, keep : KeepHistory, early : Bool) : Nil
+  name = "found-" + value
+  f = Folders.new("unread-" + name)
+  f.page("start.html", "<!doctype html><title>start</title>")
+  seed(f)
+  File.write(f.settings, "{\"keep_history\":\"#{value}\",\"theme\":\"dark\",}")
+  SettingsFile.new(f.settings).engine_choice if early
+  app = make_app(f, name)
+  expect(app.recorder.keep == keep, "#{name}: the run keeps history for #{app.recorder.keep}")
+  bw = start(f, app)
+  close_note(bw, name)
+
+  arrived(bw, bw.active_tab, HOST + "start.html", "the start page")
+  app.recorder.flush
+  if keep == KeepHistory::Off
+    Rig.settle(bw, 1000)
+    expect(!rows(bw, app).has_key?(HOST + "start.html"), "#{name}: a visit was recorded")
+  else
+    Rig.pump(bw, "the visit: #{name}", 10000) { rows(bw, app).has_key?(HOST + "start.html") }
+  end
+
+  pass_a_minute(app)
+  if keep == KeepHistory::Days90
+    dropped(bw, app, name)
+  else
+    Rig.settle(bw, 2500)
+    expect(app.store.stats.compactions == 0 && rows(bw, app).has_key?(OLD), "#{name}: history went for its age")
+  end
+  expect(RestoreNote.shown.nil?, "#{name}: the note came again")
+  expect(SettingsFile.new(f.settings).keep_history == keep, "#{name}: the next start does not have the choice")
+  puts "#{name}: the length in a damaged file acts, now and at the next start"
+  finish(f, app, bw)
+end
+
+def unread(name : String, held : Bool) : Nil
+  f = Folders.new("unread-" + name)
+  f.page("start.html", "<!doctype html><title>start</title>")
+  seed(f)
+  File.write(f.settings, held ? "{\"keep_history\":\"1y\"}" : "{\"theme\":\"dark\"")
+  lock = FileLock.new(nil)
+  if held
+    lock = lock_file(f.settings)
+    expect(lock.held?, "the test could not hold the settings")
+  end
+  # The program's start reads the file first and moves a damaged one aside.
+  SettingsFile.new(f.settings).engine_choice
+  expect(File.exists?(f.settings) == held, "#{name}: the first read left the file in the wrong state")
+  app = make_app(f, name)
+  lock.release
+  bw = start(f, app)
+
+  close_note(bw, name, !held)
+
+  pass_a_minute(app)
+  Rig.settle(bw, 2500)
+  expect(RestoreNote.shown.nil?, "#{name}: the note came again")
+  expect(app.store.stats.compactions == 0 && rows(bw, app).has_key?(OLD), "#{name}: history went without a choice")
+  puts "#{name}: one note, and no history goes for its age"
+
+  # Another setting says nothing about the history; the length does.
+  expect(app.choose_setting("ui_size", Any.new(13_i64)), "#{name}: the text size was not saved")
+  Rig.settle(bw, 1000)
+  expect(app.store.stats.compactions == 0, "#{name}: history went after a change of another setting")
+  expect(app.choose_setting("keep_history", Any.new("90d")), "#{name}: the length was not saved")
+  dropped(bw, app, name)
+  puts "#{name}: a chosen length acts"
+  finish(f, app, bw)
+end
+
+def known : Nil
+  f = Folders.new("unread-known")
+  f.page("start.html", "<!doctype html><title>start</title>")
+  seed(f)
+  File.write(f.settings, "{\"theme\":\"dark\"}")
+  app = make_app(f, "known")
+  bw = start(f, app)
+  pass_a_minute(app)
+  dropped(bw, app, "settings that were read")
+  Rig.settle(bw, 2000)
+  expect(RestoreNote.shown.nil?, "settings that were read showed a note")
+  puts "settings that were read: their length acts, and no note"
+  finish(f, app, bw)
+end
+
+def main : Int32
+  Rig.name = "settings_unread"
+  found("forever", KeepHistory::Forever, false)
+  found("off", KeepHistory::Off, true)
+  found("90d", KeepHistory::Days90, true)
+  unread("damaged", false)
+  unread("held", true)
+  known
+  puts "settings unread ok"
+  0
+end
+
+exit main

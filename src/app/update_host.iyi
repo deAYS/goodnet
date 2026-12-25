@@ -1,0 +1,434 @@
+# goodnet's updater in the app: once a day, and on Check now, a worker asks GitHub for the latest published release,
+# downloads its signed manifest and installer into %LOCALAPPDATA%\goodnet\update\<version>\, and keeps the installer
+# once the manifest's signature, the version rule, the size and the SHA-256 all pass. A failed or tampered download is
+# deleted and its one line is what About shows. The installer runs when the user chooses Restart to update, or when
+# goodnet exits (after the session is saved). The rules are src/update; the requests are src/web/update_shim.
+# Nothing here reads a profile: private windows and agent profiles change nothing.
+
+@[Unsafe("starts threads of the runtime and hands them their runs by address; the threads make the update requests and read and write the update folder")]
+module src/app/update_host
+
+import std/atomic
+import std/box::{Box}
+import std/digest::{SHA256}
+import std/dir::{Dir}
+import std/file::{File}
+import std/time::{Time}
+import src/extensions/files::{ExtFiles}
+import src/update/bytes::{hex_of}
+import src/update/keys::{TrustedKey, placeholder_in_use?}
+import src/update/manifest::{Manifest}
+import src/update/policy::{check_due?, installer_args}
+import src/update/release::{Release, read_release, no_release?}
+import src/update/verify::{Refusal, refusal_line, fetch_line, check_manifest, installer_refusal}
+import src/update/version::{strict_version?, newer?}
+import src/web/update_shim::{ed25519_ok?, fetch_latest, fetch_asset, ApiReply, RATE_LIMITED}
+import src/app/native::{goodnet_log, make_dir, run_program}
+
+# The releases of the repository. The address is GitHub's; the requests carry no identity of the user.
+pub LATEST_URL = "https://api.github.com/repos/deAYS/goodnet/releases/latest"
+pub MANIFEST_FILE = "manifest.json"
+pub SIGNATURE_FILE = "manifest.json.sig"
+# How often the UI thread looks at the worker, and the file that holds the time of the last check.
+POLL_MS = 500
+STAMP_FILE = "last_check.txt"
+# The piece a file is read in when it is hashed.
+HASH_CHUNK = 65536
+# What About says when the latest release is not there: none is published yet, GitHub asked goodnet to wait, or the
+# request failed.
+NO_RELEASE_LINE = "No goodnet release is published yet."
+RATE_LIMIT_LINE = "GitHub asked goodnet to wait; it will try again later."
+NETWORK_LINE = "goodnet could not reach GitHub to check for an update."
+
+# The line for a latest-release request that gave no release: GitHub answers 404 when a repository has none.
+def latest_failure(reply : ApiReply) : String
+  return RATE_LIMIT_LINE if reply.result == RATE_LIMITED
+  return NO_RELEASE_LINE if reply.status == 404
+  NETWORK_LINE
+end
+
+pub enum RunKind
+  # Looks at the folder for a ready update an earlier run left, and checks it again.
+  Scan
+  # Asks GitHub for the latest release and downloads what it offers.
+  Check
+end
+
+# One pass on a worker thread. Its results are read on the UI thread once done? is true.
+pub class UpdateRun
+  getter kind : RunKind
+  getter ready : Bool = false
+  getter up_to_date : Bool = false
+  getter version : String = ""
+  getter dir : String = ""
+  getter file : String = ""
+  getter manifest : Manifest? = nil
+  getter failure : String = ""
+  @phase : Atomic(Int32) = Atomic(Int32).new(0)
+  @thread : IyiThread? = nil
+  # What the thread takes the job from. The thread has only its address, which the garbage collector
+  # does not see, so it is held here.
+  @box : Void*? = nil
+
+  def initialize(@kind : RunKind, @root : String, @current : String, @keys : Array(TrustedKey), @allow_placeholder : Bool)
+  end
+
+  # The work is over, whatever came of it.
+  pub def done? : Bool
+    @phase.get_acquire == 1
+  end
+
+  # Starts the thread. The run must stay referenced until it is over.
+  pub def start : Nil
+    box = Box(UpdateRun).box(self)
+    @box = box
+    addr = box.address
+    @thread = IyiThread.start(-> { UpdateRun.run_at(addr); nil })
+    nil
+  end
+
+  # Lets the thread's end be seen; call once it is done.
+  pub def join : Nil
+    if t = @thread
+      t.join
+      @thread = nil
+    end
+    nil
+  end
+
+  def self.run_at(addr : UInt64) : Nil
+    Box(UpdateRun).unbox(Pointer(Void).new(addr)).run
+  end
+
+  def run : Nil
+    if @kind == RunKind::Scan
+      scan
+    else
+      check
+    end
+    @phase.set_release(1)
+    nil
+  end
+
+  # Every version folder: the one that verifies is ready, and every other folder (an old version, a failed download,
+  # a folder that is not a version) is deleted.
+  def scan : Nil
+    return nil unless Dir.exists?(@root)
+    Dir.children(@root).each do |name|
+      dir = @root + "\\" + name
+      next unless Dir.exists?(dir)
+      keep = strict_version?(name) && newer?(name, @current) && ready_here?(dir, name)
+      ExtFiles.remove_tree(dir) unless keep
+    end
+    nil
+  end
+
+  # Whether the folder holds a manifest and installer that verify; it records them when they do.
+  def ready_here?(dir : String, version : String) : Bool
+    text = read_text(dir + "\\" + MANIFEST_FILE)
+    signature = read_text(dir + "\\" + SIGNATURE_FILE)
+    return false if text.empty? || signature.empty?
+    verdict = check_manifest(text, signature, @keys, @current, @allow_placeholder, verifier)
+    return false if verdict.is_a?(Refusal)
+    m = verdict.as(Manifest)
+    file = dir + "\\" + m.file
+    return false unless m.version == version && installer_matches?(m, file)
+    record(dir, file, version, m)
+    true
+  end
+
+  def check : Nil
+    reply = fetch_latest(LATEST_URL)
+    if reply.result != 0
+      @failure = latest_failure(reply)
+      return nil
+    end
+    release = read_release(reply.text)
+    if release.nil?
+      @failure = no_release?(reply.text) ? NO_RELEASE_LINE : "The latest release could not be read, so it was not used."
+      return nil
+    end
+    rel = release.as(Release)
+    unless newer?(rel.version, @current)
+      @up_to_date = true
+      return nil
+    end
+    dir = @root + "\\" + rel.version
+    unless make_dir(dir)
+      @failure = "The update folder could not be made, so nothing was downloaded."
+      return nil
+    end
+    failed = fetch_into(rel, MANIFEST_FILE, dir + "\\" + MANIFEST_FILE)
+    failed = fetch_into(rel, SIGNATURE_FILE, dir + "\\" + SIGNATURE_FILE) if failed.empty?
+    unless failed.empty?
+      ExtFiles.remove_tree(dir)
+      @failure = failed
+      return nil
+    end
+    verdict = check_manifest(read_text(dir + "\\" + MANIFEST_FILE), read_text(dir + "\\" + SIGNATURE_FILE), @keys, @current, @allow_placeholder, verifier)
+    if verdict.is_a?(Refusal)
+      ExtFiles.remove_tree(dir)
+      @failure = refusal_line(verdict.as(Refusal))
+      return nil
+    end
+    m = verdict.as(Manifest)
+    # Only the manifest is signed: a release that calls itself by another version is not believed.
+    unless m.version == rel.version
+      ExtFiles.remove_tree(dir)
+      @failure = "The release and its signed manifest name different versions, so it was not used."
+      return nil
+    end
+    url = rel.url_of(m.file)
+    if url.nil?
+      ExtFiles.remove_tree(dir)
+      @failure = "The release has no installer named in its manifest, so it was not used."
+      return nil
+    end
+    file = dir + "\\" + m.file
+    asset = fetch_asset(url.as(String), file, [0])
+    if asset.result != 0
+      ExtFiles.remove_tree(dir)
+      @failure = fetch_line(asset.result)
+      return nil
+    end
+    unless installer_matches?(m, file)
+      ExtFiles.remove_tree(dir)
+      @failure = refusal_line(Refusal::WrongHash)
+      return nil
+    end
+    record(dir, file, rel.version, m)
+    nil
+  end
+
+  # Downloads the release's asset called name into path. "" when it did; else the line for the failure.
+  def fetch_into(rel : Release, name : String, path : String) : String
+    url = rel.url_of(name)
+    return "The release has no #{name}, so it was not used." if url.nil?
+    asset = fetch_asset(url.as(String), path, [0])
+    return "" if asset.result == 0
+    fetch_line(asset.result)
+  end
+
+  def record(dir : String, file : String, version : String, m : Manifest) : Nil
+    @ready = true
+    @dir = dir
+    @file = file
+    @version = version
+    @manifest = m
+    nil
+  end
+
+  def verifier : Proc(Array(UInt8), Array(UInt8), Array(UInt8), Bool)
+    ->(key : Array(UInt8), sig : Array(UInt8), msg : Array(UInt8)) { ed25519_ok?(key, sig, msg) }
+  end
+end
+
+# Whether the installer at file has the size and SHA-256 that the manifest names.
+pub def installer_matches?(m : Manifest, file : String) : Bool
+  digest = file_digest(file)
+  return false if digest.nil?
+  size, sha = digest.as(Tuple(Int64, String))
+  installer_refusal(m, size, sha).nil?
+end
+
+# The size and lower-case SHA-256 of a file, read in pieces; nil when it cannot be read.
+pub def file_digest(path : String) : Tuple(Int64, String)?
+  handle = File.open?(path)
+  return nil if handle.is_a?(Std::File::IOError)
+  io = handle.as(Std::File::FileIO)
+  hash = SHA256.new
+  size = 0_i64
+  piece = io.read_bytes(HASH_CHUNK)
+  while !piece.empty?
+    hash.update(piece)
+    size += piece.bytesize.to_i64
+    piece = io.read_bytes(HASH_CHUNK)
+  end
+  failed = io.read_error
+  io.close
+  return nil unless failed.nil?
+  {size, hex_of(hash.final)}
+end
+
+# Whether this is a release build (build.ps1 -Release sets the flag goodnet_release).
+pub def release_build? : Bool
+  {% if flag?(:goodnet_release) %}
+    true
+  {% else %}
+    false
+  {% end %}
+end
+
+# The text of a file, or "" when it cannot be read.
+pub def read_text(path : String) : String
+  text = File.read?(path)
+  text.is_a?(String) ? text.as(String) : ""
+end
+
+pub class UpdateHost
+  getter root : String
+  getter current : String
+  getter disabled : Bool = false
+  @keys : Array(TrustedKey)
+  @release_build : Bool
+  @later : Proc(Int32, Proc(Nil), Nil)
+  @clock : Proc(Int64)
+  @run : UpdateRun? = nil
+  @ready : Manifest? = nil
+  @ready_dir : String = ""
+  @ready_file : String = ""
+  @ready_version : String = ""
+  @last_check : Int64 = 0_i64
+  @failure : String = ""
+  @up_to_date : Bool = false
+  @stopped : Bool = false
+  @changed : Proc(Nil)? = nil
+
+  # root is the update folder; current is goodnet's version; release_build is true in a release. later runs a step
+  # after ms; clock gives the time in ms.
+  def initialize(@root : String, @current : String, @keys : Array(TrustedKey), @release_build : Bool, @later : Proc(Int32, Proc(Nil), Nil), @clock : Proc(Int64))
+  end
+
+  # Reads the time of the last check, looks at the folder for a ready update, and starts the polls. An empty root (a
+  # test run, which makes no request) turns updates off.
+  pub def start : Nil
+    if @root.empty?
+      @disabled = true
+      return nil
+    end
+    if @release_build && placeholder_in_use?(@keys)
+      @disabled = true
+      goodnet_log("update: this release build trusts the placeholder key, so it does not check for updates")
+      return nil
+    end
+    # A folder that cannot be made is told by the check that needs it.
+    make_dir(@root)
+    @last_check = read_stamp
+    launch(RunKind::Scan)
+    @later.call(POLL_MS, -> { tick; nil })
+    nil
+  end
+
+  # Tells f each time the state may have changed: a run started, or a run was read.
+  pub def on_change(f : Proc(Nil)) : Nil
+    @changed = f
+    nil
+  end
+
+  # Ends the polls: goodnet is closing.
+  pub def stop : Nil
+    @stopped = true
+    nil
+  end
+
+  # One poll on the UI thread: a finished run is read, and a check that is due starts.
+  def tick : Nil
+    return nil if @stopped
+    busy = settle
+    if !busy && !@disabled && @ready.nil? && check_due?(@last_check, @clock.call)
+      launch(RunKind::Check)
+    end
+    @later.call(POLL_MS, -> { tick; nil })
+    nil
+  end
+
+  # Reads a finished run and says whether one is still running. Tests call it to wait.
+  pub def settle : Bool
+    r = @run
+    return false if r.nil?
+    run = r.as(UpdateRun)
+    return true unless run.done?
+    run.join
+    @run = nil
+    if run.kind == RunKind::Check
+      @last_check = @clock.call
+      write_stamp(@last_check)
+    end
+    if run.ready
+      @ready = run.manifest
+      @ready_dir = run.dir
+      @ready_file = run.file
+      @ready_version = run.version
+    end
+    @failure = run.failure
+    @up_to_date = run.up_to_date
+    notify
+    false
+  end
+
+  # Check now: a check starts unless one is running, updates are off, or an update is ready. True when it started.
+  pub def check_now : Bool
+    return false if @disabled || ready? || busy?
+    launch(RunKind::Check)
+    true
+  end
+
+  pub def busy? : Bool
+    !@run.nil?
+  end
+
+  pub def ready? : Bool
+    !@ready.nil?
+  end
+
+  pub def ready_version : String
+    @ready_version
+  end
+
+  # The line About shows under the version.
+  pub def state_line : String
+    return "Updates are off in this build." if @disabled
+    return "Checking for an update..." if busy?
+    return "goodnet #{@ready_version} is ready. It installs when goodnet restarts." if ready?
+    return @failure unless @failure.empty?
+    return "goodnet is up to date." if @up_to_date
+    "goodnet checks for an update once a day."
+  end
+
+  # The time of the last check in local time, or "" when there has been none.
+  pub def last_check_text : String
+    return "" if @last_check <= 0_i64
+    Time.unix_ms(@last_check).to_local.to_s("%-d %b %Y %H:%M")
+  end
+
+  # Starts the installer for the ready update, once its file checks again: relaunch starts goodnet after it. True when
+  # the installer started. A file that no longer checks is deleted and the update is dropped.
+  pub def apply(relaunch : Bool) : Bool
+    m = @ready
+    return false if m.nil?
+    unless installer_matches?(m.as(Manifest), @ready_file)
+      ExtFiles.remove_tree(@ready_dir)
+      @ready = nil
+      @failure = refusal_line(Refusal::WrongHash)
+      return false
+    end
+    started = run_program(@ready_file, installer_args(relaunch))
+    goodnet_log("update: could not start the installer") unless started
+    started
+  end
+
+  def launch(kind : RunKind) : Nil
+    run = UpdateRun.new(kind, @root, @current, @keys, !@release_build)
+    @run = run
+    run.start
+    notify
+    nil
+  end
+
+  def notify : Nil
+    f = @changed
+    return nil if f.nil?
+    f.call
+    nil
+  end
+
+  def read_stamp : Int64
+    text = read_text(@root + "\\" + STAMP_FILE).strip
+    text.empty? ? 0_i64 : (text.to_i64? || 0_i64)
+  end
+
+  def write_stamp(ms : Int64) : Nil
+    File.write?(@root + "\\" + STAMP_FILE, ms.to_s)
+    nil
+  end
+end

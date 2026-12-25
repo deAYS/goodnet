@@ -1,0 +1,258 @@
+# The agent pipe: a server with a security descriptor for this user only, a client that
+# checks who serves, a round trip, a long message queued without waiting for the reader,
+# four clients at once, a client leaving and another coming, the server ending a
+# connection, and the name already taken (a squatter) refusing the server. The name has the
+# user and the session; a client of another session and a server that is another program
+# are refused; a line over the cap is skipped with a word to the client and the connection
+# goes on; too much queued drops the connection; a connection with no line in 5 s, or
+# silent for 10 minutes, is closed; the first instance is tried again for a name just closed.
+# Prints `pipe ok` and exits 0, or the reason and 1.
+
+module tests/agent/pipe_test
+
+import std/process::{Process}
+import std/random::{Random}
+import std/time::{Time}
+import src/agent/pipe::{PipeServer, PipeClient, pipe_sddl, pipe_name, my_sid, my_session, session_id_of, PIPE_INSTANCES, ERROR_ACCESS_DENIED, MAX_LINE_BYTES, MAX_QUEUED_BYTES}
+
+def fail(why : String) : NoReturn
+  puts "pipe FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+class Log
+  property lines : Array(Tuple(Int32, String)) = [] of Tuple(Int32, String)
+  property connects : Array(Int32) = [] of Int32
+  property drops : Array(Int32) = [] of Int32
+end
+
+# Services the server until cond holds, up to 10 s.
+def pump(server : PipeServer, what : String, &cond : -> Bool) : Nil
+  t0 = Time.monotonic
+  until cond.call
+    fail("still waiting for #{what} after 10 s") if (Time.monotonic - t0).total_seconds > 10.0
+    server.service
+    sleep(2)
+  end
+end
+
+# Writes `count` pieces of the text to the server, serving between them: one thread does
+# both, and a write that does not fit the pipe would wait for a read that never comes.
+def feed(c : PipeClient, server : PipeServer, piece : String, count : Int32 = 1) : Nil
+  count.times do
+    c.write(piece)
+    server.service
+  end
+end
+
+def open_server(name : String, log : Log) : PipeServer
+  s = PipeServer.open(name, pipe_sddl(my_sid), ->(conn : Int32, line : String) { log.lines << {conn, line}; nil })
+  fail("the pipe could not be made (error #{PipeServer.open_error})") if s.nil?
+  s.on_connect { |c| log.connects << c; nil }
+  s.on_drop { |c| log.drops << c; nil }
+  s
+end
+
+def main : Int32
+  sid = my_sid
+  expect !sid.empty?, "Windows names the user"
+  name = "goodnet-test-pipe-#{Random.rand(1_000_000_000)}"
+  log = Log.new
+  server = open_server(name, log)
+  expect server.handles.size == 2 * PIPE_INSTANCES + 1, "two events per instance and the timer"
+
+  # A squatter that holds the name first: goodnet's server refuses to take it over,
+  # and a client sees that the server is not who it should be.
+  second = PipeServer.open(name, pipe_sddl(sid), ->(conn : Int32, line : String) { nil })
+  expect second.nil?, "a second server on the same name is refused"
+  expect PipeServer.open_error != 0, "the refusal says why"
+
+  c = PipeClient.connect(name)
+  fail("no connection (error)") if c.nil?
+  expect c.server_is_me?, "the server runs as this user"
+  expect !c.server_is?("S-1-5-18"), "a server of another user is not accepted"
+  me = Process.executable || fail("no program path")
+  expect c.server_is?(sid, me), "the server is this program"
+  expect c.server_is?(sid, me.upcase), "the program's path is compared without regard to case"
+  flat = String.build { |b| me.downcase.each_char { |ch| b << (ch == '\\' ? '/' : ch) } }
+  expect c.server_is?(sid, flat), "and without regard to the kind of slash"
+  expect !c.server_is?(sid, "C:\\Windows\\System32\\notepad.exe"), "a server that is another program is not accepted"
+  expect !c.server_is?(sid, ""), "an empty path is not this program"
+  expect pipe_name("S-1-5-21-1", 3) == "goodnet-mcp-S-1-5-21-1-3", "the name has the user and the session"
+  expect pipe_name == "goodnet-mcp-#{sid}-#{my_session}", "this process's name has its own session"
+  expect my_session >= 0 && my_session == session_id_of(Process.pid.to_u32), "the session is read from Windows"
+  pump(server, "the connection") { log.connects.size == 1 }
+  conn = log.connects[0]
+  expect server.client_pid(conn) != 0_u32, "the client's process id is known"
+
+  # Round trip, 1 KB.
+  msg = "x" * 1023
+  reply = "y" * 1023
+  expect c.write(msg + "\n"), "the client writes"
+  pump(server, "the line") { log.lines.size == 1 }
+  expect log.lines[0] == {conn, msg}, "the server got the line without its newline"
+  expect server.write_line(conn, reply), "the server queues a reply"
+  expect c.read_line == reply, "the client got the reply"
+
+  # A CRLF line ends without the CR; a line sent in two writes joins.
+  c.write("par")
+  c.write("ts\r\n")
+  pump(server, "the joined line") { log.lines.size == 2 }
+  expect log.lines[1][1] == "parts", "a line sent in two writes arrives whole"
+
+  # Three long messages queued at once: the server does not wait for the reader, and
+  # they arrive in order and whole.
+  big = ["a" * 1_000_000, "b" * 1_000_000, "c" * 1_000_000]
+  t0 = Time.monotonic
+  big.each { |b| expect server.write_line(conn, b), "a long line is queued" }
+  queue_ms = (Time.monotonic - t0).total_milliseconds
+  expect queue_ms < 500.0, "queueing 3 MB took #{queue_ms.round(1)} ms and should not wait for the reader"
+  big.each do |b|
+    got = c.read_line
+    expect got == b, "a long line arrived whole and in order"
+    server.service
+  end
+  puts "queued 3 MB in #{queue_ms.round(2)} ms"
+
+  # Four clients at once.
+  more = [] of PipeClient
+  3.times do
+    x = PipeClient.connect(name)
+    fail("another client could not connect") if x.nil?
+    more << x
+  end
+  pump(server, "four connections") { server.connected == PIPE_INSTANCES }
+  expect log.connects.uniq.size == 4, "each connection has its own number"
+  more.each_with_index do |x, i|
+    x.write("client #{i}\n")
+  end
+  pump(server, "three more lines") { log.lines.size == 5 }
+
+  # A client leaving frees its instance, and a new client takes it.
+  more[0].close
+  pump(server, "the drop") { log.drops.size == 1 }
+  expect server.connected == 3, "an instance listens again after its client left"
+  y = PipeClient.connect(name)
+  fail("a new client could not connect after one left") if y.nil?
+  pump(server, "the new connection") { server.connected == 4 }
+
+  # The server ends a connection: the client sees the pipe close.
+  victim = log.connects.last
+  server.drop(victim)
+  expect y.read_line.nil?, "the client sees the end after the server drops it"
+  expect log.drops.includes?(victim), "dropping a connection is reported"
+  expect !server.write_line(victim, "late"), "nothing is written to a dropped connection"
+
+  # A client of another Windows session is refused: it connects, sees the pipe close, and
+  # the server hears nothing of it.
+  other = "goodnet-test-pipe-session-#{Random.rand(1_000_000_000)}"
+  olog = Log.new
+  oserver = open_server(other, olog)
+  oserver.session_of = ->(pid : UInt32) { my_session + 1 }
+  stranger = PipeClient.connect(other)
+  fail("the other-session client could not connect") if stranger.nil?
+  80.times do
+    oserver.service
+    sleep(2)
+  end
+  expect olog.connects.empty? && oserver.connected == 0, "a client of another session is not a connection"
+  expect stranger.read_line.nil?, "its pipe was closed"
+  expect olog.drops.empty?, "and nothing was reported for it"
+  oserver.session_of = ->(pid : UInt32) { my_session }
+  friend = PipeClient.connect(other)
+  fail("the same-session client could not connect") if friend.nil?
+  pump(oserver, "the same-session connection") { olog.connects.size == 1 }
+  friend.close
+  oserver.close
+
+  # A line over the cap is skipped, the client is told, and the connection goes on; a line
+  # of exactly the cap is read.
+  cap_name = "goodnet-test-pipe-cap-#{Random.rand(1_000_000_000)}"
+  clog = Log.new
+  told = [] of Int32
+  cserver = open_server(cap_name, clog)
+  cserver.on_oversize { |cn| told << cn; nil }
+  cc = PipeClient.connect(cap_name)
+  fail("no connection for the cap test") if cc.nil?
+  pump(cserver, "the cap connection") { clog.connects.size == 1 }
+  piece = "a" * 32768
+  pieces = MAX_LINE_BYTES // 32768
+  expect pieces * 32768 == MAX_LINE_BYTES, "the cap is a whole number of pieces"
+  feed(cc, cserver, piece, pieces)
+  feed(cc, cserver, "\n")
+  feed(cc, cserver, piece, pieces)
+  feed(cc, cserver, "b\n")
+  feed(cc, cserver, "after\n")
+  pump(cserver, "the lines of the cap test") { clog.lines.size >= 2 }
+  expect told.size == 1 && told[0] == clog.connects[0], "the line over the cap was reported once"
+  expect clog.lines[0][1].bytesize == MAX_LINE_BYTES, "a line of exactly the cap arrived whole"
+  expect clog.lines[1][1] == "after", "after the long line the connection read the next one"
+  expect cserver.connected?(clog.connects[0]), "the connection is still there"
+  cc.close
+  cserver.close
+
+  # More queued for a client than the cap allows: the connection is dropped.
+  q_name = "goodnet-test-pipe-queue-#{Random.rand(1_000_000_000)}"
+  qlog = Log.new
+  qserver = open_server(q_name, qlog)
+  qc = PipeClient.connect(q_name)
+  fail("no connection for the queue test") if qc.nil?
+  pump(qserver, "the queue connection") { qlog.connects.size == 1 }
+  qconn = qlog.connects[0]
+  chunk = "q" * 1_000_000
+  queued = 0
+  while queued < 100 && qserver.write_line(qconn, chunk)
+    queued += 1
+  end
+  expect queued > 60 && queued < 100, "the connection held #{queued} MB before it was dropped (cap #{MAX_QUEUED_BYTES})"
+  expect !qserver.connected?(qconn) && qlog.drops.includes?(qconn), "going over the queue cap drops the connection"
+  qc.close
+  qserver.close
+
+  # A connection with no line within 5 s is closed, and one silent for 10 minutes.
+  t_name = "goodnet-test-pipe-time-#{Random.rand(1_000_000_000)}"
+  tlog = Log.new
+  tserver = open_server(t_name, tlog)
+  clock = 1000_i64
+  tserver.clock = -> { clock }
+  quiet = PipeClient.connect(t_name)
+  fail("no connection for the time test") if quiet.nil?
+  pump(tserver, "the quiet connection") { tlog.connects.size == 1 }
+  clock = 1000_i64 + 4999_i64
+  tserver.sweep
+  expect tserver.connected == 1, "a connection 4.999 s without a line stays"
+  clock = 1000_i64 + 5000_i64
+  tserver.sweep
+  expect tserver.connected == 0 && tlog.drops.size == 1, "a connection with no line in 5 s is closed"
+  expect quiet.read_line.nil?, "the client sees it close"
+  talker = PipeClient.connect(t_name)
+  fail("no second connection for the time test") if talker.nil?
+  pump(tserver, "the talking connection") { tlog.connects.size == 2 }
+  talker.write("hello\n")
+  pump(tserver, "its hello") { tlog.lines.size == 1 }
+  clock = 1000_i64 + 5000_i64 + 599_999_i64
+  tserver.sweep
+  expect tserver.connected == 1, "after its hello a connection may be silent for a while"
+  clock = 1000_i64 + 5000_i64 + 600_000_i64
+  tserver.sweep
+  expect tserver.connected == 0 && tlog.drops.size == 2, "a connection silent for 10 minutes is closed"
+  talker.close
+  tserver.close
+
+  # Closing the server ends every connection and frees the name.
+  server.close
+  expect c.read_line.nil?, "the client sees the end when the server closes"
+  gone = PipeClient.connect(name)
+  expect gone.nil?, "no client can connect after the server closed"
+  again = PipeServer.open(name, pipe_sddl(sid), ->(conn : Int32, line : String) { nil })
+  expect !again.nil?, "the name is free again after the server closed"
+  again.close if again
+  puts "pipe ok"
+  0
+end
+
+exit main

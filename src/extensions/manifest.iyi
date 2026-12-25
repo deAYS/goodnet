@@ -1,0 +1,268 @@
+# The manifest.json of a package: the fields goodnet reads, and the copy written with the key of the
+# verified header. A missing or malformed required field makes the manifest nil.
+
+module src/extensions/manifest
+
+import std/json::{JSON, Any}
+import src/agent/program::{clean}
+
+pub NAME_MAX = 75
+# How much of a name is looked at, so one that is too long is still seen to be.
+pub NAME_READ = 1000
+
+pub class ManifestInfo
+  getter name : String
+  getter version : String
+  getter permissions : Array(String)
+  getter hosts : Array(String)
+  getter document : Hash(String, Any)
+
+  def initialize(@name : String, @version : String, @permissions : Array(String), @hosts : Array(String), @document : Hash(String, Any))
+  end
+
+  # Every permission and host, in the order the manifest gives them.
+  pub def grants : Array(String)
+    @permissions + @hosts
+  end
+end
+
+# The manifest read from text, or nil.
+pub def read_manifest(text : String) : ManifestInfo?
+  doc = JSON.parse?(text)
+  return nil if doc.nil?
+  root = doc.as_h?
+  return nil if root.nil?
+  manifest_version = root["manifest_version"]?
+  return nil if manifest_version.nil? || manifest_version.as_i64? != 3_i64
+  name = text_field(root, "name")
+  return nil if name.nil?
+  # One plain line, without characters that turn the text round them about.
+  name = clean(name, NAME_READ)
+  return nil if name.size < 1 || name.size > NAME_MAX
+  version = text_field(root, "version")
+  return nil if version.nil? || !valid_version?(version)
+  permissions = string_list(root, "permissions")
+  return nil if permissions.nil?
+  hosts = string_list(root, "host_permissions")
+  return nil if hosts.nil?
+  ManifestInfo.new(name, version, permissions, hosts, root)
+end
+
+# The manifest's text with its top-level "key" set to key. The text is kept as it is: the old value
+# of "key" is replaced in place, or the member is put in after the opening brace. Nothing else is
+# re-encoded. The result is read back: nil when the text cannot be spliced, when there is more than
+# one top-level "key", or when the result is not valid JSON with that key. key must be base64, so
+# it needs no escaping.
+pub def with_key(text : String, key : String) : String?
+  return nil unless base64_text?(key)
+  n = text.bytesize
+  brace = skip_space(text, 0)
+  return nil if brace >= n || text.byte_at(brace) != LBRACE
+  count = 0
+  found_at = 0
+  found_end = 0
+  first = skip_space(text, brace + 1)
+  return nil if first >= n
+  unless text.byte_at(first) == RBRACE
+    i = first
+    while true
+      return nil if i >= n || text.byte_at(i) != QUOTE
+      key_end = string_end(text, i)
+      return nil if key_end < 0
+      raw = text[i, key_end - i]
+      return nil if has_byte?(raw, BACKSLASH)
+      colon = skip_space(text, key_end)
+      return nil if colon >= n || text.byte_at(colon) != COLON
+      value = skip_space(text, colon + 1)
+      value_stop = value_end(text, value)
+      return nil if value_stop < 0
+      if raw == "\"key\""
+        count += 1
+        found_at = value
+        found_end = value_stop
+      end
+      after = skip_space(text, value_stop)
+      return nil if after >= n
+      separator = text.byte_at(after)
+      break if separator == RBRACE
+      return nil unless separator == COMMA
+      i = skip_space(text, after + 1)
+    end
+  end
+  return nil if count > 1
+  quoted = "\"" + key + "\""
+  spliced = ""
+  if count == 1
+    spliced = text[0, found_at] + quoted + text[found_end, n - found_end]
+  elsif text.byte_at(first) == RBRACE
+    spliced = text[0, brace + 1] + "\"key\":" + quoted + text[brace + 1, n - brace - 1]
+  else
+    spliced = text[0, brace + 1] + "\"key\":" + quoted + "," + text[brace + 1, n - brace - 1]
+  end
+  doc = JSON.parse?(spliced)
+  return nil if doc.nil?
+  root = doc.as_h?
+  return nil if root.nil?
+  got = root["key"]?
+  return nil if got.nil?
+  stored = got.as_s?
+  return nil if stored.nil? || stored.as(String) != key
+  spliced
+end
+
+LBRACE = 123_u8
+RBRACE = 125_u8
+LBRACKET = 91_u8
+RBRACKET = 93_u8
+QUOTE = 34_u8
+BACKSLASH = 92_u8
+COLON = 58_u8
+COMMA = 44_u8
+
+# The first byte at or after at that is not JSON white space.
+def skip_space(text : String, at : Int32) : Int32
+  i = at
+  while i < text.bytesize
+    c = text.byte_at(i)
+    break unless c == 32_u8 || c == 9_u8 || c == 10_u8 || c == 13_u8
+    i += 1
+  end
+  i
+end
+
+# The index just past the string whose opening quote is at at, or -1 when it does not end.
+def string_end(text : String, at : Int32) : Int32
+  j = at + 1
+  while j < text.bytesize
+    c = text.byte_at(j)
+    return j + 1 if c == QUOTE
+    step = c == BACKSLASH ? 2 : 1
+    j += step
+  end
+  -1
+end
+
+def has_byte?(text : String, b : UInt8) : Bool
+  i = 0
+  while i < text.bytesize
+    return true if text.byte_at(i) == b
+    i += 1
+  end
+  false
+end
+
+# The index just past the JSON value that starts at at, or -1 when it is not one.
+def value_end(text : String, at : Int32) : Int32
+  n = text.bytesize
+  return -1 if at >= n
+  c = text.byte_at(at)
+  return string_end(text, at) if c == QUOTE
+  if c == LBRACE || c == LBRACKET
+    depth = 0
+    j = at
+    while j < n
+      b = text.byte_at(j)
+      if b == QUOTE
+        e = string_end(text, j)
+        return -1 if e < 0
+        j = e
+        next
+      end
+      depth += 1 if b == LBRACE || b == LBRACKET
+      if b == RBRACE || b == RBRACKET
+        depth -= 1
+        return j + 1 if depth == 0
+      end
+      j += 1
+    end
+    return -1
+  end
+  j = at
+  while j < n
+    b = text.byte_at(j)
+    break if b == COMMA || b == RBRACE || b == RBRACKET || b == 32_u8 || b == 9_u8 || b == 10_u8 || b == 13_u8
+    j += 1
+  end
+  j == at ? -1 : j
+end
+
+# True for text made of base64 characters only.
+def base64_text?(text : String) : Bool
+  return false if text.bytesize == 0
+  i = 0
+  while i < text.bytesize
+    c = text.byte_at(i)
+    ok = (c >= 65_u8 && c <= 90_u8) || (c >= 97_u8 && c <= 122_u8) || (c >= 48_u8 && c <= 57_u8) || c == 43_u8 || c == 47_u8 || c == 61_u8
+    return false unless ok
+    i += 1
+  end
+  true
+end
+
+# Dot-separated numbers, one to four parts.
+pub def valid_version?(version : String) : Bool
+  parts = version.split('.')
+  return false if parts.size < 1 || parts.size > 4
+  i = 0
+  while i < parts.size
+    part = parts[i]
+    return false if part.bytesize == 0 || part.bytesize > 9
+    j = 0
+    while j < part.bytesize
+      c = part.byte_at(j)
+      return false if c < 48_u8 || c > 57_u8
+      j += 1
+    end
+    i += 1
+  end
+  true
+end
+
+# Less than 0, 0 or more than 0 as a is an older, the same or a newer version than b. Both are valid.
+pub def version_order(a : String, b : String) : Int32
+  pa = a.split('.')
+  pb = b.split('.')
+  n = pa.size > pb.size ? pa.size : pb.size
+  i = 0
+  while i < n
+    x = i < pa.size ? number_of(pa[i]) : 0_i64
+    y = i < pb.size ? number_of(pb[i]) : 0_i64
+    return -1 if x < y
+    return 1 if x > y
+    i += 1
+  end
+  0
+end
+
+def number_of(part : String) : Int64
+  value = 0_i64
+  i = 0
+  while i < part.bytesize
+    value = value * 10_i64 + (part.byte_at(i).to_i64 - 48_i64)
+    i += 1
+  end
+  value
+end
+
+def text_field(root : Hash(String, Any), key : String) : String?
+  value = root[key]?
+  return nil if value.nil?
+  value.as_s?
+end
+
+# The strings of a list field; an empty list when it is missing, nil when it is not a list of strings.
+def string_list(root : Hash(String, Any), key : String) : Array(String)?
+  value = root[key]?
+  return [] of String if value.nil?
+  items = value.as_a?
+  return nil if items.nil?
+  buf = [] of String
+  i = 0
+  while i < items.size
+    s = items[i].as_s?
+    return nil if s.nil?
+    buf << s
+    i += 1
+  end
+  buf
+end

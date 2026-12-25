@@ -1,0 +1,96 @@
+# What a folder holds, read in one FindFirstFileW / FindNextFileW pass: a folder of a running page engine may go at any
+# moment, and std's Dir opens it twice and panics when it went in between. A folder that is gone counts as empty; any
+# other error fails the test with the folder and the error's number, so no folder is passed over in silence.
+
+@[Unsafe("lists a folder through kernel32 into a raw block of memory")]
+module tests/support/folder_listing
+
+import github.com/tuntii/kilim/kilim/win32::{wide, from_wide}
+import src/nav/full_path::{full_path}
+import tests/support/private_rig::{Rig}
+
+@[Link("kernel32")]
+lib LibListing
+  fun FindFirstFileW(pattern : UInt16*, data : Void*) : Void*
+  fun FindNextFileW(handle : Void*, data : Void*) : Int32
+  fun FindClose(handle : Void*) : Int32
+  fun GetFileAttributesW(name : UInt16*) : Int32
+  fun GetLastError : Int32
+end
+
+# WIN32_FIND_DATAW is 592 bytes: the attributes are its first UInt32 and the name starts at byte 44.
+FIND_DATA_WORDS = 148_u64
+FIND_DATA_NAME = 44
+ATTRIBUTE_DIRECTORY = 0x10_u32
+ATTRIBUTES_INVALID = -1
+INVALID_HANDLE = 0xFFFFFFFFFFFFFFFF_u64
+ERROR_FILE_NOT_FOUND = 2
+ERROR_PATH_NOT_FOUND = 3
+ERROR_NO_MORE_FILES = 18
+# Windows also says this of what is being deleted, until the last program using it lets go: it is asked again for up to
+# DENIED_TRIES times DENIED_PAUSE ms. What is then still denied is there, and an error.
+pub ERROR_ACCESS_DENIED = 5
+pub DENIED_TRIES = 40
+pub DENIED_PAUSE = 50
+
+# A file or folder in a listed folder. A link to a folder is a folder.
+pub class FolderEntry
+  getter name : String
+  getter folder : Bool
+
+  def initialize(@name : String, @folder : Bool)
+  end
+end
+
+# Whether the Win32 error says that nothing is at the path.
+pub def gone?(error : Int32) : Bool
+  error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND
+end
+
+# The files and folders in dir, without . and .. (none when dir is gone).
+pub def list_folder(dir : String) : Array(FolderEntry)
+  found = [] of FolderEntry
+  place = long_form(dir)
+  pattern = wide(place + "\\*")
+  block = Pointer(UInt32).malloc(FIND_DATA_WORDS)
+  handle = LibListing.FindFirstFileW(pattern.to_unsafe, block.as(Void*))
+  tries = 0
+  while handle.address == INVALID_HANDLE
+    error = LibListing.GetLastError
+    return found if gone?(error)
+    refused(dir, error) unless error == ERROR_ACCESS_DENIED && tries < DENIED_TRIES
+    tries += 1
+    sleep(DENIED_PAUSE)
+    handle = LibListing.FindFirstFileW(pattern.to_unsafe, block.as(Void*))
+  end
+  error = 0
+  while true
+    name = from_wide((block.as(UInt8*) + FIND_DATA_NAME).as(UInt16*))
+    # from_wide puts U+FFFD for what is not text: no path made of such a name leads back to the file.
+    Rig.fail("#{dir} holds a name that is not text: #{name}") if name.includes?("\u{FFFD}")
+    found << FolderEntry.new(name, (block.value & ATTRIBUTE_DIRECTORY) != 0_u32) unless name == "." || name == ".."
+    next if LibListing.FindNextFileW(handle, block.as(Void*)) != 0
+    error = LibListing.GetLastError
+    break
+  end
+  LibListing.FindClose(handle)
+  # A folder that goes while it is listed ends the listing with an error of its own.
+  refused(dir, error) unless error == ERROR_NO_MORE_FILES || gone?(error) || gone_now?(place)
+  found
+end
+
+def refused(dir : String, error : Int32) : NoReturn
+  Rig.fail("the folder #{dir} could not be listed (error #{error})")
+end
+
+def gone_now?(place : String) : Bool
+  LibListing.GetFileAttributesW(wide(place).to_unsafe) == ATTRIBUTES_INVALID && gone?(LibListing.GetLastError)
+end
+
+# The folder's full path with the prefix that lifts Windows' limit on a path's length: an engine's folders go past it.
+def long_form(dir : String) : String
+  full = full_path(dir)
+  Rig.fail("#{dir} has no full path") if full.nil?
+  full = full[0, full.size - 1] if full.ends_with?("\\")
+  full.starts_with?("\\\\") ? full : "\\\\?\\" + full
+end

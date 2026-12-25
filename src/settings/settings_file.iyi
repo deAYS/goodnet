@@ -1,0 +1,545 @@
+# The settings file, settings.json: a JSON object of the user's choices, with only the values that
+# differ from the defaults in src/settings/schema.iyi. Reading never raises: a missing file gives the
+# defaults, a value that cannot be used gives the default and a line in `problems`, and a file that
+# is not a usable object is moved aside as settings.json.bad (then .bad1, .bad2: three copies are
+# kept, the oldest dropped), and goodnet starts on the defaults; a file that cannot be moved aside
+# is left where it is. How long history is kept is the one choice looked for in the text of a file
+# moved aside, as the default could drop history the user keeps or record what the user does not
+# want recorded; when it is found (kept_choice) it is the only key of a new file.
+# A leading UTF-8 byte order mark is not part of the file. Every write goes
+# through write_root: the new text is written as .new, the previous file is kept as .bak, and the
+# swap is one step. Keys this code does not know are kept.
+
+module src/settings/settings_file
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/json::{JSON, Any}
+import std/path::{Path}
+import src/search/custom_check::{custom_problem}
+import src/search/engines::{Engine, CustomEngine, ENGINES, ENGINE_IDS, CUSTOM_ID}
+import src/settings/file_swap::{FileSwap}
+import src/settings/owner_only::{owner_only}
+import src/settings/schema::{find_setting, Setting, SettingKind}
+
+# How long the history log keeps an address.
+pub enum KeepHistory
+  Days90
+  Year
+  Forever
+  Off
+end
+
+# A bigger file is not read.
+pub SETTINGS_MAX_BYTES = 1_048_576
+
+# The days an address is kept for; 0 for no limit (Forever, and Off, which keeps what is
+# there until the user clears it).
+pub def keep_days(keep : KeepHistory) : Int32
+  case keep
+  when KeepHistory::Days90 then 90
+  when KeepHistory::Year   then 365
+  else                          0
+  end
+end
+
+# Which engine is chosen: the name of a built-in one (ENGINE_IDS) or "custom", and the engine
+# the user made, kept even while another is chosen.
+pub struct EngineChoice
+  getter id : String
+  getter custom : CustomEngine?
+
+  def initialize(@id : String, @custom : CustomEngine? = nil)
+  end
+
+  pub def engine : Engine
+    if id == CUSTOM_ID
+      c = @custom
+      return c.to_engine if c
+    end
+    i = ENGINE_IDS.index(@id)
+    ENGINES[i || 0]
+  end
+end
+
+# What each read of the file found wrong, every line once: the reads of one start find the
+# same faults again.
+pub def merged_problems(first : Array(String), second : Array(String)) : Array(String)
+  all = first.dup
+  second.each { |line| all << line unless all.includes?(line) }
+  all
+end
+
+# The choices with privacy that are looked for in a file that is not usable JSON.
+SOUGHT = ["keep_history", "save_passwords", "fill_forms", "remember_names"]
+QUOTE = 34_u8
+BACKSLASH = 92_u8
+COLON = 58_u8
+LBRACE = 123_u8
+RBRACE = 125_u8
+LBRACKET = 91_u8
+RBRACKET = 93_u8
+LOWER_T = 116_u8
+# What can stand right behind a flag's value: blanks, a comma and the closing brace.
+ENDS = [32_u8, 9_u8, 10_u8, 13_u8, 44_u8, RBRACE]
+
+# The choice for a setting (one of words, or a flag) in the text of a file that is not usable JSON, or nil. The text must start
+# with an opening brace. A choice counts when the whole string "keep_history" (the setting's key) is followed by a colon
+# and a whole string that is one of the setting's values, or true or false for a flag (blanks may stand between), and no brace or
+# bracket is open but the first one. nil too when two choices differ.
+def kept_choice(text : String, key : String) : Any?
+  i = skip_blanks(text, 0)
+  return nil if i >= text.bytesize || text.byte_at(i) != LBRACE
+  entry = find_setting(key)
+  return nil if entry.nil?
+  quoted = "\"#{key}\""
+  found : Any? = nil
+  depth = 0
+  while i < text.bytesize
+    c = text.byte_at(i)
+    if c == QUOTE
+      after = string_end(text, i)
+      break if after < 0
+      if depth <= 1 && text[i, after - i] == quoted
+        if value = keep_value(text, after, entry)
+          return nil unless found.nil? || found.to_json == value.to_json
+          found = value
+        end
+      end
+      i = after
+      next
+    end
+    if c == LBRACE || c == LBRACKET
+      depth += 1
+    elsif (c == RBRACE || c == RBRACKET) && depth > 0
+      depth -= 1
+    end
+    i += 1
+  end
+  found
+end
+
+# The known value of the setting that stands after a colon, from at on, or nil.
+def keep_value(text : String, at : Int32, entry : Setting) : Any?
+  colon = skip_blanks(text, at)
+  return nil if colon >= text.bytesize || text.byte_at(colon) != COLON
+  start = skip_blanks(text, colon + 1)
+  return nil if start >= text.bytesize
+  if entry.kind == SettingKind::Flag
+    word = text.byte_at(start) == LOWER_T ? "true" : "false"
+    stop = start + word.bytesize
+    # The word has to be whole: a cut one could have been any.
+    return nil if stop >= text.bytesize || text[start, word.bytesize] != word || !ENDS.includes?(text.byte_at(stop))
+    return Any.new(word == "true")
+  end
+  return nil if text.byte_at(start) != QUOTE
+  after = string_end(text, start)
+  return nil if after < 0
+  word = text[start + 1, after - start - 2]
+  entry.choices.includes?(word) ? Any.new(word) : nil
+end
+
+# The first byte at or after at that is not JSON white space.
+def skip_blanks(text : String, at : Int32) : Int32
+  i = at
+  while i < text.bytesize
+    c = text.byte_at(i)
+    break unless c == 32_u8 || c == 9_u8 || c == 10_u8 || c == 13_u8
+    i += 1
+  end
+  i
+end
+
+# The index just past the string whose opening quote is at at, or -1 when it does not end.
+def string_end(text : String, at : Int32) : Int32
+  i = at + 1
+  while i < text.bytesize
+    c = text.byte_at(i)
+    return i + 1 if c == QUOTE
+    step = c == BACKSLASH ? 2 : 1
+    i += step
+  end
+  -1
+end
+
+pub class SettingsFile
+  @path : String
+  @problems : Array(String) = [] of String
+  # The line for a damaged file that was set aside; every read says it again until a write.
+  @damage : String? = nil
+  # The file is there and cannot be used or moved aside, so a write must not replace it.
+  @blocked : Bool = false
+  # A read found the file held past the wait; the reads after it do not wait again.
+  @waited_out : Bool = false
+  # The paths whose file this run of goodnet set aside. Nothing is left in its place then, so a
+  # SettingsFile made later finds no fault there and knows of it only from this list.
+  @@moved_aside = [] of String
+  # The settings (SOUGHT) that were found in one of those and written to a new file: "path|key".
+  @@found = [] of String
+  # With no path (tests, a window without an app), the values written are kept here.
+  @memory : Hash(String, Any) = {} of String => Any
+
+  # "" for no file: the defaults stand.
+  def initialize(@path : String)
+  end
+
+  pub def path : String
+    @path
+  end
+
+  # What the last read or value found wrong, one line each.
+  pub def problems : Array(String)
+    @problems
+  end
+
+  # Whether the last read found the file and could neither use it nor move it aside.
+  pub def blocked? : Bool
+    @blocked
+  end
+
+  # Whether the defaults stand in for choices that are not known: the last read could not use the
+  # file, or one in this run set it aside as damaged. A missing file is no such case.
+  pub def unread? : Bool
+    @blocked || @@moved_aside.includes?(@path)
+  end
+
+  # Whether a setting (one of SOUGHT) can be relied on: the choices are known, or this one was found in the
+  # file set aside.
+  pub def known?(key : String) : Bool
+    !unread? || (!@blocked && @@found.includes?(found_name(key)))
+  end
+
+  pub def keep_known? : Bool
+    known?("keep_history")
+  end
+
+  def found_name(key : String) : String
+    "#{@path}|#{key}"
+  end
+
+  # The file's object, every key it has (the ones not used here too, so a later write can
+  # keep them); empty when there is no file or it cannot be used.
+  pub def read : Hash(String, Any)
+    @problems.clear
+    @blocked = false
+    found = {} of String => Any
+    if d = @damage
+      @problems << d
+    end
+    if @path.empty?
+      @memory.each { |k, v| found[k] = v }
+      return found
+    end
+    info = File.info?(@path)
+    return found if info.nil?
+    unless info.type.file?
+      @problems << "settings: #{@path} is not a file"
+      @blocked = true
+      return found
+    end
+    if info.size > SETTINGS_MAX_BYTES.to_i64
+      return damaged("settings: the file is too big and was not read")
+    end
+    # Every setting read comes here, so only the first one that finds the file held waits for it;
+    # the reads after it look once.
+    text = FileSwap.read_text(@path, !@waited_out)
+    @waited_out = true unless text.is_a?(String)
+    unless text.is_a?(String)
+      @problems << "settings: the file could not be read"
+      @blocked = true
+      return found
+    end
+    text = without_bom(text)
+    # Only an object is read; the parser also stops at 256 levels of nesting, so a file made
+    # of brackets does not use the stack up.
+    return damaged("settings: the file is not a JSON object", text) unless text.strip.starts_with?('{')
+    doc = JSON.parse?(text)
+    root = doc ? doc.as_h? : nil
+    return damaged("settings: the file is not a JSON object", text) if root.nil?
+    root
+  end
+
+  # Notepad saves a UTF-8 byte order mark (EF BB BF) first; it is not part of the JSON.
+  def without_bom(text : String) : String
+    return text unless text.starts_with?("\xEF\xBB\xBF")
+    text[3, text.bytesize - 3]
+  end
+
+  # A file that cannot be used is moved aside (see set_aside). When that move fails the file stays
+  # where it is and is blocked: the defaults stand in memory, and a write is refused until a read
+  # or a change moves it. content is the file's text, "" when it was not read. The result is what the
+  # new file holds (see keep_found_choices).
+  def damaged(line : String, content : String = "") : Hash(String, Any)
+    moved = set_aside
+    @blocked = !moved
+    @@moved_aside << @path if moved && !@@moved_aside.includes?(@path)
+    text = moved ? line : "#{line}; it is left where it is"
+    old = @damage
+    @problems.delete(old) if old
+    @problems << text
+    SOUGHT.each { |key| @@found.delete(found_name(key)) }
+    root = {} of String => Any
+    root = keep_found_choices(content) if moved
+    # Set after the new file is written: write_root clears it.
+    @damage = text
+    root
+  end
+
+  # Writes the choices found in a damaged file's text (SOUGHT) as the only keys of a new file, and
+  # returns what that file holds; empty when there is no choice or it could not be written.
+  def keep_found_choices(content : String) : Hash(String, Any)
+    root = {} of String => Any
+    SOUGHT.each do |key|
+      value = kept_choice(content, key)
+      root[key] = value if value
+    end
+    return root if root.empty?
+    return {} of String => Any unless write_root(root)
+    root.each_key { |key| @@found << found_name(key) }
+    root
+  end
+
+  # The damaged copies: .bad is the oldest, .bad2 the newest.
+  def bad_names : Array(String)
+    [@path + ".bad", @path + ".bad1", @path + ".bad2"]
+  end
+
+  # The file moves to the first free copy name. When all three are taken the oldest goes and the
+  # others move down one name, so no copy is written over. The file itself is only ever moved:
+  # a failed move leaves it in place (set_aside returns false).
+  def set_aside : Bool
+    names = bad_names
+    dest = names.find { |n| !File.exists?(n) }
+    dest ||= rotate_copies(names)
+    return false if dest.nil?
+    FileSwap.move(@path, dest)
+  end
+
+  # Deletes the oldest copy and moves the others down one name; the name the new copy takes, or nil
+  # when a step failed (the steps stop there, and nothing but a copy has been moved or deleted).
+  def rotate_copies(names : Array(String)) : String?
+    return nil unless FileSwap.remove(names[0])
+    return nil unless FileSwap.move(names[1], names[0])
+    return nil unless FileSwap.move(names[2], names[1])
+    names[2]
+  end
+
+  pub def keep_history : KeepHistory
+    root = read
+    v = root["keep_history"]?
+    return KeepHistory::Days90 if v.nil?
+    name = v.as_s?
+    case name
+    when "90d"     then KeepHistory::Days90
+    when "1y"      then KeepHistory::Year
+    when "forever" then KeepHistory::Forever
+    when "off"     then KeepHistory::Off
+    else
+      @problems << "settings: keep_history is not 90d, 1y, forever or off; 90d is used"
+      KeepHistory::Days90
+    end
+  end
+
+  # The value the file holds for a setting when it fits the setting's kind, else the default with a
+  # line in problems. A key that is not in the schema has no value (null).
+  pub def value_of(key : String) : Any
+    entry = find_setting(key)
+    return Any.new(nil) if entry.nil?
+    root = read
+    v = root[key]?
+    return entry.default if v.nil?
+    return v if entry.valid?(v)
+    # A whole number outside its range is held to the nearer end of it, with a line in problems.
+    if entry.kind == SettingKind::Number && !v.as_i64?.nil?
+      n = v.as_i64? || entry.min
+      held = n < entry.min ? entry.min : entry.max
+      @problems << "settings: #{key} is out of range; #{held} is used"
+      return Any.new(held)
+    end
+    @problems << "settings: #{key} is not usable; the default is used"
+    entry.default
+  end
+
+  # The engine the file chooses; DuckDuckGo with a line in `problems` for a name or a custom
+  # engine that cannot be used.
+  pub def engine_choice : EngineChoice
+    root = read
+    custom = custom_of(root)
+    v = root["search_engine"]?
+    return EngineChoice.new(ENGINE_IDS[0], custom) if v.nil?
+    id = v.as_s?
+    if id.nil? || !(ENGINE_IDS.includes?(id) || id == CUSTOM_ID)
+      @problems << "settings: search_engine is not a known engine; #{ENGINE_IDS[0]} is used"
+      return EngineChoice.new(ENGINE_IDS[0], custom)
+    end
+    if id == CUSTOM_ID && custom.nil?
+      @problems << "settings: search_engine is custom but custom_search is missing or not usable; #{ENGINE_IDS[0]} is used" unless @problems.any? { |p| p.starts_with?("settings: custom_search") }
+      return EngineChoice.new(ENGINE_IDS[0], nil)
+    end
+    EngineChoice.new(id, custom)
+  end
+
+  def text_of(h : Hash(String, Any), key : String) : String?
+    v = h[key]?
+    v ? v.as_s? : nil
+  end
+
+  def custom_of(root : Hash(String, Any)) : CustomEngine?
+    v = root["custom_search"]?
+    return nil if v.nil?
+    h = v.as_h?
+    name = h ? text_of(h, "name") : nil
+    template = h ? text_of(h, "template") : nil
+    keyword = h ? text_of(h, "keyword") : nil
+    if name.nil? || template.nil? || keyword.nil?
+      @problems << "settings: custom_search needs a name, a template and a keyword"
+      return nil
+    end
+    c = CustomEngine.new(name, template, keyword)
+    if bad = custom_problem(c, ->(a : String) { nil }, true)
+      @problems << "settings: custom_search is not usable: #{bad[1]}"
+      return nil
+    end
+    c
+  end
+
+  # Whether a value may be written for a key: it fits the setting's kind, and the download folder is ""
+  # (the default) or an absolute path to a folder that exists.
+  pub def accepts?(key : String, v : Any) : Bool
+    entry = find_setting(key)
+    return false if entry.nil? || !entry.valid?(v)
+    return true unless key == "downloads_folder"
+    folder = v.as_s? || ""
+    folder.empty? || (Path[folder].absolute? && File.directory?(folder))
+  end
+
+  # Writes the given values for settings (a key to its value). A value equal to its default leaves
+  # the file; every other key stays as it is. False for a key that is not a setting, a value it does
+  # not take, or a file that could not be written.
+  pub def save_values(changes : Hash(String, Any)) : Bool
+    root = read
+    return false if @blocked
+    changes.each do |key, v|
+      entry = find_setting(key)
+      return false if entry.nil?
+      return false unless accepts?(key, v)
+      if v == entry.default
+        root.delete(key)
+      else
+        root[key] = v
+      end
+    end
+    write_root(root)
+  end
+
+  # Puts every setting back to its default: the file keeps the keys in keep (with their values) and the keys that are
+  # not settings at all, which a reset does not touch. False when the file could not be written.
+  pub def reset_values(keep : Array(String)) : Bool
+    root = read
+    return false if @blocked
+    kept = {} of String => Any
+    root.each do |key, v|
+      kept[key] = v if keep.includes?(key) || find_setting(key).nil?
+    end
+    write_root(kept)
+  end
+
+  # Writes the engine choice, changing only these keys: the default engine and no custom
+  # engine leave their keys out, and everything else in the file stays. False when the file
+  # could not be written (a file that is not an object is set aside first).
+  pub def save_engine(choice : EngineChoice) : Bool
+    root = read
+    return false if @blocked
+    if choice.id == ENGINE_IDS[0]
+      root.delete("search_engine")
+    else
+      root["search_engine"] = Any.new(choice.id)
+    end
+    if c = choice.custom
+      fields = {} of String => Any
+      fields["name"] = Any.new(c.name)
+      fields["template"] = Any.new(c.template)
+      fields["keyword"] = Any.new(c.keyword)
+      root["custom_search"] = Any.new(fields)
+    else
+      root.delete("custom_search")
+    end
+    write_root(root)
+  end
+
+  # The one write. The whole file goes to .new, the file it replaces is kept as .bak, and .new is
+  # swapped in. True when the file is in place, or when there is nothing to write.
+  def write_root(root : Hash(String, Any)) : Bool
+    if @path.empty?
+      @memory = root
+      return true
+    end
+    return true if root.empty? && File.info?(@path).nil?
+    Dir.mkdir_p(File.dirname(@path))
+    fresh = @path + ".new"
+    unless File.write?(fresh, Any.new(root).to_json + "\n").nil?
+      FileSwap.discard(fresh)
+      return false
+    end
+    previous = File.read?(@path)
+    if previous.is_a?(String)
+      File.write?(@path + ".bak", previous)
+    end
+    ok = FileSwap.replace(fresh, @path)
+    @damage = nil if ok
+    # The file (and its .bak) is kept private to the user, as the session file is.
+    owner_only(@path) if ok
+    ok
+  end
+
+  # The one-time move from the roaming folder, where the settings were kept before (old is that
+  # file). When this file is not there and old is, the keys of old are written here through
+  # write_root and read back, and only then old is renamed to old + ".moved"; its .bak is copied the
+  # same way and renamed to .bak.moved. Nothing is overwritten or deleted: a file already here, or a
+  # .moved name already taken, is left alone. Returns the line to log, or nil when nothing was moved.
+  pub def adopt_from(old : String) : String?
+    return nil if @path.empty? || old.empty? || old == @path
+    return nil unless File.info?(@path).nil?
+    info = File.info?(old)
+    return nil if info.nil? || !info.type.file? || info.size > SETTINGS_MAX_BYTES.to_i64
+    text = FileSwap.read_text(old)
+    return nil unless text.is_a?(String)
+    text = without_bom(text)
+    return nil unless text.strip.starts_with?('{')
+    doc = JSON.parse?(text)
+    root = doc ? doc.as_h? : nil
+    return nil if root.nil? || root.empty?
+    return nil unless write_root(root)
+    return nil unless SettingsFile.new(@path).read.size == root.size
+    move_bak(old + ".bak") unless File.info?(old + ".bak").nil?
+    owner_only(@path)
+    if rename_moved(old)
+      "goodnet: the settings moved from #{old} to #{@path}"
+    else
+      "goodnet: the settings were copied from #{old} to #{@path}; #{old} is left where it is"
+    end
+  end
+
+  # Copies an old .bak beside this file's .bak (when that one is not there) through a new copy that
+  # is swapped in, reads it back, and renames the old one. False when a step did not hold.
+  def move_bak(old_bak : String) : Bool
+    return false unless File.info?(@path + ".bak").nil?
+    kept = File.read?(old_bak)
+    return false unless kept.is_a?(String)
+    fresh = @path + ".bak.new"
+    return false unless File.write?(fresh, kept).nil?
+    unless FileSwap.move(fresh, @path + ".bak")
+      FileSwap.discard(fresh)
+      return false
+    end
+    return false unless File.read?(@path + ".bak") == kept
+    rename_moved(old_bak)
+  end
+
+  # Renames a file to its .moved name, when that name is free. True when it was renamed.
+  def rename_moved(from : String) : Bool
+    dest = from + ".moved"
+    return false unless File.info?(dest).nil?
+    FileSwap.move(from, dest)
+  end
+end

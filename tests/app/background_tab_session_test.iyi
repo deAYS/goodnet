@@ -1,0 +1,139 @@
+# A tab in the background that was never shown and has no view yet is kept by the
+# session file at its address and title, through the close of its window (WM_CLOSE), and
+# comes back as an unloaded tab that loads its page when it is shown. Pages are served from
+# a temporary folder as https://gn.test/, with no real input. A tab whose first page is still
+# loading at quit (from a slow server on 127.0.0.1) is in the file at the address it loads.
+# Prints `background tab session ok` and exits 0, or the reason and 1.
+
+module tests/app/background_tab_session_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/app/placement::{Monitor, Place}
+import src/frame/palette::{ThemeChoice}
+import src/session/session_file::{SessionFile}
+import src/session/session_model::{SessionData}
+import src/tabs/tab::{Tab}
+import src/web/web_view::{WebView}
+import tests/support/download_server::{DownloadServer}
+import tests/support/private_rig::{Rig, B_URL}
+import tests/support/session_rig::{temp_folder}
+
+LINK = "https://gn.test/linked.html"
+LINK_TITLE = "A linked page"
+
+def expect(ok : Bool, what : String) : Nil
+  Rig.expect(ok, what)
+end
+
+def make_app(dir : String, name : String, session : String) : GoodnetApp
+  app = GoodnetApp.new(File.join(dir, "data-#{name}"), ThemeChoice::Light, -> { false }, agent_root: File.join(dir, "agents"), private_root: File.join(dir, "temp"), state_path: File.join(dir, "state-#{name}.json"), session_path: session)
+  app.notice = ->(_text : String) { nil }
+  app.monitor_source = -> { [Monitor.new("D1", 96, 0, 0, 1920, 1040, true)] }
+  app.place_applier = ->(_bw : BrowserWindow, _p : Place) { nil }
+  app
+end
+
+# Whether the session file at path holds a tab at the address.
+def file_has(path : String, url : String) : Bool
+  d = SessionFile.new(path).read.data
+  return false if d.nil?
+  d.as(SessionData).windows.any? { |w| w.tabs.any? { |t| t.url == url } }
+end
+
+def file_has_link(path : String) : Bool
+  file_has(path, LINK)
+end
+
+# Quit while a new tab's first page has not answered yet.
+def check_loading(dir : String) : Nil
+  path = File.join(dir, "loading", "session.json")
+  Dir.mkdir_p(File.dirname(path))
+  app = make_app(dir, "loading", path)
+  w = app.open(B_URL)
+  Rig.loaded(w, w.active_tab, "b")
+  srv = DownloadServer.new
+  url = srv.url("/late?ms=4000")
+  group do |g|
+    srv.start(g)
+    t = w.new_tab(url)
+    Rig.pump(w, "the slow page to be asked for") { srv.hits.includes?("/late") && t.loading }
+    expect(t.committed.empty? && !t.page.nil?, "the slow page has committed already: #{t.committed}")
+    app.quit
+    expect(file_has(path, url), "a tab whose first page was loading at quit is not in the file")
+    Rig.pump(w, "the window with the slow page to close", 60000) { w.window.closed? }
+    srv.stop
+  end
+  puts "loading: a tab still loading its first page at quit is in the file"
+end
+
+def main : Int32
+  Rig.name = "background tab session"
+  HeldKeys.fake = [] of Int32
+  dir = temp_folder("bgtab")
+  pages = File.join(dir, "pages")
+  Dir.mkdir_p(pages)
+  File.write(File.join(pages, "b.html"), "<!doctype html><title>b</title>")
+  File.write(File.join(pages, "linked.html"), "<!doctype html><title>linked</title>")
+  WebView.map_host("gn.test", pages)
+  path = File.join(dir, "keep", "session.json")
+  Dir.mkdir_p(File.dirname(path))
+
+  app = make_app(dir, "first", path)
+  w = app.open(B_URL)
+  Rig.loaded(w, w.active_tab, "b")
+  first = w.active_tab
+  t = w.new_tab(LINK, active: false, opener: first)
+  t.title = LINK_TITLE
+  expect(t.url == LINK && t.title == LINK_TITLE, "the background tab is #{t.url} titled #{t.title}")
+  expect(t.page.nil? && t.committed.empty?, "the background tab has a view or a committed address before it is shown")
+  expect(w.active_tab == first, "the background tab was shown")
+  Rig.settle(w, 200)
+
+  w.close_window
+  Rig.pump(w, "the window to close") { w.window.closed? }
+  Rig.pump(w, "the file to hold the background tab", 30000) { file_has_link(path) }
+  d = SessionFile.new(path).read.data.as(SessionData)
+  saved = nil
+  d.windows.each { |sw| sw.tabs.each { |st| saved = st if st.url == LINK } }
+  expect(!saved.nil? && saved.title == LINK_TITLE, "the file does not hold the background tab with its title")
+  puts "saved: the background tab is in the file at its address and title"
+
+  app2 = make_app(dir, "second", path)
+  before = app2.live.map { |b| b.id }
+  count = app2.restore_session(d, true)
+  expect(count >= 2, "restore brought back #{count} tabs")
+  restored = app2.live.reject { |b| before.includes?(b.id) }
+  back : Tab? = nil
+  owner : BrowserWindow? = nil
+  restored.each do |bw|
+    bw.tabs.tabs.each do |bt|
+      if bt.url == LINK
+        back = bt
+        owner = bw
+      end
+    end
+  end
+  r = back
+  o = owner
+  expect(!r.nil? && !o.nil?, "the restored windows do not hold the background tab")
+  if r && o
+    expect(r.title == LINK_TITLE && r.asleep && r.page.nil?, "the restored tab is #{r.title}, asleep #{r.asleep}")
+    o.activate(r.id)
+    Rig.pump(o, "the restored tab to load its page") { !r.asleep && !r.loading && r.committed == LINK }
+    puts "restored: the tab is back unloaded, and loads its page when shown"
+  end
+
+  app2.live.each { |bw| bw.close_empty }
+  Rig.pump(restored[0], "the restored windows to close", 60000) { app2.live.all? { |bw| bw.window.closed? } }
+
+  check_loading(dir)
+  Rig.remove(dir)
+  puts "background tab session ok"
+  0
+end
+
+exit main

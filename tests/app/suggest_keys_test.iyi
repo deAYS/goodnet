@@ -1,0 +1,392 @@
+# The suggestions popup of a real window, with pages from https://gn.test/, a store with visits
+# and a bookmark, and no real input (window messages and kilim's own events only):
+# - typing opens the popup under the box and the box keeps the keyboard focus;
+# - Down puts the highlighted row's address in the box, Escape closes the popup and shows the
+#   typed text, Escape again shows the page's address;
+# - Escape on typed text with no row moved to shows the page's address at once, and the next
+#   Escape returns to the page;
+# - Enter opens the first row; Alt+Enter opens a new tab and leaves the first tab alone;
+#   Shift+Enter asks for a new window; Ctrl+Enter on one word opens www.word.com;
+# - Tab and Shift+Tab move the highlight and stay in the box;
+# - a "Switch to tab" row activates the other tab without a navigation, and opens the address
+#   in this tab when that tab has closed;
+# - a refused address keeps the popup with its first row saying why and opens nothing;
+# - a click on the page, a click on the window outside the box, a minimise, a resize and a
+#   change of density close the popup, and a move takes it along or closes it;
+# - Enter before the store has answered opens the row that was shown, once;
+# - a tab switch leaves no stale list and a late answer opens nothing;
+# - text from an IME is typed and searched for as it is;
+# - a private window lists none of the normal window's tabs and has the foot line.
+# Prints `suggest_keys ok` and exits 0, or the reason and 1.
+
+@[Unsafe("sends window messages to the test window and reads the keyboard focus")]
+module tests/app/suggest_keys_test
+
+import std/time::{Time}
+import github.com/tuntii/kilim/kilim/event::*
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import github.com/tuntii/kilim/kilim/popup::{Popup}
+import github.com/tuntii/kilim/kilim/win32::*
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/frame/suggest_popup::{SuggestPopup}
+import src/search/engines::{ENGINES, search_url}
+import src/store/history_store::{Transition}
+import src/suggest/ranker::{Row, RowKind}
+import src/tabs/tab::{Tab}
+import src/web/web_view::{WebView}
+import tests/support/private_rig::{Rig}
+import tests/support/record_rig::{HOST, Folders, make_app, arrived}
+
+@[Link("user32")]
+lib LibSuggestKeys
+  fun GetFocus : Void*
+  fun GetWindowRect(hwnd : Void*, r : LibWin::RectI*) : Int32
+end
+
+WM_KEYDOWN_T = 0x0100_u32
+WM_SYSKEYDOWN_T = 0x0104_u32
+WM_SIZE_T = 0x0005_u32
+VK_TAB_T = 0x09
+VK_RETURN_T = 0x0D
+VK_ESCAPE_T = 0x1B
+VK_UP_T = 0x26
+VK_DOWN_T = 0x28
+VK_SHIFT_T = 0x10
+VK_CONTROL_T = 0x11
+VK_MENU_T = 0x12
+
+def expect(ok : Bool, what : String) : Nil
+  Rig.expect(ok, what)
+end
+
+def make_pages(f : Folders) : Nil
+  f.page("a.html", "<!doctype html><title>Alpha page</title>")
+  f.page("b.html", "<!doctype html><title>Bee page</title>")
+  f.page("c.html", "<!doctype html><title>Gee page</title>")
+  f.page("d.html", "<!doctype html><title>Dee page</title>")
+end
+
+# One key sent to the window, with the modifiers held while it goes.
+def press(bw : BrowserWindow, vk : Int32, shift : Bool = false, ctrl : Bool = false, alt : Bool = false) : Nil
+  held = [] of Int32
+  held << VK_SHIFT_T if shift
+  held << VK_CONTROL_T if ctrl
+  held << VK_MENU_T if alt
+  HeldKeys.fake = held
+  LibWin.SendMessageW(bw.window.handle, alt ? WM_SYSKEYDOWN_T : WM_KEYDOWN_T, vk.to_u64, 1_i64)
+  HeldKeys.fake = [] of Int32
+end
+
+def type_text(bw : BrowserWindow, text : String) : Nil
+  bw.window.ui.focus(bw.address_box)
+  bw.address_box.select_all
+  bw.window.inject TextInput.new(text)
+  expect(bw.address_text == text, "the box shows #{bw.address_text.inspect} after typing #{text.inspect}")
+end
+
+def popup_of(bw : BrowserWindow, what : String) : SuggestPopup
+  pop = bw.suggest_popup
+  Rig.fail("no popup #{what}") if pop.nil?
+  pop.as(SuggestPopup)
+end
+
+def kinds(pop : SuggestPopup) : Array(RowKind)
+  pop.rows.map { |r| r.kind }
+end
+
+def gone(bw : BrowserWindow, what : String) : Nil
+  Rig.pump(bw, what, 10000) { bw.suggest_popup.nil? }
+end
+
+# A window's place on the screen, in pixels: left, top, right, bottom.
+def box_of(hwnd : Void*) : Array(Int32)
+  r = LibWin::RectI.new
+  LibSuggestKeys.GetWindowRect(hwnd, pointerof(r))
+  [r.left, r.top, r.right, r.bottom]
+end
+
+def main : Int32
+  Rig.name = "suggest_keys"
+  f = Folders.new("suggest-keys")
+  make_pages(f)
+  app = make_app(f)
+  bw = app.open(HOST + "a.html")
+  t = bw.active_tab
+  Rig.pump(bw, "the first page") { !t.page.nil? && !t.loading && t.last_nav_ok == true && app.store.open? }
+  now = Time.utc.to_unix_ms
+  [["b.html", "Bee page", 3], ["c.html", "Gee page", 2], ["d.html", "Dee page", 1]].each do |v|
+    v[2].as(Int32).times { |i| app.store.visit(HOST + v[0].as(String), v[1].as(String), now - 1000_i64 * (i + 1), Transition::Link) }
+  end
+  app.bookmarks.add(HOST + "d.html", "Gn bookmark")
+  Rig.settle(bw, 200)
+
+  # Typing opens the popup; the box keeps the focus.
+  type_text(bw, "g")
+  pop = popup_of(bw, "after typing g")
+  Rig.pump(bw, "the store's rows", 5000) { pop.rows.size >= 3 }
+  expect(bw.address_box.focused, "the box lost the keyboard")
+  expect(LibSuggestKeys.GetFocus != pop.popup.as(Popup).window.handle, "the popup took the focus")
+  expect(pop.highlighted == 0 && pop.rows.size >= 3, "the first row is not highlighted: #{pop.highlighted}, #{pop.rows.size} rows")
+  puts "typing opens the popup and the box keeps the focus"
+
+  # Down twice, Escape, Escape.
+  press(bw, VK_DOWN_T)
+  press(bw, VK_DOWN_T)
+  expect(pop.highlighted == 2, "Down twice highlights #{pop.highlighted}")
+  third = pop.rows[2]
+  shown = case third.kind
+          when RowKind::Search, RowKind::GoTo, RowKind::SearchShortcut then "g"
+          else third.url
+          end
+  expect(bw.address_text == shown, "the box shows #{bw.address_text.inspect}, want #{shown.inspect}")
+  press(bw, VK_UP_T)
+  expect(pop.highlighted == 1, "Up from 2 highlights #{pop.highlighted}")
+  press(bw, VK_ESCAPE_T)
+  gone(bw, "the popup after Escape")
+  expect(bw.address_text == "g", "Escape left #{bw.address_text.inspect} in the box")
+  press(bw, VK_ESCAPE_T)
+  expect(bw.address_text == t.url, "the second Escape shows #{bw.address_text.inspect}, want #{t.url}")
+  puts "Down shows the row's address, Escape closes and restores the text, Escape again the page's address"
+
+  # Typed text with no row moved to: the first Escape closes the popup and shows the page's
+  # address, the box keeps the focus, and a second Escape returns to the page.
+  type_text(bw, "gn")
+  popup_of(bw, "for the Escape on typed text")
+  press(bw, VK_ESCAPE_T)
+  gone(bw, "the popup after the first Escape on typed text")
+  expect(bw.address_text == t.url, "the first Escape shows #{bw.address_text.inspect}, want #{t.url}")
+  expect(bw.address_box.focused, "the first Escape took the focus from the box")
+  press(bw, VK_ESCAPE_T)
+  expect(!bw.address_box.focused, "the second Escape left the focus in the box")
+  expect(bw.address_text == t.url, "the second Escape changed the box to #{bw.address_text.inspect}")
+  puts "Escape on typed text reverts to the page's address; a second Escape returns to the page"
+
+  # Tab and Shift+Tab (on a row that is not a search shortcut).
+  type_text(bw, "gn")
+  pop = popup_of(bw, "for Tab")
+  Rig.pump(bw, "the store's rows", 5000) { pop.rows.size >= 2 }
+  press(bw, VK_TAB_T)
+  expect(pop.highlighted == 1, "Tab highlights #{pop.highlighted}")
+  press(bw, VK_TAB_T, shift: true)
+  expect(pop.highlighted == 0, "Shift+Tab highlights #{pop.highlighted}")
+  expect(bw.address_box.focused && !bw.suggest_popup.nil?, "Tab left the box or closed the popup")
+  press(bw, VK_ESCAPE_T)
+  gone(bw, "the popup after Escape")
+  puts "Tab and Shift+Tab move the highlight and stay in the box"
+
+  # Enter on typed text.
+  type_text(bw, "gn.test/b.html")
+  popup_of(bw, "for Enter")
+  press(bw, VK_RETURN_T)
+  arrived(bw, t, HOST + "b.html", "the page typed")
+  expect(bw.suggest_popup.nil?, "Enter left the popup open")
+  puts "Enter opens the first row"
+
+  # Alt+Enter: a new active tab, the first one unchanged.
+  first_url = t.url
+  tabs_before = bw.tabs.tabs.size
+  type_text(bw, "gn.test/c.html")
+  popup_of(bw, "for Alt+Enter")
+  press(bw, VK_RETURN_T, alt: true)
+  expect(bw.tabs.tabs.size == tabs_before + 1, "Alt+Enter made #{bw.tabs.tabs.size - tabs_before} tabs")
+  second = bw.active_tab
+  expect(second != t && second.url == HOST + "c.html", "the new tab is at #{second.url}")
+  expect(t.url == first_url && t.draft.nil?, "the first tab changed: #{t.url}, draft #{t.draft.inspect}")
+  arrived(bw, second, HOST + "c.html", "the new tab's page")
+  puts "Alt+Enter opens a new tab and leaves the first one alone"
+
+  # Shift+Enter asks for a new window.
+  windows = app.live.size
+  type_text(bw, "gn.test/d.html")
+  popup_of(bw, "for Shift+Enter")
+  press(bw, VK_RETURN_T, shift: true)
+  expect(app.live.size == windows + 1, "Shift+Enter made #{app.live.size - windows} windows")
+  extra = app.live.last
+  expect(extra != bw, "the new window is the old one")
+  extra.close_window
+  Rig.pump(bw, "the new window to go", 5000) { app.live.size == windows }
+  puts "Shift+Enter opens a new window"
+
+  # Ctrl+Enter on one word: the navigation is stopped before the network.
+  seen = [] of String
+  WebView.navigator = ->(_v : WebView, url : String) { seen << url; nil }
+  type_text(bw, "example")
+  popup_of(bw, "for Ctrl+Enter")
+  press(bw, VK_RETURN_T, ctrl: true)
+  expect(seen.last? == "https://www.example.com/", "Ctrl+Enter navigated to #{seen.last?.inspect}")
+  WebView.navigator = nil
+  puts "Ctrl+Enter adds www. and .com"
+
+  # A Switch to tab row activates the other tab and starts no navigation.
+  bw.pages.open(second, HOST + "c.html")
+  arrived(bw, second, HOST + "c.html", "the second tab's page again")
+  bw.activate(t.id)
+  Rig.settle(bw, 100)
+  started_t = Rig.page_of(t).started
+  started_2 = Rig.page_of(second).started
+  type_text(bw, "gn.test/c")
+  pop = popup_of(bw, "for the tab row")
+  Rig.pump(bw, "the tab row", 5000) { kinds(pop).includes?(RowKind::SwitchTab) }
+  at = kinds(pop).index(RowKind::SwitchTab).as(Int32)
+  at.times { press(bw, VK_DOWN_T) }
+  expect(pop.current.as(Row).tab_id == second.id, "the highlighted tab row is not the second tab")
+  press(bw, VK_RETURN_T)
+  expect(bw.active_tab == second, "the tab row did not activate the tab")
+  Rig.settle(bw, 400)
+  expect(Rig.page_of(t).started == started_t && Rig.page_of(second).started == started_2, "Switch to tab started a navigation")
+  puts "a Switch to tab row activates the tab and never reloads it"
+
+  # The tab closes while its row shows: the address opens in this tab.
+  bw.activate(t.id)
+  Rig.settle(bw, 100)
+  type_text(bw, "gn.test/c")
+  pop = popup_of(bw, "for the closed tab")
+  Rig.pump(bw, "the tab row", 5000) { kinds(pop).includes?(RowKind::SwitchTab) }
+  at = kinds(pop).index(RowKind::SwitchTab).as(Int32)
+  at.times { press(bw, VK_DOWN_T) }
+  bw.close_tab(second.id, ask: false)
+  press(bw, VK_RETURN_T)
+  arrived(bw, t, HOST + "c.html", "the address of the closed tab's row")
+  puts "a row whose tab closed opens its address in this tab"
+
+  # A refused address keeps the popup and opens nothing.
+  seen.clear
+  WebView.navigator = ->(_v : WebView, url : String) { seen << url; nil }
+  type_text(bw, "\\\\server\\share\\x")
+  pop = popup_of(bw, "for a refused address")
+  expect(pop.rows[0].kind == RowKind::Refused, "the first row is #{pop.rows[0].kind}")
+  press(bw, VK_RETURN_T)
+  expect(seen.empty? && !bw.suggest_popup.nil?, "Enter on a refused address opened #{seen} or closed the popup")
+  WebView.navigator = nil
+  press(bw, VK_ESCAPE_T)
+  gone(bw, "the popup after Escape")
+  puts "a refused address keeps the popup with its first row and opens nothing"
+
+  # The page taking the focus closes it; so does a click on the frame outside the box.
+  type_text(bw, "g")
+  popup_of(bw, "for the page's click")
+  bw.page_focus(true)
+  gone(bw, "the popup after the page got the focus")
+  type_text(bw, "gn")
+  popup_of(bw, "for the click outside")
+  LibWin.SendMessageW(bw.window.handle, 0x0201_u32, 1_u64, 0x00050005_i64)
+  gone(bw, "the popup after a click outside the box")
+  puts "the page's focus and a click outside close the popup"
+
+  # A minimise closes it.
+  type_text(bw, "gnt")
+  popup_of(bw, "for the minimise")
+  LibWin.SendMessageW(bw.window.handle, WM_SIZE_T, 1_u64, 0_i64)
+  gone(bw, "the popup after a minimise")
+  LibWin.SendMessageW(bw.window.handle, WM_SIZE_T, 0_u64, 0_i64)
+  puts "a minimise closes the popup"
+
+  # Enter before the store has answered opens what the user could see, once; the answer that
+  # comes after does not open anything, bring the popup back or fill in the box.
+  seen.clear
+  WebView.navigator = ->(_v : WebView, url : String) { seen << url; nil }
+  type_text(bw, "gn.test/b")
+  pop = popup_of(bw, "for the early Enter")
+  want = pop.rows[0].url
+  expect(pop.rows[0].kind == RowKind::GoTo || pop.rows[0].kind == RowKind::Search, "the first row before the answer is #{pop.rows[0].kind}")
+  press(bw, VK_RETURN_T)
+  expect(seen == ["https://gn.test/b"] && bw.suggest_popup.nil?, "an early Enter opened #{seen} and the popup is #{bw.suggest_popup.nil? ? "gone" : "up"}")
+  Rig.settle(bw, 500)
+  expect(seen.size == 1 && bw.suggest_popup.nil?, "the store's late answer opened #{seen} or brought the popup back")
+  puts "Enter before the store answers opens what was shown, once"
+
+  # A move of the window takes the popup along or closes it; a resize and a change of density
+  # close it.
+  type_text(bw, "gnt")
+  pop = popup_of(bw, "for the move")
+  pwin = pop.popup.as(Popup).window.handle
+  before = box_of(pwin)
+  owner = LibWin::RectI.new
+  LibSuggestKeys.GetWindowRect(bw.window.handle, pointerof(owner))
+  LibWin.SetWindowPos(bw.window.handle, null, owner.left + 40, owner.top + 20, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
+  if bw.suggest_popup.nil?
+    puts "a move closes the popup"
+  else
+    after = box_of(pwin)
+    expect(after[0] == before[0] + 40 && after[1] == before[1] + 20, "the popup was left behind by a move: #{before} then #{after}")
+    puts "a move takes the popup along"
+  end
+  LibWin.SetWindowPos(bw.window.handle, null, owner.left, owner.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
+  bw.close_suggest
+  type_text(bw, "gntt")
+  popup_of(bw, "for the resize")
+  d = bw.window.density
+  LibWin.SetWindowPos(bw.window.handle, null, 0, 0, owner.right - owner.left - (30 * d).round.to_i, owner.bottom - owner.top - (20 * d).round.to_i, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)
+  gone(bw, "the popup after a resize")
+  LibWin.SetWindowPos(bw.window.handle, null, 0, 0, owner.right - owner.left, owner.bottom - owner.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)
+  type_text(bw, "gnttt")
+  popup_of(bw, "for the density")
+  bw.message(0x02E0_u32, 120_u64, 0_i64)
+  gone(bw, "the popup after a change of density")
+  bw.message(0x02E0_u32, 96_u64, 0_i64)
+  puts "a resize and a change of density close the popup"
+
+  # A tab switch with the popup up leaves no stale list; the answer that comes late does not
+  # bring it back, and the other tab's address is not overwritten by the typed text.
+  bw.new_tab(HOST + "d.html", false)
+  other = bw.tabs.tabs.last
+  type_text(bw, "gn.test/")
+  popup_of(bw, "before the tab switch")
+  bw.activate(other.id)
+  expect(bw.suggest_popup.nil?, "the popup stayed after a tab switch")
+  Rig.settle(bw, 500)
+  expect(bw.suggest_popup.nil?, "a late answer brought the popup back in the other tab")
+  expect(bw.address_text != "gn.test/", "the other tab shows the text typed in the first")
+  bw.activate(t.id)
+  Rig.settle(bw, 300)
+  expect(bw.suggest_popup.nil?, "the popup came back with the first tab")
+  bw.close_tab(other.id, ask: false)
+  puts "a tab switch leaves no stale list and a late answer opens nothing"
+
+  # Text from an IME arrives as one string; wide characters, letters outside the first plane and
+  # an ASCII start all go in as typed, the popup follows, no host is filled in after it, and
+  # Enter searches for exactly that text.
+  seen.clear
+  ["日本語", "𠮷野家", "tokyo 東京"].each do |ime|
+    bw.address_box.text = ""
+    bw.window.ui.focus(bw.address_box)
+    bw.window.inject TextInput.new(ime)
+    expect(bw.address_text == ime && bw.address_box.completion.empty?, "the box shows #{bw.address_text.inspect} for #{ime.inspect}")
+    pop = popup_of(bw, "for #{ime}")
+    expect(pop.rows[0].kind == RowKind::Search && pop.rows[0].title.includes?(ime), "the first row for #{ime} is #{pop.rows[0].kind} #{pop.rows[0].title.inspect}")
+    press(bw, VK_RETURN_T)
+    expect(seen.last? == search_url(ENGINES[0], ime), "Enter opened #{seen.last?.inspect} for #{ime.inspect}")
+  end
+  WebView.navigator = nil
+  puts "text from an IME is typed as it is and searched for as it is"
+
+  # A private window offers none of the normal window's tabs, and says where suggestions come from.
+  priv = app.open_private(HOST + "a.html")
+  fail_private = priv.nil?
+  expect(!fail_private, "no private window")
+  pw = priv.as(BrowserWindow)
+  Rig.pump(pw, "the private page", 30000) { pw.active_tab.title == "Alpha page" && !pw.active_tab.loading && pw.window.visible? }
+  type_text(pw, "gn.test")
+  ppop = popup_of(pw, "in the private window")
+  Rig.pump(pw, "the private rows", 5000) { ppop.rows.size >= 2 }
+  mine = pw.active_tab.id
+  ppop.rows.each do |r|
+    next unless r.kind == RowKind::SwitchTab
+    expect(r.tab_id == mine, "the private window offers a tab of another window: #{r.url}")
+  end
+  expect(ppop.private_window, "the private window's popup has no foot line")
+  press(pw, VK_ESCAPE_T)
+  puts "a private window offers only its own tabs and has the foot line"
+
+  pw.close_window
+  Rig.pump(bw, "the private window to go", 10000) { app.live.size == 1 }
+  app.quit
+  bw.window.after(10000) { Rig.fail("the window did not close"); nil }
+  app.run
+  Rig.remove(f.root)
+  puts "suggest_keys ok"
+  0
+end
+
+exit main

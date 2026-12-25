@@ -1,0 +1,323 @@
+# A page's permission card goes with the document that asked, in a real window (pages from
+# https://gn.test/ and https://frame.test/, slow and empty answers from a server on 127.0.0.1;
+# the pages ask for the location, which nobody allows).
+# - A request shows the card. A change of the page's fragment leaves it; a navigation that starts
+#   takes it down.
+# - A request made while a navigation is open is denied at once: no card, then or over the next
+#   page.
+# - A navigation that starts and commits nothing (a stop, a 204, a download) leaves the page, which
+#   may ask again and gets its card.
+# - A request still held when a new document commits goes in the shim (its page is answered) and in
+#   the tab, with its card.
+# - A frame's request goes with the frame's document: when the frame goes elsewhere and when it is
+#   removed. The page's own request stays.
+# - A key meant for something else answers nothing: one pressed as the card comes up, one held down,
+#   and one for the address box or a control of the toolbar (Ctrl+L then Escape, Ctrl+L, Tab, Enter).
+#   Escape in the page, or in the frame with no control focused, dismisses the card: the page is
+#   refused, and may ask again.
+# - F6 in the page takes the keys to the card, never to one that only just came up; what is typed for the page before
+#   and just after it answers nothing, nor does a held key, and Block has the focus; the page that has the focus again
+#   has the keys again, and the next F6 goes on to the address box.
+# - The menus open over the card, which comes back when they close.
+# - No answer the user did not give is kept for the site.
+# Prints `page_permission ok` and exits 0, or the reason and 1.
+
+@[Unsafe("sends window messages to the test windows")]
+module tests/app/page_permission_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import github.com/tuntii/kilim/kilim/win32
+import github.com/tuntii/kilim/kilim/popup::{Popup}
+import src/app/browser_window::{BrowserWindow}
+import src/app/native::{tick_ms}
+import src/app/shortcuts::{Command, VK_F6}
+import src/frame/card_keys::{VK_TAB, VK_RETURN, VK_ESCAPE, VK_SPACE}
+import src/frame/site_permission_card::{SitePermissionCard, CLICK_MS}
+import src/permissions/request::{PagePermission}
+import src/tabs/tab::{Tab}
+import src/web/page_context::{PageContext, MenuItem}
+import src/web/web_view::{WebView}
+import tests/support/download_server::{DownloadServer, pct}
+import tests/support/key_rig::{focus_page}
+import tests/support/private_rig::{Rig}
+import tests/support/record_rig::{HOST, Folders, make_app}
+import tests/support/view_seams::{test_end_nav, permission_held?, test_accelerator}
+
+WHERE = HOST + "where.html"
+OTHER = HOST + "other.html"
+FRAMED = HOST + "framed.html"
+LOCATION = 3
+# The clock of the card's guard while the keys are tried.
+NOW = [0_i64]
+ASK = "<script>function ask(n) { navigator.geolocation.getCurrentPosition(() => { document.title = 'given ' + n }, e => { document.title = 'refused ' + n }) }</script>"
+
+def expect(ok : Bool, what : String) : Nil
+  Rig.expect(ok, what)
+end
+
+def run(t : Tab, js : String) : Nil
+  Rig.page_of(t).run_script(js) { |_r| nil }
+end
+
+# The page asks and its card is up.
+def asks(bw : BrowserWindow, t : Tab, n : Int32, what : String) : Nil
+  run(t, "ask(#{n})")
+  Rig.pump(bw, "the card of #{what}", 10000) { !bw.site_permission.nil? }
+  expect(t.permissions.size == 1 && t.permissions[0].kind == LOCATION, "#{what}: the tab holds #{t.permissions.size} requests")
+end
+
+def no_card(bw : BrowserWindow, t : Tab, what : String) : Nil
+  expect(t.permissions.empty? && bw.site_permission.nil?, "#{what}: #{t.permissions.size} requests, a card: #{!bw.site_permission.nil?}")
+end
+
+def opened(bw : BrowserWindow, t : Tab, url : String, title : String) : Nil
+  bw.submit(url)
+  Rig.pump(bw, url) { t.committed == url && t.title == title && !t.loading }
+  Rig.settle(bw, 200)
+end
+
+# A navigation to a slow address is open, and the page asks a second later. The page's own timer
+# does it: a script run from here would wait for the navigation.
+def leaves(bw : BrowserWindow, t : Tab, url : String, n : Int32) : Nil
+  before = Rig.page_of(t).started
+  Rig.ask(bw, t, "setTimeout(() => ask(#{n}), 1000)", "the timer")
+  bw.submit(url)
+  Rig.pump(bw, "the navigation to start") { Rig.page_of(t).started > before && t.loading }
+end
+
+def card_and_page(bw : BrowserWindow, t : Tab) : Nil
+  opened(bw, t, WHERE, "where")
+  asks(bw, t, 1, "a request")
+  run(t, "location.hash = 'more'")
+  Rig.pump(bw, "the fragment") { t.committed == WHERE + "#more" }
+  Rig.settle(bw, 300)
+  expect(t.permissions.size == 1 && !bw.site_permission.nil?, "a fragment took the card down")
+  opened(bw, t, OTHER, "other")
+  no_card(bw, t, "the next page")
+  puts "a card stays through a change of the fragment and goes with its page"
+end
+
+def asked_on_the_way_out(bw : BrowserWindow, t : Tab, srv : DownloadServer) : Nil
+  opened(bw, t, WHERE, "where")
+  leaves(bw, t, srv.url("/late?ms=4000"), 2)
+  Rig.pump(bw, "the refusal on the way out", 3000) { t.title == "refused 2" || t.permissions.size > 0 }
+  no_card(bw, t, "a request on the way out")
+  Rig.pump(bw, "the slow page") { t.title == "late" && !t.loading }
+  Rig.settle(bw, 500)
+  no_card(bw, t, "the slow page")
+  puts "a request made while a navigation is open is refused, and no card stands over the next page"
+end
+
+# The navigation to url starts and leaves the page: it asks again and gets its card.
+def page_stays(bw : BrowserWindow, t : Tab, url : String, n : Int32, what : String, stop : Bool = false) : Nil
+  opened(bw, t, WHERE, "where")
+  asks(bw, t, n, "the page before #{what}")
+  before = Rig.page_of(t).started
+  bw.submit(url)
+  Rig.pump(bw, "#{what} to start") { Rig.page_of(t).started > before }
+  if stop
+    Rig.settle(bw, 200)
+    bw.stop_page
+  end
+  Rig.pump(bw, "#{what} to end") { !t.loading }
+  Rig.settle(bw, 1500)
+  no_card(bw, t, "after #{what}")
+  expect(t.committed == WHERE && bw.address_text == WHERE, "after #{what} the tab is at #{t.committed}, the box shows #{bw.address_text}")
+  asks(bw, t, n + 1, "the page after #{what}")
+end
+
+# The end of the navigation is taken out of the shim's sight, so the request is held when the next
+# document commits.
+def held_at_commit(bw : BrowserWindow, t : Tab, srv : DownloadServer) : Nil
+  opened(bw, t, WHERE, "where")
+  leaves(bw, t, srv.url("/late?ms=4000"), 20)
+  expect(test_end_nav(Rig.page_of(t)), "no navigation was open")
+  Rig.pump(bw, "the held request's card") { !bw.site_permission.nil? }
+  id = t.permissions[0].id
+  expect(permission_held?(Rig.page_of(t), id), "the shim does not hold the request of the card")
+  Rig.pump(bw, "the slow page") { t.title == "late" && !t.loading }
+  no_card(bw, t, "the commit")
+  expect(!permission_held?(Rig.page_of(t), id), "the shim holds the request of the page before")
+  Rig.settle(bw, 1500)
+  expect(Rig.ask(bw, t, "6 * 7", "the page after the commit") == "42", "the page does not answer")
+
+  # The tab's own part: what it holds goes at the commit, whatever the shim told.
+  t.add_permission(PagePermission.new(9999, LOCATION, "https://gn.test"))
+  Rig.pump(bw, "the card of the tab's request") { !bw.site_permission.nil? }
+  bw.pages.commit(t, OTHER, Rig.page_of(t).started)
+  no_card(bw, t, "the tab's commit")
+  puts "a request held when the next document commits goes with its card"
+end
+
+def frames(bw : BrowserWindow, t : Tab) : Nil
+  moves = ["document.getElementById('f').src = 'https://frame.test/other.html'", "document.getElementById('f').remove()"]
+  moves.each_with_index do |js, i|
+    opened(bw, t, FRAMED + "?#{i}", "framed")
+    Rig.pump(bw, "the frame's card") { !bw.site_permission.nil? }
+    # The page lent the frame its permission (allow), so the engine names the page's origin: which
+    # document asked is not to be told from the address.
+    expect(t.permissions.size == 1, "the frame made #{t.permissions.size} requests")
+    run(t, js)
+    Rig.pump(bw, "the frame's card to go", 5000) { bw.site_permission.nil? && t.permissions.empty? }
+    Rig.settle(bw, 1500)
+    expect(Rig.ask(bw, t, "6 * 7", "the page whose frame went") == "42", "the page does not answer")
+  end
+  # The page's own request is not the frame's.
+  opened(bw, t, WHERE, "where")
+  run(t, "var f = document.createElement('iframe'); f.id = 'f'; f.src = 'https://frame.test/other.html'; document.body.append(f)")
+  Rig.settle(bw, 800)
+  asks(bw, t, 30, "the page with a frame")
+  run(t, "document.getElementById('f').remove()")
+  Rig.settle(bw, 800)
+  expect(t.permissions.size == 1 && !bw.site_permission.nil?, "a frame's end took the page's own card down")
+  puts "a frame's request goes with the frame's document; the page's own stays"
+end
+
+# A key down to the window, through its whole message chain (the frame, then kilim's focus).
+def press(bw : BrowserWindow, vk : Int32, repeat : Bool = false) : Nil
+  LibWin.SendMessageW(bw.window.handle, 0x0100_u32, vk.to_u64, repeat ? 0x40000001_i64 : 1_i64)
+end
+
+def still_asks(bw : BrowserWindow, t : Tab, what : String) : Nil
+  expect(t.permissions.size == 1 && !bw.site_permission.nil?, "#{what} answered the card: #{t.permissions.size} requests, the page is #{t.title}")
+end
+
+def keys(bw : BrowserWindow, t : Tab) : Nil
+  opened(bw, t, WHERE, "where")
+  SitePermissionCard.clock = -> { NOW[0] }
+  asks(bw, t, 40, "the keys' page")
+  bw.window.ui.focus(nil)
+  bw.command(Command::ClosePopup)
+  still_asks(bw, t, "Escape in the page as the card came up")
+  [VK_ESCAPE, VK_RETURN, VK_SPACE].each { |vk| press(bw, vk) }
+  still_asks(bw, t, "a key in the frame as the card came up")
+  NOW[0] += CLICK_MS
+  press(bw, VK_RETURN, true)
+  still_asks(bw, t, "Enter held down")
+
+  bw.command(Command::FocusAddress)
+  expect(bw.address_box.focused, "Ctrl+L did not reach the address box")
+  press(bw, VK_ESCAPE)
+  still_asks(bw, t, "Escape in the address box")
+  expect(!bw.address_box.focused && bw.address_text == WHERE, "Escape left the address box focused, or with #{bw.address_text}")
+  bw.command(Command::FocusAddress)
+  press(bw, VK_TAB)
+  f = bw.window.ui.focused
+  expect(!f.nil? && f != bw.address_box, "Tab did not go on from the address box")
+  expect(bw.key_down(VK_RETURN, false) != 0_i64, "Enter on a control of the toolbar went to the card")
+  still_asks(bw, t, "Enter on a control of the toolbar")
+  bw.window.ui.focus(nil)
+  puts "keys for the address box and the toolbar, and keys pressed as the card comes up, answer nothing"
+
+  none = [] of Int32
+  ctx = PageContext.new(0, 40, 40, false, false, WHERE, WHERE, OTHER, "other", nil, nil, [] of MenuItem)
+  opens = [-> { bw.open_menu; nil }, -> { bw.open_app_menu; nil }, -> { bw.open_page_menu(t, 40, 40, false, ctx, ->(c : Int32) { none << c; nil }); nil }]
+  ["the menu", "the goodnet menu", "the page's menu"].each_with_index do |name, i|
+    opens[i].call
+    Rig.settle(bw, 300)
+    menu = Popup.current(bw.window)
+    expect(!menu.nil? && bw.site_permission.nil?, "#{name} did not open over the card")
+    expect(t.permissions.size == 1, "#{name} answered the request")
+    menu.close("the test") if menu
+    Rig.pump(bw, "the card after #{name}", 5000) { !bw.site_permission.nil? }
+  end
+  expect(none == [0], "the page's menu answered #{none}")
+  puts "the menus open over the card, which comes back after them"
+
+  NOW[0] += CLICK_MS
+  bw.command(Command::ClosePopup)
+  Rig.pump(bw, "the refusal of Escape in the page", 5000) { t.title == "refused 40" }
+  Rig.settle(bw, 500)
+  no_card(bw, t, "Escape in the page")
+  asks(bw, t, 41, "the page after a dismissal")
+  NOW[0] += CLICK_MS
+  press(bw, VK_ESCAPE)
+  Rig.pump(bw, "the refusal of Escape in the frame", 5000) { t.title == "refused 41" }
+  asks(bw, t, 42, "the page after a second dismissal")
+  SitePermissionCard.clock = -> { tick_ms }
+  puts "Escape in the page and in the frame dismisses the card, and the page may ask again"
+end
+
+def by_f6(bw : BrowserWindow, t : Tab) : Nil
+  opened(bw, t, WHERE, "where")
+  SitePermissionCard.clock = -> { NOW[0] }
+  asks(bw, t, 50, "the page before F6")
+  card = bw.site_permission.as(SitePermissionCard)
+  bw.command(Command::NextPart)
+  expect(bw.address_box.focused && !card.keys_here, "F6 as the card came up did not go to the address box")
+  bw.window.ui.focus(nil)
+  NOW[0] += CLICK_MS
+  expect(test_accelerator(Rig.page_of(t), VK_F6, 0, true) == Command::NextPart.value, "a page keeps F6 for itself")
+  Rig.pump(bw, "F6 in the page to reach the card", 3000) { card.keys_here }
+  expect(card.focused_index == 0 && bw.window.ui.focused.nil?, "F6 put the focus on button #{card.focused_index}, #{bw.window.ui.focused}")
+  [VK_RETURN, VK_SPACE, VK_TAB, VK_ESCAPE].each { |vk| press(bw, vk) }
+  still_asks(bw, t, "a key typed on as F6 reached the card")
+  expect(card.focused_index == 0, "a Tab typed on moved the focus to Allow")
+  NOW[0] += CLICK_MS
+  press(bw, VK_RETURN, true)
+  press(bw, 0x41)
+  still_asks(bw, t, "a held Enter, or a letter")
+  press(bw, VK_TAB)
+  expect(card.focused_index == 1, "Tab did not reach Allow")
+
+  focus_page(bw, t)
+  expect(!card.keys_here && card.focused_index == 0, "the page has the focus and the card still has the keys")
+  bw.command(Command::NextPart)
+  expect(card.keys_here && card.focused_index == 0, "the second F6 did not reach the card")
+  bw.command(Command::NextPart)
+  expect(bw.address_box.focused, "F6 did not go on from the card to the address box")
+  still_asks(bw, t, "F6")
+  bw.window.ui.focus(nil)
+  NOW[0] += CLICK_MS
+  press(bw, VK_ESCAPE)
+  Rig.pump(bw, "the refusal", 5000) { t.title == "refused 50" }
+  SitePermissionCard.clock = -> { tick_ms }
+  puts "F6 takes the keys from the page to the card and on to the address box"
+end
+
+def main : Int32
+  Rig.name = "page_permission"
+  f = Folders.new("page-permission")
+  f.page("where.html", "<!doctype html><title>where</title><body>" + ASK)
+  f.page("other.html", "<!doctype html><title>other</title>")
+  f.page("framed.html", "<!doctype html><title>framed</title><iframe id=f allow=geolocation src='https://frame.test/inner.html'></iframe>")
+  f.page("inner.html", "<!doctype html><script>addEventListener('load', () => navigator.geolocation.getCurrentPosition(() => 0, () => 0))</script>")
+  WebView.map_host("frame.test", f.pages)
+  dl = File.join(f.root, "downloads")
+  Dir.mkdir_p(dl)
+  app = make_app(f, "", dl)
+  bw = app.open(OTHER)
+  t = bw.active_tab
+  Rig.pump(bw, "the first page") { !t.page.nil? && !t.loading && t.title == "other" }
+  srv = DownloadServer.new
+  group do |g|
+    srv.start(g)
+    card_and_page(bw, t)
+    asked_on_the_way_out(bw, t, srv)
+    page_stays(bw, t, srv.url("/late?ms=2500"), 10, "a stop", true)
+    page_stays(bw, t, srv.url("/size/3000?h=" + pct("attachment; filename=\"p.bin\"")), 12, "a download")
+    page_stays(bw, t, srv.url("/nothing"), 14, "a 204")
+    puts "a stop, a download and a 204 leave the page, which asks again"
+    held_at_commit(bw, t, srv)
+    frames(bw, t)
+    keys(bw, t)
+    by_f6(bw, t)
+    kept = [] of Int32
+    done = [] of Int32
+    hr = Rig.page_of(t).site_permissions("https://gn.test") { |list, got| list.each { |x| kept << x }; done << got; nil }
+    expect(hr == 0, "the settings could not be read")
+    Rig.pump(bw, "the site's settings") { done.size == 1 }
+    expect(done[0] == 0 && kept.empty?, "settings nobody chose are kept: #{kept}")
+    puts "no answer is kept for the site"
+    srv.stop
+  end
+
+  app.quit
+  Rig.pump(bw, "the window to close") { bw.window.closed? }
+  Rig.remove(f.root)
+  puts "page_permission ok"
+  0
+end
+
+exit main

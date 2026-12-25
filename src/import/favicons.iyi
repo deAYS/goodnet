@@ -1,0 +1,124 @@
+# The icons of a Chromium browser's Favicons file, for the hosts an import brings in. Each host gets one icon: the one
+# its pages are mapped to most often (a tie goes to the larger icon id, which is the newer one). Of that icon's bitmaps
+# the one at ICON_SIDE is taken, else the nearest larger, else the largest smaller. A bitmap over FAVICON_BLOB_MAX
+# bytes is skipped, and one that does not decode is skipped; nothing is fetched from the network. The file is read
+# only through the copy the caller made (src/import/copy), and the bytes are another program's: the shim decodes them
+# with the page icons' limits.
+module src/import/favicons
+
+import github.com/tuntii/kilim/kilim/canvas::{Image}
+import src/import/copy::{ImportCopy}
+import src/import/sqlite_read::{read_rows, ReadStatus, FAVICON_MAPS, FAVICON_BITMAPS, FAVICON_BLOB, READ_ROWS_MAX}
+import src/nav/url_parts::{host_of}
+import src/store/image_file::{decode_icon_hex}
+import src/store/shortcut_art::{ICON_SIDE}
+
+# The name of the Favicons file beside a Chromium profile's History.
+pub FAVICONS_NAME = "Favicons"
+# The most bytes of a bitmap the import takes; a larger one is skipped.
+pub FAVICON_BLOB_MAX = 32768
+
+# The rank of a bitmap's width, lower is better: ICON_SIDE first, then the larger sides nearest first, then the
+# smaller sides largest first.
+def side_rank(side : Int32) : Int32
+  return 0 if side == ICON_SIDE
+  return side if side > ICON_SIDE
+  10000 - side
+end
+
+# The icon each wanted host is mapped to most, by icon id: a map from icon id to the hosts that take it. Pages are
+# read in pages of READ_ROWS_MAX; a failed read or a stop ends the reading with what is known so far.
+def icons_by_host(copy : ImportCopy, want : Hash(String, Bool), stop : Proc(Bool)) : Hash(Int64, Array(String))
+  counts = {} of String => Hash(Int64, Int32)
+  after = 0_i64
+  more = true
+  while more && !stop.call
+    reply = read_rows(copy, FAVICON_MAPS, after, READ_ROWS_MAX)
+    break unless reply.status == ReadStatus::Ok
+    before = after
+    reply.rows.each do |row|
+      next if row.size < 3
+      id = row[0].to_i64?
+      icon = row[2].to_i64?
+      next if id.nil? || icon.nil?
+      after = id if id > after
+      host = host_of(row[1])
+      next unless want.has_key?(host)
+      per = counts[host]? || ({} of Int64 => Int32)
+      per[icon] = (per[icon]? || 0) + 1
+      counts[host] = per
+    end
+    more = reply.rows.size >= READ_ROWS_MAX && after > before
+  end
+  by_icon = {} of Int64 => Array(String)
+  counts.each do |host, per|
+    best = -1_i64
+    best_n = 0
+    per.each do |icon, n|
+      if n > best_n || (n == best_n && icon > best)
+        best = icon
+        best_n = n
+      end
+    end
+    next if best < 0
+    list = by_icon[best]? || ([] of String)
+    list << host
+    by_icon[best] = list
+  end
+  by_icon
+end
+
+# The row id of the bitmap each icon in by_icon is given: the best by side_rank among its bitmaps of at most
+# FAVICON_BLOB_MAX bytes.
+def bitmaps_of(copy : ImportCopy, by_icon : Hash(Int64, Array(String)), stop : Proc(Bool)) : Hash(Int64, Int64)
+  rank = {} of Int64 => Int32
+  pick = {} of Int64 => Int64
+  after = 0_i64
+  more = true
+  while more && !stop.call
+    reply = read_rows(copy, FAVICON_BITMAPS, after, READ_ROWS_MAX)
+    break unless reply.status == ReadStatus::Ok
+    before = after
+    reply.rows.each do |row|
+      next if row.size < 5
+      rowid = row[0].to_i64?
+      icon = row[1].to_i64?
+      width = row[2].to_i64?
+      len = row[4].to_i64?
+      next if rowid.nil? || icon.nil? || width.nil? || len.nil?
+      after = rowid if rowid > after
+      next unless by_icon.has_key?(icon)
+      next if width < 1 || width > 4096 || len < 1 || len > FAVICON_BLOB_MAX
+      key = side_rank(width.to_i32)
+      if !rank.has_key?(icon) || key < rank[icon]
+        rank[icon] = key
+        pick[icon] = rowid
+      end
+    end
+    more = reply.rows.size >= READ_ROWS_MAX && after > before
+  end
+  pick
+end
+
+# Reads the icons of the wanted hosts from copy and gives each host its icon through keep, decoded at ICON_SIDE.
+# stop is asked before each step; true ends the reading. Nothing is given for a host whose icon is missing or does
+# not decode.
+pub def read_favicons(copy : ImportCopy, wanted : Array(String), stop : Proc(Bool), keep : Proc(String, Image, Nil)) : Nil
+  return if wanted.empty? || !copy.readable?
+  want = {} of String => Bool
+  wanted.each { |h| want[h] = true }
+  by_icon = icons_by_host(copy, want, stop)
+  return if by_icon.empty?
+  pick = bitmaps_of(copy, by_icon, stop)
+  by_icon.each do |icon, hosts|
+    break if stop.call
+    rowid = pick[icon]?
+    next if rowid.nil?
+    reply = read_rows(copy, FAVICON_BLOB, rowid, 1)
+    next unless reply.status == ReadStatus::Ok && reply.rows.size == 1 && reply.rows[0].size == 1
+    if img = decode_icon_hex(reply.rows[0][0], ICON_SIDE)
+      hosts.each { |h| keep.call(h, img) }
+    end
+  end
+  nil
+end

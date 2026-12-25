@@ -1,0 +1,513 @@
+# Loads the bookmarks file at start and keeps it up to date. The bytes are read on a thread of
+# its own and decoded on another (bookmark_worker.iyi), so the UI thread only judges the files
+# and swaps the model in; a change made before that is made again on what the file held. A
+# main file that is there but cannot be opened is looked at once more after two seconds; if it
+# still cannot be, nothing is read in its place and nothing is written this run. A change arms one timer, and when it fires the whole
+# file is written on a thread of its own by the session file's path (a new copy, swapped in,
+# the old one kept as `.bak`). The first write of a day also makes a dated copy, and only the
+# newest DATED_KEEP of those stay. Nothing is written until the folder has been checked and
+# found private.
+
+module src/store/bookmark_keeper
+
+import std/file::{File}
+import std/time::{Time}
+import src/session/session_file::{SessionFile, SessionWrite, FileRead}
+import src/store/bookmark_codec::{encode, sum_of, BOOKMARKS_MAX_BYTES}
+import src/store/bookmark_worker::{DecodeJob, dated_file?, dated_files}
+import src/store/bookmarks::{Bookmarks}
+
+pub WRITE_MS = 1000
+pub DATED_KEEP = 7
+# How often a read or a write in flight is looked at.
+POLL_MS = 20
+WRITE_POLL_MS = 100
+RETRY_MS = 30_000
+FLUSH_WAIT_MS = 3000
+CANCEL_WAIT_MS = 300
+# How long a main file that cannot be opened waits for its second look.
+LOCK_RETRY_MS = 2000
+# The most dropped aliases that are told to the log.
+ALIAS_LOG_MAX = 20
+# Windows' "the disk is full" and "the handle cannot take more".
+DISK_FULL = 112
+HANDLE_DISK_FULL = 39
+
+pub SAVE_FULL = "goodnet can't save to the disk. It is full."
+pub WRITE_FAILED = "goodnet: the bookmarks file could not be written"
+pub LOCKED_NOTE = "goodnet could not open your bookmarks file, so it left it as it is. Bookmarks you change now are not saved."
+MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+
+pub enum BookmarkSource
+  Main
+  Backup
+  Dated
+  None
+end
+
+pub struct LoadedBookmarks
+  getter bookmarks : Bookmarks
+  getter source : BookmarkSource
+  # A damaged main file was renamed to `.bad`.
+  getter set_aside : Bool
+  # The day of a dated copy that was used, "2026-12-16"; "" otherwise.
+  getter date : String
+  # Something other than the main file was used, or nothing could be read.
+  getter damaged : Bool
+  # The main file is there and could not be opened, twice: nothing was read, and nothing is
+  # written this run.
+  getter locked : Bool
+
+  def initialize(@bookmarks : Bookmarks, @source : BookmarkSource, @set_aside : Bool, @date : String, @damaged : Bool, @locked : Bool = false)
+  end
+
+  # The line shown when the file was damaged or could not be opened; nil when it was not.
+  pub def note : String?
+    return LOCKED_NOTE if @locked
+    return nil unless @damaged
+    case @source
+    when BookmarkSource::Backup
+      "Your bookmarks file was damaged. goodnet used the backup copy."
+    when BookmarkSource::Dated
+      "Your bookmarks file was damaged. goodnet used the copy from #{day_text(@date)}."
+    else
+      "Your bookmarks file was damaged and no copy could be read. goodnet started with none."
+    end
+  end
+end
+
+# "2026-12-16" as "16 December".
+pub def day_text(date : String) : String
+  parts = date.split('-')
+  return date unless parts.size == 3
+  m = parts[1].to_i?
+  d = parts[2].to_i?
+  return date if m.nil? || d.nil? || m < 1 || m > 12
+  "#{d} #{MONTHS[m - 1]}"
+end
+
+# Whether a name is a dated copy, `bookmarks-2026-12-16.json`.
+pub def dated_name?(name : String) : Bool
+  dated_file?(name)
+end
+
+pub class BookmarkKeeper
+  @file : SessionFile
+  @bookmarks : Bookmarks
+  @after : Proc(Int32, Proc(Nil), Nil)
+  # nil while the folder has not been checked, then whether it is private.
+  property folder : Proc(Bool?) = ->() : Bool? { nil }
+  property logger : Proc(String, Nil) = ->(t : String) { nil }
+  # Told once per run that the disk is full.
+  property on_note : Proc(String, Nil) = ->(t : String) { nil }
+  property clock : Proc(Int64) = -> { Time.utc.to_unix_ms }
+  # The day a dated copy is for, "2026-12-16".
+  property today : Proc(String) = -> { Time.local.to_s("%Y-%m-%d") }
+  property flush_wait_ms : Int32 = FLUSH_WAIT_MS
+  property lock_retry_ms : Int32 = LOCK_RETRY_MS
+  # Tests only: how long the thread that decodes waits before it starts, as a big file.
+  property decode_stall_ms : Int32 = 0
+  getter writes : Int32 = 0
+  getter dated_writes : Int32 = 0
+  @loaded : Bool = false
+  @loading : FileRead? = nil
+  @job : DecodeJob? = nil
+  @job_read : FileRead? = nil
+  @retried : Bool = false
+  @locked : Bool = false
+  @done : Proc(LoadedBookmarks, Nil)? = nil
+  @dirty : Bool = false
+  @armed : Bool = false
+  @inflight : SessionWrite? = nil
+  @inflight_text : String = ""
+  @dated : SessionWrite? = nil
+  @abandoned : Array(SessionWrite) = [] of SessionWrite
+  @last_sum : String = ""
+  @retry_at : Int64 = 0_i64
+  @logged : Bool = false
+  @noted : Bool = false
+  @frozen : Bool = false
+  @polling : Bool = false
+  @accepted : String = ""
+
+  def initialize(@file : SessionFile, @bookmarks : Bookmarks, @after : Proc(Int32, Proc(Nil), Nil))
+    @file.max_bytes = BOOKMARKS_MAX_BYTES.to_i64
+    @bookmarks.on_change { changed; nil }
+    # From now until the file has been read, what is changed is written down, so the read
+    # does not wipe it.
+    @bookmarks.hold if @file.enabled?
+  end
+
+  pub def enabled? : Bool
+    @file.enabled?
+  end
+
+  pub def loaded? : Bool
+    @loaded
+  end
+
+  # A write is under way on its thread.
+  pub def busy? : Bool
+    !@inflight.nil? || !@dated.nil?
+  end
+
+  # Reads the file and calls done with what it gave, on the UI thread. Without a file it
+  # calls done at once with an empty list. Until then the model writes down what is changed.
+  pub def load(&done : LoadedBookmarks -> Nil) : Nil
+    return if @loaded || !@loading.nil? || !@job.nil?
+    unless enabled?
+      @loaded = true
+      done.call(LoadedBookmarks.new(@bookmarks, BookmarkSource::None, false, "", false))
+      return
+    end
+    @done = done
+    @bookmarks.hold
+    start_read
+  end
+
+  def start_read : Nil
+    paths = [@file.path, @file.path + ".bak"]
+    r = @file.read_async(paths) || @file.read_inline(paths)
+    if r.nil?
+      # The paths do not fit, so no write could be made either.
+      finish(nil, BookmarkSource::None, false, "", false, true, "")
+      return
+    end
+    @loading = r
+    @after.call(POLL_MS, -> { poll_load; nil })
+  end
+
+  def poll_load : Nil
+    r = @loading
+    return if r.nil?
+    unless r.done?
+      @after.call(POLL_MS, -> { poll_load; nil })
+      return
+    end
+    @loading = nil
+    r.release
+    statuses = [r.status(0), r.status(1)]
+    if !@retried && (statuses[0] == 3 || (statuses[0] != 1 && statuses[1] == 3))
+      # Another program may have the file for a moment: look once more.
+      @retried = true
+      r.discard
+      @after.call(@lock_retry_ms, -> { start_read; nil })
+      return
+    end
+    job = DecodeJob.new(r, statuses, @file)
+    job.stall_ms = @decode_stall_ms
+    @job = job
+    @job_read = r
+    job.start
+    @after.call(POLL_MS, -> { poll_job; nil })
+  end
+
+  def poll_job : Nil
+    job = @job
+    return if job.nil?
+    unless job.done?
+      @after.call(POLL_MS, -> { poll_job; nil })
+      return
+    end
+    @job = nil
+    job.join
+    if r = @job_read
+      r.discard
+    end
+    @job_read = nil
+    judged(job)
+  end
+
+  # The decoding is over: the files are judged (a damaged one is set aside) and the model that
+  # was decoded takes the place of the one the window has.
+  def judged(job : DecodeJob) : Nil
+    t = @file.settle_judged(job.statuses, job.problems)
+    source = BookmarkSource::None
+    date = ""
+    found = !t.locked && job.used >= 0
+    if found
+      case job.used
+      when 0
+        source = BookmarkSource::Main
+      when 1
+        source = BookmarkSource::Backup
+      else
+        source = BookmarkSource::Dated
+        date = job.date
+      end
+    end
+    damaged = found ? source != BookmarkSource::Main : (t.locked || t.set_aside || !t.problem.nil? || job.tried)
+    finish(found ? job.model : nil, source, t.set_aside, date, damaged, t.locked, job.sum)
+  end
+
+  def finish(model : Bookmarks?, source : BookmarkSource, aside : Bool, date : String, damaged : Bool, locked : Bool, sum : String) : Nil
+    @loaded = true
+    if locked
+      # The file is there and was not read: nothing may be written over it.
+      @locked = true
+      @frozen = true
+    end
+    # A text read from the main file is what the file holds now, so it is not written again.
+    @last_sum = sum if source == BookmarkSource::Main
+    @bookmarks.adopt(model || Bookmarks.new)
+    log_dropped_aliases
+    # What came from a copy is written to the main file, so the next start reads it there.
+    if !locked && (source == BookmarkSource::Backup || source == BookmarkSource::Dated)
+      @dirty = true
+      arm(WRITE_MS) unless @armed
+    end
+    result = LoadedBookmarks.new(@bookmarks, source, aside, date, damaged, locked)
+    if d = @done
+      @done = nil
+      d.call(result)
+    end
+  end
+
+  def log_dropped_aliases : Nil
+    list = @bookmarks.dropped_aliases
+    i = 0
+    while i < list.size && i < ALIAS_LOG_MAX
+      @logger.call("goodnet: bookmark alias #{list[i]} was left out at start: it is a search keyword, a domain ending or already taken")
+      i += 1
+    end
+    nil
+  end
+
+  # The bookmarks changed: the file is written a second after the first change that has not
+  # been written.
+  pub def changed : Nil
+    return unless enabled? && @loaded
+    @dirty = true
+    return if @locked || @frozen
+    arm(WRITE_MS) unless @armed || !@inflight.nil?
+    nil
+  end
+
+  # A cancelled close (sign-out): the keeper writes again. A change made while it was frozen
+  # is written now.
+  pub def resume : Nil
+    return unless @frozen && !@locked
+    @frozen = false
+    arm(WRITE_MS) if @dirty && !@armed && @inflight.nil?
+    watch unless @abandoned.empty?
+    nil
+  end
+
+  def arm(ms : Int32) : Nil
+    @armed = true
+    @after.call(ms, -> { fire; nil })
+  end
+
+  def fire : Nil
+    @armed = false
+    return if @frozen || !@dirty
+    now = @clock.call
+    if now < @retry_at
+      arm((@retry_at - now).to_i32)
+      return
+    end
+    state = @folder.call
+    if state.nil?
+      arm(WRITE_MS)
+      return
+    end
+    if state == false
+      @dirty = false
+      return
+    end
+    return unless @inflight.nil?
+    text = encode(@bookmarks)
+    sum = sum_of(text)
+    if sum == @last_sum
+      @dirty = false
+      return
+    end
+    @dirty = false
+    @writes += 1
+    w = @file.write_async(text)
+    if w.nil?
+      if @file.write_sync(text)
+        wrote(sum, text)
+      else
+        failed(@file.last_error)
+      end
+      return
+    end
+    @inflight = w
+    @inflight_text = text
+    watch
+    nil
+  end
+
+  def watch : Nil
+    return if @polling
+    @polling = true
+    @after.call(WRITE_POLL_MS, -> { poll; nil })
+  end
+
+  def poll : Nil
+    @polling = false
+    w = @inflight
+    d = @dated
+    if w
+      if w.done?
+        finish_write(w)
+      end
+    end
+    if d && d.done?
+      d.release
+      @dated = nil
+      prune
+    end
+    poll_abandoned unless @abandoned.empty?
+    watch if !@inflight.nil? || !@dated.nil? || !@abandoned.empty?
+  end
+
+  # A write given up at flush may still finish. One that swapped its text in anyway may have
+  # put older text over the file, so the file is written again.
+  def poll_abandoned : Nil
+    left = [] of SessionWrite
+    @abandoned.each do |a|
+      if a.done?
+        a.release
+        if a.ok?
+          @last_sum = ""
+          @dirty = true
+          arm(WRITE_MS) unless @armed || @frozen || !@inflight.nil?
+        end
+      else
+        left << a
+      end
+    end
+    @abandoned = left
+    nil
+  end
+
+  def finish_write(w : SessionWrite) : Nil
+    w.release
+    @inflight = nil
+    if w.ok?
+      wrote(sum_of(@inflight_text), @inflight_text)
+    else
+      failed(w.error)
+    end
+  end
+
+  def wrote(sum : String, text : String) : Nil
+    @last_sum = sum
+    @logged = false
+    @retry_at = 0_i64
+    dated_copy(text)
+    arm(WRITE_MS) if @dirty && !@armed
+  end
+
+  # The first write of a day also makes that day's copy.
+  def dated_copy(text : String) : Nil
+    return unless @dated.nil?
+    path = File.join(File.dirname(@file.path), "bookmarks-#{@today.call}.json")
+    return if File.exists?(path)
+    copy = SessionFile.new(path)
+    @dated_writes += 1
+    w = copy.write_async(text)
+    if w.nil?
+      copy.write_sync(text)
+      prune
+    else
+      @dated = w
+      watch
+    end
+    nil
+  end
+
+  # Deletes the dated copies beyond the newest DATED_KEEP. A copy dated after today (a clock
+  # that was wrong once) is not looked at: it is neither counted nor deleted.
+  def prune : Nil
+    today = @today.call
+    names = dated_copies.select { |n| n[10, 10] <= today }
+    return if names.size <= DATED_KEEP
+    dir = File.dirname(@file.path)
+    names.each_with_index do |name, i|
+      @file.remove(File.join(dir, name)) if i >= DATED_KEEP
+    end
+    nil
+  end
+
+  # The names of the dated copies in the folder, newest first.
+  def dated_copies : Array(String)
+    dated_files(File.dirname(@file.path))
+  end
+
+  def failed(error : Int32) : Nil
+    @dirty = true
+    @retry_at = @clock.call + RETRY_MS.to_i64
+    if error == DISK_FULL || error == HANDLE_DISK_FULL
+      unless @noted
+        @noted = true
+        @on_note.call(SAVE_FULL)
+      end
+    else
+      unless @logged
+        @logged = true
+        @logger.call(WRITE_FAILED)
+      end
+    end
+    arm(RETRY_MS) unless @armed || @frozen
+  end
+
+  # The end of the run: what has not been written is written now, on this thread, and
+  # nothing is written after. False when it could not be.
+  pub def flush : Bool
+    return true unless enabled? && @loaded
+    # A file that could not be opened is never written; false when a change is not saved.
+    return !@dirty if @locked
+    stuck = nil
+    if w = @inflight
+      w.wait(@flush_wait_ms)
+      if w.done?
+        finish_write(w)
+      else
+        # Given up: what it was writing may not reach the file, so it is still to be written.
+        w.cancel
+        @abandoned << w
+        @inflight = nil
+        stuck = w
+        @dirty = true
+      end
+    end
+    if d = @dated
+      d.wait(@flush_wait_ms)
+      if d.done?
+        d.release
+        @dated = nil
+      end
+    end
+    @frozen = true
+    return true unless @dirty
+    return false unless @folder.call == true
+    text = encode(@bookmarks)
+    sum = sum_of(text)
+    ok = true
+    if sum != @last_sum
+      @writes += 1
+      ok = @file.write_sync(text)
+      if ok
+        @last_sum = sum
+        if (w = stuck) && w.wait(CANCEL_WAIT_MS) && w.ok?
+          ok = @file.write_sync(text)
+        end
+        dated_sync(text)
+      end
+    end
+    @dirty = false if ok
+    ok
+  end
+
+  def dated_sync(text : String) : Nil
+    path = File.join(File.dirname(@file.path), "bookmarks-#{@today.call}.json")
+    return if File.exists?(path)
+    @dated_writes += 1
+    SessionFile.new(path).write_sync(text)
+    prune
+    nil
+  end
+end

@@ -1,0 +1,411 @@
+# A tab's own list of the places it has been: at most MAX_ENTRIES addresses with their
+# titles and the one shown. It is kept for the session file, and Back and Forward follow
+# it where the page engine's own list is shorter (a tab brought back from a file, whose
+# new page starts a list of one).
+
+module src/tabs/tab_history
+
+import src/web/web_view::{NavKind}
+
+# The most entries a tab keeps.
+pub MAX_ENTRIES = 20
+
+# A page that adds more places than this at once, with no new document, is not one the visitor went
+# through place by place: the tab keeps the last alone, and Back from there leaves the page.
+pub BURST = 8
+
+# Where a window of `size` kept entries begins when the list is cut to MAX_ENTRIES and the
+# entry at `index` must stay: a few places before the page shown, never past the end.
+pub def window_start(size : Int32, index : Int32) : Int32
+  return 0 if size <= MAX_ENTRIES
+  start = index - MAX_ENTRIES // 2
+  start = 0 if start < 0
+  last = size - MAX_ENTRIES
+  start = last if start > last
+  start
+end
+
+pub struct HistoryEntry
+  getter url : String
+  getter title : String
+  # The place was reached by sending a form.
+  getter posted : Bool
+  # The place stands for the many its page added at once (see BURST).
+  getter burst : Bool
+
+  def initialize(@url : String, @title : String = "", @posted : Bool = false, @burst : Bool = false)
+  end
+end
+
+# How a press of Back or Forward is carried out.
+pub enum Move
+  # The page engine goes back or forward in its own list.
+  Engine
+  # The tab navigates to the address of the entry before or after the one shown.
+  Step
+  # There is nowhere to go.
+  Stay
+end
+
+# The engine's list holds this many places; past it, a new place drops its oldest.
+pub ENGINE_CAP = 50
+
+pub class TabHistory
+  getter entries : Array(HistoryEntry) = [] of HistoryEntry
+  getter index : Int32 = 0
+  # Where the engine's own list stood at the last time it was read; -1 before.
+  getter ec : Int32 = -1
+  # A navigation started as a Step is under way: how many places it goes, below 0 for back, else 0.
+  getter step : Int32 = 0
+  @step_since : Int32 = 0
+  # What each navigation that started is, by the engine's id, until it commits.
+  @kinds : Hash(Int32, Tuple(NavKind, Bool)) = {} of Int32 => Tuple(NavKind, Bool)
+
+  pub def can_back? : Bool
+    !empty? && @index > 0
+  end
+
+  pub def can_forward? : Bool
+    !empty? && @index + 1 < @entries.size
+  end
+
+  # A new view starts a list of one in the engine; the entries stay.
+  pub def engine_reset : Nil
+    @ec = -1
+    @step = 0
+    @kinds.clear
+  end
+
+  # A navigation started: what it is, kept until it commits.
+  # A redirect starts the same id again: the first kind stays and a post stays a post.
+  pub def nav_start(id : Int32, kind : NavKind, posted : Bool) : Nil
+    if first = @kinds[id]?
+      @kinds[id] = {first[0], first[1] || posted}
+    else
+      @kinds[id] = {kind, posted}
+    end
+    if @kinds.size > 16
+      oldest = @kinds.keys.min
+      @kinds.delete(oldest)
+    end
+  end
+
+  # Whether the navigation of this id sends a form.
+  pub def posted?(id : Int32) : Bool
+    k = @kinds[id]?
+    k ? k[1] : false
+  end
+
+  # The place d places from the one shown (below 0 is behind) is stepped to: its address, nil when there is none.
+  pub def jump(d : Int32) : String?
+    i = @index + d
+    return nil if d == 0 || i < 0 || i >= @entries.size
+    @step = d
+    @entries[i].url
+  end
+
+  # A Step starts now, after the navigations up to `last` started.
+  pub def step_from(last : Int32) : Nil
+    @step_since = last
+  end
+
+  # A navigation ended: a Step started before it that has not committed is over.
+  pub def step_ended(id : Int32) : Nil
+    @step = 0 if @step != 0 && id > @step_since
+  end
+
+  # The navigation of a Step could not start.
+  pub def step_failed : Nil
+    @step = 0
+  end
+
+  # The address the Step of a press goes to.
+  pub def step_target(back : Bool) : String?
+    d = @step != 0 && (@step < 0) == back ? @step : (back ? -1 : 1)
+    i = @index + d
+    return nil if i < 0
+    e = @entries[i]?
+    e ? e.url : nil
+  end
+
+  # A press of Back or Forward, with the engine's list as read just now (nil when it could
+  # not be read). The engine goes when its own list holds the same places behind (or
+  # ahead of) the one shown as this list does; else the tab steps to the address of the
+  # entry; a Step is then waited for.
+  pub def plan(back : Bool, c : Int32, list : Array(String)?) : Move
+    @ec = c if list
+    if back && (n = burst_steps) > 1
+      @step = -n
+      return Move::Step
+    end
+    if l = list
+      # The engine would send a form again on its own; a Step is a plain GET.
+      to = back ? @index - 1 : @index + 1
+      ahead = to >= 0 ? @entries[to]? : nil
+      if !(ahead && ahead.posted) && (back ? engine_steps(c, l, true) > 0 : engine_steps(c, l, false) > 0)
+        return Move::Engine
+      end
+    end
+    if back ? can_back? : can_forward?
+      @step = back ? -1 : 1
+      return Move::Step
+    end
+    Move::Stay
+  end
+
+  # How many places back the one before the page is whose many places the entry shown stands for;
+  # 0 when it stands for itself, or when nothing but that page is behind.
+  def burst_steps : Int32
+    cur = current
+    return 0 unless cur && cur.burst
+    page = page_of(cur.url)
+    n = 1
+    while @index - n >= 0
+      return n if page_of(@entries[@index - n].url) != page
+      n += 1
+    end
+    0
+  end
+
+  # The address without its query and fragment.
+  def page_of(url : String) : String
+    i = url.index('?') || url.bytesize
+    j = url.index('#') || url.bytesize
+    url[0, i < j ? i : j]
+  end
+
+  # How many engine steps in a direction lead to the places this list holds there.
+  def engine_steps(c : Int32, list : Array(String), back : Bool) : Int32
+    j = 0
+    if back
+      while j + 1 <= @index && c - j - 1 >= 0 && list[c - j - 1] == @entries[@index - j - 1].url
+        j += 1
+      end
+    else
+      while @index + j + 1 < @entries.size && c + j + 1 < list.size && list[c + j + 1] == @entries[@index + j + 1].url
+        j += 1
+      end
+    end
+    j
+  end
+
+  def push(url : String, posted : Bool, burst : Bool = false) : Nil
+    @entries = @entries[0, @index + 1] unless @entries.empty?
+    @entries << HistoryEntry.new(url, "", posted, burst)
+    @index = @entries.size - 1
+    while @entries.size > MAX_ENTRIES
+      @entries.shift
+      @index -= 1
+    end
+    nil
+  end
+
+  def replace(url : String, posted : Bool) : Nil
+    cur = @entries[@index]
+    same = cur.url == url
+    @entries[@index] = HistoryEntry.new(url, same ? cur.title : "", posted || (same && cur.posted))
+  end
+
+  # The engine moved d places for an address: to that entry when it is where the move
+  # leads, else nowhere when the page shown is that address, else to the one entry that
+  # has it, else the address is a new place.
+  def move_to(d : Int32, url : String) : Nil
+    i = @index + d
+    if d != 0 && i >= 0 && i < @entries.size && @entries[i].url == url
+      @index = i
+      return
+    end
+    return if @entries[@index].url == url
+    found = 0
+    at = 0
+    @entries.each_with_index do |e, k|
+      if k != @index && e.url == url
+        found += 1
+        at = k
+      end
+    end
+    if found == 1
+      @index = at
+    else
+      push(url, false)
+    end
+  end
+
+  # How far the engine's index moved since the last read, for a place it holds `url` at.
+  # A full engine drops its oldest place at a push and its index stays.
+  def moved(c : Int32, list : Array(String)?) : Int32
+    return 0 unless list
+    d = c - @ec
+    @ec = c
+    if d == 0 && list.size >= ENGINE_CAP && c >= 1 && !@entries.empty? && list[c - 1] == @entries[@index].url
+      d = 1
+    end
+    d
+  end
+
+  # A page committed. `c` and `list` are the engine's, read after it (nil: not read).
+  pub def commit(id : Int32, url : String, c : Int32, list : Array(String)?) : Nil
+    k = @kinds[id]?
+    kind = k ? k[0] : NavKind::NewDocument
+    posted = k ? k[1] : false
+    @kinds.keys.each { |key| @kinds.delete(key) if key <= id }
+    if @entries.empty?
+      @ec = c if list
+      push(url, posted)
+      return
+    end
+    if @ec < 0 && list
+      @ec = c
+      replace(url, posted)
+      return
+    end
+    d = moved(c, list)
+    unless list
+      d = @entries[@index].url == url ? 0 : 1
+    end
+    # How far the engine's index went with what was applied, for a read that failed.
+    went = 0
+    if kind.reload?
+      replace(url, posted)
+    elsif kind.back_forward?
+      move_to(d, url)
+      went = d
+    elsif @step != 0 && id > @step_since
+      @index += @step
+      @index = 0 if @index < 0
+      @index = @entries.size - 1 if @index >= @entries.size
+      cur = @entries[@index]
+      same = cur.url == url
+      @entries[@index] = HistoryEntry.new(url, same ? cur.title : "", posted || (same && cur.posted))
+      @step = 0
+      went = d
+    elsif d == 0
+      replace(url, posted)
+    elsif d < 0
+      move_to(d, url)
+      went = d
+    else
+      push(url, posted)
+      went = 1
+    end
+    @ec += went if !list && @ec >= 0
+  end
+
+  # The page added d places before the list was read: each is a place of the tab, so Back goes through
+  # them as the engine does; more than BURST are one, and what the page adds after them stays in it.
+  # False when the list says something else happened.
+  def several(c : Int32, list : Array(String), d : Int32) : Bool
+    return false if d < 0 || c != list.size - 1 || c - d < 0
+    cur = @entries[@index]
+    if cur.burst
+      return false unless page_of(list[c]) == page_of(cur.url)
+      @entries[@index] = HistoryEntry.new(list[c], cur.title, cur.posted, true)
+      return true
+    end
+    return false if d < 2
+    if list[c - d] != cur.url
+      # A full engine has dropped its oldest places, so the one shown is not where it was.
+      return false unless d > BURST && list.size >= ENGINE_CAP && page_of(list[c]) == page_of(cur.url)
+      push(list[c], false, true)
+      return true
+    end
+    added = list[c - d + 1, d]
+    return false if added.any? { |u| u.empty? }
+    if d > BURST
+      push(list[c], false, true)
+    else
+      added.each { |u| push(u, false) }
+    end
+    true
+  end
+
+  # The address changed with no new document.
+  pub def same_document(url : String, c : Int32, list : Array(String)?) : Nil
+    return if @entries.empty?
+    d = moved(c, list)
+    unless list
+      d = @entries[@index].url == url ? 0 : 1
+    end
+    return if list && several(c, list, d)
+    if d == 0
+      replace(url, false)
+    elsif d == 1
+      ahead = list ? list.size - 1 - c : -1
+      if @index + 1 < @entries.size && @entries[@index + 1].url == url && ahead == @entries.size - 2 - @index
+        @index += 1
+      else
+        push(url, false)
+      end
+    else
+      move_to(d, url)
+    end
+    @ec += d if !list && @ec >= 0
+  end
+
+  # The engine's own history changed with no new address (two entries of the same address):
+  # a move of its index is a move here.
+  pub def engine_moved(c : Int32, url : String, list : Array(String)?) : Nil
+    return if @entries.empty? || list.nil?
+    d = moved(c, list)
+    move_to(d, url) if d != 0
+  end
+
+  pub def empty? : Bool
+    @entries.empty?
+  end
+
+  # The entry shown; nil for an empty list.
+  pub def current : HistoryEntry?
+    @entries[@index]?
+  end
+
+  # Takes a list (a restored one): the index is clamped, and a list longer than
+  # MAX_ENTRIES is cut around the page shown.
+  pub def load(entries : Array(HistoryEntry), index : Int32) : Nil
+    engine_reset
+    if entries.empty?
+      @entries = [] of HistoryEntry
+      @index = 0
+      return
+    end
+    i = index
+    i = 0 if i < 0
+    i = entries.size - 1 if i > entries.size - 1
+    start = window_start(entries.size, i)
+    if entries.size > MAX_ENTRIES
+      @entries = entries[start, MAX_ENTRIES]
+      @index = i - start
+    else
+      @entries = entries.dup
+      @index = i
+    end
+  end
+
+  # A new place: the entries after the one shown go, the place is added after it and
+  # shown; the same address as the entry shown replaces it. The oldest entries are cut
+  # past MAX_ENTRIES.
+  pub def visit(url : String, title : String = "", posted : Bool = false) : Nil
+    if cur = current
+      if cur.url == url
+        @entries[@index] = HistoryEntry.new(url, title.empty? ? cur.title : title, posted)
+        return
+      end
+      @entries = @entries[0, @index + 1]
+    end
+    @entries << HistoryEntry.new(url, title, posted)
+    @index = @entries.size - 1
+    while @entries.size > MAX_ENTRIES
+      @entries.shift
+      @index -= 1
+    end
+    nil
+  end
+
+  # The title of the entry shown.
+  pub def retitle(title : String) : Nil
+    if cur = current
+      @entries[@index] = HistoryEntry.new(cur.url, title, cur.posted, cur.burst)
+    end
+    nil
+  end
+end

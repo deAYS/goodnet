@@ -1,0 +1,477 @@
+# The suggestions under a text box (the address box, or the new tab's search box): at most eight
+# rows of 36 px, each with an icon (the page's own when it has one), a title, the address with the
+# host first and its middle trimmed, and the kind of row in words at the right. The popup is a kept
+# popup: it never takes the focus or the mouse capture, and the window hands it the keys. Its rows
+# change at once with every key; only the popup's own opening fades and rises (a fade at Reduced,
+# nothing at Off). A private window's popup ends with a line saying where the suggestions come
+# from. Up and Down, Enter and Escape are the window's: it asks this widget to move the highlight
+# and for the row to run.
+
+module src/frame/suggest_popup
+
+import github.com/tuntii/kilim/kilim/canvas::{Canvas, Color, Image}
+import github.com/tuntii/kilim/kilim/event::{Event, MouseMove, MouseDown, MouseUp}
+import github.com/tuntii/kilim/kilim/geom::{Rect, Size}
+import github.com/tuntii/kilim/kilim/popup::{Popup}
+import github.com/tuntii/kilim/kilim/theme::{Theme}
+import github.com/tuntii/kilim/kilim/widget::{Widget, Context}
+import github.com/tuntii/kilim/kilim/window::{Window}
+import src/frame/icons::{Pen, RowGlyph}
+import src/frame/palette::{Palette}
+import src/frame/popup_bar::{readable_rest}
+import src/frame/site_icon::{SiteIcon}
+import src/frame/ui_size::{UiSize}
+import src/frame/text_fit::{fit_address, fit_runs, draw_runs, runs_width, shown_address}
+import github.com/tuntii/kilim/kilim/textbox::{Textbox}
+import src/suggest/ranker::{Row, RowKind, matched_ranges, clean_title}
+
+pub MAX_SHOWN = 8
+pub SUGGEST_SLIDE = 4_f32
+pub SUGGEST_OPEN_MS = 140_f32
+# A row says nothing in less than this. Its gap to the window's sides then.
+pub SUGGEST_MIN_W = 360_f32
+SIDE_GAP = 8_f32
+pub PRIVATE_FOOT = "Suggestions come from this PC. What you type here is not kept."
+# The gap between the box and the popup.
+pub BOX_GAP = 3_f32
+pub POPUP_PAD = 6_f32
+ROW_RADIUS = 7_f32
+# A row's highlight reaches this far into the padding, as a menu's does.
+ROW_BLEED = 2_f32
+ICON = 16_f32
+ICON_X = 11_f32
+TEXT_GAP = 11_f32
+END_PAD = 10_f32
+KIND_GAP = 10_f32
+TITLE_SHARE = 0.58_f32
+DASH_GAP = 7_f32
+CHIP_H = 22_f32
+CHIP_PAD = 8_f32
+CHIP_GAP = 6_f32
+CHIP_ARROW = 12_f32
+ALIAS_H = 18_f32
+ALIAS_PAD = 6_f32
+ALIAS_MIN = 20_f32
+FOOT_TOP = 4_f32
+FOOT_PAD = 8_f32
+FOOT_END = 4_f32
+FOOT_ICON = 14_f32
+
+pub class SuggestPopup < Widget
+  getter rows : Array(Row) = [] of Row
+  getter typed : String = ""
+  getter popup : Popup?
+  # The rows' text the last frame was drawn for, and how many frames were drawn.
+  getter drawn_for : String = ""
+  getter draws : Int32 = 0
+  # How many times rows were given.
+  getter sets : Int32 = 0
+  getter private_window : Bool
+  # The box the popup sits under, nil for a popup that is not under a box (the command bar's).
+  getter anchor : Textbox?
+  @palette : -> Palette
+  @icon : Proc(Row, Image?)?
+  @width : Float32
+  @highlight : Int32 = 0
+  @moved : Bool = false
+  @hover : Int32 = -1
+  @down_on : Int32 = -1
+  @on_pick : Proc(Int32, Nil)? = nil
+  @on_context : Proc(Int32, Float32, Nil)? = nil
+  @line_h : Float32 = 16_f32
+
+  # Opens the popup under the box, as wide as the box (SUGGEST_MIN_W at least, as far as the window goes), with the rows; it takes neither the
+  # focus nor the mouse. icon gives a row's own icon, nil for the kind's glyph.
+  pub def self.open(owner : Window, box : Textbox, rows : Array(Row), palette : -> Palette, private_window : Bool = false, theme : Theme? = nil, icon : Proc(Row, Image?)? = nil) : SuggestPopup
+    b = room_under(box)
+    view = SuggestPopup.new(b.w - 2, palette, private_window, icon, box)
+    view.typed = box.text
+    view.set_rows(rows)
+    view.popup = Popup.open(owner, view, Rect.new(b.x, b.y, b.w, b.h + BOX_GAP), keep: true, theme: theme, slide: SUGGEST_SLIDE, open_ms: SUGGEST_OPEN_MS, follows: false)
+    view
+  end
+
+  # Where the list stands: the box, or a wider place from the box's left edge on, moved left when the window ends before.
+  def self.room_under(box : Textbox) : Rect
+    b = box.bounds
+    top : Widget = box
+    while up = top.parent
+      top = up
+    end
+    room = top.bounds.w - 2 * SIDE_GAP
+    w = SUGGEST_MIN_W < room ? SUGGEST_MIN_W : room
+    return b if w <= b.w
+    end_x = top.bounds.x + top.bounds.w - SIDE_GAP
+    Rect.new(b.x + w > end_x ? end_x - w : b.x, b.y, w, b.h)
+  end
+
+  def initialize(@width : Float32, @palette : -> Palette, @private_window : Bool, @icon : Proc(Row, Image?)?, @anchor : Textbox? = nil)
+    @popup = nil
+  end
+
+  pub def popup=(p : Popup) : Nil
+    @popup = p
+  end
+
+  # What was typed, which the highlighted address replaces in the box and Escape puts back.
+  pub def typed=(s : String) : Nil
+    @typed = s
+    invalidate
+  end
+
+  # Called when a row is clicked, with its index.
+  pub def on_pick(&fn : Int32 -> Nil) : Nil
+    @on_pick = fn
+  end
+
+  # Called when a row is right-clicked, with its index and the click's x in the popup.
+  pub def on_context(&fn : Int32, Float32 -> Nil) : Nil
+    @on_context = fn
+  end
+
+  pub def open? : Bool
+    if p = @popup
+      p.open?
+    else
+      false
+    end
+  end
+
+  pub def close : Nil
+    if p = @popup
+      p.close("suggestions closed")
+    end
+  end
+
+  def set_rows(rows : Array(Row)) : Nil
+    @rows = rows
+    @highlight = 0
+    @moved = false
+    @hover = -1
+  end
+
+  # New rows replace the old at once. The highlight stays on the row the user moved it to when
+  # that row is still there; otherwise it is the first. The popup is sized to the rows.
+  pub def rows=(rows : Array(Row)) : Nil
+    @sets += 1
+    old = shown_count
+    keep : Row? = @moved ? current : nil
+    @rows = rows
+    @hover = -1
+    @highlight = 0
+    if (k = keep) && (at = index_of(k))
+      @highlight = at
+    else
+      @moved = false
+    end
+    invalidate
+    if shown_count != old
+      if p = @popup
+        p.refit
+      end
+    end
+  end
+
+  def index_of(r : Row) : Int32?
+    shown_count.times do |i|
+      s = @rows[i]
+      return i if s.kind == r.kind && s.url == r.url && s.title == r.title
+    end
+    nil
+  end
+
+  pub def shown_count : Int32
+    @rows.size < MAX_SHOWN ? @rows.size : MAX_SHOWN
+  end
+
+  # The highlighted row's index: the first until the user moves it.
+  pub def highlighted : Int32
+    @highlight
+  end
+
+  # Whether the user moved the highlight since the rows came.
+  pub def moved? : Bool
+    @moved
+  end
+
+  pub def highlight=(i : Int32) : Nil
+    return if i < 0 || i >= shown_count
+    @highlight = i
+    @moved = true
+    @hover = -1
+    invalidate
+  end
+
+  pub def current : Row?
+    @highlight < shown_count ? @rows[@highlight] : nil
+  end
+
+  # The row the user has lit: the one under the pointer, else the one the keys moved to; nil
+  # while the highlight is only the default first row.
+  pub def lit_row : Row?
+    return @rows[@hover] if @hover >= 0 && @hover < shown_count
+    @moved ? current : nil
+  end
+
+  # Up or down one row, round at the ends.
+  pub def move(down : Bool) : Nil
+    n = shown_count
+    return if n == 0
+    @highlight = down ? (@highlight + 1) % n : (@highlight + n - 1) % n
+    @moved = true
+    @hover = -1
+    invalidate
+  end
+
+  # The row's rect, in the popup's coordinates.
+  pub def row_rect(i : Int32) : Rect
+    b = bounds
+    Rect.new(b.x + POPUP_PAD, b.y + POPUP_PAD + i * UiSize.list_row_h(), b.w - 2 * POPUP_PAD, UiSize.list_row_h())
+  end
+
+  def foot_h : Float32
+    @private_window && shown_count > 0 ? FOOT_TOP + 1_f32 + FOOT_PAD + @line_h + 4_f32 : 0_f32
+  end
+
+  pub def preferred(c : Canvas) : Size
+    @line_h = c.line_height
+    Size.new(@width, 2 * POPUP_PAD + shown_count * UiSize.list_row_h() + foot_h)
+  end
+
+  pub def handle(e : Event, ui : Context) : Bool
+    case e
+    when MouseMove
+      pointer_over(e.x, e.y)
+      true
+    when MouseDown
+      return false unless e.button.left? || e.button.right?
+      @down_on = row_at(e.x, e.y)
+      @down_on >= 0
+    when MouseUp
+      if e.button.right?
+        i = row_at(e.x, e.y)
+        if i >= 0 && (f = @on_context)
+          f.call(i, e.x)
+        end
+        return i >= 0
+      end
+      return false unless e.button.left?
+      i = row_at(e.x, e.y)
+      was = @down_on
+      @down_on = -1
+      if i >= 0 && i == was
+        if f = @on_pick
+          f.call(i)
+        end
+      end
+      true
+    else
+      false
+    end
+  end
+
+  # The pointer is over the popup: the row under it is lit, as the highlight is.
+  pub def pointer_over(x : Float32, y : Float32) : Nil
+    i = row_at(x, y)
+    if i != @hover
+      @hover = i
+      invalidate
+    end
+  end
+
+  # The pointer left the popup: no row is lit by it.
+  pub def hovered=(on : Bool) : Nil
+    super(on)
+    if !on && @hover >= 0
+      @hover = -1
+      invalidate
+    end
+  end
+
+  def row_at(x : Float32, y : Float32) : Int32
+    shown_count.times do |i|
+      return i if row_rect(i).contains?(x, y)
+    end
+    -1
+  end
+
+  pub def draw(c : Canvas) : Nil
+    p = @palette.call
+    b = bounds
+    @draws += 1
+    @drawn_for = @typed
+    c.fill_rect(b, p.menu)
+    lit = @hover >= 0 ? @hover : @highlight
+    shown_count.times do |i|
+      draw_row(c, p, @rows[i], row_rect(i), i == lit)
+    end
+    draw_foot(c, p) if @private_window && shown_count > 0
+  end
+
+  def draw_foot(c : Canvas, p : Palette) : Nil
+    last = row_rect(shown_count - 1)
+    y = last.y + UiSize.list_row_h() + FOOT_TOP
+    c.fill_rect(Rect.new(last.x + FOOT_END, y, last.w - 2 * FOOT_END, 1_f32), p.line)
+    x = last.x + FOOT_END + FOOT_PAD
+    ty = y + 1_f32 + FOOT_PAD
+    Pen.new(x, ty + ((c.line_height - FOOT_ICON) / 2).round, FOOT_ICON / 24_f32).draw_row(c, RowGlyph::Mask, p.muted)
+    c.text(x + FOOT_ICON + 8_f32, ty, PRIVATE_FOOT, p.muted)
+  end
+
+  # One row drawn in the rect, as the popup draws its own; the command bar uses it.
+  pub def paint_row(c : Canvas, p : Palette, r : Row, rect : Rect, lit : Bool) : Nil
+    draw_row(c, p, r, rect, lit)
+  end
+
+  def draw_row(c : Canvas, p : Palette, r : Row, rect : Rect, lit : Bool) : Nil
+    if lit
+      c.fill_round_rect(Rect.new(rect.x - ROW_BLEED, rect.y, rect.w + 2 * ROW_BLEED, rect.h), ROW_RADIUS, p.menu_selection)
+      p = p.chosen
+    end
+    ty = rect.y + ((rect.h - c.line_height) / 2).round
+    draw_icon(c, p, r, rect)
+    left = rect.x + ICON_X + ICON + TEXT_GAP
+    right = rect.x + rect.w - END_PAD
+    kind_w = draw_kind(c, p, r, right, rect, lit)
+    room = right - kind_w - KIND_GAP - left
+    return if room <= 0
+    title, ranges = shown_title(r)
+    ink = r.kind == RowKind::Refused ? p.warn : p.text
+    if r.kind == RowKind::Search || r.kind == RowKind::GoTo || r.kind == RowKind::Refused || r.url.empty?
+      draw_runs(c, left, ty, fit_runs(c, title, ranges, room), ranges, ink, p.text)
+      return
+    end
+    address = address_of(r)
+    natural = runs_width(c, title, ranges)
+    # A search shortcut is named by its engine: without room for the whole address as well, the name has it all.
+    address = "" if r.kind == RowKind::SearchShortcut && natural + 2 * DASH_GAP + c.measure("–").w + c.measure(address, true).w > room
+    limit = address.empty? ? room : room * TITLE_SHARE
+    limit = room - 40_f32 if natural + 40_f32 > room && room - 40_f32 > limit
+    x = draw_runs(c, left, ty, fit_runs(c, title, ranges, natural < limit ? natural : limit), ranges, ink, p.text)
+    dash = "–"
+    rest = left + room - x - 2 * DASH_GAP - c.measure(dash).w
+    return if rest <= 0 || address.empty?
+    c.text(x + DASH_GAP, ty, dash, p.muted)
+    shown = fit_address(c, readable_rest(address), rest)
+    # What matched is in bold, which is wider.
+    over = runs_width(c, shown, matched_ranges(search_text, shown)) - rest
+    shown = fit_address(c, readable_rest(address), rest - over) if over > 0
+    draw_runs(c, x + DASH_GAP + c.measure(dash).w + DASH_GAP, ty, shown, matched_ranges(search_text, shown), p.muted, p.text)
+  end
+
+  # The part of the typed text that is looked for in an address: no scheme.
+  def search_text : String
+    t = @typed.strip
+    shown_address(t.includes?("://") ? t : "http://" + t).strip
+  end
+
+  def address_of(r : Row) : String
+    return r.url unless r.kind == RowKind::SearchShortcut
+    d = shown_address(r.url)
+    if i = d.byte_index("/", 0)
+      d = d[0, i]
+    end
+    if i = d.byte_index("?", 0)
+      d = d[0, i]
+    end
+    d
+  end
+
+  # The title as the row says it and the ranges (start, length in characters) drawn in full ink.
+  def shown_title(r : Row) : Tuple(String, Array(Tuple(Int32, Int32)))
+    case r.kind
+    when RowKind::Search
+      head = "Search for "
+      {head + r.title, [{head.size, r.title.size}]}
+    when RowKind::GoTo
+      head = "Go to "
+      {head + r.title, [{head.size, r.title.size}]}
+    when RowKind::SearchShortcut
+      query = shortcut_query
+      if query.empty?
+        {"Search #{r.title}", [] of Tuple(Int32, Int32)}
+      else
+        head = "Search #{r.title} for "
+        {head + query, [{head.size, query.size}]}
+      end
+    else
+      {clean_title(r.title), r.matched}
+    end
+  end
+
+  # What follows the alias or keyword in the typed text.
+  def shortcut_query : String
+    t = @typed.lstrip
+    space = t.byte_index(" ", 0)
+    return "" if space.nil?
+    t[space + 1, t.bytesize - space - 1].strip
+  end
+
+  def draw_icon(c : Canvas, p : Palette, r : Row, rect : Rect) : Nil
+    slot = Rect.new(rect.x + ICON_X, rect.y + ((rect.h - ICON) / 2).round, ICON, ICON)
+    if f = @icon
+      if img = f.call(r)
+        SiteIcon.draw(c, p, img, slot, p.menu)
+        return
+      end
+    end
+    glyph = case r.kind
+            when RowKind::SwitchTab      then RowGlyph::Tab
+            when RowKind::Bookmark       then RowGlyph::Star
+            when RowKind::History        then RowGlyph::Clock
+            when RowKind::Search, RowKind::SearchShortcut then RowGlyph::Search
+            when RowKind::GoTo           then RowGlyph::Globe
+            else                              RowGlyph::Refused
+            end
+    ink = r.kind == RowKind::Refused ? p.warn : p.muted
+    Pen.new(slot.x, slot.y, ICON / 24_f32).draw_row(c, glyph, ink)
+  end
+
+  pub def kind_word(r : Row) : String
+    case r.kind
+    when RowKind::SwitchTab      then "Switch to tab"
+    when RowKind::Bookmark       then "Bookmark"
+    when RowKind::SearchShortcut then "Search shortcut"
+    when RowKind::History        then "History"
+    when RowKind::Search         then r.engine || "Search"
+    when RowKind::GoTo           then "Address"
+    else                              "Not opened"
+    end
+  end
+
+  def alias_of(r : Row) : String?
+    return nil unless r.kind == RowKind::Bookmark || r.kind == RowKind::SearchShortcut
+    a = r.alias
+    a && !a.empty? ? a : nil
+  end
+
+  # Draws the kind at the right end and returns its width.
+  def draw_kind(c : Canvas, p : Palette, r : Row, right : Float32, rect : Rect, lit : Bool) : Float32
+    word = kind_word(r)
+    # The line's colour is nearly the lit row's own.
+    edge = lit ? Theme.mix(p.menu_selection, p.text, 0.2_f32) : p.line
+    cy = rect.y + rect.h / 2
+    if r.kind == RowKind::SwitchTab
+      w = CHIP_PAD + CHIP_ARROW + CHIP_GAP + c.measure(word).w + CHIP_PAD
+      chip = Rect.new(right - w, (cy - CHIP_H / 2).round, w, CHIP_H)
+      c.stroke_round_rect(chip, 6_f32, edge)
+      Pen.new(chip.x + CHIP_PAD, (cy - CHIP_ARROW / 2).round, CHIP_ARROW / 24_f32).draw_row(c, RowGlyph::Arrow, p.text)
+      c.text(chip.x + CHIP_PAD + CHIP_ARROW + CHIP_GAP, (cy - c.line_height / 2).round, word, p.text)
+      return w
+    end
+    wide = c.measure(word).w
+    if a = alias_of(r)
+      aw = c.measure(a, true).w + 2 * ALIAS_PAD
+      aw = ALIAS_MIN if aw < ALIAS_MIN
+      total = aw + CHIP_GAP + wide
+      x = right - total
+      chip = Rect.new(x, (cy - ALIAS_H / 2).round, aw, ALIAS_H)
+      c.stroke_round_rect(chip, 5_f32, edge)
+      c.text(chip.x + ((aw - c.measure(a, true).w) / 2).round, (cy - c.line_height / 2).round, a, p.text, true)
+      c.text(x + aw + CHIP_GAP, (cy - c.line_height / 2).round, word, p.muted)
+      return total
+    end
+    c.text(right - wide, (cy - c.line_height / 2).round, word, p.muted)
+    wide
+  end
+end

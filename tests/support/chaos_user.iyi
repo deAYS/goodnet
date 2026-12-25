@@ -1,0 +1,1578 @@
+# A user who does anything at any moment: a seeded stream of actions on the real app in
+# off-screen windows, with every rule of tabs, windows and the session checked after each one.
+#
+# Action i of a seed takes its random numbers from the seed and i alone, so a list of the
+# actions to keep (Chaos#keep) replays any part of a run: a failure is cut down by leaving
+# actions out. An action that finds nothing to act on does nothing.
+#
+# engine false: the app gets no page engine (it is asked for and never comes), which makes a run fast and
+# leaves the frame, the lists and the session; what a page would tell is told by hand (land).
+# engine true: real pages, served as https://gn.test/.
+
+@[Unsafe("sends window messages to the test's own windows and sizes them through the Win32 API")]
+module tests/support/chaos_user
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/json::{Any}
+import github.com/tuntii/kilim/kilim/geom::{Rect}
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import github.com/tuntii/kilim/kilim/popup::{Popup}
+import github.com/tuntii/kilim/kilim/widget::{Widget}
+import github.com/tuntii/kilim/kilim/win32::{from_wide}
+import github.com/tuntii/kilim/kilim/win_window::{HitArea, WinApp, WinClipboard, quiet_mode?}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/app/native::{client_to_screen, tick_ms, window_id}
+import src/app/placement::{Monitor, Place}
+import src/app/shortcuts::{Command}
+import src/frame/choice_card::{ChoiceCard}
+import src/frame/layout::{LayoutMode}
+import src/frame/restore_note::{RestoreNote}
+import src/session/session_file::{SessionFile}
+import src/session/session_model::{SessionData, encode, decode, paired?}
+import src/session/url_filter::{session_page_url}
+import src/tabs/page_dialogs::{DialogKind}
+import src/tabs/tab::{Tab, MutedReason}
+import src/tabs/tab_history::{HistoryEntry}
+import src/tabs/tab_pages::{shown_title}
+import src/web/web_view::{WebEnv}
+
+pub HOST = "https://gn.test/"
+# Stands in every address, title and text of a private window: it may be in no file.
+pub SECRET = "zzsecret"
+
+WM_ACTIVATE_C        = 0x0006_u32
+WM_QUERYENDSESSION_C = 0x0011_u32
+WM_ENDSESSION_C      = 0x0016_u32
+WM_CANCELMODE_C      = 0x001F_u32
+WM_KEYDOWN_C         = 0x0100_u32
+WM_KEYUP_C           = 0x0101_u32
+WM_CHAR_C            = 0x0102_u32
+WM_MOUSEMOVE_C       = 0x0200_u32
+WM_LBUTTONDOWN_C     = 0x0201_u32
+WM_LBUTTONUP_C       = 0x0202_u32
+WM_LBUTTONDBLCLK_C   = 0x0203_u32
+WM_RBUTTONDOWN_C     = 0x0204_u32
+WM_RBUTTONUP_C       = 0x0205_u32
+WM_MBUTTONDOWN_C     = 0x0207_u32
+WM_MBUTTONUP_C       = 0x0208_u32
+WM_MOUSEWHEEL_C      = 0x020A_u32
+WM_CAPTURECHANGED_C  = 0x0215_u32
+WM_DPICHANGED_C      = 0x02E0_u32
+VK_SHIFT_C           = 0x10
+VK_CONTROL_C         = 0x11
+VK_ESCAPE_C          = 0x1B
+SW_SHOWNOACTIVATE_C  = 4
+SW_SHOWMINNOACTIVE_C = 7
+# SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE
+SIZE_ONLY = 0x0016_u32
+
+@[Link("user32")]
+lib LibChaos
+  fun GetWindowRect(hwnd : Void*, r : LibWin::RectI*) : Int32
+  fun SendMessageW(hwnd : Void*, msg : UInt32, wp : UInt64, lp : Int64) : Int64
+  fun ShowWindow(hwnd : Void*, cmd : Int32) : Int32
+  fun SetWindowPos(hwnd : Void*, after : Void*, x : Int32, y : Int32, cx : Int32, cy : Int32, flags : UInt32) : Int32
+  fun GetWindowTextW(hwnd : Void*, text : UInt16*, max : Int32) : Int32
+  fun GetGuiResources(process : Void*, flags : UInt32) : UInt32
+end
+
+@[Link("kernel32")]
+lib LibChaosKernel
+  fun GetCurrentProcess : Void*
+  fun GetProcessHandleCount(process : Void*, count : UInt32*) : Int32
+end
+
+# The window handles, drawing objects and kernel handles this process holds.
+pub def held_resources : Tuple(Int32, Int32, Int32)
+  me = LibChaosKernel.GetCurrentProcess
+  n = 0_u32
+  LibChaosKernel.GetProcessHandleCount(me, pointerof(n))
+  {LibChaos.GetGuiResources(me, 1_u32).to_i32, LibChaos.GetGuiResources(me, 0_u32).to_i32, n.to_i32}
+end
+
+# Random numbers of one action.
+class Dice
+  @state : UInt64
+
+  def initialize(seed : Int32, i : Int32)
+    @state = (seed.to_u64 &* 0x9E3779B97F4A7C15_u64) ^ ((i + 1).to_u64 &* 0xBF58476D1CE4E5B9_u64)
+  end
+
+  # A number from 0 to n - 1.
+  def roll(n : Int32) : Int32
+    @state = @state &+ 0x9E3779B97F4A7C15_u64
+    z = @state
+    z = (z ^ (z >> 30)) &* 0xBF58476D1CE4E5B9_u64
+    z = (z ^ (z >> 27)) &* 0x94D049BB133111EB_u64
+    z = z ^ (z >> 31)
+    return 0 if n <= 1
+    ((z >> 33) % n.to_u64).to_i32
+  end
+
+  def share : Float32
+    roll(1000).to_f32 / 1000
+  end
+
+  def heads? : Bool
+    roll(2) == 0
+  end
+end
+
+# What a page may do by itself, run in it as if the user had just clicked there.
+PAGE_JS = [
+  "setTimeout(() => alert('hi'), 0)",
+  "setTimeout(() => confirm('sure?'), 0)",
+  "window.open(HERE + 'popup', '_blank', 'width=300,height=200')",
+  "window.open(HERE + 'tab')",
+  "location.href = HERE + 'next' + Math.floor(Math.random() * 1000)",
+  "history.back()",
+  "window.close()",
+  "document.title = 'now ' + document.title",
+  "addEventListener('beforeunload', e => { e.preventDefault(); e.returnValue = 'x' })",
+  "addEventListener('beforeunload', e => { e.preventDefault(); e.returnValue = 'x' })",
+  "location.reload()",
+  "CRASH",
+]
+
+pub enum Act
+  NewTab
+  NewBlank
+  Land
+  CloseTab
+  CloseByMouse
+  Duplicate
+  Reopen
+  ReopenAny
+  Pin
+  Mute
+  Zoom
+  Sleep
+  Click
+  KeySwitch
+  Crash
+  Report
+  DragStart
+  DragMove
+  DragOut
+  DragOver
+  Drop
+  Escape
+  LoseMouse
+  MoveToNew
+  OpenWindow
+  OpenPrivate
+  CloseWindow
+  Activate
+  Layout
+  Look
+  Motion
+  Resize
+  Minimize
+  Restore
+  Scale
+  Menu
+  TabMenu
+  Bar
+  Card
+  ClosePopup
+  Answer
+  Type
+  Key
+  CommandKey
+  ClickAnywhere
+  Wheel
+  Tiles
+  EndCancelled
+  CloseTabs
+  PageDoes
+  MuteOthers
+  CloseOpened
+  Undo
+  SideKey
+  SideEdge
+  Wait
+  Beside
+  Split
+  OtherHalf
+  CloseHalf
+  LinkBeside
+  Share
+  PageFull
+  Rewind
+end
+
+# What a user of two pages in one tab does as well (Chaos#pairs).
+PAIR_ACTS = [
+  {Act::Beside, 34}, {Act::Split, 5}, {Act::OtherHalf, 14}, {Act::CloseHalf, 5}, {Act::LinkBeside, 5}, {Act::Share, 6}, {Act::PageFull, 3},
+  {Act::Rewind, 3},
+]
+
+# Each action and how often it comes.
+ACTS = [
+  {Act::NewTab, 14}, {Act::NewBlank, 6}, {Act::Land, 14}, {Act::CloseTab, 6}, {Act::CloseByMouse, 5},
+  {Act::Duplicate, 4}, {Act::Reopen, 6}, {Act::ReopenAny, 3}, {Act::Pin, 6}, {Act::Mute, 2},
+  {Act::Zoom, 4}, {Act::Sleep, 5}, {Act::Click, 8}, {Act::KeySwitch, 8}, {Act::Crash, 1}, {Act::Report, 4},
+  {Act::DragStart, 14}, {Act::DragMove, 8}, {Act::DragOut, 12}, {Act::DragOver, 12}, {Act::Drop, 9},
+  {Act::Escape, 4}, {Act::LoseMouse, 3}, {Act::MoveToNew, 2},
+  {Act::OpenWindow, 3}, {Act::OpenPrivate, 2}, {Act::CloseWindow, 3}, {Act::Activate, 4}, {Act::Layout, 5},
+  {Act::Look, 6}, {Act::Motion, 2}, {Act::Resize, 6}, {Act::Minimize, 2}, {Act::Restore, 4}, {Act::Scale, 2},
+  {Act::Menu, 2}, {Act::TabMenu, 3}, {Act::Bar, 3}, {Act::Card, 5}, {Act::ClosePopup, 4}, {Act::Answer, 5},
+  {Act::Type, 6}, {Act::Key, 8}, {Act::CommandKey, 5}, {Act::ClickAnywhere, 6}, {Act::Wheel, 3}, {Act::Tiles, 2},
+  {Act::EndCancelled, 1}, {Act::CloseTabs, 2}, {Act::PageDoes, 14}, {Act::MuteOthers, 4}, {Act::CloseOpened, 4}, {Act::Undo, 3}, {Act::SideKey, 8}, {Act::SideEdge, 4}, {Act::Wait, 4},
+]
+
+pub class Chaos
+  getter app : GoodnetApp
+  getter log : Array(String) = [] of String
+  # The numbers of the only actions to run; nil for all.
+  property keep : Array(Int32)? = nil
+  # Prints each action as it runs, so the last one is known when the process dies.
+  property loud : Bool = false
+  # What a broken rule does, told the reason; the test fails there.
+  property on_broken : Proc(String, Nil) = ->(_why : String) { nil }
+  # How many windows and tabs there may be: past it, opening does nothing.
+  property max_windows : Int32 = 5
+  property max_tabs : Int32 = 14
+  # The user shows two pages in one tab as well.
+  property pairs : Bool = false
+  @where : Hash(Int32, Place) = {} of Int32 => Place
+  @pointer : Array(Int32) = [-31000, -31000]
+  @over : BrowserWindow? = nil
+  # The window the mouse is held down in.
+  @held : BrowserWindow? = nil
+  @clock : Int64 = 1_000_000_i64
+  @named : Int32 = 0
+  @seed : Int32 = 0
+  @at : Int32 = 0
+  @dressed : Array(Int32) = [] of Int32
+  @active : BrowserWindow? = nil
+  # The shown tab of a window that has no page yet, and since when.
+  @waiting : Hash(Int32, Int32) = {} of Int32 => Int32
+  @waited : Hash(Int32, Int64) = {} of Int32 => Int64
+
+  def initialize(@dir : String, @engine : Bool)
+    unless quiet_mode?
+      puts "chaos FAIL: runs only with KILIM_QUIET=1"
+      exit 1
+    end
+    HeldKeys.fake = [] of Int32
+    Popup.injector = ->(_x : Int32, _y : Int32, _flags : UInt32) { nil }
+    WinClipboard.sink = ->(_list : Array(Tuple(String, Array(UInt16)))) { nil }
+    BrowserWindow.on_failure { |_text| nil }
+    BrowserWindow.on_system_menu { |_w, _x, _y| nil }
+    @app = Chaos.make_app(@dir, @engine)
+    wire
+  end
+
+  pub def self.make_app(dir : String, engine : Bool) : GoodnetApp
+    temp = File.join(dir, "temp")
+    Dir.mkdir_p(temp)
+    GoodnetApp.new(File.join(dir, "data"), nil, -> { false }, agent_root: temp, private_root: temp, state_path: File.join(dir, "state.json"),
+      session_path: Chaos.session_path(dir), store_dir: File.join(dir, "store"), settings_path: File.join(dir, "settings.json"))
+  end
+
+  pub def self.session_path(dir : String) : String
+    File.join(dir, "keep", "session.json")
+  end
+
+  # The app as this user meets it: a pointer, places and windows of the test's own, and
+  # nothing that could reach the desktop.
+  def wire : Nil
+    a = @app
+    me = self
+    m = Monitor.new("\\\\.\\DISPLAY1", 96, 0, 0, 1920, 1040, true)
+    a.monitor_source = -> { [m] }
+    a.pointer_source = ->(_l : Array(Monitor)) { m.key.as(String?) }
+    where = @where
+    a.place_reader = ->(bw : BrowserWindow) { where[bw.id]? || Place.new(40, 40, 1000, 700) }
+    a.place_applier = ->(bw : BrowserWindow, p : Place) { where[bw.id] = p; nil }
+    a.maximizer = ->(_bw : BrowserWindow) { nil }
+    a.notice = ->(_text : String) { nil }
+    pointer = @pointer
+    a.pointer = -> { {pointer[0], pointer[1]} }
+    a.window_finder = ->(_x : Int32, _y : Int32, _ours : Array(UInt64)) { me.over_id }
+    a.window_shower = ->(w : BrowserWindow, on : Bool) { me.show_or_hide(w, on); nil }
+    a.mover = ->(_w : BrowserWindow, _x : Int32, _y : Int32) { nil }
+    a.fronter = ->(w : BrowserWindow, _front : Bool) { me.activate(w); nil }
+    a.restorer = ->(w : BrowserWindow) { me.restore(w); nil }
+    a.file_opener = ->(_p : String, _any : Bool) { true }
+    a.folder_shower = ->(_p : String) { true }
+    a.folder_opener = ->(_p : String) { nil }
+    a.file_chooser = ->(_w : BrowserWindow, answer : Proc(String?, Nil)) { answer.call(nil); nil }
+    a.picture_chooser = ->(_w : BrowserWindow, answer : Proc(String?, Nil)) { answer.call(nil); nil }
+    a.folder_chooser = ->(_w : BrowserWindow, answer : Proc(String?, Nil)) { answer.call(nil); nil }
+    a.save_chooser = ->(_w : BrowserWindow, _n : String, answer : Proc(String?, Nil)) { answer.call(nil); nil }
+    ChoiceCard.clock = -> { me.now }
+    @app.closed.clock = -> { me.now }
+    RestoreNote.clock = -> { me.now }
+    unless @engine
+      # The engines never answer: a private window stays as it is made, and is shown here.
+      a.env_maker = ->(_d : String, _done : Proc(WebEnv?, String?, Nil)) { nil }
+      a.private_maker = ->(_d : String, _done : Proc(WebEnv?, String?, Nil)) { nil }
+    end
+  end
+
+  pub def now : Int64
+    @clock
+  end
+
+  # Time passes: what closed before is not closed together with what closes next.
+  pub def pass(ms : Int64) : Nil
+    @clock += ms
+  end
+
+  pub def over_id : UInt64?
+    if (o = @over) && !o.window.closed?
+      return window_id(o.window)
+    end
+    nil
+  end
+
+  pub def show_or_hide(w : BrowserWindow, on : Bool) : Nil
+    on ? w.window.show(false) : w.window.hide
+  end
+
+  # The app after a restart, with the same files.
+  pub def restart : Nil
+    @where.clear
+    @dressed.clear
+    @waiting.clear
+    @over = nil
+    @held = nil
+    @active = nil
+    @app = Chaos.make_app(@dir, @engine)
+    wire
+  end
+
+  # Runs actions from (in) to (out) of the seed, checking after each. Ends early when no
+  # window is left.
+  pub def run(seed : Int32, from : Int32, to : Int32) : Nil
+    @seed = seed
+    i = from
+    while i < to
+      kept = @keep
+      if kept.nil? || kept.includes?(i)
+        @at = i
+        d = Dice.new(seed, i)
+        a = pick(d)
+        # Before it runs: the last line names the action a crash came from.
+        STDERR.puts "#{i} #{a}" if @loud
+        said = act(a, d)
+        unless said.empty?
+          @log << "#{i} #{a}: #{said}"
+          STDERR.puts "    #{said}" if @loud
+        end
+        @clock += 600_i64
+        # Pages answer in their own time: sometimes the next thing comes before, sometimes after.
+        linger(d.roll(3) * d.roll(60)) if @engine
+        steps(d.roll(4))
+        return if @app.live.empty?
+        check
+        check_quiet(a) if a == Act::DragStart || a == Act::Drop || a == Act::Escape || a == Act::LoseMouse
+      end
+      i += 1
+    end
+  end
+
+  # The kind of the action the dice give.
+  def pick(d : Dice) : Act
+    acts = @pairs ? ACTS + PAIR_ACTS : ACTS
+    n = d.roll(acts.sum { |x| x[1] })
+    acts.each do |x|
+      n -= x[1]
+      return x[0] if n < 0
+    end
+    Act::Wait
+  end
+
+  def linger(ms : Int32) : Nil
+    start = tick_ms
+    while tick_ms - start < ms
+      WinApp.step
+      sleep(5)
+    end
+  end
+
+  pub def steps(n : Int32) : Nil
+    (n + 1).times { WinApp.step }
+    undress
+  end
+
+  # A window without an engine never gets the first page that lifts the opening, nor a private
+  # one the page that shows it: both are done here.
+  def undress : Nil
+    return if @engine
+    @app.live.each do |w|
+      next if @dressed.includes?(w.id) || w.closing?
+      @dressed << w.id
+      w.drop_opening
+      w.frame.veiled = false
+      w.show(false, false) if w.private?
+    end
+  end
+
+  def broken(why : String) : Nil
+    @on_broken.call(why)
+  end
+
+  # ---- finding something to act on ----
+
+  def windows : Array(BrowserWindow)
+    @app.live.reject { |w| w.closing? }
+  end
+
+  def window(d : Dice) : BrowserWindow?
+    list = windows
+    list.empty? ? nil : list[d.roll(list.size)]
+  end
+
+  def tab(d : Dice, w : BrowserWindow) : Tab?
+    w.tabs.size == 0 ? nil : w.tabs.tabs[d.roll(w.tabs.size)]
+  end
+
+  def name(w : BrowserWindow) : String
+    (w.private? ? "p" : "w") + w.id.to_s
+  end
+
+  # An address nobody used before; a private window's says so.
+  def address(private_one : Bool) : String
+    @named += 1
+    private_one ? "#{HOST}p.html?#{SECRET}#{@named}" : "#{HOST}p.html?n=#{@at}-#{@named}"
+  end
+
+  def place_of(w : BrowserWindow, t : Tab) : Rect?
+    if w.layout.vertical? && (s = w.sidebar)
+      return s.row_rect(t.id)
+    end
+    w.title_bar.tabs.final_rect(t.id)
+  end
+
+  def dragging?(w : BrowserWindow) : Bool
+    return true if w.title_bar.tabs.dragging?
+    s = w.sidebar
+    s ? s.dragging? : false
+  end
+
+  # ---- messages, as Windows sends them ----
+
+  def send(w : BrowserWindow, msg : UInt32, wp : UInt64 = 0_u64, lp : Int64 = 0_i64) : Nil
+    return if w.window.closed?
+    LibChaos.SendMessageW(w.window.handle, msg, wp, lp)
+    nil
+  end
+
+  def packed(x : Int32, y : Int32) : Int64
+    ((y & 0xFFFF).to_i64 << 16) | (x & 0xFFFF).to_i64
+  end
+
+  def mouse(w : BrowserWindow, msg : UInt32, x : Float32, y : Float32, wp : UInt64 = 0_u64) : Nil
+    d = w.window.density
+    send(w, msg, wp, packed((x * d).round.to_i, (y * d).round.to_i))
+  end
+
+  def key(w : BrowserWindow, vk : Int32, held : Array(Int32) = [] of Int32) : Nil
+    HeldKeys.fake = held
+    send(w, WM_KEYDOWN_C, vk.to_u64, 1_i64)
+    send(w, WM_KEYUP_C, vk.to_u64, 0xC0000001_i64)
+    HeldKeys.fake = [] of Int32
+  end
+
+  def press(w : BrowserWindow, x : Float32, y : Float32) : Nil
+    mouse(w, WM_MOUSEMOVE_C, x, y)
+    mouse(w, WM_LBUTTONDOWN_C, x, y, 1_u64)
+  end
+
+  def release(w : BrowserWindow, x : Float32, y : Float32) : Nil
+    mouse(w, WM_LBUTTONUP_C, x, y)
+  end
+
+  pub def activate(w : BrowserWindow) : Nil
+    was = @active
+    return if was == w
+    if was && !was.window.closed?
+      was.message(WM_ACTIVATE_C, 0_u64, 0_i64)
+    end
+    @active = w
+    w.message(WM_ACTIVATE_C, 1_u64, 0_i64)
+    nil
+  end
+
+  pub def restore(w : BrowserWindow) : Nil
+    LibChaos.ShowWindow(w.window.handle, SW_SHOWNOACTIVATE_C) unless w.window.closed?
+    nil
+  end
+
+  def point_at(w : BrowserWindow, x : Float32, y : Float32) : Nil
+    d = w.window.density
+    at = client_to_screen(w.window, (x * d).round.to_i, (y * d).round.to_i)
+    @pointer[0] = at[0]
+    @pointer[1] = at[1]
+    @over = w
+  end
+
+  # ---- the actions ----
+
+  # Does the action; what it did in words, empty when there was nothing to do it to. A
+  # minimized window gets no mouse and no keys.
+  def act(a : Act, d : Dice) : String
+    w = window(d)
+    return "" unless w
+    return "" if w.minimized? && by_hand?(a)
+    case a
+    when Act::NewTab, Act::NewBlank, Act::Land, Act::CloseTab, Act::CloseByMouse, Act::Duplicate, Act::Reopen, Act::ReopenAny,
+         Act::Pin, Act::Mute, Act::Zoom, Act::Sleep, Act::Click, Act::KeySwitch, Act::Crash, Act::Report, Act::CloseTabs, Act::PageDoes, Act::MuteOthers, Act::CloseOpened, Act::Undo
+      tab_act(a, d, w)
+    when Act::DragStart, Act::DragMove, Act::DragOut, Act::DragOver, Act::Drop, Act::Escape, Act::LoseMouse, Act::MoveToNew
+      drag_act(a, d, w)
+    when Act::OpenWindow, Act::OpenPrivate, Act::CloseWindow, Act::Activate, Act::Layout, Act::Look, Act::Motion, Act::Resize,
+         Act::Minimize, Act::Restore, Act::Scale, Act::EndCancelled
+      window_act(a, d, w)
+    when Act::Beside, Act::Split, Act::OtherHalf, Act::CloseHalf, Act::LinkBeside, Act::Share, Act::PageFull, Act::Rewind
+      pair_act(a, d, w)
+    else
+      hand_act(a, d, w)
+    end
+  end
+
+  def pair_act(a : Act, d : Dice, w : BrowserWindow) : String
+    t = tab(d, w)
+    return "" unless t
+    shown = w.active_tab
+    p = shown.pair
+    case a
+    when Act::Beside
+      return w.run_command(Command::ShowTwo) ? "#{name(w)} by the command" : "" if d.roll(4) == 0
+      right = d.heads?
+      w.show_beside(t, right) ? "#{name(w)} tab #{t.id} to the #{right ? "right" : "left"} of #{shown.id}" : ""
+    when Act::Split
+      return "" if t.pair.nil?
+      w.split_pair(t)
+      "#{name(w)} tab #{t.id}"
+    when Act::OtherHalf
+      return "" if p.nil?
+      if d.roll(4) == 0
+        w.message(WM_KEYDOWN_C, 0x75_u64, 1_i64)
+        return "#{name(w)} F6"
+      end
+      c = d.heads? ? Command::LeftPage : Command::RightPage
+      w.command(c)
+      "#{name(w)} #{c}"
+    when Act::CloseHalf
+      return "" if p.nil? || !w.frame.page.both?
+      w.close_half(d.heads?)
+      name(w)
+    when Act::LinkBeside
+      return "" if w.tabs.size >= @max_tabs || shown.new_page
+      w.open_beside(shown, address(w.private?))
+      "#{name(w)} from #{shown.id}"
+    when Act::Share
+      return "" if p.nil?
+      p.share = d.share
+      w.tabs.tell_pair(shown)
+      w.fit_pair(d.heads? ? 0_f32 : 150_f32)
+      "#{name(w)} #{p.share}"
+    when Act::PageFull
+      return "" if shown.new_page || shown.committed.empty?
+      shown.page_full = !shown.page_full?
+      "#{name(w)} tab #{shown.id} #{shown.page_full? ? "full" : "not full"}"
+    else
+      w.command(Command::Rewind)
+      "#{name(w)} #{w.rewind_open ? "up" : "gone"}"
+    end
+  end
+
+  def by_hand?(a : Act) : Bool
+    case a
+    when Act::NewBlank, Act::CloseByMouse, Act::Reopen, Act::ReopenAny, Act::Zoom, Act::Click, Act::KeySwitch, Act::DragStart,
+         Act::Menu, Act::TabMenu, Act::Bar, Act::Card, Act::Type, Act::Key, Act::CommandKey, Act::ClickAnywhere, Act::Wheel, Act::Tiles,
+         Act::SideKey, Act::SideEdge
+      true
+    else
+      false
+    end
+  end
+
+  def tab_act(a : Act, d : Dice, w : BrowserWindow) : String
+    t = tab(d, w)
+    return "" unless t
+    n = w.tabs.size
+    case a
+    when Act::NewTab
+      return "" if n >= @max_tabs
+      at = d.roll(3) == 0 ? d.roll(n + 1) : -1
+      front = d.heads?
+      opener = d.roll(3) == 0 ? t : nil
+      made = w.new_tab(address(w.private?), front, opener, at)
+      "#{name(w)} tab #{made.id} at #{at}#{front ? "" : " behind"}#{opener ? " from #{t.id}" : ""}"
+    when Act::NewBlank
+      return "" if n >= @max_tabs
+      w.command(Command::NewTab)
+      "#{name(w)} blank tab"
+    when Act::Land
+      land(w, t)
+    when Act::CloseTab
+      return "" if n == 1 && last?(w)
+      d.heads? ? w.close_tab(t.id) : w.command(Command::CloseTab)
+      "#{name(w)} tab #{t.id} or the shown one, of #{n}"
+    when Act::CloseByMouse
+      r = place_of(w, t)
+      return "" if r.nil? || (n == 1 && last?(w))
+      mouse(w, WM_MBUTTONDOWN_C, r.x + r.w / 2, r.y + r.h / 2)
+      mouse(w, WM_MBUTTONUP_C, r.x + r.w / 2, r.y + r.h / 2)
+      "#{name(w)} middle click on #{t.id}"
+    when Act::Duplicate
+      return "" if n >= @max_tabs
+      w.duplicate_tab(t)
+      "#{name(w)} tab #{t.id}"
+    when Act::Reopen
+      return "" if !w.reopenable? || windows.size > @max_windows || n > @max_tabs
+      w.command(Command::ReopenTab)
+      name(w)
+    when Act::ReopenAny
+      list = w.closed.entries
+      return "" if list.empty? || windows.size > @max_windows || n > @max_tabs
+      e = list[d.roll(list.size)]
+      w.reopen_closed(e.stamp)
+      "#{name(w)} #{e.kind} #{e.stamp}"
+    when Act::Pin
+      w.toggle_pin(t)
+      "#{name(w)} tab #{t.id} #{t.pinned ? "pinned" : "unpinned"}"
+    when Act::Mute
+      w.toggle_mute(t.id)
+      "#{name(w)} tab #{t.id}"
+    when Act::Zoom
+      w.command(d.roll(4) == 0 ? Command::ZoomReset : (d.heads? ? Command::ZoomIn : Command::ZoomOut))
+      name(w)
+    when Act::Sleep
+      if @engine
+        w.unload_tab(t)
+      else
+        return "" if t == w.active_tab || t.committed.empty?
+        t.asleep = true
+      end
+      "#{name(w)} tab #{t.id}"
+    when Act::Click
+      r = place_of(w, t)
+      return "" if r.nil? || !holder.nil?
+      press(w, r.x + r.w / 2, r.y + r.h / 2)
+      release(w, r.x + r.w / 2, r.y + r.h / 2)
+      "#{name(w)} tab #{t.id}"
+    when Act::KeySwitch
+      c = [Command::NextTab, Command::PrevTab, Command::LastTab, Command::Tab1, Command::Tab2, Command::Tab5][d.roll(6)]
+      w.command(c, d.roll(3) == 0)
+      "#{name(w)} #{c}"
+    when Act::Crash
+      return "" if @engine
+      t.crashed = !t.crashed
+      "#{name(w)} tab #{t.id} #{t.crashed ? "stopped" : "works again"}"
+    when Act::Report
+      report(w, t, d)
+    when Act::PageDoes
+      page_does(w, t, d)
+    when Act::MuteOthers
+      mute_others(w, t)
+    when Act::CloseOpened
+      close_opened(w, t)
+    when Act::Undo
+      note = RestoreNote.shown
+      return "" unless note
+      note.button.choose
+      "the note's Undo"
+    when Act::CloseTabs
+      if d.heads?
+        w.close_tabs(w.others_of(t), t)
+        "#{name(w)} all but #{t.id}"
+      else
+        w.close_tabs(w.right_of(t), t)
+        "#{name(w)} right of #{t.id}"
+      end
+    else
+      ""
+    end
+  end
+
+  # Every sound but the kept tab's stops, or what the command silenced is back and nothing else changed.
+  def mute_others(w : BrowserWindow, t : Tab) : String
+    all = [] of Tab
+    windows.each { |x| x.tabs.tabs.each { |y| all << y } }
+    own = all.select { |y| !y.muted.nil? && y.muted != MutedReason::Hush }
+    back = w.hush_for(t).back?
+    w.mute_others(t)
+    if back
+      rule(all.none? { |y| y.muted == MutedReason::Hush }, "a silenced tab did not come back")
+    else
+      rule(all.none? { |y| y != t && y != t.mate && y.audible && y.muted.nil? }, "a tab can still be heard after Mute other tabs")
+    end
+    rule(own.all? { |y| !y.muted.nil? }, "a tab the user had muted sounds again")
+    "#{name(w)} but #{t.id}, #{back ? "back" : "quiet"}"
+  end
+
+  # The tabs opened from the tab go, the pinned and the others stay in their order.
+  def close_opened(w : BrowserWindow, t : Tab) : String
+    gone = w.opened_from(t)
+    return "" if gone.empty?
+    stay = w.tabs.tabs.reject { |x| gone.includes?(x) }
+    w.close_opened(t)
+    unless @engine
+      rule(w.tabs.tabs == stay, "closing the tabs opened from #{t.id} left #{w.tabs.tabs.map { |x| x.id }}, want #{stay.map { |x| x.id }}")
+      rule(w.opened_from(t).empty?, "tabs opened from #{t.id} are still there")
+    end
+    "#{name(w)} #{gone.size} from #{t.id}"
+  end
+
+  # The page of a tab that waits for one came (without an engine there is none to say so).
+  def land(w : BrowserWindow, t : Tab) : String
+    return "" if @engine
+    url = ""
+    if first = t.first_load
+      url = first[0]
+    else
+      return "" if t.new_page
+      url = address(w.private?)
+    end
+    title = w.private? ? "#{SECRET} title" : "Title of #{url}"
+    places = t.history.entries.dup
+    places << HistoryEntry.new(url, title)
+    places = places[places.size - 5, 5] if places.size > 5
+    t.history.load(places, places.size - 1)
+    t.typed_url = nil
+    t.pending = nil
+    t.asleep = false
+    t.committed = url
+    t.url = url
+    t.title = title
+    t.refresh_history
+    t.last_nav_ok = true
+    "#{name(w)} tab #{t.id}"
+  end
+
+  def page_does(w : BrowserWindow, t : Tab, d : Dice) : String
+    p = t.page
+    return "" if p.nil? || p.closed? || t.committed.empty? || t.internal?
+    js = PAGE_JS[d.roll(PAGE_JS.size)]
+    if js == "CRASH"
+      p.devtools("Page.crash", "{}")
+    else
+      here = "#{HOST}p.html?#{w.private? ? SECRET : ""}"
+      p.devtools("Runtime.evaluate", "{\"expression\":\"#{js.gsub("HERE", "'#{here}'")}\",\"userGesture\":true}")
+    end
+    "#{name(w)} tab #{t.id} #{js}"
+  end
+
+  # Something a page says about itself.
+  def report(w : BrowserWindow, t : Tab, d : Dice) : String
+    case d.roll(4)
+    when 0
+      t.loading = !t.loading
+    when 1
+      t.audible = !t.audible
+    when 2
+      t.title = w.private? ? "#{SECRET} \u{1F3B5}" : ["", "x", "A very long title " * 40, "\u{202E}olleh", "\n\t"][d.roll(5)]
+    else
+      t.zoom_percent = [50, 100, 150][d.roll(3)] unless @engine
+    end
+    "#{name(w)} tab #{t.id}"
+  end
+
+  # The window is the only one there is: closing it ends the run.
+  def last?(w : BrowserWindow) : Bool
+    windows.reject { |x| x == w }.empty?
+  end
+
+  def holder : BrowserWindow?
+    if (h = @held) && !h.window.closed? && !h.closing?
+      return h
+    end
+    @held = nil
+    nil
+  end
+
+  def drag_act(a : Act, d : Dice, w : BrowserWindow) : String
+    if a == Act::DragStart
+      return "" if holder || w.minimized?
+      t = tab(d, w)
+      return "" unless t
+      r = place_of(w, t)
+      return "" unless r
+      x = r.x + r.w * (0.2_f32 + d.share * 0.3_f32)
+      y = r.y + r.h / 2
+      press(w, x, y)
+      @held = w
+      @over = nil
+      mouse(w, WM_MOUSEMOVE_C, x + 7, y + 7, 1_u64)
+      return "#{name(w)} tab #{t.id}#{dragging?(w) ? "" : " (no drag)"}"
+    end
+    if a == Act::MoveToNew
+      t = tab(d, w)
+      return "" if t.nil? || windows.size > @max_windows
+      w.move_to_new_window(t)
+      return "#{name(w)} tab #{t.id}"
+    end
+    h = holder
+    return "" unless h
+    b = h.drop_bounds
+    case a
+    when Act::DragMove
+      x = b.x + d.share * b.w
+      y = b.y + d.share * b.h
+      point_at(h, x, y)
+      mouse(h, WM_MOUSEMOVE_C, x, y, 1_u64)
+      "#{name(h)} to #{x.to_i},#{y.to_i}"
+    when Act::DragOut
+      return "" if windows.size > @max_windows && @app.tear.nil?
+      @over = nil
+      @pointer[0] = -31000 + d.roll(500)
+      @pointer[1] = -31000 + d.roll(500)
+      mouse(h, WM_MOUSEMOVE_C, b.x + b.w + 60, b.y + b.h + 60 + d.roll(200), 1_u64)
+      "#{name(h)}, #{@app.tear.nil? ? "no tear" : "torn"}"
+    when Act::DragOver
+      o = w.drop_bounds
+      point_at(w, o.x + d.share * o.w, o.y + d.share * o.h)
+      mouse(h, WM_MOUSEMOVE_C, b.x + b.w + 60, b.y + b.h + 90, 1_u64)
+      "#{name(h)} over #{name(w)}"
+    when Act::Drop
+      mouse(h, WM_LBUTTONUP_C, b.x + d.share * b.w, b.y + b.h / 2)
+      @held = nil
+      name(h)
+    when Act::Escape
+      key(h, VK_ESCAPE_C)
+      # The button is still down; its release comes to nothing.
+      mouse(h, WM_LBUTTONUP_C, b.x + b.w + 60, b.y + b.h + 60)
+      @held = nil
+      name(h)
+    else
+      send(h, d.heads? ? WM_CAPTURECHANGED_C : WM_CANCELMODE_C)
+      @held = nil
+      name(h)
+    end
+  end
+
+  def window_act(a : Act, d : Dice, w : BrowserWindow) : String
+    case a
+    when Act::OpenWindow
+      return "" if windows.size >= @max_windows
+      if d.heads?
+        @app.open(address(false))
+      else
+        w.command(Command::NewWindow)
+      end
+      "from #{name(w)}, now #{windows.size}"
+    when Act::OpenPrivate
+      return "" if windows.size >= @max_windows
+      p = @app.open_private("#{HOST}p.html?#{SECRET}")
+      p ? name(p) : ""
+    when Act::CloseWindow
+      return "" if last?(w)
+      w.close_window
+      "#{name(w)} with #{w.tabs.size} tabs"
+    when Act::Activate
+      activate(w)
+      name(w)
+    when Act::Layout
+      c = [Command::LayoutStandard, Command::LayoutCompact, Command::LayoutVertical][d.roll(3)]
+      w.command(c)
+      "#{name(w)} #{c}"
+    when Act::Look
+      look(d)
+    when Act::Motion
+      c = [Command::MotionFull, Command::MotionReduced, Command::MotionOff][d.roll(3)]
+      w.command(c)
+      "#{name(w)} #{c}"
+    when Act::Resize
+      size = [{1000, 700}, {160, 120}, {1, 1}, {360, 640}, {520, 300}, {2600, 1500}, {4000, 200}, {700, 2200}][d.roll(8)]
+      LibChaos.SetWindowPos(w.window.handle, Pointer(Void).new(0_u64), 0, 0, size[0], size[1], SIZE_ONLY)
+      "#{name(w)} #{size[0]}x#{size[1]}"
+    when Act::Minimize
+      LibChaos.ShowWindow(w.window.handle, SW_SHOWMINNOACTIVE_C)
+      name(w)
+    when Act::Restore
+      m = windows.find { |x| x.minimized? }
+      return "" unless m
+      restore(m)
+      name(m)
+    when Act::Scale
+      dpi = [96, 120, 144, 192, 240][d.roll(5)].to_u32
+      r = LibWin::RectI.new
+      LibChaos.GetWindowRect(w.window.handle, pointerof(r))
+      send(w, WM_DPICHANGED_C, (dpi | (dpi << 16)).to_u64, pointerof(r).address.unsafe_to_i64)
+      "#{name(w)} #{dpi}"
+    else
+      # Windows asks to end and somebody stops it.
+      send(w, WM_QUERYENDSESSION_C)
+      steps(d.roll(3))
+      send(w, WM_ENDSESSION_C, 0_u64)
+      name(w)
+    end
+  end
+
+  def set(key : String, values : Array(String), d : Dice) : String
+    v = values[d.roll(values.size)]
+    @app.choose_setting(key, Any.new(v))
+    "#{key} #{v}"
+  end
+
+  def look(d : Dice) : String
+    case d.roll(9)
+    when 0 then set("tab_style", ["soft", "float", "pill", "quiet"], d)
+    when 1 then set("tabs.density", ["compact", "normal", "roomy"], d)
+    when 2 then set("tabs.width", ["fit", "fixed"], d)
+    when 3 then set("tabs.roundness", ["sharp", "soft", "round"], d)
+    when 4 then set("theme", ["system", "light", "dark"], d)
+    when 5 then set("appearance.theme", ["graphite", "mocha", "rose"], d)
+    when 6
+      @app.choose_setting("appearance.material_behind", Any.new(d.heads?))
+      set("appearance.material", ["solid", "mica", "acrylic"], d)
+    when 7 then set("tabs.close_button", ["style", "always", "hover", "active"], d)
+    else
+      on = d.heads?
+      @app.choose_setting("tabs.sidebar_collapsed", Any.new(on))
+      "sidebar collapsed #{on}"
+    end
+  end
+
+  # Typing, clicking about, menus and cards.
+  def hand_act(a : Act, d : Dice, w : BrowserWindow) : String
+    case a
+    when Act::Menu
+      d.heads? ? w.open_menu : w.open_app_menu
+      name(w)
+    when Act::TabMenu
+      t = tab(d, w)
+      return "" unless t
+      r = place_of(w, t)
+      return "" unless r
+      mouse(w, WM_RBUTTONDOWN_C, r.x + r.w / 2, r.y + r.h / 2)
+      mouse(w, WM_RBUTTONUP_C, r.x + r.w / 2, r.y + r.h / 2)
+      "#{name(w)} tab #{t.id}"
+    when Act::Bar
+      w.command([Command::CommandBar, Command::SearchHistory, Command::KeysCard, Command::FindInTabs][d.roll(4)])
+      name(w)
+    when Act::Card
+      c = [Command::Downloads, Command::Bookmark, Command::SearchEngine, Command::ClearData, Command::ImportData][d.roll(5)]
+      w.command(c)
+      "#{name(w)} #{c}"
+    when Act::ClosePopup
+      p = Popup.current(w.window)
+      return "" unless p
+      p.close("chaos")
+      name(w)
+    when Act::Answer
+      if n = RestoreNote.shown
+        n.button.choose
+        return "the note"
+      end
+      if card = w.dialog_card
+        yes = d.heads?
+        yes ? card.accept : card.cancel
+        return "#{name(w)} dialog #{yes}"
+      end
+      c = ChoiceCard.shown
+      return "" unless c
+      i = d.roll(c.buttons.size)
+      # A yes to the end of goodnet ends the run, which the end of a seed does by itself.
+      i = c.safe if @app.quit_card_up?
+      c.buttons[i].choose
+      "button #{i}"
+    when Act::Type
+      w.command(Command::FocusAddress) if d.heads?
+      type(w, w.private? ? SECRET : ["gn", "hello world", "\u{011F}\u{00FC}\u{015F}", "@", "\u{1F600}"][d.roll(5)])
+      name(w)
+    when Act::Key
+      # A cat: any key, some with Shift or Ctrl held.
+      keys = [0x09, 0x0D, 0x1B, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2E, 0x08, 0x41, 0x44, 0x4B, 0x4C, 0x53, 0x54, 0x31, 0x39, 0x70, 0x74, 0x75]
+      vk = keys[d.roll(keys.size)]
+      held = [[] of Int32, [] of Int32, [VK_SHIFT_C], [VK_CONTROL_C], [VK_CONTROL_C, VK_SHIFT_C]][d.roll(5)]
+      # Enter may choose Quit in a menu, and what is typed could be searched for on a real site.
+      return "" if vk == 0x0D && (@engine || last?(w))
+      key(w, vk, held)
+      "#{name(w)} vk #{vk} with #{held}"
+    when Act::CommandKey
+      c = [Command::Back, Command::Forward, Command::Reload, Command::FocusAddress, Command::Menu, Command::ClosePopup,
+           Command::DuplicateTab, Command::PinTab, Command::MuteTab][d.roll(9)]
+      return "" if c == Command::DuplicateTab && w.tabs.size >= @max_tabs
+      w.command(c)
+      "#{name(w)} #{c}"
+    when Act::ClickAnywhere
+      return "" if holder
+      b = w.frame.bounds
+      x = d.share * b.w
+      y = d.heads? ? d.share * 90 : d.share * b.h
+      if d.roll(4) == 0
+        mouse(w, WM_RBUTTONDOWN_C, x, y)
+        mouse(w, WM_RBUTTONUP_C, x, y)
+      else
+        press(w, x, y)
+        mouse(w, WM_LBUTTONDBLCLK_C, x, y, 1_u64) if d.roll(4) == 0
+        release(w, x, y)
+      end
+      "#{name(w)} at #{x.to_i},#{y.to_i}"
+    when Act::Wheel
+      b = w.drop_bounds
+      s = w.window.density
+      at = client_to_screen(w.window, ((b.x + b.w / 2) * s).to_i, ((b.y + b.h / 2) * s).to_i)
+      notch = d.heads? ? 120 : -240
+      send(w, WM_MOUSEWHEEL_C, (notch & 0xFFFF).to_u64 << 16, packed(at[0], at[1]))
+      name(w)
+    when Act::SideKey
+      # Ctrl+S at any moment: a tab may be dragged, a card may be up.
+      key(w, 0x53, [VK_CONTROL_C])
+      "#{name(w)}, collapsed now: #{w.sidebar_collapsed?}"
+    when Act::SideEdge
+      side_edge(w, d)
+    when Act::Tiles
+      w.background_pressed(Rect.new(20_f32, 200_f32, 40_f32, 30_f32))
+      name(w)
+    else
+      n = 1 + d.roll(8)
+      n.times do
+        WinApp.step
+        sleep(5)
+      end
+      "#{n} frames"
+    end
+  end
+
+  # The sidebar's edge is dragged, sometimes with a Ctrl+S on the way.
+  def side_edge(w : BrowserWindow, d : Dice) : String
+    s = w.sidebar
+    return "" if s.nil? || holder || !w.layout.vertical?
+    b = s.bounds
+    x = b.x + b.w + 2
+    y = b.y + b.h * d.share
+    by = d.roll(400) - 200
+    press(w, x, y)
+    mouse(w, WM_MOUSEMOVE_C, x + by, y, 1_u64)
+    both = d.roll(3) == 0
+    key(w, 0x53, [VK_CONTROL_C]) if both
+    mouse(w, WM_MOUSEMOVE_C, x + by + 10, y, 1_u64)
+    release(w, x + by + 10, y)
+    "#{name(w)} by #{by}, now #{s.width.to_i}#{both ? " with Ctrl+S" : ""}"
+  end
+
+  def type(w : BrowserWindow, text : String) : Nil
+    text.each_char do |c|
+      if c.ord > 0xFFFF
+        v = c.ord - 0x10000
+        send(w, WM_CHAR_C, (0xD800 + (v >> 10)).to_u64, 1_i64)
+        send(w, WM_CHAR_C, (0xDC00 + (v & 0x3FF)).to_u64, 1_i64)
+      else
+        send(w, WM_CHAR_C, c.ord.to_u64, 1_i64)
+      end
+    end
+  end
+
+  # ---- the rules ----
+
+  def rule(ok : Bool, why : String) : Nil
+    broken(why) unless ok
+  end
+
+  pub def check : Nil
+    seen = {} of Int32 => Int32
+    @app.live.each do |w|
+      next if w.closing?
+      check_list(w, seen)
+      check_views(w)
+      check_frame(w)
+      check_focus(w)
+      check_popup(w)
+      check_pages(w) if @engine
+    end
+    check_tear
+    check_sidebars
+    check_folds
+    check_session
+  end
+
+  # The tabs on top are folded to their icons as the settings say, for each layout by itself, in every window.
+  def check_folds : Nil
+    [{LayoutMode::Standard, "tabs.standard_folded"}, {LayoutMode::Compact, "tabs.compact_folded"}].each do |f|
+      on = @app.settings.value_of(f[1]).as_bool? == true
+      @app.live.each do |w|
+        rule(w.closing? || w.frame.folded?(f[0]) == on, "#{name(w)}: the tabs of #{f[0]} are folded: #{!on}, the setting says #{on}")
+      end
+    end
+  end
+
+  # The sidebar is one setting: collapsed or not, and as wide, in every window.
+  def check_sidebars : Nil
+    on = @app.settings.value_of("tabs.sidebar_collapsed").as_bool? == true
+    wide = @app.settings.value_of("tabs.sidebar_width").as_i64? || 0_i64
+    @app.live.each do |w|
+      next if w.closing?
+      s = w.sidebar
+      next unless s
+      rule(s.collapsed? == on, "#{name(w)}: the sidebar is collapsed: #{s.collapsed?}, the setting says #{on}")
+      # The setting has it once the edge is let go.
+      rule(s.held? || (s.width - wide).abs < 1, "#{name(w)}: the sidebar is to be #{s.width} wide, the setting says #{wide}")
+      over = (d = w.frame.page.divider) ? d.hovered : false
+      rule(!w.resize_cursor? || s.edge.hovered || over, "#{name(w)}: the sidebar's edge is still held")
+    end
+  end
+
+  def check_list(w : BrowserWindow, seen : Hash(Int32, Int32)) : Nil
+    n = name(w)
+    list = w.tabs.tabs
+    rule(!list.empty?, "#{n} is open with no tab")
+    act = w.tabs.active
+    rule(!act.nil? && list.any? { |t| t == act }, "#{n} has no active tab of its own")
+    rule(w.active_tab == act, "#{n} shows tab #{w.active_tab.id}, the list says #{act ? act.id : 0}")
+    past = false
+    list.each do |t|
+      rule(!seen.has_key?(t.id), "tab #{t.id} is in windows #{seen[t.id]?} and #{w.id}")
+      seen[t.id] = w.id
+      rule(t.window_id == w.id, "tab #{t.id} of #{n} says it is in window #{t.window_id}")
+      rule(t.private? == w.private?, "tab #{t.id} of #{n} is private: #{t.private?}")
+      rule(!(t.pinned && past), "pinned tab #{t.id} of #{n} is after one that is not pinned")
+      past = true unless t.pinned
+    end
+    list.each_with_index do |t, i|
+      p = t.pair
+      next if p.nil?
+      other = p.other(t)
+      rule(other != t && other.pair == p && list.includes?(other), "#{n}: tab #{t.id} is beside tab #{other.id}, which does not know it")
+      rule(p.left != t || list[i + 1]? == p.right, "#{n}: tabs #{p.left.id} and #{p.right.id} are a pair, the list has #{list.map { |x| x.id }}")
+      rule(t.pinned == other.pinned && !t.agent_tab?, "#{n}: tabs #{t.id} and #{other.id} are a pair, and one is pinned or an agent's")
+      rule(t != act || p.front == t, "#{n}: tab #{t.id} is in use, its pair says #{p.front.id}")
+    end
+    f = w.frame.page
+    rule(f.two? == (!act.nil? && !act.pair.nil?) || dragging?(w) || !@app.tear.nil?, "#{n}: the frame stands for #{f.two? ? "two pages" : "one"}, tab #{act ? act.id : 0} is #{act && act.pair ? "one of two" : "alone"}")
+  end
+
+  # The strip and the sidebar have the list's tabs, in its order and as it says.
+  def check_views(w : BrowserWindow) : Nil
+    n = name(w)
+    strips = [{"strip", w.title_bar.tabs.tabs}]
+    if s = w.sidebar
+      strips << {"sidebar", s.tabs}
+    end
+    entries = w.tabs.places
+    want = entries.map { |t| t.id }
+    strips.each do |v|
+      ids = v[1].map { |x| x.id }
+      rule(ids == want, "#{n}: the #{v[0]} has tabs #{ids}, the list #{want}")
+      v[1].each_with_index do |x, i|
+        t = entries[i]
+        m = t.mate
+        rule(x.active == (t == w.tabs.active), "#{n}: the #{v[0]} draws tab #{t.id} active: #{x.active}")
+        rule(!x.second.nil? == !m.nil?, "#{n}: the #{v[0]} draws tab #{t.id} as one of two: #{!x.second.nil?}")
+        # The strip draws a tab that is dragged over the end of the pinned ones as what a drop would make it.
+        pulled = w.title_bar.tabs.dragging_id
+        held = v[0] == "strip" && (pulled == t.id || (!m.nil? && pulled == m.id))
+        muted = !t.muted.nil? && (m.nil? || !m.muted.nil?)
+        audible = t.audible || (!m.nil? && m.audible)
+        asleep = t.asleep && (m.nil? || m.asleep)
+        rule((held || x.pinned == t.pinned) && x.muted == muted && x.audible == audible && x.asleep == asleep, "#{n}: the #{v[0]} draws tab #{t.id} in another state than it is in: pinned #{x.pinned} for #{t.pinned}, muted #{x.muted} for #{muted}, audible #{x.audible} for #{audible}, asleep #{x.asleep} for #{asleep} (pulled #{pulled}, torn #{!@app.tear.nil?})")
+      end
+    end
+  end
+
+  def finite?(r : Rect) : Bool
+    [r.x, r.y, r.w, r.h].all? { |v| v == v && v.abs < 100_000 }
+  end
+
+  # What the frame laid out is inside the window and nothing lies on something else.
+  def check_frame(w : BrowserWindow) : Nil
+    return if w.minimized? || !w.window.visible? || w.window.ui.needs_frame?
+    n = name(w)
+    f = w.frame.bounds
+    s = w.title_bar.tabs
+    rule(finite?(f) && finite?(w.host.bounds) && finite?(s.bounds), "#{n}: a place is no number")
+    rule(w.host.bounds.w >= 0 && w.host.bounds.h >= 0, "#{n}: the page area is #{w.host.bounds.w} x #{w.host.bounds.h}")
+    unless w.layout.vertical?
+      rule(s.scroll >= 0 && s.scroll <= s.max_scroll + 0.5_f32, "#{n}: the strip is scrolled #{s.scroll} of #{s.max_scroll}")
+      check_run(n, "pinned tabs", places(w, true))
+      check_run(n, "tabs", places(w, false))
+      plus = s.new_tab.bounds
+      edge = w.title_bar.control(HitArea::Minimize)
+      rule(plus.w <= 0 || plus.x + plus.w <= edge.x + 0.6_f32, "#{n}: the new tab button is at #{plus.x}+#{plus.w}, the window's buttons at #{edge.x}") if f.w > 400
+    end
+    return if w.frame.veiled? || w.frame.sliding?
+    box = w.address_box.bounds
+    if box.w > 0 && f.w > 200
+      rule(box.x >= f.x - 0.5_f32 && box.x + box.w <= f.x + f.w + 0.5_f32, "#{n}: the address box is at #{box.x} to #{box.x + box.w} of #{f.w}")
+    end
+    t = w.active_tab
+    said = text_of(w)
+    rule(t.title.size > 100 || shown_title(t.title).empty? || said.includes?(t.title), "#{n}: the window is called #{said}, tab #{t.id} #{t.title}")
+    rule(w.back_button.enabled == t.can_back && w.forward_button.enabled == t.can_forward, "#{n}: Back and Forward are not tab #{t.id}'s")
+  end
+
+  def text_of(w : BrowserWindow) : String
+    buf = Array(UInt16).new(2048, 0_u16)
+    k = LibChaos.GetWindowTextW(w.window.handle, buf.to_unsafe, 2048)
+    from_wide(buf.to_unsafe, k)
+  end
+
+  # Once nothing moves, every tab is drawn where it belongs and the page has the room kept for it.
+  def check_still(w : BrowserWindow) : Nil
+    return if w.closing? || w.minimized? || !w.window.visible?
+    n = name(w)
+    if (side = w.sidebar) && w.layout.vertical?
+      rows = [] of Rect
+      b = side.bounds
+      wide = side.rest_width
+      rule((b.w - wide).abs < 0.6_f32, "#{n}: the sidebar rests #{b.w} wide, not #{wide}")
+      rule(w.frame.full || (w.frame.page.bounds.x - b.x - wide).abs < 0.6_f32, "#{n}: the page starts at #{w.frame.page.bounds.x}, the sidebar is #{wide} wide")
+      rule((side.shown_scroll - side.scroll).abs < 0.6_f32, "#{n}: the sidebar rests at #{side.shown_scroll}, scrolled to #{side.scroll}")
+      side.tabs.each do |t|
+        rule(t.shown.nil?, "#{n}: row #{t.id} rests away from its place")
+        if r = side.row_rect(t.id)
+          rows << r
+          rule(r.x >= b.x && r.x + r.w <= b.x + b.w + 0.6_f32, "#{n}: row #{t.id} is at #{r.x}+#{r.w}, past the sidebar's #{b.w}")
+        else
+          broken("#{n}: tab #{t.id} has no place in the sidebar")
+        end
+      end
+      rows.each_with_index do |a, i|
+        rows.each_with_index do |b, j|
+          next if j <= i
+          # The pinned ones stay while the others scroll, and those that are under them then are not drawn there.
+          next if side.scroll > 0 && side.tabs[i].pinned != side.tabs[j].pinned
+          apart = a.x + a.w <= b.x + 0.6_f32 || b.x + b.w <= a.x + 0.6_f32 || a.y + a.h <= b.y + 0.6_f32 || b.y + b.h <= a.y + 0.6_f32
+          rule(apart, "#{n}: two rows of the sidebar lie on each other: #{a.x},#{a.y} #{a.w}x#{a.h} and #{b.x},#{b.y} #{b.w}x#{b.h}")
+        end
+      end
+    else
+      s = w.title_bar.tabs
+      on = w.tabs_folded?
+      rule(s.folded == on && s.fold == (on ? 1_f32 : 0_f32) && !w.frame.sliding?, "#{n}: the tabs rest #{s.fold} of the way to their icons, folded: #{on}")
+      one_row = w.layout.compact? || on
+      rule((w.toolbar.bounds.y == w.title_bar.bounds.y) == one_row, "#{n}: the toolbar rests at #{w.toolbar.bounds.y}, the title row at #{w.title_bar.bounds.y}, in one row: #{one_row}")
+      s.tabs.each do |t|
+        rule(!on || (t.icon_only && t.bounds.w <= 40), "#{n}: tab #{t.id} rests #{t.bounds.w} wide with the tabs folded")
+        a = s.drawn_rect(t.id)
+        b = s.final_rect(t.id)
+        rule(!a.nil? && !b.nil? && (a.x - b.x).abs < 0.6_f32 && (a.w - b.w).abs < 0.6_f32, "#{n}: tab #{t.id} rests at #{a ? a.x : -1}+#{a ? a.w : -1}, its place is #{b ? b.x : -1}+#{b ? b.w : -1}")
+      end
+    end
+    w.pages.in_view.each do |t|
+      next if t.page.nil? || w.pages.pane_of(t).out?
+      if at = t.placed
+        h = w.half_of(t).host.bounds
+        d = w.window.density
+        rule((at[2] - h.w * d).abs <= 2 && (at[3] - h.h * d).abs <= 2, "#{n}: the page of tab #{t.id} is #{at[2]}x#{at[3]}, its room #{(h.w * d).round}x#{(h.h * d).round}")
+      end
+    end
+    f = w.frame.page
+    if f.both? && (g = f.divider)
+      a = f.host.bounds
+      b = w.second_half.host.bounds
+      one, two = a.x < b.x ? {a, b} : {b, a}
+      rule((g.bounds.x - one.x - one.w).abs < 0.6_f32 && (two.x - g.bounds.x - g.bounds.w).abs < 0.6_f32, "#{n}: the two pages rest at #{one.x}+#{one.w} and #{two.x}+#{two.w}, the divider at #{g.bounds.x}+#{g.bounds.w}")
+      rule(one.w >= 319.4_f32 && two.w >= 319.4_f32, "#{n}: the two pages rest #{one.w} and #{two.w} wide")
+      if p = w.active_tab.pair
+        rule((a.x < b.x) == (w.pages.in_second != p.left), "#{n}: the two pages rest the other way round")
+      end
+    end
+  end
+
+  def places(w : BrowserWindow, pinned : Bool) : Array(Rect)
+    out = [] of Rect
+    s = w.title_bar.tabs
+    s.tabs.each do |t|
+      next unless t.pinned == pinned
+      if r = s.final_rect(t.id)
+        out << r
+      end
+    end
+    out
+  end
+
+  # Neighbours of a run do not lie on each other.
+  def check_run(n : String, what : String, places : Array(Rect)) : Nil
+    places.each_with_index do |a, i|
+      rule(finite?(a) && a.w >= 0, "#{n}: one of the #{what} has no place")
+      places.each_with_index do |b, j|
+        next if j <= i
+        apart = a.x + a.w <= b.x + 0.6_f32 || b.x + b.w <= a.x + 0.6_f32
+        rule(apart, "#{n}: two of the #{what} lie on each other: #{a.x}+#{a.w} and #{b.x}+#{b.w}")
+      end
+    end
+  end
+
+  # The widget with the keyboard is one of the window's and can be seen.
+  def check_focus(w : BrowserWindow) : Nil
+    return if w.minimized? || !w.window.visible? || w.window.ui.needs_frame?
+    f = w.window.ui.focused
+    return unless f
+    rule(under?(w.frame, f), "#{name(w)}: the keyboard is on something that is not shown (#{f.class}, #{f.bounds.w} wide, tab #{w.active_tab.id}#{w.active_tab.new_page ? " new" : ""}#{w.active_tab.pair ? " of two" : ""})")
+  end
+
+  # With no tab dragged, nothing runs as often as a drag needs it.
+  def check_quiet(a : Act) : Nil
+    return if @app.tear || @app.live.any? { |w| dragging?(w) || w.window.ui.wants_text_input? || !Popup.current(w.window).nil? }
+    n = 0
+    while n < 12
+      WinApp.step
+      wait, frame = WinApp.planned_wait
+      return if wait > 16_u32 || !frame.nil?
+      n += 1
+      sleep(4)
+    end
+    broken("after #{a} a timer runs at every frame with no tab dragged")
+  end
+
+  def under?(root : Widget, f : Widget) : Bool
+    return true if root == f
+    root.children.any? { |c| under?(c, f) }
+  end
+
+  def check_popup(w : BrowserWindow) : Nil
+    p = Popup.current(w.window)
+    return unless p
+    rule(!w.minimized?, "#{name(w)} is minimized with a popup open")
+    rule(!w.window.closed?, "a closed window has a popup open")
+  end
+
+  # Nothing of a drag between windows is left once it is over.
+  def check_tear : Nil
+    return if @app.tear
+    @app.live.each do |w|
+      next if w.closing?
+      n = name(w)
+      s = w.title_bar.tabs
+      rule(s.gap_at.nil? && s.ghost_rect.nil?, "#{n} keeps room for a tab nobody drags")
+      rule(!w.place_held, "#{n} thinks it is being dragged")
+      rule(w.tear_input.nil?, "#{n} still listens for a drag")
+      rule(w.window.visible?, "#{n} was left hidden") if !w.private? || !@engine
+    end
+  end
+
+  # The pages: the shown one is there and seen, no other is.
+  def check_pages(w : BrowserWindow) : Nil
+    n = name(w)
+    w.tabs.tabs.each do |t|
+      p = t.page
+      next unless p
+      rule(!p.closed?, "#{n}: tab #{t.id} keeps a closed page")
+      rule(!t.asleep, "#{n}: tab #{t.id} sleeps with a page")
+      rule(p.private? == w.private?, "#{n}: the page of tab #{t.id} is private: #{p.private?}")
+      rule((p.zoom * 100).round.to_i == t.zoom_percent, "#{n}: tab #{t.id} is at #{t.zoom_percent} %, its page at #{p.zoom}")
+      seen = w.tabs.shown?(t) && !w.pages.pane_of(t).out? && !w.pages.unseen
+      rule(p.visible? == seen, "#{n}: the page of tab #{t.id} is shown: #{p.visible?}, tab #{w.active_tab.id} is in use#{(m = w.active_tab.mate) ? " beside #{m.id}" : ""}, room for it #{!w.pages.pane_of(t).out?}, both #{w.frame.page.both?}, Rewind #{w.rewind_open}, unseen #{w.pages.unseen}") unless t.crashed || t.leaving
+    end
+    a = w.active_tab
+    if a.page.nil? && a.creating.nil? && !a.new_page && !a.crashed && !w.pages.env.nil?
+      # A key held down shows the tab first and makes the page once the switching stops.
+      if @waiting[w.id]? == a.id
+        since = @waited[w.id]? || tick_ms
+        rule(tick_ms - since < 3000, "#{n}: the shown tab #{a.id} has no page")
+      else
+        @waiting[w.id] = a.id
+        @waited[w.id] = tick_ms
+      end
+    else
+      @waiting.delete(w.id)
+    end
+  end
+
+  # ---- the session ----
+
+  # The tabs a restart brings back, window by window, as the windows are now: the address,
+  # whether it is pinned, and the zoom.
+  pub def notes : Array(Array(Tuple(String, Bool, Int32)))
+    out = [] of Array(Tuple(String, Bool, Int32))
+    @app.live.each do |w|
+      next if w.private? || w.closing?
+      mine = [] of Tuple(String, Bool, Int32)
+      w.tabs.tabs.each do |t|
+        if u = kept_address(t)
+          mine << {u, t.pinned, t.zoom_percent}
+        end
+      end
+      out << mine unless mine.empty?
+    end
+    out
+  end
+
+  def kept_address(t : Tab) : String?
+    u = t.committed
+    if u.empty?
+      first = t.first_load
+      return nil unless first
+      u = first[0]
+    end
+    session_page_url(u)
+  end
+
+  pub def notes_of(d : SessionData) : Array(Array(Tuple(String, Bool, Int32)))
+    d.windows.map { |w| w.tabs.map { |t| {t.url, t.pinned, t.zoom} } }
+  end
+
+  # The same as a start opens them: the window that was active first.
+  pub def in_start_order(d : SessionData) : Array(Array(Tuple(String, Bool, Int32)))
+    list = notes_of(d)
+    return list if list.empty?
+    first = list.delete_at(d.active_window)
+    list.insert(0, first)
+    list
+  end
+
+  # What would be written now holds the normal windows as they are, nothing private, and reads
+  # back as it was.
+  def check_session : Nil
+    mine = @app.normal_windows
+    return if mine.empty? || mine.any? { |w| w.closing? }
+    text = encode(@app.session.builder.call(true))
+    rule(!text.includes?(SECRET), "something private would go into the session file")
+    data = decode(text).data
+    if data.nil?
+      broken("the session text does not read back")
+      return
+    end
+    rule(notes_of(data) == notes, "the session holds #{notes_of(data)}, the windows #{notes}")
+    rule(pairs_of(data) == pairs_now, "the session holds the pairs #{pairs_of(data)}, the windows #{pairs_now}")
+  end
+
+  # The left addresses of the pairs a restart brings back, window by window.
+  pub def pairs_now : Array(Array(String))
+    kept = [] of Array(String)
+    @app.live.each do |w|
+      next if w.private? || w.closing? || w.tabs.tabs.all? { |t| kept_address(t).nil? }
+      mine = [] of String
+      w.tabs.tabs.each do |t|
+        p = t.pair
+        next if p.nil? || p.left != t
+        u = kept_address(t)
+        mine << u if u && kept_address(p.right)
+      end
+      kept << mine
+    end
+    kept
+  end
+
+  pub def pairs_of(d : SessionData) : Array(Array(String))
+    d.windows.map do |w|
+      mine = [] of String
+      w.tabs.each_index { |i| mine << w.tabs[i].url if paired?(w.tabs, i) }
+      mine
+    end
+  end
+
+  # No file the app wrote names anything of a private window.
+  pub def check_files : Nil
+    walk(@dir)
+  end
+
+  def walk(dir : String) : Nil
+    Dir.children(dir).each do |n|
+      # The engine's own folders; the private one goes with its engine.
+      next if n == "data" || n == "temp" || n == "pages"
+      # A bookmark is the user's own wish, from a private window too.
+      next if n.starts_with?("bookmarks")
+      path = File.join(dir, n)
+      if Dir.exists?(path)
+        walk(path)
+      else
+        rule(!File.read(path).includes?(SECRET), "#{n} holds something private")
+      end
+    end
+  end
+
+  # ---- the end of a run ----
+
+  # The mouse button is let go and what is open closes.
+  pub def let_go : Nil
+    if h = holder
+      key(h, VK_ESCAPE_C)
+      mouse(h, WM_LBUTTONUP_C, 0_f32, 0_f32)
+      @held = nil
+    end
+    tries = 0
+    while tries < 5
+      @app.live.each do |w|
+        w.tabs.tabs.dup.each { |t| t.dialogs.dup.each { |x| x.answer(true) } }
+        if p = Popup.current(w.window)
+          p.close("chaos ends")
+        end
+      end
+      steps(2)
+      tries += 1
+    end
+  end
+
+  # Everything comes to rest: no frame is drawn any more and no timer runs in a hurry.
+  pub def rest(ms : Int32 = 5000) : Nil
+    # The globe of a new tab turns as long as the user is in its window.
+    @app.live.each do |w|
+      w.window_active = -> { false }
+      w.update_globe
+    end
+    start = tick_ms
+    calm = 0
+    while calm < 5
+      WinApp.step
+      calm = WinApp.planned_wait[1].nil? ? calm + 1 : 0
+      sleep(5)
+      if tick_ms - start > ms
+        broken("something still moves after #{ms} ms: #{@app.live.select { |w| w.window.animating? }.map { |w| "#{name(w)} tab #{w.active_tab.id}#{w.active_tab.pair ? " of two" : ""}, minimized #{w.minimized?}, sliding #{w.frame.sliding?}, both #{w.frame.page.both?}, moving #{w.pages.panes.map { |p| p.mover.moving? }}" }}")
+        return
+      end
+    end
+    # A caret waits to blink, which only the app's own loop does: no text field has the focus here.
+    @app.live.each { |w| w.window.ui.focus(nil) }
+    busy = 0
+    20.times do
+      WinApp.step
+      busy += 1 if WinApp.planned_wait[0] <= 16_u32
+      sleep(16)
+    end
+    rule(busy < 15, "a timer runs in #{busy} of 20 frames with nothing going on")
+    @app.live.each { |w| w.window_active = nil }
+    @app.live.each { |w| check_still(w) }
+  end
+
+  # What may keep a window from closing.
+  def state_of(w : BrowserWindow) : String
+    tabs = w.tabs.tabs.map do |t|
+      p = t.page
+      marks = [] of String
+      marks << "shown" if t == w.active_tab
+      marks << "crashed" if t.crashed
+      marks << "leaving" if t.leaving
+      marks << "let go" if t.let_go
+      marks << "sleep check" if t.probing
+      marks << "asking" if p && p.asking?
+      marks << "no page" if p.nil?
+      t.dialogs.each { |x| marks << "dialog #{x.kind}" }
+      "#{t.id} (#{marks.join(", ")})"
+    end
+    "#{name(w)} minimized #{w.minimized?}, visible #{w.window.visible?}, popup #{!Popup.current(w.window).nil?}, card #{!w.dialog_card.nil?}, tabs #{tabs.join(" ")}"
+  end
+
+  # Quits as Ctrl+Shift+Q does, says yes to the question and runs to the end.
+  pub def quit : Nil
+    @app.quit
+    start = tick_ms
+    until @app.live.empty?
+      if @app.quit_card_up? && (c = ChoiceCard.shown)
+        @clock += 600_i64
+        c.buttons[0].choose
+      end
+      # A page that asks whether it may go: it may. One that asks something else gets a no. What
+      # lies over a question is closed after a while.
+      @app.live.each do |w|
+        if card = w.dialog_card
+          card.dialog.kind == DialogKind::Leave ? card.accept : card.cancel
+        elsif tick_ms - start > 3000 && (p = Popup.current(w.window)) && !@app.quit_card_up?
+          p.close("chaos quits")
+        end
+      end
+      WinApp.step
+      sleep(1)
+      if tick_ms - start > 20_000
+        broken("goodnet does not quit: #{@app.live.map { |w| state_of(w) }.join("; ")}")
+        return
+      end
+    end
+    @app.run
+  end
+
+  # What the file on the disk brings back.
+  pub def on_disk : SessionData?
+    SessionFile.new(Chaos.session_path(@dir)).read.data
+  end
+end

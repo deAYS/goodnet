@@ -1,0 +1,483 @@
+# The new tab's tiles under the mouse, in an app of its own, with injected kilim events:
+# - a press opens a tile on its release, and a press that moves lifts the tile instead: it is drawn under the pointer,
+#   the others make room, and the release moves it; Escape puts it back and the release after it is no click;
+# - a drop on the middle of another tile makes a folder of the two and asks for its name; a drop on a folder goes in;
+# - a press on a folder opens it over the page; its items open, move, are taken out by a drop beside it, and a press
+#   beside it or Escape closes it; one item left is a shortcut again;
+# - the menus of a folder and of an item have their rows, and the name card has one field;
+# - a folder draws four small icons and its name;
+# - a large folder in a low page is held to the page and over the search box: its name, Open all and its items take the
+#   presses there and the search box none, the wheel scrolls the items under the head, and a press on the search box beside
+#   the sheet closes it;
+# - an item held at the bottom or the top edge of a long folder scrolls it until the last or the first row shows, so it
+#   can be dropped there; away from the edge, or let go, it scrolls no more;
+# - with one row of tiles, nothing comes out of a folder into the row that does not show, and no menu offers it;
+# - a drag ends when the window loses the mouse, is no longer the active one, or shows another new tab.
+# Prints `tile folders ok` and exits 0, or the reason and 1.
+
+module tests/frame/tile_folders_test
+
+import std/json::{Any}
+import github.com/tuntii/kilim/kilim/animation::{Motion, MotionLevel}
+import github.com/tuntii/kilim/kilim/canvas::{Image}
+import github.com/tuntii/kilim/kilim/event::*
+import github.com/tuntii/kilim/kilim/geom::{Rect}
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import github.com/tuntii/kilim/kilim/popup::{Popup}
+import github.com/tuntii/kilim/kilim/testing::{RecordCanvas}
+import src/app/browser_window::{BrowserWindow}
+import src/frame/folder_sheet::{sheet_list}
+import src/frame/new_tab::{NewTabPage}
+import src/frame/new_tab_look::{NewTabBackground, NewTabLook}
+import src/frame/shortcut_card::*
+import src/suggest/shortcuts::{Tile, from_saved, valid_saved?}
+import src/settings/settings_file::{SettingsFile}
+import tests/support/private_rig::{Rig}
+import tests/support/record_rig::{Folders, make_app}
+
+VK_ESCAPE = 0x1B
+WM_ACTIVATE = 0x0006_u32
+WM_CANCELMODE = 0x001F_u32
+WM_CAPTURECHANGED = 0x0215_u32
+
+def expect(ok : Bool, what : String) : Nil
+  return if ok
+  puts "tile folders FAIL: #{what}"
+  exit 1
+end
+
+def show(bw : BrowserWindow) : String
+  words = [] of String
+  8.times do |i|
+    t = bw.tile_at(i)
+    if t.nil?
+      words << "-"
+    elsif list = t.items
+      words << "#{t.name}(#{list.map { |s| s.name }.join(",")})"
+    else
+      words << t.name
+    end
+  end
+  while words.size > 1 && words[words.size - 1] == "-"
+    words.pop
+  end
+  words.join(" ")
+end
+
+def tile(name : String) : Tile
+  Tile.new(name, "https://#{name}.test/")
+end
+
+def num(s : String) : Float32
+  (s.to_f? || 0.0).to_f32
+end
+
+# Everything written in the sheet k of the way open lies in it, and nothing is written once it is small.
+def nothing_cut(page : NewTabPage, k : Float32) : Nil
+  page.sheet_step(k)
+  c = RecordCanvas.new
+  page.draw(c)
+  at = c.calls.index { |l| l.starts_with?("text ") && l.ends_with?("," + OPEN_ALL_LABEL) }
+  expect((k > 0.9_f32) == !at.nil?, "#{k} of the way open the sheet #{at.nil? ? "is empty" : "still has its button"}")
+  return if at.nil?
+  from = at
+  while from > 0 && !c.calls[from].starts_with?("clip ")
+    from -= 1
+  end
+  s = c.calls[from].split(" ")[1].split(",").map { |v| num(v) }
+  c.calls[from..-1].each do |l|
+    next unless l.starts_with?("text ") || l.starts_with?("bold ") || l.starts_with?("fill_round ")
+    v = l[(l.index(" ") || 0) + 1..-1].split(",")
+    x = num(v[0])
+    y = num(v[1])
+    words = !l.starts_with?("fill_round ")
+    w = words ? v[2..-1].join(",").size.to_f32 * 8_f32 : num(v[2])
+    h = words ? 16_f32 : num(v[3])
+    expect(x >= s[0] - 1_f32 && y >= s[1] - 1_f32 && x + w <= s[0] + s[2] + 1_f32 && y + h <= s[1] + s[3] + 1_f32, "#{k} of the way open the sheet #{s} cuts off #{l}")
+  end
+end
+
+def mid(r : Rect) : Tuple(Float32, Float32)
+  {r.x + r.w / 2_f32, r.y + r.h / 2_f32}
+end
+
+def move(bw : BrowserWindow, at : Tuple(Float32, Float32)) : Nil
+  bw.window.inject MouseMove.new(at[0], at[1])
+end
+
+def down(bw : BrowserWindow, at : Tuple(Float32, Float32), button : MouseButton = MouseButton::Left) : Nil
+  move(bw, at)
+  bw.window.inject MouseDown.new(at[0], at[1], button)
+end
+
+def up(bw : BrowserWindow, at : Tuple(Float32, Float32), button : MouseButton = MouseButton::Left) : Nil
+  bw.window.inject MouseUp.new(at[0], at[1], button)
+  bw.window.step
+end
+
+def click(bw : BrowserWindow, at : Tuple(Float32, Float32), button : MouseButton = MouseButton::Left) : Nil
+  down(bw, at, button)
+  up(bw, at, button)
+end
+
+# Lifts what is at from and holds it over to.
+def hold(bw : BrowserWindow, from : Tuple(Float32, Float32), to : Tuple(Float32, Float32)) : Nil
+  down(bw, from)
+  move(bw, {from[0] + 10_f32, from[1]})
+  move(bw, to)
+end
+
+def fill(bw : BrowserWindow, names : String) : Nil
+  8.times { |i| bw.set_shortcut(i, nil) }
+  names.split(' ').each_with_index { |n, i| bw.set_shortcut(i, tile(n)) }
+  bw.window.step
+end
+
+# A place between the tile at i and the one before it: over the left edge of i.
+def left_of(page : NewTabPage, i : Int32) : Tuple(Float32, Float32)
+  r = page.rect_of(i)
+  {r.x + 4_f32, r.y + r.h / 2_f32}
+end
+
+def shut_card(bw : BrowserWindow) : Nil
+  if c = ShortcutCard.shown
+    c.cancel
+  end
+end
+
+# The rows of the menu a right click at a place opens; the menu is closed again.
+def menu_at(bw : BrowserWindow, at : Tuple(Float32, Float32)) : Array(String)
+  click(bw, at, MouseButton::Right)
+  menu = ShortcutMenu.shown
+  expect(!menu.nil?, "a right click opened no menu")
+  menu.as(ShortcutMenu).popup.as(Popup).close("test")
+  menu.as(ShortcutMenu).labels
+end
+
+# One row of tiles: the four slots of the second do not show.
+def check_one_row(bw : BrowserWindow) : Nil
+  page = bw.new_tab_page
+  fill(bw, "a b c d e")
+  hold(bw, mid(page.rect_of(0)), mid(page.rect_of(1)))
+  up(bw, mid(page.rect_of(1)))
+  shut_card(bw)
+  bw.new_tab_look = NewTabLook.new(NewTabBackground::Globe, true, 1)
+  bw.window.step
+  full = "Folder(b,a) c d e"
+  expect(page.capacity == 4 && show(bw) == full, "one row shows #{page.capacity} slots of #{show(bw)}")
+  rows = menu_at(bw, mid(page.rect_of(0)))
+  expect(rows == [OPEN_ALL_LABEL, RENAME_LABEL, REMOVE_FOLDER_LABEL], "with the row full a folder's menu is #{rows}")
+  bw.ungroup_tiles(0)
+  expect(show(bw) == full, "ungroup with the row full gave #{show(bw)}")
+  click(bw, mid(page.rect_of(0)))
+  rows = menu_at(bw, mid(page.item_rect(0)))
+  expect(rows == [EDIT_LABEL, REMOVE_LABEL], "with the row full an item's menu is #{rows}")
+  s = page.sheet
+  beside = {s.x - 40_f32, s.y + 20_f32}
+  hold(bw, mid(page.item_rect(0)), beside)
+  up(bw, beside)
+  expect(show(bw) == full && page.open_slot == 0 && !page.dragging_tile?, "an item dropped beside the folder with the row full gave #{show(bw)}")
+  bw.set_shortcut(3, nil)
+  bw.window.step
+  rows = menu_at(bw, mid(page.item_rect(0)))
+  expect(rows == [EDIT_LABEL, TAKE_OUT_LABEL, REMOVE_LABEL], "with room in the row an item's menu is #{rows}")
+  bw.take_out_item(0, 0)
+  expect(show(bw) == "a c d b", "an item taken out with room in the row gave #{show(bw)}")
+  bw.new_tab_look = NewTabLook.standard
+  bw.window.step
+  puts "with one row a shortcut leaves its folder only for a slot that shows"
+end
+
+# Makes the page this high.
+def page_high(bw : BrowserWindow, h : Float32) : Nil
+  page = bw.new_tab_page
+  size = bw.window.ui.surface
+  bw.window.inject Resize.new(size.w, size.h - page.bounds.h + h)
+  Rig.pump(bw, "the page #{h} high") { (page.bounds.h - h).abs < 1_f32 }
+end
+
+# A point of r over the search box, or its middle where it is not over it.
+def over_search(page : NewTabPage, r : Rect) : Tuple(Float32, Float32)
+  o = r.intersect(page.search.bounds)
+  o.w > 0_f32 && o.h > 0_f32 ? mid(o) : mid(r)
+end
+
+# Whether the page draws the items of the open folder cut to their part of the sheet.
+def cut?(page : NewTabPage) : Bool
+  c = RecordCanvas.new
+  page.draw(c)
+  list = sheet_list(page.sheet)
+  c.calls.any? do |l|
+    next false unless l.starts_with?("clip ")
+    v = l.split(" ")[1].split(",")
+    (num(v[1]) - list.y).abs < 0.5_f32 && (num(v[3]) - list.h).abs < 0.5_f32
+  end
+end
+
+# A folder of n on a page h high. Its actions only tell what was asked for.
+def check_low(bw : BrowserWindow, h : Float32, n : Int32) : Nil
+  page = bw.new_tab_page
+  what = "a folder of #{n} on a page #{h} high"
+  list = [] of Tile
+  n.times { |i| list << tile("i#{i}") }
+  8.times { |i| bw.set_shortcut(i, nil) }
+  bw.set_shortcut(0, Tile.new("Big", "", list))
+  page_high(bw, h)
+  asked = [] of String
+  item_was = page.actions.open_item
+  all_was = page.actions.open_all
+  page.actions.open_item = ->(_slot : Int32, item : Int32, _behind : Bool) { asked << "item #{item}"; nil }
+  page.actions.open_all = ->(_slot : Int32, _behind : Bool) { asked << "all"; nil }
+  click(bw, mid(page.rect_of(0)))
+  expect(page.open_slot == 0, "#{what} did not open")
+  b = page.bounds
+  s = page.sheet
+  box = page.search.bounds
+  expect(s.y >= b.y && s.y + s.h <= b.y + b.h, "#{what} has a sheet from #{s.y} to #{s.y + s.h} on a page from #{b.y} to #{b.y + b.h}")
+  expect(s.y < box.y + box.h, "#{what} does not reach the search box, so nothing is tested")
+  scrolls = h < 500_f32
+  expect(cut?(page) == scrolls, "#{what} #{scrolls ? "does not cut its items" : "cuts its items"}")
+  # The last place: the last item, or the one that adds another where there is room.
+  tail = n < 16 ? n : n - 1
+  last = page.item_rect(tail)
+  expect((last.y + last.h > s.y + s.h) == scrolls, "#{what} has its last place to #{last.y + last.h} in a sheet to #{s.y + s.h}")
+  # The low end of the head is where the sheet lies over the search box.
+  low = s.y + 48_f32
+  2.times do |round|
+    where = round == 0 ? "at rest" : "scrolled"
+    asked.clear
+    click(bw, over_search(page, Rect.new(s.x + 24_f32, low - 4_f32, 60_f32, 5_f32)))
+    expect(!ShortcutCard.shown.nil? && ShortcutCard.shown.as(ShortcutCard).children.size == 3, "#{what}, #{where}: a press on its name did not ask for it")
+    shut_card(bw)
+    click(bw, over_search(page, Rect.new(s.x + s.w - 60_f32, low - 4_f32, 40_f32, 5_f32)))
+    i = round == 0 ? 0 : n - 1
+    click(bw, over_search(page, page.item_rect(i)))
+    expect(asked == ["all", "item #{i}"], "#{what}, #{where}: presses on Open all and on item #{i} asked for #{asked}")
+    expect(!page.search.focused && bw.window.ui.hovered == page && page.open_slot == 0, "#{what}, #{where}: the search box took a press or the pointer")
+    next if round == 1
+    6.times { bw.window.inject Wheel.new(s.x + 30_f32, s.y + 100_f32, -1_f32) }
+    bw.window.step
+    expect((page.scroll > 0_f32) == scrolls, "#{what} is scrolled by #{page.scroll}")
+    last = page.item_rect(tail)
+    expect(last.y + last.h <= s.y + s.h, "#{what}, scrolled: the last place ends at #{last.y + last.h}, past the sheet's #{s.y + s.h}")
+    first = page.item_rect(0)
+    expect(!scrolls || page.item_at(first.x + 20_f32, s.y + 40_f32) == -1, "#{what}, scrolled: an item is found under the head")
+  end
+  [0.97_f32, 0.93_f32].each { |k| nothing_cut(page, k) } unless scrolls
+  page.sheet_step(1_f32)
+  # The search box shows beside the sheet; a press there closes the folder and is no press on the box.
+  beside = {box.x + 4_f32, box.y + box.h / 2_f32}
+  expect(beside[0] < s.x, "#{what} covers the search box to its side")
+  click(bw, beside)
+  expect(page.open_slot == -1 && !page.search.focused, "#{what}: a press on the search box beside the sheet did not only close it")
+  click(bw, beside)
+  expect(page.search.focused, "#{what}: with the folder closed the search box takes no press")
+  page.actions.open_item = item_was
+  page.actions.open_all = all_was
+end
+
+def check_large(bw : BrowserWindow) : Nil
+  high = bw.new_tab_page.bounds.h
+  [560_f32, 440_f32, 340_f32].each { |h| [12, 16].each { |n| check_low(bw, h, n) } }
+  page_high(bw, high)
+  puts "a large folder on a low page takes its presses over the search box, and its items scroll"
+end
+
+# An item goes from the first row of a long folder to the last, and back, in one drag each.
+def check_edges(bw : BrowserWindow) : Nil
+  page = bw.new_tab_page
+  high = page.bounds.h
+  list = [] of Tile
+  16.times { |i| list << tile("i#{i}") }
+  8.times { |i| bw.set_shortcut(i, nil) }
+  bw.set_shortcut(0, Tile.new("Big", "", list))
+  page_high(bw, 340_f32)
+  click(bw, mid(page.rect_of(0)))
+  first = mid(page.item_rect(0))
+  s = sheet_list(page.sheet)
+  bottom = {first[0], s.y + s.h - 10_f32}
+  middle = {first[0], s.y + s.h / 2_f32}
+  hold(bw, first, middle)
+  Rig.settle(bw, 400)
+  expect(page.scroll == 0_f32, "an item held in the middle scrolled the folder to #{page.scroll}")
+  move(bw, bottom)
+  Rig.settle(bw, 300)
+  some = page.scroll
+  expect(some > 0_f32, "an item held at the bottom edge does not scroll the folder")
+  move(bw, middle)
+  Rig.settle(bw, 150)
+  still = page.scroll
+  Rig.settle(bw, 400)
+  expect(page.scroll == still, "back in the middle the folder scrolled on from #{still} to #{page.scroll}")
+  move(bw, bottom)
+  Rig.pump(bw, "the last row", 5000) { page.item_rect(15).y + page.item_rect(15).h <= page.sheet.y + page.sheet.h }
+  Rig.settle(bw, 300)
+  up(bw, bottom)
+  names = bw.tile_at(0).as(Tile).items.as(Array(Tile)).map { |t| t.name }
+  expect(names.index("i0") == 12, "the item dropped on the last row is at #{names.index("i0")} of #{names}")
+  stays = page.scroll
+  Rig.settle(bw, 300)
+  expect(page.scroll == stays, "the folder scrolled on after the drop")
+  top = {first[0], s.y + 6_f32}
+  hold(bw, mid(page.item_rect(12)), top)
+  Rig.pump(bw, "the first row", 5000) { page.scroll == 0_f32 }
+  Rig.settle(bw, 200)
+  up(bw, top)
+  names = bw.tile_at(0).as(Tile).items.as(Array(Tile)).map { |t| t.name }
+  expect(names[0] == "i0", "the item dropped on the first row is at #{names.index("i0")} of #{names}")
+  page.close_folder
+  page_high(bw, high)
+  puts "an item held at the edge of a long folder scrolls it"
+end
+
+# What ends a drag without a release.
+def check_lost(bw : BrowserWindow) : Nil
+  page = bw.new_tab_page
+  [WM_CAPTURECHANGED, WM_CANCELMODE, WM_ACTIVATE].each do |msg|
+    fill(bw, "a b c d")
+    hold(bw, mid(page.rect_of(0)), left_of(page, 3))
+    expect(page.dragging_tile?, "no drag before message #{msg}")
+    bw.message(msg, 0_u64, 0_i64)
+    expect(!page.dragging_tile?, "message #{msg} did not end the drag")
+    move(bw, left_of(page, 2))
+    expect(!page.dragging_tile?, "a move after message #{msg} began a drag")
+    up(bw, left_of(page, 2))
+    expect(show(bw) == "a b c d" && bw.active_tab.new_page, "after message #{msg} the tiles are #{show(bw)}")
+  end
+  hold(bw, mid(page.rect_of(0)), left_of(page, 3))
+  expect(page.dragging_tile?, "no drag before a new tab")
+  bw.new_tab(nil)
+  expect(!page.dragging_tile?, "a new tab did not end the drag")
+  up(bw, left_of(page, 3))
+  expect(show(bw) == "a b c d" && bw.active_tab.new_page, "after a new tab in a drag the tiles are #{show(bw)}")
+  puts "a drag ends when the window loses the mouse or shows another new tab"
+end
+
+def main : Int32
+  HeldKeys.fake = [] of Int32
+  Rig.name = "tile folders"
+  f = Folders.new("tile-folders")
+  app = make_app(f)
+  bw = app.open
+  Rig.pump(bw, "the first tab's view") { !bw.active_tab.page.nil? }
+  bw.new_tab(nil)
+  Rig.settle(bw, 300)
+  Motion.level = MotionLevel::Off
+  page = bw.new_tab_page
+  expect(page.bounds.w > 700_f32, "the page is #{page.bounds.w} wide, too narrow for this test")
+
+  # A drag to another place.
+  fill(bw, "a b c d e")
+  a = mid(page.rect_of(0))
+  hold(bw, a, left_of(page, 2))
+  expect(page.dragging_tile?, "a press that moved did not lift the tile")
+  expect(page.drop_state == {2, -1, false} || page.drop_state == {1, -1, false}, "the drop would be #{page.drop_state}")
+  c = RecordCanvas.new
+  page.draw(c)
+  held = c.calls.index { |s| s.starts_with?("text ") && s.ends_with?(",a") }
+  other = c.calls.index { |s| s.starts_with?("text ") && s.ends_with?(",e") }
+  expect(!held.nil? && !other.nil? && held > other, "the held tile is not drawn over the others")
+  to = page.drop_state[0]
+  up(bw, left_of(page, 2))
+  expect(!page.dragging_tile? && bw.tile_at(to).as(Tile).name == "a" && show(bw).split(' ').size == 5, "the drop gave #{show(bw)}")
+  puts "a drag moves a tile, and it is drawn over the others"
+
+  # Escape.
+  fill(bw, "a b c d")
+  hold(bw, mid(page.rect_of(3)), left_of(page, 0))
+  expect(bw.key_down(VK_ESCAPE, false) == 0_i64, "Escape was not taken during a drag")
+  expect(!page.dragging_tile?, "Escape did not end the drag")
+  up(bw, left_of(page, 0))
+  expect(show(bw) == "a b c d" && bw.active_tab.new_page, "after Escape the tiles are #{show(bw)}")
+  puts "Escape puts the tile back, and the release after it is no click"
+
+  # A folder.
+  hold(bw, mid(page.rect_of(0)), mid(page.rect_of(2)))
+  expect(page.drop_state[1] == 2, "over the middle of c the drop would be #{page.drop_state}")
+  up(bw, mid(page.rect_of(2)))
+  expect(show(bw) == "b Folder(c,a) d", "a on c gave #{show(bw)}")
+  card = ShortcutCard.shown
+  expect(!card.nil? && card.as(ShortcutCard).children.size == 3, "a new folder does not ask for its name with one field")
+  card.as(ShortcutCard).text("Work")
+  card.as(ShortcutCard).done
+  bw.window.step
+  expect(show(bw) == "b Work(c,a) d", "the name typed gave #{show(bw)}")
+  hold(bw, mid(page.rect_of(2)), mid(page.rect_of(1)))
+  up(bw, mid(page.rect_of(1)))
+  expect(show(bw) == "b Work(c,a,d)" && ShortcutCard.shown.nil?, "d on the folder gave #{show(bw)}")
+  hold(bw, mid(page.rect_of(1)), mid(page.rect_of(0)))
+  expect(page.drop_state[1] == -1, "a folder can be dropped on a shortcut")
+  up(bw, mid(page.rect_of(0)))
+  expect(show(bw) == "Work(c,a,d) b", "the folder moved gave #{show(bw)}")
+  saved = SettingsFile.new(f.settings).value_of("shortcuts")
+  expect(valid_saved?(saved) && from_saved(saved.as_a?.as(Array(Any)))[0].as(Tile).items.as(Array(Tile)).size == 3, "the folder was not saved: #{saved.to_json}")
+  puts "a drop on a tile makes a folder and asks its name; a folder takes a tile, moves and is saved"
+
+  # The small icons.
+  red = Image.new(32, 32, Array(UInt32).new(1024, 0xFFFF0000_u32))
+  page.set_art(Array(Image?).new(8, nil), [[red, nil, red] of Image?])
+  c = RecordCanvas.new
+  page.draw(c)
+  small = c.calls.select { |s| s.starts_with?("image ") && s.includes?(",16.0,16.0,32x32") }
+  expect(small.size == 2, "the folder drew #{small.size} small icons, want 2: #{c.calls.select { |s| s.starts_with?("image ") }}")
+  expect(c.calls.any? { |s| s.starts_with?("text ") && s.ends_with?(",Work") }, "the folder does not show its name")
+  puts "a folder shows small icons of its shortcuts and its name"
+
+  # The open folder.
+  click(bw, mid(page.rect_of(0)))
+  expect(page.open_slot == 0 && page.sheet_open == 1_f32, "a click did not open the folder")
+  expect(page.sheet.contains?(page.item_rect(3).x, page.item_rect(3).y), "the place that adds one is not in the sheet")
+  c = RecordCanvas.new
+  page.draw(c)
+  ["c", "a", "d", "+ Add", OPEN_ALL_LABEL].each { |s| expect(c.calls.any? { |l| l.starts_with?("text ") && l.ends_with?("," + s) }, "the open folder does not show #{s}") }
+  [0.97_f32, 0.93_f32, 0.88_f32, 0.6_f32, 0.3_f32, 0.05_f32].each { |k| nothing_cut(page, k) }
+  page.sheet_step(1_f32)
+  puts "on its way open or shut the folder cuts nothing off"
+  hold(bw, mid(page.item_rect(0)), mid(page.item_rect(2)))
+  up(bw, mid(page.item_rect(2)))
+  expect(show(bw) == "Work(a,d,c) b" && page.open_slot == 0, "a move in the folder gave #{show(bw)}")
+  s = page.sheet
+  hold(bw, mid(page.item_rect(1)), {s.x - 40_f32, s.y + 20_f32})
+  expect(page.drop_state[2], "beside the sheet the drop is not out of the folder")
+  up(bw, {s.x - 40_f32, s.y + 20_f32})
+  expect(show(bw) == "Work(a,c) b d" && page.open_slot == 0, "d out of the folder gave #{show(bw)}")
+  puts "the open folder shows its items; they move, and a drop beside it takes one out"
+
+  # The menu of an item, and the one that is left.
+  click(bw, mid(page.item_rect(0)), MouseButton::Right)
+  menu = ShortcutMenu.shown
+  expect(!menu.nil? && menu.as(ShortcutMenu).labels == [EDIT_LABEL, TAKE_OUT_LABEL, REMOVE_LABEL], "an item's menu is #{menu.nil? ? "none" : menu.as(ShortcutMenu).labels}")
+  menu.as(ShortcutMenu).popup.as(Popup).close("test")
+  bw.set_folder_item(0, 2, tile("z"))
+  expect(show(bw) == "Work(a,c,z) b d", "an added item gave #{show(bw)}")
+  expect(bw.key_down(VK_ESCAPE, false) == 0_i64 && page.open_slot == -1, "Escape did not close the folder")
+  click(bw, mid(page.rect_of(0)))
+  out = page.sheet
+  click(bw, {out.x + out.w + 30_f32, out.y + 10_f32})
+  expect(page.open_slot == -1 && bw.active_tab.new_page, "a press beside the sheet did not only close it")
+  click(bw, mid(page.rect_of(0)))
+  bw.set_folder_item(0, 2, nil)
+  bw.set_folder_item(0, 0, nil)
+  expect(show(bw) == "c b d" && page.open_slot == -1, "the last but one removed gave #{show(bw)}, open #{page.open_slot}")
+  puts "an item has its menu; Escape and a press beside the sheet close it; one item left is a shortcut again"
+
+  # The menu of a folder.
+  hold(bw, mid(page.rect_of(0)), mid(page.rect_of(1)))
+  up(bw, mid(page.rect_of(1)))
+  shut_card(bw)
+  click(bw, mid(page.rect_of(0)), MouseButton::Right)
+  menu = ShortcutMenu.shown
+  expect(!menu.nil? && menu.as(ShortcutMenu).labels == [OPEN_ALL_LABEL, RENAME_LABEL, UNGROUP_LABEL, REMOVE_FOLDER_LABEL], "a folder's menu is #{menu.nil? ? "none" : menu.as(ShortcutMenu).labels}")
+  menu.as(ShortcutMenu).popup.as(Popup).close("test")
+  bw.ungroup_tiles(0)
+  expect(show(bw) == "b c d", "ungroup gave #{show(bw)}")
+  puts "a folder has its menu, and Ungroup puts its shortcuts back"
+  check_large(bw)
+  check_edges(bw)
+  check_one_row(bw)
+  check_lost(bw)
+  puts "tile folders ok"
+  exit 0
+end
+
+exit main

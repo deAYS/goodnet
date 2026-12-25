@@ -1,0 +1,715 @@
+# Applies stylesheets to widgets: matches rules, cascades them by specificity and
+# order, inherits text properties, resolves variables, and interns the results.
+# It works only on widgets marked stale, so a frame where nothing changed costs nothing.
+
+module kilim/styler
+
+import std/float
+import std/set
+import std/math::{Math}
+import kilim/canvas::{Color, Palette}
+import kilim/css::*
+import kilim/style::{Style, Insets, Cursor}
+import kilim/corners::{Corners, SideColors}
+import kilim/widget::{Widget}
+
+# A rule and which sheet it came from (0 the default sheet, 1 the app's).
+class Entry
+  getter rule : Rule
+  getter sheet : Int32
+  getter key : Int64
+  # The states its widget has to be in.
+  getter states : UInt8
+
+  def initialize(@rule : Rule, @sheet : Int32)
+    # Specificity first, then the app's sheet over the default one, then source order.
+    @key = (@rule.selector.specificity.to_i64 * 2 + @sheet) * 4294967296_i64 + @rule.order
+    @states = @rule.selector.parts.last.states
+  end
+end
+
+# How many distinct styles are kept for reuse before the tables start over: an app that
+# sets a new inline style every frame would fill them for as long as it runs.
+KEPT_STYLES = 4096
+
+pub class Styler
+  # How many widgets have been resolved (tests and benchmarks read it).
+  getter resolves : Int32 = 0
+
+  def initialize(@base_sheet : Stylesheet)
+    @app = nil
+    @palette = Palette.light
+    @vars = Vars.new
+    @index = {} of String => Array(Entry)
+    @universal = [] of Entry
+    @cache = {} of String => {Style, Style}
+    @combinators = false
+    rebuild
+  end
+
+  pub def sheet : Stylesheet?
+    @app
+  end
+
+  # The app's sheet, over the default one; nil for none. Call stale_all on the trees after.
+  pub def sheet=(s : Stylesheet?) : Nil
+    @app = s
+    rebuild
+  end
+
+  # The palette whose colours the variables hold. Call stale_all on the trees after.
+  pub def palette=(p : Palette) : Nil
+    @palette = p
+    rebuild
+  end
+
+  # Marks every widget under root (overlays included through their own roots) stale.
+  pub def stale_all(root : Widget) : Nil
+    root.mark_style_new
+  end
+
+  # Resolves the stale styles under root; true if any style changed.
+  pub def resolve(root : Widget) : Bool
+    @changed = false
+    forget if @interned.size > KEPT_STYLES
+    # A widget's own default rules came with it since: they are for no widget seen before.
+    add(@base_sheet, 0, @base_rules) if @base_sheet.rules.size != @base_rules
+    # An overlay's root inherits from its owner, resolved in another tree: when the
+    # owner's style changed, the overlay resolves again.
+    walk(root, !root.style_from.same?(inherited(root)), false)
+    @changed
+  end
+
+  # How many resolved styles are kept for reuse.
+  pub def cache_size : Int32
+    @interned.size
+  end
+
+  # The widgets whose style changed with a transition since the last call, each with
+  # the style it showed before.
+  # Whether to note transitions for take_started (Ui turns it on; a bare Styler keeps none).
+  property record : Bool = false
+
+  pub def take_started : Array({Widget, Style})
+    s = @started
+    @started = [] of {Widget, Style}
+    s
+  end
+
+  # How many widgets the resolver looked at (resolved or passed through).
+  getter visits : Int32 = 0
+
+  # quiet: under a widget that moved, where nothing eases.
+  def walk(w : Widget, forced : Bool, quiet : Bool) : Nil
+    quiet = quiet || w.style_moved?
+    @visits += 1 if @visits < 2147483647
+    w.style_queued = false
+    redo_kids = false
+    if forced || w.style_stale?
+      names = w.style_names_changed?
+      states = w.style_state_changed?
+      fresh = w.style_new? || w.style_epoch != @epoch
+      old = w.resolved_style
+      shown = w.style
+      # Its parent was resolved before it.
+      off = w.disabled || ((p = w.parent) ? p.style_disabled? : false)
+      turned = off != w.style_disabled?
+      w.style_disabled = off
+      s = compute(w)
+      w.style_resolved(s, @epoch, inherited(w))
+      # A change of state or names eases its colours; a new widget, sheet or palette does not.
+      @started << {w, shown} if @record && !fresh && !quiet && s.transitions? && !s.same?(old)
+      @resolves += 1 if @resolves < 2147483647
+      unless s.same?(old)
+        @changed = true
+        w.invalidate unless s.layout_same?(old)
+      end
+      resolve_parts(w, s) unless w.style_parts.empty?
+      # Children inherit from this style, and being disabled; and with combinators, a
+      # change in what selectors see here can change which rules match below.
+      redo_kids = forced || fresh || turned || !s.inherit_same?(old) || (names && @combinators) ||
+                  (states && @ancestor_states)
+    end
+    queued = w.take_style_kids
+    return unless redo_kids || w.style_below?
+    w.style_below = false
+    w.children.each { |k| walk(k, true, quiet) } if redo_kids
+    return unless q = queued
+    # The queue may hold widgets that moved away since, children already walked above,
+    # and overlays this widget opened (their parent is nil, their owner is w).
+    q.each do |k|
+      next unless k.style_parent == w
+      next if redo_kids && !k.parent.nil?
+      walk(k, false, quiet)
+    end
+  end
+
+  # The style w inherits from.
+  def inherited(w : Widget) : Style
+    (p = w.style_parent) ? p.resolved_style : @top
+  end
+
+  def compute(w : Widget) : Style
+    parent = inherited(w)
+    dark = @palette.dark
+    matched = [] of Entry
+    bits = w.state_bits
+    collect(@universal, w, bits, dark, matched)
+    t = w.style_type
+    collect(@index[t]?, w, bits, dark, matched) unless t.empty?
+    if id = w.style_id
+      collect(@index["#" + id]?, w, bits, dark, matched)
+    end
+    w.classes.each { |c| collect(@index["." + c]?, w, bits, dark, matched) }
+    matched.sort_in_place_by { |e| e.key }
+    key = String.build do |b|
+      b << parent.object_id << '|'
+      matched.each { |m| b << m.rule.object_id << ',' }
+    end
+    own = !w.inline_decls.empty?
+    unless own
+      if kept = @cache[key]?
+        return kept[1]
+      end
+    end
+    s = parent.inherit
+    matched.each { |m| m.rule.decls.each { |d| apply(s, d) } }
+    # A widget's own declarations make its style its own: not shared, not kept.
+    w.inline_decls.each { |d| apply(s, d) }
+    # One object per distinct style, so equal styles are shared.
+    ck = s.content_key
+    if c = @interned[ck]?
+      s = c
+    else
+      @interned[ck] = s
+    end
+    @cache[key] = {parent, s} unless own
+    s
+  end
+
+  # The styles of w's parts, from the part rules and w's own style ws. A plain part's
+  # states are w's; an item part gets one style per state set w names. Sizes and padding
+  # come from the part's stateless rules, so no state changes a part's size. Widgets
+  # that resolve alike (type, style, states, matched rules) share one map.
+  def resolve_parts(w : Widget, ws : Style) : Nil
+    bits = w.state_bits
+    parts = w.style_parts
+    simple = parts.none? { |p| @part_complex.includes?(p) }
+    if simple
+      # Type, style and states decide it: no rule needs matching against this widget.
+      # Siblings of one kind come in runs (a list of checkboxes): the last answer first.
+      key = {w.style_type, ws.object_id, bits}
+      if (lk = @last_key) && lk == key && (lf = @last_found)
+        found = lf
+      else
+        found = (@bare_parts[key]? || (@bare_parts[key] = {ws, build_parts(w, ws, bits, match_parts(w, parts))}))[1]
+        @last_key = key
+        @last_found = found
+      end
+    else
+      found = shared_parts(w, ws, bits, match_parts(w, parts))
+    end
+    old = w.part_styles
+    return if old && old.object_id == found.object_id
+    @changed = true
+    if o = old
+      w.invalidate if parts.any? { |p| layout_changed?(o[{p, 0_u8}]?, found[{p, 0_u8}]?) }
+    end
+    w.parts_resolved(found)
+  end
+
+  # The part rules that match w, by part.
+  def match_parts(w : Widget, parts : Array(String)) : Hash(String, Array(Entry))
+    dark = @palette.dark
+    matched = {} of String => Array(Entry)
+    parts.each do |part|
+      next unless list = @part_by_name[part]?
+      m = [] of Entry
+      list.each do |e|
+        sc = e.rule.scheme
+        next if (sc == 1_u8 && dark) || (sc == 2_u8 && !dark)
+        m << e if matches?(e.rule.selector, w, true)
+      end
+      matched[part] = m unless m.empty?
+    end
+    matched
+  end
+
+  # The map for widgets matched by the same rules.
+  def shared_parts(w : Widget, ws : Style, bits : UInt8, matched : Hash(String, Array(Entry))) : Hash({String, UInt8}, Style)
+    found = if matched.empty?
+              key = {w.style_type, ws.object_id, bits}
+              @bare_parts[key]? || (@bare_parts[key] = {ws, build_parts(w, ws, bits, matched)})
+            else
+              sig = String.build do |b|
+                b << w.style_type << '|' << ws.object_id << '|' << bits
+                matched.each do |part, m|
+                  b << '|' << part << ':'
+                  m.each { |e| b << e.rule.object_id << ',' }
+                end
+              end
+              @parts_cache[sig]? || (@parts_cache[sig] = {ws, build_parts(w, ws, bits, matched)})
+            end
+    found[1]
+  end
+
+  # w's parts worked out from ws (a style a transition shows), neither cached nor
+  # interned: each frame of an animation makes new ones.
+  pub def parts_for(w : Widget, ws : Style) : Hash({String, UInt8}, Style)
+    build_parts(w, ws, w.state_bits, match_parts(w, w.style_parts), false)
+  end
+
+  def build_parts(w : Widget, ws : Style, bits : UInt8, matched : Hash(String, Array(Entry)), keep : Bool = true) : Hash({String, UInt8}, Style)
+    found = {} of {String, UInt8} => Style
+    w.style_parts.each do |part|
+      m = matched[part]? || [] of Entry
+      plain = compute_part(m, ws, part, 0_u8, 0_u8, true, keep)
+      sets = w.part_state_sets(part)
+      item = sets.size > 1 || sets[0] != 0_u8
+      sets.each do |st|
+        # States before `::` are the widget's; after it, the item's (or, for a plain
+        # part, the widget's again). The items of a disabled widget are disabled.
+        full = compute_part(m, ws, part, bits, item ? st | (bits & DISABLED) : bits, false, keep)
+        found[{part, st}] = sized(full, plain, keep)
+      end
+    end
+    found
+  end
+
+  def layout_changed?(a : Style?, b : Style?) : Bool
+    return false unless a && b
+    !a.layout_same?(b)
+  end
+
+  # full, with plain's sizes and padding.
+  def sized(full : Style, plain : Style, keep : Bool = true) : Style
+    return full if full.width == plain.width && full.height == plain.height && full.padding == plain.padding
+    s = full.copy
+    s.width = plain.width
+    s.height = plain.height
+    s.padding = plain.padding
+    keep ? intern(s) : s
+  end
+
+  # A part's style from the rules matched for it: those whose states (the widget's,
+  # before `::`, and the part's, after it) are within bits; with stateless, only rules
+  # with no state at all.
+  def compute_part(m : Array(Entry), ws : Style, part : String, wbits : UInt8, pbits : UInt8, stateless : Bool, keep : Bool = true) : Style
+    use = m.select do |e|
+      sel = e.rule.selector
+      last = sel.parts[sel.parts.size - 1]
+      if stateless
+        last.states == 0_u8 && sel.part_states == 0_u8
+      else
+        last.states & wbits == last.states && sel.part_states & pbits == sel.part_states
+      end
+    end
+    use.sort_in_place_by { |e| e.key }
+    s = ws.inherit
+    # Unset: the widget derives it as before (a part's width and height unset are 0).
+    s.radius = -1_f32
+    s.padding = Insets.new(-1_f32, -1_f32, -1_f32, -1_f32)
+    unless use.empty?
+      @vars.widget = widget_values(ws)
+      @part_of = ws
+      use.each { |e| e.rule.decls.each { |d| apply(s, d) } }
+      @vars.widget = nil
+      @part_of = nil
+    end
+    keep ? intern(s) : s
+  end
+
+  # What widget(<property>) reads: the widget's resolved values.
+  def widget_values(ws : Style) : Hash(Prop, Color | Float32)
+    {Prop::Background => ws.background, Prop::Color => ws.color, Prop::BorderColor => ws.border_color,
+     Prop::AccentColor => ws.accent, Prop::MutedColor => ws.muted, Prop::Radius => ws.radius,
+     Prop::Gap => ws.gap, Prop::FontSize => ws.font_size, Prop::Height => ws.height,
+     Prop::MinWidth => ws.min_width, Prop::BorderWidth => ws.border_width, Prop::Width => ws.width,
+     Prop::LetterSpacing => ws.letter_spacing, Prop::LineHeight => ws.line_height} of Prop => Color | Float32
+  end
+
+  def intern(s : Style) : Style
+    ck = s.content_key
+    if c = @interned[ck]?
+      return c
+    end
+    @interned[ck] = s
+    s
+  end
+
+  # bits: w's states.
+  def collect(list : Array(Entry)?, w : Widget, bits : UInt8, dark : Bool, into : Array(Entry)) : Nil
+    return if list.nil?
+    list.each do |e|
+      # Most rules are for a state w is not in.
+      next unless e.states & bits == e.states
+      sc = e.rule.scheme
+      next if (sc == 1_u8 && dark) || (sc == 2_u8 && !dark)
+      into << e if matches?(e.rule.selector, w)
+    end
+  end
+
+  # part_rule: the last compound's type may also name w's part type (a subclass with
+  # a type of its own keeps the parts and rules of the widget it is built on).
+  def matches?(sel : Selector, w : Widget, part_rule : Bool = false) : Bool
+    i = sel.parts.size - 1
+    return false unless part?(sel.parts[i], w, part_rule)
+    return true if i == 0
+    # Two parts or fewer cannot backtrack; longer ones remember where they failed.
+    failed = i > 1 ? Set(Tuple(Int32, UInt64)).new : nil
+    from(sel, i - 1, w, failed)
+  end
+
+  # Do parts 0..i match ancestors of w, joined as the selector says? A part that failed
+  # from some widget fails from it again: remembering that keeps a long selector over a
+  # deep tree polynomial instead of trying every way to place its parts.
+  def from(sel : Selector, i : Int32, w : Widget, failed : Set(Tuple(Int32, UInt64))?) : Bool
+    return true if i < 0
+    if f = failed
+      return false if f.includes?({i, w.object_id})
+    end
+    ok = false
+    a = w.style_parent
+    if sel.joins[i] == '>'
+      if x = a
+        ok = part?(sel.parts[i], x) && from(sel, i - 1, x, failed)
+      end
+    else
+      while x = a
+        if part?(sel.parts[i], x) && from(sel, i - 1, x, failed)
+          ok = true
+          break
+        end
+        a = x.style_parent
+      end
+    end
+    if f = failed
+      f << {i, w.object_id} unless ok
+    end
+    ok
+  end
+
+  def part?(c : Compound, w : Widget, part_rule : Bool = false) : Bool
+    if t = c.type
+      return false unless t == w.style_type || (part_rule && t == w.part_type)
+    end
+    if id = c.id
+      return false unless w.style_id == id
+    end
+    c.classes.each { |k| return false unless w.has_class?(k) }
+    return false unless c.states & w.state_bits == c.states
+    true
+  end
+
+  # One declaration onto s. A value that does not work out (a missing variable, the
+  # wrong kind, a division by zero) leaves the property as it was.
+  def apply(s : Style, d : Decl) : Nil
+    v = d.values
+    case d.prop
+    when Prop::Background
+      if (ge = v[0]).is_a?(GradientExpr)
+        if g = ge.gradient(@vars)
+          s.gradient = g
+          s.background = g.stops[0].color
+        end
+      elsif (ve = v[0]).is_a?(VarExpr) && (g = @vars.gradient(ve.name))
+        s.gradient = g
+        s.background = g.stops[0].color
+      elsif c = v[0].color(@vars)
+        s.background = c
+        s.gradient = nil
+      end
+    when Prop::Color
+      if c = v[0].color(@vars)
+        s.color = c
+      end
+    when Prop::BorderColor
+      if (w = whole(v, Prop::BorderColor)) && (k = w.border_colors)
+        s.border_colors = k
+        s.border_color = k.first
+      elsif v.size == 1
+        if c = v[0].color(@vars)
+          s.border_color = c
+          s.border_colors = nil
+        end
+      else
+        t = v[0].color(@vars)
+        r = v[1].color(@vars)
+        b = v[2].color(@vars)
+        l = v[3].color(@vars)
+        if t && r && b && l
+          k = SideColors.new(t, r, b, l)
+          s.border_colors = r == t && b == t && l == t ? nil : k
+          s.border_color = k.first
+        end
+      end
+    when Prop::AccentColor
+      if c = v[0].color(@vars)
+        s.accent = c
+      end
+    when Prop::MutedColor
+      if c = v[0].color(@vars)
+        s.muted = c
+      end
+    when Prop::Radius
+      if (w = whole(v, Prop::Radius)) && (k = w.corners)
+        s.corners = k
+        s.radius = k.max
+      elsif n = four(v, 1.0e9_f32)
+        same = n.r == n.t && n.b == n.t && n.l == n.t
+        k = Corners.new(n.t, n.r, n.b, n.l)
+        s.corners = same ? nil : k
+        s.radius = k.max
+      end
+    when Prop::Gap
+      if n = v[0].number(@vars)
+        s.gap = Math.max(n, 0_f32)
+      end
+    when Prop::FontSize
+      if n = v[0].number(@vars)
+        s.font_size = n.clamp(1_f32, 500_f32)
+      end
+    when Prop::FontWeight
+      if n = v[0].number(@vars)
+        s.bold = n >= 600
+      end
+    when Prop::Height
+      if n = v[0].number(@vars)
+        s.height = Math.max(n, 0_f32)
+      end
+    when Prop::MinWidth
+      if n = v[0].number(@vars)
+        s.min_width = Math.max(n, 0_f32)
+      end
+    when Prop::Width
+      if n = v[0].number(@vars)
+        s.width = n.clamp(0_f32, 10_000_f32)
+      end
+    when Prop::LetterSpacing
+      if n = v[0].number(@vars)
+        s.letter_spacing = n.clamp(-50_f32, 100_f32)
+      end
+    when Prop::LineHeight
+      if n = v[0].number(@vars)
+        s.line_height = n.clamp(0_f32, 500_f32)
+      end
+    when Prop::TextAlign
+      if (e = v[0]).is_a?(IdentExpr)
+        s.text_align = (TEXT_ALIGNS.index(e.name) || 0).to_u8
+      end
+    when Prop::Opacity
+      if n = v[0].number(@vars)
+        s.opacity = n.clamp(0_f32, 1_f32)
+      end
+    when Prop::Cursor
+      if (e = v[0]).is_a?(IdentExpr)
+        s.cursor = Cursor.from_value?(CURSORS.index(e.name) || 0) || Cursor::Default
+      end
+    when Prop::BorderWidth
+      if (w = whole(v, Prop::BorderWidth)) && (n = w.border_sides)
+        s.border_sides = n
+        s.border_width = w.border_width
+      elsif n = four(v, 100_f32)
+        same = n.r == n.t && n.b == n.t && n.l == n.t
+        s.border_sides = same ? nil : n
+        s.border_width = Math.max(Math.max(n.t, n.r), Math.max(n.b, n.l))
+      end
+    when Prop::Border
+      n = v[0].number(@vars)
+      c = v[1].color(@vars)
+      if n && c
+        s.border_width = n.clamp(0_f32, 100_f32)
+        s.border_sides = nil
+        s.border_color = c
+        s.border_colors = nil
+      end
+    when Prop::Shadow
+      if v.size == 1
+        s.shadow_color = Color.new(0_u8, 0_u8, 0_u8, 0_u8)
+      else
+        x = v[0].number(@vars)
+        y = v[1].number(@vars)
+        b = v[2].number(@vars)
+        sp = v[3].number(@vars)
+        c = v[4].color(@vars)
+        if x && y && b && sp && c
+          s.shadow_x = x
+          s.shadow_y = y
+          s.shadow_blur = b.clamp(0_f32, 200_f32)
+          s.shadow_spread = sp
+          s.shadow_color = c
+        end
+      end
+    when Prop::Transition
+      s.tr_background = s.tr_color = s.tr_border = s.tr_accent = s.tr_opacity = 0_f32
+      i = 0
+      while i + 1 < v.size
+        name = (e = v[i]).is_a?(IdentExpr) ? e.name : ""
+        ms = (v[i + 1].number(@vars) || 0_f32).clamp(0_f32, 10000_f32)
+        all = name == "all"
+        s.tr_background = ms if all || name == "background" || name == "background-color"
+        s.tr_color = ms if all || name == "color"
+        s.tr_border = ms if all || name == "border-color"
+        s.tr_accent = ms if all || name == "accent-color"
+        s.tr_opacity = ms if all || name == "opacity"
+        i += 2
+      end
+    when Prop::Padding
+      t = v[0].number(@vars)
+      r = v[1].number(@vars)
+      b = v[2].number(@vars)
+      l = v[3].number(@vars)
+      if t && r && b && l
+        s.padding = Insets.new(Math.max(t, 0_f32), Math.max(r, 0_f32), Math.max(b, 0_f32), Math.max(l, 0_f32))
+      end
+    end
+  end
+
+  # One number for all four, or four of them, each from 0 to top; nil if one does not
+  # work out.
+  def four(v : Array(Expr), top : Float32) : Insets?
+    a = v[0].number(@vars)
+    b = v.size == 4 ? v[1].number(@vars) : a
+    c = v.size == 4 ? v[2].number(@vars) : a
+    d = v.size == 4 ? v[3].number(@vars) : a
+    return nil unless a && b && c && d
+    Insets.new(a.clamp(0_f32, top), b.clamp(0_f32, top), c.clamp(0_f32, top), d.clamp(0_f32, top))
+  end
+
+  # The part's widget when the value is only widget(p): the part then takes all four
+  # of what the widget has, not one number.
+  def whole(v : Array(Expr), p : Prop) : Style?
+    v.size == 1 && (e = v[0]).is_a?(WidgetExpr) && e.property == p ? @part_of : nil
+  end
+
+  # Empties the tables of resolved styles; widgets keep the ones they have.
+  def forget : Nil
+    @cache.clear
+    @interned.clear
+    @parts_cache.clear
+    @bare_parts.clear
+    @last_key = nil
+    @last_found = nil
+  end
+
+  # The rule index and the variables, after a new sheet or palette. Styles resolved
+  # before are dropped from the cache.
+  def rebuild : Nil
+    @index.clear
+    @universal.clear
+    @part_by_name.clear
+    @part_complex = Set(String).new
+    forget
+    @epoch = @epoch < 2147483647 ? @epoch + 1 : 0
+    @combinators = false
+    @ancestor_states = false
+    add(@base_sheet, 0)
+    if a = @app
+      add(a, 1)
+    end
+    p = @palette
+    v = Vars.new
+    {"bg" => p.bg, "fg" => p.fg, "muted" => p.muted, "border" => p.border, "accent" => p.accent,
+     "on-accent" => p.on_accent, "button-bg" => p.button_bg, "button-hover" => p.button_hover,
+     "button-pressed" => p.button_pressed, "focus-ring" => p.focus_ring, "scrollbar" => p.scrollbar,
+     "popup-bg" => p.popup_bg, "row-selected" => p.row_selected, "row-hover" => p.row_hover,
+     "selection" => p.selection, "scrim" => p.scrim}.each { |k, c| v.set_color(k, c) }
+    v.set_num("radius", p.radius)
+    # What a tree's top widget inherits: the palette's text colours.
+    top = Style.new
+    top.color = p.fg
+    top.muted = p.muted
+    top.accent = p.accent
+    @top = top
+    # The app's variables first, so the default sheet's derived ones (--accent-hover,
+    # --pill, ...) follow an app that sets --accent or --radius; then the app's again,
+    # so its own can build on the derived ones.
+    if a = @app
+      define(v, a)
+    end
+    define(v, @base_sheet)
+    if a = @app
+      define(v, a)
+    end
+    @vars = v
+  end
+
+  def define(v : Vars, s : Stylesheet) : Nil
+    s.vars.each do |d|
+      next if (d.scheme == 1_u8 && @palette.dark) || (d.scheme == 2_u8 && !@palette.dark)
+      if (ge = d.value).is_a?(GradientExpr)
+        if g = ge.gradient(v)
+          v.set_gradient(d.name, g)
+        end
+      elsif c = d.value.color(v)
+        v.set_color(d.name, c)
+      elsif n = d.value.number(v)
+        v.set_num(d.name, n)
+      end
+    end
+  end
+
+  # Its rules from number `from` on.
+  def add(s : Stylesheet, sheet : Int32, from : Int32 = 0) : Nil
+    @base_rules = s.rules.size if sheet == 0
+    (from...s.rules.size).each do |i|
+      r = s.rules[i]
+      e = Entry.new(r, sheet)
+      ps = r.selector.parts
+      @combinators = true if ps.size > 1
+      (ps.size - 1).times { |i| @ancestor_states = true if ps[i].states != 0_u8 }
+      # Part rules are kept apart: a widget's own style never sees them.
+      if pt = r.selector.part
+        (@part_by_name[pt] ||= [] of Entry) << e
+        # A rule with only a type (or *) and states matches by type and states alone.
+        @part_complex << pt unless ps.size == 1 && ps[0].id.nil? && ps[0].classes.empty?
+        next
+      end
+      last = r.selector.parts[r.selector.parts.size - 1]
+      key = if id = last.id
+              "#" + id
+            elsif last.classes.size > 0
+              "." + last.classes[0]
+            elsif t = last.type
+              t
+            else
+              ""
+            end
+      if key.empty?
+        @universal << e
+      else
+        (@index[key] ||= [] of Entry) << e
+      end
+    end
+  end
+
+  @base_sheet : Stylesheet
+  @app : Stylesheet?
+  @palette : Palette
+  @vars : Vars
+  # The style of the widget whose part is being resolved.
+  @part_of : Style? = nil
+  @index : Hash(String, Array(Entry))
+  # Part rules by part name; the part maps shared by widgets that resolve alike.
+  @part_by_name = {} of String => Array(Entry)
+  # Parts some rule reaches through an id, a class or an ancestor.
+  @part_complex = Set(String).new
+  @parts_cache = {} of String => {Style, Hash({String, UInt8}, Style)}
+  @bare_parts = {} of {String, UInt64, UInt8} => {Style, Hash({String, UInt8}, Style)}
+  @last_key : {String, UInt64, UInt8}? = nil
+  @last_found : Hash({String, UInt8}, Style)? = nil
+  @universal : Array(Entry)
+  # The keys of this and the two part tables name a style by its object_id, so each entry
+  # holds that style too: freed, its id could come back as another style's.
+  @cache : Hash(String, {Style, Style})
+  @interned : Hash(String, Style) = {} of String => Style
+  @epoch : Int32 = 0
+  @combinators : Bool
+  # Does any rule ask for a state above its last part (`row:hover label`)?
+  @ancestor_states : Bool = false
+  # How many of the default sheet's rules are in.
+  @base_rules : Int32 = 0
+  @changed : Bool = false
+  @top : Style = Style.new
+  @started = [] of {Widget, Style}
+end

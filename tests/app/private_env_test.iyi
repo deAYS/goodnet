@@ -1,0 +1,169 @@
+# The private environment and its cleanup, without a browser (the environment is made by a
+# stand-in): nothing is made before the first ask; its folder has the private prefix, is on the
+# private list before the maker runs and its lock file is held; an agent's sweep never
+# touches a private folder and a private sweep never an agent's; a folder with no lock is
+# deleted by the private sweep, one whose lock is held stays and stays listed; a list line
+# that names anything else is dropped untouched; the end deletes the folder on a thread and
+# clears the list; a maker that gives nothing fails the environment and leaves no folder; the
+# crash reports are deleted before the folder. Prints `private env ok` and exits 0, or the
+# reason and 1.
+
+module tests/app/private_env_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/random::{Random}
+import std/time::{Time}
+import src/agent/environment::{AgentEnvironment, FOLDER_PREFIX, LIST_NAME, remember_folder, remove_tree, sweep, pending_folders}
+import src/app/native::{lock_file, unlock_file}
+import src/app/private_environment::{PrivateEnvironment, PRIVATE_PREFIX, PRIVATE_LIST, PRIVATE_LOCK, sweep_private}
+import src/web/web_view::{WebEnv}
+
+def fail(why : String) : NoReturn
+  puts "private env FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def folders(root : String) : Array(String)
+  Dir.children(root).reject { |n| n == PRIVATE_LIST || n == LIST_NAME }
+end
+
+# A private environment whose "browser" is a stand-in; `seen` records what the maker found.
+def standin(root : String, waits : Array(Tuple(Int32, Proc(Nil))), seen : Array(String)) : PrivateEnvironment
+  e = PrivateEnvironment.new(root)
+  e.maker = ->(dir : String, done : Proc(WebEnv?, String?, Nil)) do
+    listed = pending_folders(root, PRIVATE_LIST).includes?(dir)
+    seen << (listed ? "listed" : "unlisted")
+    File.write(File.join(dir, "Local State"), "x")
+    done.call(WebEnv.new(nil), nil)
+    nil
+  end
+  e.after = ->(ms : Int32, f : Proc(Nil)) { waits << {ms, f}; nil }
+  e
+end
+
+def drain(waits : Array(Tuple(Int32, Proc(Nil))), ended : Array(Bool)) : Nil
+  start = Time.monotonic
+  while ended.empty?
+    expect((Time.monotonic - start).total_milliseconds < 30000, "the end did not finish in 30 s")
+    if waits.empty?
+      sleep(5)
+    else
+      w = waits.shift
+      sleep(5)
+      w[1].call
+    end
+  end
+end
+
+def made(root : String) : Nil
+  waits = [] of Tuple(Int32, Proc(Nil))
+  seen = [] of String
+  e = standin(root, waits, seen)
+  expect(e.state.idle? && e.folder.empty? && folders(root).empty? && !File.exists?(File.join(root, PRIVATE_LIST)), "something was made before the first ask")
+  got = [] of WebEnv?
+  e.ensure { |x| got << x; nil }
+  expect(got.size == 1 && !got[0].nil? && e.ready?, "ensure gave #{got.size} answers")
+  expect(File.dirname(e.folder) == root && File.basename(e.folder).starts_with?(PRIVATE_PREFIX) && Dir.exists?(e.folder), "the folder is #{e.folder}")
+  expect(seen == ["listed"], "the folder was not on the list before the maker ran: #{seen}")
+  expect(pending_folders(root, PRIVATE_LIST) == [e.folder] && pending_folders(root).empty?, "the lists: #{pending_folders(root, PRIVATE_LIST)}")
+  expect(File.exists?(File.join(e.folder, PRIVATE_LOCK)), "no lock file")
+
+  # An agent's sweep leaves a private folder, a private sweep leaves an agent's.
+  agent_dir = File.join(root, "#{FOLDER_PREFIX}one")
+  Dir.mkdir_p(agent_dir)
+  remember_folder(root, agent_dir)
+  expect(sweep(root).empty? && Dir.exists?(e.folder) && !Dir.exists?(agent_dir), "an agent sweep took a private folder or missed its own")
+  agent_dir2 = File.join(root, "#{FOLDER_PREFIX}two")
+  Dir.mkdir_p(agent_dir2)
+  remember_folder(root, agent_dir2)
+  expect(sweep_private(root) == [e.folder], "a private sweep took the live folder or something else")
+  expect(Dir.exists?(agent_dir2) && pending_folders(root) == [agent_dir2], "a private sweep touched an agent's folder")
+  sweep(root)
+
+  # The end deletes the folder on a thread, reports deleted first, and clears the list.
+  reports = File.join([e.folder, "EBWebView", "Crashpad", "reports"])
+  Dir.mkdir_p(reports)
+  File.write(File.join(reports, "report.dmp"), "page text")
+  folder = e.folder
+  env = got[0]
+  fail("no environment") unless env
+  ended = [] of Bool
+  e.end { |d| ended << d; nil }
+  e.exited(env, false)
+  drain(waits, ended)
+  expect(ended == [true] && !Dir.exists?(folder), "the end left the folder: #{ended}")
+  expect(pending_folders(root, PRIVATE_LIST).empty? && !File.exists?(File.join(root, PRIVATE_LIST)), "the list was not cleared")
+  puts "a private folder is made on the first ask, listed before the maker and locked; the end deletes it and clears the list"
+end
+
+def sweeping(root : String) : Nil
+  free = File.join(root, "#{PRIVATE_PREFIX}free")
+  Dir.mkdir_p(File.join(free, "Default"))
+  File.write(File.join(free, "Default", "x"), "x")
+  held = File.join(root, "#{PRIVATE_PREFIX}held")
+  Dir.mkdir_p(held)
+  remember_folder(root, free, PRIVATE_LIST)
+  remember_folder(root, held, PRIVATE_LIST)
+  h = lock_file(File.join(held, PRIVATE_LOCK))
+  expect(h != 0_u64, "the lock file could not be made")
+  # An agent folder on the private list, and a stranger.
+  alien = File.join(root, "#{FOLDER_PREFIX}alien")
+  Dir.mkdir_p(alien)
+  elsewhere = File.join(root, "keep-me")
+  Dir.mkdir_p(elsewhere)
+  File.write(File.join(elsewhere, "file.txt"), "mine")
+  remember_folder(root, alien, PRIVATE_LIST)
+  remember_folder(root, elsewhere, PRIVATE_LIST)
+  left = sweep(root, false, PRIVATE_PREFIX, PRIVATE_LIST, PRIVATE_LOCK)
+  expect(left == [held] && Dir.exists?(held) && !Dir.exists?(free), "the sweep left #{left}")
+  expect(Dir.exists?(alien) && File.exists?(File.join(elsewhere, "file.txt")), "the sweep touched what is not a private folder")
+  expect(pending_folders(root, PRIVATE_LIST) == [held, alien, elsewhere], "the list is #{pending_folders(root, PRIVATE_LIST)}")
+  unlock_file(h)
+  left = sweep(root, false, PRIVATE_PREFIX, PRIVATE_LIST, PRIVATE_LOCK)
+  expect(left.empty? && !Dir.exists?(held) && pending_folders(root, PRIVATE_LIST) == [alien, elsewhere], "the sweep did not take the folder once its lock was gone: #{left}")
+  # What is not a private folder is never touched; it leaves the list once it is gone.
+  remove_tree(alien)
+  remove_tree(elsewhere)
+  # The background sweep.
+  bg = File.join(root, "#{PRIVATE_PREFIX}bg")
+  Dir.mkdir_p(File.join(bg, "Default"))
+  remember_folder(root, bg, PRIVATE_LIST)
+  sweep_private(root)
+  start = Time.monotonic
+  while Dir.exists?(bg)
+    expect((Time.monotonic - start).total_milliseconds < 30000, "the background sweep did not delete the folder")
+    sleep(5)
+  end
+  expect(sweep_private(root).empty? && pending_folders(root, PRIVATE_LIST).empty?, "a later sweep kept the deleted folder on the list")
+  puts "a private sweep deletes a folder with no lock, keeps a held one listed, and never touches what is not its own"
+end
+
+def failing(root : String) : Nil
+  waits = [] of Tuple(Int32, Proc(Nil))
+  e = PrivateEnvironment.new(root)
+  e.maker = ->(dir : String, done : Proc(WebEnv?, String?, Nil)) { done.call(nil, "no runtime"); nil }
+  e.after = ->(ms : Int32, f : Proc(Nil)) { waits << {ms, f}; nil }
+  answers = [] of WebEnv?
+  e.ensure { |x| answers << x; nil }
+  expect(answers.size == 1 && answers[0].nil? && e.state.failed?, "a maker that gives nothing: #{answers.size} #{e.state}")
+  expect(folders(root).empty? && pending_folders(root, PRIVATE_LIST).empty?, "a failed environment left a folder or a note: #{folders(root)} #{pending_folders(root, PRIVATE_LIST)}")
+  puts "a private environment that could not be made leaves no folder"
+end
+
+def main : Int32
+  root = File.join(Dir.tempdir, "goodnet-privenv-#{Random.rand(1_000_000_000)}")
+  Dir.mkdir_p(root)
+  made(root)
+  sweeping(root)
+  failing(root)
+  remove_tree(root)
+  puts "private env ok"
+  0
+end
+
+exit main

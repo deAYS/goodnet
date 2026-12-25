@@ -1,0 +1,121 @@
+# Gives a file the protected list of access the session file has: the user's alone, with no
+# inherited entry. The settings file uses it after each write, so it is kept as the session file is.
+# A leaf module (it imports only the user's SID and the Windows calls), so the settings file can
+# use it without a cycle; the session file keeps its own copy of the same list.
+
+@[Unsafe("sets a file's security descriptor (advapi32, kernel32)")]
+module src/settings/owner_only
+
+import github.com/tuntii/kilim/kilim/win32::{wide}
+import src/agent/pipe::{my_sid}
+
+@[Link("kernel32")]
+lib LibOwner
+  fun LocalFree(mem : Void*) : Void*
+  fun GetFileAttributesW(name : UInt16*) : Int32
+  fun CreateDirectoryW(name : UInt16*, attributes : Void*) : Int32
+end
+
+@[Link("advapi32")]
+lib LibOwnerSec
+  fun ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl : UInt16*, rev : UInt32, psd : Void**, size : UInt32*) : Int32
+  fun SetFileSecurityW(name : UInt16*, info : UInt32, sd : Void*) : Int32
+  fun ConvertStringSidToSidW(text : UInt16*, sid : Void**) : Int32
+  fun GetNamedSecurityInfoW(name : UInt16*, kind : Int32, info : UInt32, owner : Void**, group : Void**, dacl : Void**, sacl : Void**, sd : Void**) : UInt32
+  fun GetSecurityDescriptorControl(sd : Void*, control : UInt16*, revision : UInt32*) : Int32
+  fun GetAclInformation(acl : Void*, info : Void*, size : UInt32, kind : Int32) : Int32
+  fun GetAce(acl : Void*, index : UInt32, ace : Void**) : Int32
+  fun EqualSid(a : Void*, b : Void*) : Int32
+end
+
+OWNER_PROTECTED_SET = 0x80000004_u32
+SE_FILE_OBJECT = 1
+DACL_SECURITY_INFO = 4_u32
+CONTROL_DACL_PROTECTED = 0x1000_u16
+ACL_SIZE_INFORMATION = 2
+
+# Gives path, and its .bak when there is one, the protected single-user list of access. False when
+# the user's SID is not known or a list could not be set; a file that is not there is not made.
+pub def owner_only(path : String) : Bool
+  set_owner_only(path, "", true)
+end
+
+# Gives a folder the same protected single-user list, with the entry inherited by what is made in
+# it: the files and folders under it, made later, have the user's alone too. False as owner_only.
+pub def owner_only_folder(path : String) : Bool
+  set_owner_only(path, "OICI", false)
+end
+
+# Makes the new folder path (its parent must be there) with that list from the first moment: it is created
+# with the security descriptor, so it never has the parent's access. False when the user's SID is not known or
+# the folder could not be made (then nothing is made).
+pub def make_owner_only_folder(path : String) : Bool
+  sid = my_sid
+  return false if sid.empty?
+  sddl = wide("D:P(A;OICI;FA;;;#{sid})")
+  psd = Pointer(Void).new(0_u64)
+  return false if LibOwnerSec.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.to_unsafe, 1_u32, pointerof(psd), Pointer(UInt32).new(0_u64)) == 0
+  # SECURITY_ATTRIBUTES: nLength, lpSecurityDescriptor (at 8 on 64-bit), bInheritHandle (at 16).
+  attrs = Pointer(UInt8).malloc(24_u64)
+  attrs.as(UInt32*).value = 24_u32
+  (attrs + 8).as(Void**).value = psd
+  (attrs + 16).as(Int32*).value = 0
+  ok = LibOwner.CreateDirectoryW(wide(path).to_unsafe, attrs.as(Void*)) != 0
+  LibOwner.LocalFree(psd)
+  ok
+end
+
+def set_owner_only(path : String, inherit : String, with_bak : Bool) : Bool
+  sid = my_sid
+  return false if sid.empty?
+  sddl = wide("D:P(A;#{inherit};FA;;;#{sid})")
+  psd = Pointer(Void).new(0_u64)
+  return false if LibOwnerSec.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.to_unsafe, 1_u32, pointerof(psd), Pointer(UInt32).new(0_u64)) == 0
+  ok = LibOwnerSec.SetFileSecurityW(wide(path).to_unsafe, OWNER_PROTECTED_SET, psd) != 0
+  if with_bak
+    bak = wide(path + ".bak")
+    if LibOwner.GetFileAttributesW(bak.to_unsafe) != -1
+      ok = (LibOwnerSec.SetFileSecurityW(bak.to_unsafe, OWNER_PROTECTED_SET, psd) != 0) && ok
+    end
+  end
+  LibOwner.LocalFree(psd)
+  ok
+end
+
+# True when path, and its .bak when there is one, has the list owner_only makes: protected, with
+# one access entry, the user's. A file that is not there is not kept to the user.
+pub def owner_only?(path : String) : Bool
+  text = my_sid
+  return false if text.empty?
+  sid = Pointer(Void).new(0_u64)
+  return false if LibOwnerSec.ConvertStringSidToSidW(wide(text).to_unsafe, pointerof(sid)) == 0
+  ok = dacl_private_to?(path, sid)
+  bak = path + ".bak"
+  ok = ok && dacl_private_to?(bak, sid) if LibOwner.GetFileAttributesW(wide(bak).to_unsafe) != -1
+  LibOwner.LocalFree(sid)
+  ok
+end
+
+def dacl_private_to?(path : String, sid : Void*) : Bool
+  sd = Pointer(Void).new(0_u64)
+  dacl = Pointer(Void).new(0_u64)
+  nothing = Pointer(Void*).new(0_u64)
+  r = LibOwnerSec.GetNamedSecurityInfoW(wide(path).to_unsafe, SE_FILE_OBJECT, DACL_SECURITY_INFO, nothing, nothing, pointerof(dacl), nothing, pointerof(sd))
+  return false if r != 0_u32 || sd.address == 0_u64
+  ok = false
+  control = 0_u16
+  rev = 0_u32
+  if dacl.address != 0_u64 && LibOwnerSec.GetSecurityDescriptorControl(sd, pointerof(control), pointerof(rev)) != 0 && (control & CONTROL_DACL_PROTECTED) != 0_u16
+    info = Pointer(UInt8).malloc(16_u64)
+    if LibOwnerSec.GetAclInformation(dacl, info.as(Void*), 12_u32, ACL_SIZE_INFORMATION) != 0 && info.as(UInt32*).value == 1_u32
+      ace = Pointer(Void).new(0_u64)
+      if LibOwnerSec.GetAce(dacl, 0_u32, pointerof(ace)) != 0 && ace.address != 0_u64
+        bytes = ace.as(UInt8*)
+        # An access allowed entry (type 0) for the user: the SID follows the mask.
+        ok = bytes[0] == 0_u8 && LibOwnerSec.EqualSid(Pointer(Void).new(ace.address + 8_u64), sid) != 0
+      end
+    end
+  end
+  LibOwner.LocalFree(sd)
+  ok
+end

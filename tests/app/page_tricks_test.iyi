@@ -1,0 +1,224 @@
+# Pages that try to mislead or keep their visitor. Pages are served from a temporary folder as
+# https://gn.test/ and under a long host name (no network).
+# - An http address whose host is wider than the address box shows the end of the host, where the
+#   site's own name is, not the well-known name it starts with; the box's text stays the address.
+# - A page that adds 30 places to the tab's list as it loads is left by one Back. A page that adds two
+#   at once keeps its state when Back goes to the first of them: it is not loaded again.
+# - A page that hangs for good does not keep its tab: an address of the same site given to it opens, and
+#   Reload loads the page again. A leave question waits for the user however long it takes. (That a
+#   page whose next one is slow to come keeps its view is checked in dialogs_test.)
+# - A page that asks for the location again each time its card is dismissed is refused without a card
+#   from the third time on; it asks again after the user reloads it.
+# Prints `page_tricks ok` and exits 0, or the reason and 1.
+
+module tests/app/page_tricks_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/process::{Process}
+import std/random::{Random}
+import github.com/tuntii/kilim/kilim/testing::{RecordCanvas}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/app/native::{tick_ms}
+import src/app/shortcuts::{Command}
+import src/frame/palette::{ThemeChoice}
+import src/frame/site_permission_card::{CLICK_MS}
+import src/permissions/decisions::{DISMISS_MAX}
+import src/tabs/tab::{Tab}
+import src/tabs/tab_pages::{HANG_MS}
+import src/web/web_view::{WebView}
+import tests/support/page_click::{PageClick}
+
+HOST = "https://gn.test/"
+LONG = "accounts.bank.example." + "a" * 60 + "." + "b" * 60 + "." + "c" * 40 + ".evil.test"
+
+PAGES = [
+  {"plain.html", "<!doctype html><title>plain</title>"},
+  {"hang.html", "<!doctype html><title>hang</title><script>if (!sessionStorage.calm) addEventListener('load', () => setTimeout(() => { while (true) {} }, 500))</script>"},
+  {"ask.html", "<!doctype html><title>ask</title><style>html,body{margin:0;height:100%}button{width:100%;height:100%}</style><button>x</button><script>addEventListener('beforeunload', e => { e.preventDefault(); e.returnValue = '' })</script>"},
+  {"geo.html", "<!doctype html><title>geo</title><script>let n = 0; function ask() { navigator.geolocation.getCurrentPosition(() => {}, () => { document.title = 'no ' + ++n; setTimeout(ask, 50) }) } addEventListener('load', ask)</script>"},
+  {"trap.html", "<!doctype html><title>trap</title><script>for (let i = 0; i < 30; i++) history.pushState(i, '', '#t' + i)</script>"},
+  {"app.html", "<!doctype html><title>app</title><script>let loads = 0; function two() { loads = 7; history.pushState(1, '', '?list'); history.pushState(2, '', '?item') } addEventListener('popstate', () => { document.title = 'back with ' + loads + ' at ' + location.search })</script>"},
+]
+
+def fail(why : String) : NoReturn
+  puts "page_tricks FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def pump(bw : BrowserWindow, what : String, &cond : -> Bool) : Nil
+  start = tick_ms
+  until cond.call
+    fail("still waiting for #{what} after 30 s") if tick_ms - start > 30000
+    bw.window.step
+    sleep(10)
+  end
+end
+
+def settle(bw : BrowserWindow, ms : Int32) : Nil
+  start = tick_ms
+  while tick_ms - start < ms
+    bw.window.step
+    sleep(10)
+  end
+end
+
+def loaded(bw : BrowserWindow, t : Tab, title : String) : Nil
+  pump(bw, "tab #{t.id} titled #{title}") { t.title == title && !t.loading && t.last_nav_ok == true }
+end
+
+def tab_on(bw : BrowserWindow, url : String, title : String) : Tab
+  t = bw.new_tab(url)
+  loaded(bw, t, title)
+  t
+end
+
+# The texts the unfocused address box draws.
+def box_texts(bw : BrowserWindow) : Array(String)
+  c = RecordCanvas.new
+  bw.address_box.draw(c)
+  c.calls.select { |s| s.starts_with?("text ") }
+end
+
+def long_host(bw : BrowserWindow) : Nil
+  t = tab_on(bw, "http://#{LONG}/plain.html", "plain")
+  bw.window.ui.focus(nil)
+  drawn = box_texts(bw)
+  expect(drawn.size == 1, "the box draws #{drawn}")
+  expect(drawn[0].ends_with?(".evil.test") && drawn[0].includes?("http://…") && !drawn[0].includes?("bank"), "a long host is drawn as #{drawn[0]}")
+  expect(bw.address_text == "http://#{LONG}/plain.html", "the box's text became #{bw.address_text}")
+  bw.close_tab(t.id)
+  puts "a long http host shows its end"
+end
+
+def back_leaves(bw : BrowserWindow) : Nil
+  t = tab_on(bw, HOST + "plain.html?before", "plain")
+  bw.submit(HOST + "trap.html")
+  pump(bw, "the page's places") { t.title == "trap" && t.url.ends_with?("#t29") && t.can_back }
+  settle(bw, 500)
+  bw.command(Command::Back)
+  pump(bw, "Back to leave the page") { t.url == HOST + "plain.html?before" && t.title == "plain" }
+  expect(!t.can_back && t.can_forward, "after Back the tab has back #{t.can_back}, forward #{t.can_forward}")
+  bw.close_tab(t.id)
+  puts "one Back leaves a page that added 30 places"
+
+  t = tab_on(bw, HOST + "app.html", "app")
+  if p = t.page
+    p.run_script("two()") { |r| nil }
+  end
+  pump(bw, "the app's places") { t.url.ends_with?("?item") }
+  settle(bw, 300)
+  bw.command(Command::Back)
+  pump(bw, "the app at its first place") { t.title == "back with 7 at ?list" }
+  bw.close_tab(t.id)
+  puts "Back within a page that added two places at once keeps its state"
+end
+
+# Whether the page answers a script within ms.
+def answers?(bw : BrowserWindow, t : Tab, ms : Int32) : Bool
+  got = false
+  if p = t.page
+    p.run_script("1") { |r| got = true; nil }
+  end
+  start = tick_ms
+  until got || tick_ms - start > ms
+    bw.window.step
+    sleep(10)
+  end
+  got
+end
+
+def hang_ends(bw : BrowserWindow) : Nil
+  t = tab_on(bw, HOST + "hang.html", "hang")
+  settle(bw, 1000)
+  expect(!answers?(bw, t, 1000), "the page does not hang")
+  places = t.history.entries.size
+  bw.submit(HOST + "plain.html?after")
+  pump(bw, "an address given to a tab whose page hangs") { t.title == "plain" && !t.loading }
+  expect(t.url == HOST + "plain.html?after" && t.can_back && t.history.entries.size == places + 1, "the tab is at #{t.url} with #{t.history.entries.map { |e| e.url }}")
+  puts "an address opens in a tab whose page hangs"
+
+  bw.submit(HOST + "hang.html")
+  pump(bw, "the hanging page again") { t.title == "hang" }
+  settle(bw, 1500)
+  expect(!answers?(bw, t, 1000), "the page does not hang")
+  before = t.documents
+  bw.command(Command::Reload)
+  pump(bw, "Reload of a page that hangs") { t.documents > before && t.title == "hang" }
+  bw.close_tab(t.id)
+  puts "Reload works on a page that hangs"
+
+  # A page is silent too while its leave question is up.
+  a = tab_on(bw, HOST + "ask.html", "ask")
+  PageClick.click(bw, a)
+  view = a.page
+  bw.submit(HOST + "plain.html?asked")
+  pump(bw, "the leave question") { !a.dialogs.empty? }
+  settle(bw, HANG_MS + 4500)
+  expect(a.page == view && !a.dialogs.empty?, "the page with a leave question was made again")
+  a.dialogs[0].answer(false)
+  settle(bw, 300)
+  expect(a.page == view && a.title == "ask", "Stay left #{a.title}")
+  bw.close_tab(a.id)
+  pump(bw, "the leave question of the close") { !a.dialogs.empty? }
+  a.dialogs[0].answer(true)
+  pump(bw, "the tab to close") { bw.tabs.find(a.id).nil? }
+  puts "a leave question waits for the user"
+end
+
+def nag_ends(bw : BrowserWindow) : Nil
+  t = bw.new_tab(HOST + "geo.html")
+  DISMISS_MAX.times do |i|
+    pump(bw, "card #{i + 1} of the page that asks") { !bw.site_permission.nil? }
+    settle(bw, CLICK_MS.to_i32 + 100)
+    if card = bw.site_permission
+      card.escape
+    end
+    pump(bw, "card #{i + 1} to go") { bw.site_permission.nil? || i + 1 < DISMISS_MAX }
+  end
+  title = t.title
+  settle(bw, 1500)
+  expect(bw.site_permission.nil? && t.permissions.empty?, "the page asks again after #{DISMISS_MAX} dismissals")
+  expect(t.title != title && t.title.starts_with?("no "), "the page got no answer: #{t.title}")
+  bw.command(Command::Reload)
+  pump(bw, "a card after a reload") { !bw.site_permission.nil? }
+  bw.close_tab(t.id)
+  puts "a page dismissed #{DISMISS_MAX} times asks no more until it is reloaded"
+end
+
+def main : Int32
+  dir = File.join(Dir.tempdir, "goodnet-test-#{Random.rand(1_000_000_000)}")
+  pages = File.join(dir, "pages")
+  Dir.mkdir_p(pages)
+  PAGES.each { |p| File.write(File.join(pages, p[0]), p[1]) }
+  WebView.map_host("gn.test", pages)
+  WebView.map_host(LONG, pages)
+  app = GoodnetApp.new(File.join(dir, "data"), ThemeChoice::Dark, -> { false })
+  bw = app.open(HOST + "plain.html")
+  a = bw.active_tab
+  loaded(bw, a, "plain")
+
+  long_host(bw)
+  back_leaves(bw)
+  hang_ends(bw)
+  nag_ends(bw)
+
+  bw.window.after(15000) { fail("the window did not close"); nil }
+  bw.close_tab(a.id)
+  app.run
+  tries = 0
+  while Dir.exists?(dir) && tries < 40
+    Process.run("cmd.exe", ["/c", "rd", "/s", "/q", dir])
+    sleep(250) if Dir.exists?(dir)
+    tries += 1
+  end
+  puts "page_tricks ok"
+  0
+end
+
+exit main

@@ -1,0 +1,654 @@
+# A tab's own list of places, against a small simulator of the page engine's list (which
+# keeps one place per page it shows, a cap of 50, and reports what the shim reports: the
+# kind of each navigation, the same-document changes and the list read after each event).
+# - a list loaded from a file: Back is a Step to the entry before, whose commit moves the
+#   index and leaves nothing for the engine; a link after a step drops the entries after
+#   the index; once the engine holds the same places behind, Back is the engine's;
+# - a page's own history.go(-2) lands on the entry found once, and resyncs when found
+#   twice or not at all; a redirect on a step replaces the entry's address; the same
+#   address as the one shown replaces it; 25 places keep 20 and the one shown; a title
+#   goes to the entry shown; an engine reset keeps the entries;
+# - a form result is told as posted; a read that fails still moves the list;
+# - 10 000 random actions (link, redirect, replace, state changes, Back, Forward, a page's
+#   own go, reload) against the simulator and a plain list never leave the list, its index
+#   or its flags different.
+# Prints `tab_history ok` and exits 0, or the reason and 1.
+
+module tests/tabs/tab_history_test
+
+import std/random::{Random}
+import src/tabs/tab_history::{TabHistory, HistoryEntry, Move, MAX_ENTRIES, ENGINE_CAP}
+import src/web/web_view::{NavKind}
+
+def fail(why : String) : NoReturn
+  puts "tab_history FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def url(n : Int32) : String
+  "https://gn.test/p#{n}"
+end
+
+def shown(l : TabHistory) : String
+  e = l.current
+  e ? e.url : ""
+end
+
+def shown_title(l : TabHistory) : String
+  e = l.current
+  e ? e.title : ""
+end
+
+def shown_posted(l : TabHistory) : Bool
+  e = l.current
+  e ? e.posted : false
+end
+
+# The engine's list: an address and the document each place belongs to, and the index.
+class Engine
+  getter urls : Array(String)
+  getter docs : Array(Int32)
+  getter at : Int32 = 0
+  @next_doc : Int32 = 1
+
+  def initialize(first : String)
+    @urls = [first]
+    @docs = [0]
+  end
+
+  def push(address : String, same_document : Bool) : Nil
+    @urls = @urls[0, @at + 1]
+    @docs = @docs[0, @at + 1]
+    doc = same_document ? @docs[@at] : fresh
+    @urls << address
+    @docs << doc
+    if @urls.size > ENGINE_CAP
+      @urls.shift
+      @docs.shift
+    end
+    @at = @urls.size - 1
+  end
+
+  def replace(address : String, same_document : Bool) : Nil
+    @urls[@at] = address
+    @docs[@at] = fresh unless same_document
+  end
+
+  def fresh : Int32
+    @next_doc += 1
+    @next_doc
+  end
+
+  def move(n : Int32) : Nil
+    @at += n
+  end
+end
+
+# What the shim tells the tab's list for what the simulator does.
+class Rig
+  getter engine : Engine
+  getter list : TabHistory = TabHistory.new
+  # The list read after the next events fails (nil).
+  property blind : Bool = false
+  @id : Int32 = 0
+
+  def initialize(first : String)
+    @engine = Engine.new(first)
+    @id += 1
+    @list.nav_start(@id, NavKind::NewDocument, false)
+    @list.commit(@id, first, 0, [first])
+  end
+
+  def commit(kind : NavKind, address : String, posted : Bool = false) : Nil
+    @id += 1
+    @list.nav_start(@id, kind, posted)
+    @list.commit(@id, address, @engine.at, read)
+  end
+
+  def read : Array(String)?
+    @blind ? nil : @engine.urls.dup
+  end
+
+  # A link or Navigate: a new place, unless the address is the one shown, which replaces it.
+  def link(address : String, final : String = address, posted : Bool = false) : Nil
+    if @engine.urls[@engine.at] == final
+      @engine.replace(final, false)
+    else
+      @engine.push(final, false)
+    end
+    commit(NavKind::NewDocument, final, posted)
+  end
+
+  def replace_location(address : String) : Nil
+    @engine.replace(address, false)
+    commit(NavKind::NewDocument, address)
+  end
+
+  def reload : Nil
+    @engine.replace(@engine.urls[@engine.at], false)
+    commit(NavKind::Reload, @engine.urls[@engine.at])
+  end
+
+  def push_state(address : String) : Nil
+    @engine.push(address, true)
+    @list.same_document(address, @engine.at, read)
+  end
+
+  def replace_state(address : String) : Nil
+    @engine.replace(address, true)
+    @list.same_document(address, @engine.at, read)
+  end
+
+  # The engine's index moves by n places (the page's own go, or the engine's Back).
+  def go(n : Int32) : Bool
+    to = @engine.at + n
+    return false if n == 0 || to < 0 || to >= @engine.urls.size
+    same = @engine.docs[to] == @engine.docs[@engine.at]
+    @engine.move(n)
+    address = @engine.urls[@engine.at]
+    if !same
+      commit(NavKind::BackForward, address)
+    else
+      @list.same_document(address, @engine.at, read)
+    end
+    true
+  end
+
+  # A press of Back or Forward as the tab does it.
+  def press(back : Bool) : Move
+    move = @list.plan(back, @engine.at, read)
+    case move
+    when Move::Engine
+      go(back ? -1 : 1)
+    when Move::Step
+      if address = @list.step_target(back)
+        @list.step_from(@id)
+        link(address)
+      end
+    end
+    move
+  end
+
+  # A press that is a Step, with what else happens around its navigation: 0 as usual, 1 an
+  # older navigation ends before the Step commits, 2 the Step's navigation ends and commits
+  # nothing. True when the Step committed.
+  def press_step(back : Bool, how : Int32) : Bool
+    address = @list.step_target(back)
+    return false unless address
+    @list.step_from(@id)
+    if how == 2
+      @list.step_ended(@id + 1)
+      return false
+    end
+    @list.step_ended(@id) if how == 1
+    link(address)
+    true
+  end
+end
+
+def entries_of(list : TabHistory) : Array(String)
+  list.entries.map { |e| e.url }
+end
+
+# A list loaded from a file, five places with the last shown.
+def loaded(count : Int32, at : Int32) : TabHistory
+  h = TabHistory.new
+  h.load((0...count).map { |i| HistoryEntry.new(url(i), "T#{i}") }, at)
+  h
+end
+
+# A rig for a list loaded from a file: the engine knows the one place the page shows.
+def restored(h : TabHistory) : Rig
+  shown = shown(h)
+  rig = Rig.new(shown)
+  rig.list.load(h.entries, h.index)
+  rig.commit(NavKind::NewDocument, shown)
+  rig
+end
+
+def check_steps : Nil
+  h = loaded(5, 4)
+  expect(h.can_back? && !h.can_forward?, "a list of 5 at the last: back #{h.can_back?} forward #{h.can_forward?}")
+  rig = restored(h)
+  l = rig.list
+  expect(l.index == 4 && entries_of(l).size == 5, "the first commit of a loaded list changed it: index #{l.index}, #{entries_of(l).size} entries")
+  expect(l.plan(true, rig.engine.at, rig.engine.urls) == Move::Step, "back at the engine's first place was not a Step")
+  expect(l.step_target(true) == url(3), "the Step target was #{l.step_target(true).inspect}")
+  l.step_from(0)
+  rig.link(url(3))
+  expect(l.index == 3 && l.entries.size == 5, "after the Step the index is #{l.index}, #{l.entries.size} entries")
+  expect(l.can_back? && l.can_forward?, "after the Step back #{l.can_back?} forward #{l.can_forward?}")
+  expect(l.plan(false, rig.engine.at, rig.engine.urls) == Move::Step && l.step_target(false) == url(4), "forward after a Step was not a Step to the next entry")
+  expect(l.step == 1, "forward from the middle did not wait for a Step")
+  l.step_from(7)
+  l.step_ended(7)
+  expect(l.step == 1, "a navigation that started before the Step ended it")
+  l.step_ended(8)
+  expect(l.step == 0, "a Step that ended with its navigation stayed")
+  # A link after a step drops what was ahead.
+  rig.link(url(30))
+  expect(entries_of(l) == [url(0), url(1), url(2), url(3), url(30)] && l.index == 4, "a link after a step kept #{entries_of(l)} at #{l.index}")
+  expect(l.plan(true, rig.engine.at, rig.engine.urls) == Move::Engine, "back with the engine holding the place behind was not the engine's")
+  rig.go(-1)
+  expect(l.index == 3 && l.can_forward?, "the engine's Back left the index at #{l.index}")
+  # Two engine steps back from the third place on.
+  rig = Rig.new(url(0))
+  [1, 2, 3].each { |n| rig.link(url(n)) }
+  expect(rig.press(true) == Move::Engine && rig.press(true) == Move::Engine, "two Backs of engine entries were not the engine's")
+  expect(rig.list.index == 1 && rig.engine.at == 1, "two engine Backs ended at #{rig.list.index} / #{rig.engine.at}")
+  expect(rig.press(false) == Move::Engine && rig.list.index == 2, "Forward by the engine ended at #{rig.list.index}")
+  puts "steps: Back from a loaded list is a Step, then the engine's; a link after a step drops the entries ahead"
+end
+
+def check_go : Nil
+  # A page's own history.go(-2): the entry found once.
+  rig = Rig.new(url(0))
+  [1, 2, 3].each { |n| rig.link(url(n)) }
+  rig.go(-2)
+  expect(rig.list.index == 1, "go(-2) landed at #{rig.list.index}")
+  # Found twice: nothing tells which, so the address is a new place.
+  h = TabHistory.new
+  h.load([url(0), url(1), url(2), url(0)].map { |a| HistoryEntry.new(a) }, 3)
+  rig = restored(h)
+  rig.press(true)
+  rig.press(true)
+  expect(rig.list.index == 1, "two Steps back ended at #{rig.list.index}")
+  rig.go(-2)
+  expect(rig.list.index == 2 && entries_of(rig.list) == [url(0), url(1), url(0)], "go(-2) with the address found twice left #{entries_of(rig.list)} at #{rig.list.index}")
+  # Not found: an address the list never named.
+  h = loaded(4, 3)
+  rig = restored(h)
+  rig.link(url(40))
+  rig.link(url(41))
+  rig.go(-1)
+  expect(shown(rig.list) == url(40), "go(-1) landed at #{shown(rig.list)}")
+  puts "go: a page's own history.go lands on the entry found once"
+end
+
+def check_replaces : Nil
+  rig = restored(loaded(3, 2))
+  l = rig.list
+  # A redirect on a step replaces the entry's address.
+  expect(l.plan(true, rig.engine.at, rig.engine.urls) == Move::Step, "back was not a Step")
+  l.step_from(0)
+  rig.link(url(1), "https://gn.test/moved")
+  expect(l.index == 1 && shown(l) == "https://gn.test/moved", "a redirected Step left #{shown(l)} at #{l.index}")
+  # The same address as the one shown replaces it.
+  count = l.entries.size
+  rig.link("https://gn.test/moved")
+  expect(l.entries.size == count && l.index == 1, "the same address added an entry")
+  rig.reload
+  expect(l.entries.size == count && l.index == 1, "a reload added an entry or moved the index")
+  rig.replace_location(url(60))
+  expect(l.entries.size == count && shown(l) == url(60), "location.replace changed #{l.entries.size} entries")
+  # A title goes to the entry shown.
+  l.retitle("New title")
+  expect(shown_title(l) == "New title" && l.entries[0].title == "T0", "the title went to #{l.entries.map { |e| e.title }}")
+  # An engine reset keeps the entries.
+  l.engine_reset
+  expect(l.entries.size == count && l.ec == -1, "an engine reset changed the entries or kept the engine index")
+  # 25 places keep 20 and the one shown.
+  rig = Rig.new(url(0))
+  25.times { |i| rig.link(url(i + 1)) }
+  l = rig.list
+  expect(l.entries.size == MAX_ENTRIES && shown(l) == url(25) && l.index == MAX_ENTRIES - 1, "25 places kept #{l.entries.size}, shown #{shown(l)}")
+  puts "replaces: a redirect, the same address, a reload and location.replace keep the count; 25 places keep #{MAX_ENTRIES}"
+end
+
+def check_posted_and_failed : Nil
+  rig = Rig.new(url(0))
+  rig.link(url(1))
+  rig.link(url(2), posted: true)
+  l = rig.list
+  expect(shown_posted(l) && !l.entries[1].posted, "the form result was not told as posted")
+  # A read that fails: the list still moves by what the kind and the address say.
+  l2 = loaded(3, 2)
+  l2.nav_start(7, NavKind::NewDocument, false)
+  l2.commit(7, url(70), 0, nil)
+  expect(l2.entries.size == 4 && shown(l2) == url(70), "a commit with no list did not push: #{entries_of(l2)}")
+  l2.nav_start(8, NavKind::BackForward, false)
+  l2.commit(8, url(1), 0, nil)
+  expect(l2.index == 1, "a back commit with no list went to #{l2.index}")
+  expect(l2.plan(true, 0, nil) == Move::Step, "a press with no list was not a Step")
+  puts "posted: a form result is marked; no list read: the list still moves"
+end
+
+def check_races : Nil
+  # A navigation that started before the press and commits first is not the Step.
+  rig = restored(loaded(5, 4))
+  l = rig.list
+  expect(l.plan(true, rig.engine.at, rig.engine.urls) == Move::Step, "back was not a Step")
+  l.step_from(100)
+  rig.engine.push(url(80), false)
+  l.nav_start(50, NavKind::NewDocument, false)
+  l.commit(50, url(80), rig.engine.at, rig.engine.urls.dup)
+  expect(l.entries.size == 6 && shown(l) == url(80) && l.index == 5 && l.step == -1, "an older navigation committed as the Step: #{entries_of(l)}, step #{l.step}")
+  # A Step whose navigation could not start is over.
+  l.step_failed
+  expect(l.step == 0, "a Step that did not start stayed")
+  # A redirect starts its id again: the first kind and the post stay.
+  rig = Rig.new(url(0))
+  [1, 2, 3].each { |n| rig.link(url(n)) }
+  l = rig.list
+  rig.engine.move(-1)
+  l.nav_start(30, NavKind::BackForward, false)
+  l.nav_start(30, NavKind::NewDocument, false)
+  l.commit(30, url(2), rig.engine.at, rig.engine.urls.dup)
+  expect(l.index == 2 && l.entries.size == 4, "a redirected Back left #{entries_of(l)} at #{l.index}")
+  l.nav_start(31, NavKind::NewDocument, true)
+  l.nav_start(31, NavKind::NewDocument, false)
+  expect(l.posted?(31), "a redirect cleared the post")
+  # A move back that is not told as one is still a move.
+  rig.engine.move(-1)
+  l.nav_start(32, NavKind::NewDocument, false)
+  l.commit(32, url(1), rig.engine.at, rig.engine.urls.dup)
+  expect(l.index == 1 && l.entries.size == 4, "a move back of a new document left #{entries_of(l)} at #{l.index}")
+  # A form result stays marked through a wake, a Step onto it, and a replace.
+  h = TabHistory.new
+  h.load([HistoryEntry.new(url(0)), HistoryEntry.new(url(1), "", true)], 1)
+  rig = restored(h)
+  expect(rig.list.entries[1].posted, "a wake of a form result cleared the mark")
+  rig = Rig.new(url(0))
+  rig.link(url(1), posted: true)
+  rig.link(url(2))
+  expect(rig.press(true) == Move::Step, "Back onto a form result was the engine's")
+  expect(shown(rig.list) == url(1) && shown_posted(rig.list), "a Step onto a form result left it #{shown_posted(rig.list) ? "marked" : "unmarked"}")
+  rig.replace_location(url(1))
+  expect(shown_posted(rig.list), "a replace with the same address cleared the mark")
+  puts "races: an older navigation is not the Step; a redirect keeps its kind; a form result stays marked"
+end
+
+def check_blind_reads : Nil
+  # A push whose read failed, then location.replace.
+  rig = Rig.new(url(0))
+  rig.link(url(1))
+  rig.blind = true
+  rig.link(url(2))
+  rig.blind = false
+  rig.replace_location(url(3))
+  expect(entries_of(rig.list) == [url(0), url(1), url(3)] && rig.list.index == 2, "a failed push then location.replace left #{entries_of(rig.list)}")
+  # A Back whose read failed, then a link.
+  rig = restored(loaded(5, 4))
+  rig.blind = true
+  expect(rig.press(true) == Move::Step, "a press with no list was not a Step")
+  rig.blind = false
+  rig.replace_location(url(51))
+  expect(entries_of(rig.list) == [url(0), url(1), url(2), url(51), url(4)] && rig.list.index == 3, "a failed Back then location.replace left #{entries_of(rig.list)} at #{rig.list.index}")
+  rig.link(url(52))
+  expect(entries_of(rig.list) == [url(0), url(1), url(2), url(51), url(52)] && rig.list.index == 4, "a link after it left #{entries_of(rig.list)}")
+  puts "blind: a failed read still moves the engine's index by what was applied"
+end
+
+# Places a page adds before the list is read: the events come after all of them.
+def push_many(rig : Rig, addresses : Array(String)) : Nil
+  addresses.each { |a| rig.engine.push(a, true) }
+  addresses.each { |a| rig.list.same_document(a, rig.engine.at, rig.engine.urls.dup) }
+end
+
+def check_many : Nil
+  # Two places at once are two places, and Back is the engine's, so the page keeps its state.
+  rig = Rig.new(url(0))
+  rig.link(url(1))
+  push_many(rig, [url(1) + "?a", url(1) + "?b"])
+  l = rig.list
+  expect(entries_of(l) == [url(0), url(1), url(1) + "?a", url(1) + "?b"] && l.index == 3, "two places at once left #{entries_of(l)} at #{l.index}")
+  expect(rig.press(true) == Move::Engine && shown(l) == url(1) + "?a", "Back after two places at once went to #{shown(l)}")
+  # A page that adds 30 is one place, and one Back leaves it; Forward comes back to it.
+  [30, 200].each do |n|
+    rig = Rig.new(url(0))
+    rig.link(url(1))
+    push_many(rig, (0...n).map { |i| url(1) + "?t#{i}" })
+    l = rig.list
+    expect(entries_of(l) == [url(0), url(1), url(1) + "?t#{n - 1}"], "#{n} places at once left #{entries_of(l)}")
+    l.retitle("trap")
+    expect(rig.press(true) == Move::Step && shown(l) == url(0) && l.index == 0 && !l.can_back?, "one Back from #{n} places at once went to #{shown(l)} at #{l.index}")
+    expect(l.can_forward? && l.entries.size == 3, "Back from #{n} places at once left #{entries_of(l)}")
+    rig.press(false)
+    expect(shown(l) == url(1), "Forward after it went to #{shown(l)}")
+  end
+  # With nothing but the page behind there is no place to leave to: Back goes one place.
+  rig = Rig.new(url(1))
+  push_many(rig, (0...30).map { |i| url(1) + "#t#{i}" })
+  expect(rig.press(true) == Move::Step && shown(rig.list) == url(1), "Back with the page alone behind went to #{shown(rig.list)}")
+  puts "many: a few places at once are places of the tab; 30 and 200 are one, and one Back leaves the page"
+end
+
+# A plain browser list: what the user expects Back and Forward to do.
+class Oracle
+  getter urls : Array(String)
+  getter at : Int32 = 0
+
+  def initialize(first : String)
+    @urls = [first]
+  end
+
+  def push(address : String) : Nil
+    @urls = @urls[0, @at + 1]
+    @urls << address
+    @at = @urls.size - 1
+    while @urls.size > MAX_ENTRIES
+      @urls.shift
+      @at -= 1
+    end
+  end
+
+  def replace(address : String) : Nil
+    @urls[@at] = address
+  end
+
+  def load(from : TabHistory) : Nil
+    @urls = entries_of(from)
+    @at = from.index
+  end
+
+  def move(d : Int32) : Nil
+    @at += d
+  end
+end
+
+def fuzz(seed : Int32, sequences : Int32, steps : Int32, pool : Int32) : Tuple(Int32, Int32)
+  rng = Random.new(seed)
+  fresh = 1000
+  resets = 0
+  sequences.times do |s|
+    first = pool > 0 ? url(rng.rand(pool)) : url(fresh += 1)
+    rig = Rig.new(first)
+    o = Oracle.new(first)
+    pick = -> {
+      if pool > 0
+        url(rng.rand(pool))
+      else
+        fresh += 1
+        url(fresh)
+      end
+    }
+    steps.times do |k|
+      what = ""
+      case rng.rand(10)
+      when 0, 1
+        a = pick.call
+        what = "link #{a}"
+        if o.urls[o.at] == a
+          o.replace(a)
+        else
+          o.push(a)
+        end
+        rig.link(a)
+      when 2
+        a = pick.call
+        final = pick.call
+        what = "redirect #{a} to #{final}"
+        if o.urls[o.at] == final
+          o.replace(final)
+        else
+          o.push(final)
+        end
+        rig.link(a, final)
+      when 3
+        a = pick.call
+        what = "location.replace #{a}"
+        o.replace(a)
+        rig.replace_location(a)
+      when 4
+        what = "reload"
+        rig.reload
+      when 5
+        a = pick.call
+        next if a == rig.engine.urls[rig.engine.at]
+        what = "pushState #{a}"
+        o.push(a)
+        rig.push_state(a)
+      when 6
+        a = pick.call
+        next if a == rig.engine.urls[rig.engine.at]
+        what = "replaceState #{a}"
+        o.replace(a)
+        rig.replace_state(a)
+      when 7, 8
+        back = rng.rand(2) == 0
+        what = "press #{back ? "back" : "forward"}"
+        ok = back ? rig.list.can_back? : rig.list.can_forward?
+        expect(ok == (back ? o.at > 0 : o.at + 1 < o.urls.size), "seed #{seed} seq #{s} step #{k}: can_#{back ? "back" : "forward"} is #{ok}, a plain list says #{back ? o.at > 0 : o.at + 1 < o.urls.size}")
+        next unless ok
+        o.move(back ? -1 : 1)
+        rig.press(back)
+      else
+        n = rng.rand(7) - 3
+        to = rig.engine.at + n
+        what = "history.go(#{n})"
+        landed = rig.go(n)
+        if landed
+          if o.at + n >= 0 && o.at + n < o.urls.size && o.urls[o.at + n] == rig.engine.urls[to]
+            o.move(n)
+          else
+            resets += 1
+            o.load(rig.list)
+          end
+        end
+      end
+      same = entries_of(rig.list) == o.urls && rig.list.index == o.at
+      unless same
+        resets += 1
+        if rig.engine.urls.size < ENGINE_CAP - 1
+          fail("seed #{seed} sequence #{s} step #{k} (#{what}): list #{entries_of(rig.list)} at #{rig.list.index}, plain list #{o.urls} at #{o.at}")
+        end
+        o.load(rig.list)
+      end
+      expect(rig.list.can_back? == (o.at > 0) && rig.list.can_forward? == (o.at + 1 < o.urls.size), "seed #{seed} sequence #{s} step #{k}: the flags differ")
+    end
+  end
+  {sequences * steps, resets}
+end
+
+def check_fuzz : Nil
+  total = 0
+  resets = 0
+  [{777, 0}, {778, 3}, {779, 0}].each do |seed, pool|
+    n, r = fuzz(seed, 120, 30, pool)
+    total += n
+    resets += r
+  end
+  expect(total >= 10000, "only #{total} actions")
+  puts "fuzz: #{total} actions against the engine's list and a plain list, 0 differences (#{resets} lists taken from the model after a go over unnamed places)"
+end
+
+# Random actions from a list taken from a file (3 to 5 places, an engine that knows one),
+# where reads fail, a Step ends with no commit and an older navigation ends before it.
+def restored_fuzz(seed : Int32, sequences : Int32, steps : Int32) : Tuple(Int32, Int32, Int32)
+  rng = Random.new(seed)
+  fresh = 1000
+  step_presses = 0
+  engine_presses = 0
+  blind_events = 0
+  sequences.times do |s|
+    size = 3 + rng.rand(3)
+    h = loaded(size, rng.rand(size))
+    rig = restored(h)
+    o = Oracle.new(shown(h))
+    o.load(rig.list)
+    steps.times do |k|
+      what = ""
+      blind = rng.rand(3) == 0
+      rig.blind = blind
+      case rng.rand(8)
+      when 0, 1
+        fresh += 1
+        a = url(fresh)
+        what = "link #{a}"
+        o.push(a)
+        rig.link(a)
+      when 2
+        what = "reload"
+        rig.reload
+      when 3
+        fresh += 1
+        a = url(fresh)
+        what = "pushState #{a}"
+        o.push(a)
+        rig.push_state(a)
+      else
+        back = rng.rand(2) == 0
+        what = "press #{back ? "back" : "forward"}"
+        ok = back ? rig.list.can_back? : rig.list.can_forward?
+        expect(ok == (back ? o.at > 0 : o.at + 1 < o.urls.size), "seed #{seed} seq #{s} step #{k}: the flags differ before #{what}")
+        if ok
+          how = rng.rand(3)
+          move = rig.list.plan(back, rig.engine.at, rig.read)
+          case move
+          when Move::Engine
+            engine_presses += 1
+            o.move(back ? -1 : 1)
+            rig.go(back ? -1 : 1)
+          when Move::Step
+            if rig.press_step(back, how)
+              step_presses += 1
+              o.move(back ? -1 : 1)
+            end
+          end
+        end
+      end
+      blind_events += 1 if blind
+      rig.blind = false
+      unless entries_of(rig.list) == o.urls && rig.list.index == o.at
+        fail("seed #{seed} sequence #{s} step #{k} (#{what}#{blind ? ", read failed" : ""}): list #{entries_of(rig.list)} at #{rig.list.index}, plain list #{o.urls} at #{o.at}")
+      end
+    end
+  end
+  {step_presses, engine_presses, blind_events}
+end
+
+def check_restored_fuzz : Nil
+  steps = 0
+  engine = 0
+  blind = 0
+  [901, 902, 903].each do |seed|
+    a, b, c = restored_fuzz(seed, 120, 12)
+    steps += a
+    engine += b
+    blind += c
+  end
+  expect(steps > 0, "no Step happened")
+  expect(engine > 0, "no engine step happened")
+  expect(blind > 0, "no read failed")
+  puts "restored fuzz: #{steps} Steps, #{engine} engine steps, #{blind} failed reads, 0 differences"
+end
+
+def main : Int32
+  check_steps
+  check_go
+  check_replaces
+  check_posted_and_failed
+  check_races
+  check_blind_reads
+  check_many
+  check_fuzz
+  check_restored_fuzz
+  puts "tab_history ok"
+  0
+end
+
+exit main

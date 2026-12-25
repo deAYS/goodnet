@@ -1,0 +1,147 @@
+# What goodnet keeps of an extension: an installed test extension writes its own
+# storage word in the normal profile's page, and no file of goodnet's holds that word: not the extensions
+# folder, its index, its backup, its packages' names, nor the settings file; a removed extension leaves no word
+# in those files either; and an extension with every website's access reads a local page only after the user
+# allows it (its card lists all websites). The scans have controls, so they can fail: the index and the settings
+# file are found to hold their own text. The engine's profile folder is not goodnet's and is not scanned. Runs with
+# a temporary folder, a local page served as gn.test and the scripted Store download (no network). Prints
+# `extension privacy ok` and exits 0, or the reason and 1.
+
+module tests/extensions/privacy_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import github.com/tuntii/kilim
+import src/app/native::{tick_ms}
+import src/app/extensions_host::{ExtensionsHost}
+import src/extensions/store::{ExtensionStore}
+import src/extensions/index::{ExtRecord}
+import src/extensions/install_note::{InstallNote}
+import src/extensions/manifest::{ManifestInfo}
+import src/extensions/permission_lines::{permission_lines, ALL_SITES_LINE}
+import src/web/shim::{hwnd_of}
+import src/web/web_view::{WebEnv, WebView}
+import src/web/extension_shim::{CrxPackage}
+import tests/support/extension_rig::{make_env, developer_id, record_of, StepQueue}
+import tests/support/mark_extension::{package_marked, loaded, mark_of, run, MARKED, UNMARKED}
+import tests/support/record_rig::{files_holding}
+import tests/support/fetch_seams::{reset_fetch, answer_redirect, answer_body}
+import tests/support/session_rig::{temp_folder, remove_folder}
+import tests/support/store_rig::{expect, wait}
+
+# The word the extension's storage holds: built from character codes in the extension's script (see mark_extension).
+STORAGE_WORD = "GN-EXT-MARK"
+STORAGE_VALUE = "\"GN-EXT-MARK\""
+# The Store's download address the scripted answer stands for (the same one the install tests use).
+STORE_URL = "https://clients2.googleusercontent.com/crx/blobs/tok/pkg.crx"
+MARKED_PAGE = "https://gn.test/page.html"
+BANK_PAGE = "https://gn.test/bank.html"
+SETTINGS_WORD = "settings-privacy-mark"
+
+def new_view(win : Kilim::Window::Window, env : WebEnv) : WebView
+  views = [] of WebView
+  WebView.create(env, hwnd_of(win)) do |v|
+    views << v if v
+    nil
+  end
+  expect(wait(20000) { !views.empty? }, "no view")
+  views[0]
+end
+
+# Fails with the files that hold the word, when any do.
+def clean(folder : String, word : String, what : String) : Nil
+  found = files_holding(folder, word)
+  expect(found.empty?, "#{word} is in #{what}: #{found}")
+end
+
+def main : Int32
+  win = Kilim.window("extension_privacy_test", 900, 700, Kilim.column)
+  dir = temp_folder("ext-privacy")
+  pages = File.join(dir, "pages")
+  Dir.mkdir_p(pages)
+  File.write(File.join(pages, "page.html"), "<!doctype html><title>page</title><p>page</p>")
+  File.write(File.join(pages, "bank.html"), "<!doctype html><title>bank</title><p>Account 1234</p>")
+  WebView.map_host("gn.test", pages)
+
+  # What goodnet keeps besides the extensions folder: the settings file, with a word of its own as a control.
+  keep = File.join(dir, "keep")
+  Dir.mkdir_p(keep)
+  File.write(File.join(keep, "settings.json"), "{\"note\":\"#{SETTINGS_WORD}\"}")
+
+  root = File.join(dir, "extensions")
+  id = developer_id(0)
+  made = ExtensionStore.new(root).install_bytes(package_marked(0, "Mark", "1.0.0"), id)
+  expect(made.is_a?(ExtRecord), "the test package is refused: #{made}")
+
+  env = make_env(File.join(dir, "profile"), true)
+  queue = StepQueue.new
+  host = ExtensionsHost.new(env, root, ->(ms : Int32, f : Proc(Nil)) { queue.later(ms, f); nil }, -> { tick_ms })
+  host.start
+  expect(wait(60000) { queue.run_due; host.finished? }, "the start did not finish")
+  expect(host.loaded == [id], "the start loaded #{host.loaded}, not the test extension: #{host.lines}")
+
+  # The extension writes its storage in the page; the page holds it, and goodnet's files do not.
+  win_view = new_view(win, env)
+  expect(win_view.navigate(MARKED_PAGE), "the page did not start")
+  loaded(win_view, "the page")
+  expect(mark_of(win_view) == MARKED, "the extension did not run on the page")
+  expect(run(win_view, "localStorage.getItem('gnext')") == STORAGE_VALUE, "the extension did not write its storage")
+  puts "the extension wrote its storage in the normal profile"
+
+  # Controls: the index holds the extension's ID, and the settings file holds its word.
+  expect(files_holding(root, id).any? { |p| p.ends_with?("index.json") }, "the scan does not see the index")
+  expect(files_holding(keep, SETTINGS_WORD).size == 1, "the scan does not see the settings file")
+
+  # The storage word is in none of goodnet's files: the folder, the index and its backup, the packages' names.
+  clean(root, STORAGE_WORD, "the extensions folder")
+  clean(keep, STORAGE_WORD, "the settings file")
+  expect(Dir.children(File.join(root, "packages")).none? { |n| n.includes?(STORAGE_WORD) }, "a package's name holds the word")
+  puts "no file of goodnet's holds the extension's storage word"
+
+  # A removed extension leaves no trace in those files either.
+  removed = [] of Bool
+  host.remove_extension(id, ->(ok : Bool) { removed << ok; nil })
+  expect(wait(60000) { queue.run_due; !removed.empty? }, "the removal did not answer")
+  expect(removed == [true], "the removal said #{removed}")
+  expect(record_of(root, id).nil?, "the removed record is still in the index")
+  clean(root, STORAGE_WORD, "the extensions folder after the removal")
+  puts "a removed extension leaves no storage word in the folder, the index, its backup or the packages"
+
+  # An extension with access to every website reads a page only after Allow. Its card lists all websites.
+  allowed_id = developer_id(1)
+  package = package_marked(1, "Allow", "1.0.0")
+  reset_fetch
+  answer_redirect(STORE_URL)
+  answer_body(package)
+  asked = [] of ManifestInfo
+  notes = [] of String
+  ask = ->(pkg : CrxPackage, info : ManifestInfo) { asked << info; nil }
+  line = host.install(allowed_id, ->(n : InstallNote) { notes << n.text; nil }, ask)
+  expect(line.nil?, "the install did not start: #{line}")
+  expect(wait(60000) { queue.run_due; !asked.empty? }, "no permission card: #{notes}")
+  lines = permission_lines(asked[0])
+  expect(lines.includes?(ALL_SITES_LINE), "the card does not list all websites: #{lines}")
+  expect(!host.loaded.includes?(allowed_id), "the extension loaded before Allow")
+  expect(win_view.navigate(BANK_PAGE), "the bank page did not start")
+  loaded(win_view, "the bank page")
+  expect(mark_of(win_view) == UNMARKED, "the bank page was read before Allow")
+
+  added = [] of String
+  host.add_held(->(text : String, ok : Bool) { added << text; nil })
+  expect(wait(60000) { queue.run_due; !added.empty? }, "the add did not finish")
+  expect(wait(60000) { queue.run_due; host.loaded.includes?(allowed_id) }, "the extension did not load after Allow")
+  wait(3000) { queue.run_due; false }
+  expect(win_view.navigate(BANK_PAGE), "the bank page did not start after Allow")
+  loaded(win_view, "the bank page after Allow")
+  expect(mark_of(win_view) == MARKED, "the bank page was not read after Allow")
+  puts "the all-websites extension reads the bank page only after Allow"
+
+  clean(root, STORAGE_WORD, "the extensions folder at the end")
+  win_view.close
+  env.release
+  remove_folder(dir)
+  puts "extension privacy ok"
+  0
+end
+
+exit main

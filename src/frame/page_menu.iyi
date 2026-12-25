@@ -1,0 +1,616 @@
+# The page's own menu, opened by a right click on a page or by the menu key and Shift+F10: rows for the
+# link, video, image, selection or editable field under the pointer, then the page's navigation, save and
+# print. A row WebView2 runs is answered with its command; a row goodnet runs (a new tab, a private window,
+# a search, a bookmark) closes the menu with no command and then does its action. A label is goodnet's own
+# text. Words of the page stand only where its selected text is quoted, made plain and cut (plain_words).
+# A letter key goes to the next row that starts with it.
+
+module src/frame/page_menu
+
+import std/unicode::{Unicode}
+import github.com/tuntii/kilim/kilim/geom::{Rect, Size}
+import github.com/tuntii/kilim/kilim/canvas::{Canvas}
+import github.com/tuntii/kilim/kilim/widget::{Widget, Context}
+import github.com/tuntii/kilim/kilim/box::{Box, Axis}
+import github.com/tuntii/kilim/kilim/event::*
+import github.com/tuntii/kilim/kilim/popup::{Popup}
+import github.com/tuntii/kilim/kilim/theme::{Theme}
+import github.com/tuntii/kilim/kilim/win_window::{WinWindow}
+import src/frame/hover::{HoverFade}
+import src/frame/palette::{chosen_theme}
+import src/app/shortcuts::{Command, key_text}
+import src/frame/main_menu::{MenuMotion, MenuSeparator, menu_width, press, draw_highlight, tick_shape, ROW_RADIUS, ROW_BLEED, MENU_PAD, SHORTCUT_GAP, TICK_STROKE}
+import src/frame/text_fit::{fit_text, ELLIPSIS}
+import src/frame/ui_size::{UiSize}
+import src/nav/clean_link::{clean_link}
+import src/nav/url_input::{host_part}
+import src/nav/url_parts::{host_of, userinfo?}
+import src/store/bookmarks::{bookmark_url?}
+import src/store/tlds::{top_level?}
+import src/web/page_context::{PageContext, MenuItem}
+
+# What goodnet runs for a row of the menu (the menu answers WebView2 for the rest).
+pub enum PageAction
+  # The link in a new background tab, right of the page's tab.
+  LinkTab
+  # The link beside the page: in the other one of two, or in a new tab that is shown next to it.
+  LinkBeside
+  # The link on a card over the page.
+  LinkPeek
+  # The link in a new window of the page's kind.
+  LinkWindow
+  # The link in a private window.
+  LinkPrivate
+  # The link's address without its trackers, on the clipboard.
+  CleanLink
+  # The image, video or sound in a new background tab.
+  SourceTab
+  # A search with the picture under the pointer, in a new tab.
+  SearchImage
+  # A link to the selected text on the clipboard.
+  TextLink
+  # The page's source in a new tab.
+  Source
+  # The frame under the pointer in a new background tab.
+  FrameTab
+  # A search for the selected text with the chosen engine.
+  Search
+  # The address the selected text is, in a new tab.
+  GoTo
+  # The misspelled word gives way to the one chosen.
+  Spelling
+  Back
+  Forward
+  Reload
+  # The page is bookmarked, or its bookmark's card opens.
+  Bookmark
+  # The page's address as a QR code.
+  ShowCode
+  # The part of the page under the pointer goes on this site (src/frame/hide_bar).
+  HidePart
+  # The page is marked, so that goodnet tells what is new on it, or no longer (src/frame/news_card).
+  TellNews
+end
+
+# What the menu needs to know of the tab and its window, besides what the page reported.
+pub class PageFacts
+  # The address of the page the tab shows; a PDF's page reports its viewer's instead.
+  property address : String = ""
+  property can_back : Bool = false
+  property can_forward : Bool = false
+  property private_window : Bool = false
+  property bookmarked : Bool = false
+  # Whether parts of the page can be hidden (Tab#hideable?).
+  property hideable : Bool = false
+  # What "Tell me what is new here" is called for the page now, "" where it is not offered.
+  property news : String = ""
+  # There is room beside the page for another one, or one stands there.
+  property beside : Bool = false
+  # A link can be peeked at over it.
+  property peek : Bool = false
+  # The words offered for a misspelled one.
+  property spelling : Proc(String, Array(String)) = ->(word : String) { [] of String }
+end
+
+# A row's label starts this far in, and its right side keeps the same gap.
+LABEL_X = 12_f32
+# A row is never wider than this; a longer label is cut with an ellipsis.
+pub ROW_W_MAX = 380_f32
+# The most characters of a selection the search row shows; a longer one is cut, with an ellipsis.
+pub SEARCH_LABEL_CHARS = 32
+SEARCH_HEAD = "Search the web for \""
+# The most of a selection that is looked at for the menu, in characters.
+WORDS_MAX = 512
+# The most marks a letter keeps over and under it: more would paint over the rows beside it.
+MARKS_MAX = 2
+# The most words offered for a misspelled one.
+pub SUGGESTIONS_MAX = 4
+# WebView2's kinds for a check box and a separator (COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND).
+CHECK_KIND = 1
+SEPARATOR_KIND = 3
+# The targets of a menu (COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND).
+AUDIO_TARGET = 3
+VIDEO_TARGET = 4
+
+# The page's words as the menu may show them: one line, no control characters and none that show nothing or
+# turn the text around them (goodnet's own words of the row too), and no towers of marks.
+pub def plain_words(text : String) : String
+  seen = 0
+  marks = 0
+  gap = false
+  String.build do |b|
+    text.each_char do |ch|
+      o = ch.ord
+      if ch.whitespace? || o < 0x20 || (o >= 0x7F && o <= 0x9F) || o == 0x2028 || o == 0x2029 || o == 0x3164 || o == 0xFFA0
+        gap = seen > 0
+        next
+      end
+      next if unseen?(o)
+      if mark?(o)
+        marks += 1
+        next if marks > MARKS_MAX
+      else
+        marks = 0
+      end
+      break if seen >= WORDS_MAX
+      b << ' ' if gap
+      gap = false
+      b << ch
+      seen += 1
+    end
+  end
+end
+
+# A character that shows nothing itself: direction marks, zero widths, fillers, tags. The joiner (200D) and
+# the emoji selector (FE0F) stay, as an emoji is made of them.
+def unseen?(o : Int32) : Bool
+  o == 0xAD || o == 0x34F || o == 0x61C || o == 0x115F || o == 0x1160 || (o >= 0x17B4 && o <= 0x17B5) || (o >= 0x180B && o <= 0x180F) ||
+    (o >= 0x200B && o <= 0x200C) || (o >= 0x200E && o <= 0x200F) || (o >= 0x202A && o <= 0x202E) || (o >= 0x2060 && o <= 0x206F) ||
+    o == 0xFEFF || (o >= 0xFFF0 && o <= 0xFFFB) || (o >= 0xE0000 && o <= 0xE0FFF)
+end
+
+def mark?(o : Int32) : Bool
+  (o >= 0x300 && o <= 0x36F) || (o >= 0x483 && o <= 0x489) || (o >= 0x1AB0 && o <= 0x1AFF) || (o >= 0x1DC0 && o <= 0x1DFF) || (o >= 0x20D0 && o <= 0x20FF) || (o >= 0xFE20 && o <= 0xFE2F)
+end
+
+# A selection as the search row quotes it: plain, and cut to SEARCH_LABEL_CHARS between letters.
+pub def quoted_words(selection : String) : String
+  text = plain_words(selection)
+  parts = Unicode.graphemes(text)
+  return text if parts.size <= SEARCH_LABEL_CHARS
+  String.build { |b| (0...SEARCH_LABEL_CHARS - 1).each { |i| b << parts[i] }; b << ELLIPSIS }
+end
+
+# The label of the search row for a selection.
+pub def search_label(selection : String) : String
+  SEARCH_HEAD + quoted_words(selection) + "\""
+end
+
+# The web address a selected text is, or nil: a whole http or https address, or a host name that ends in a
+# real top-level domain, with what follows it. The stop or bracket after it in a sentence is left out.
+pub def selected_address(selection : String) : String?
+  text = selection.strip
+  return nil if text.empty? || text.bytesize > 2048 || text.bytesize != text.size
+  while text.bytesize > 1 && ".,;:!?)\"'".includes?(text[text.bytesize - 1, 1])
+    text = text[0, text.bytesize - 1]
+  end
+  text.each_char { |ch| return nil if ch.ord < 0x21 || ch.ord > 0x7E || ch == '\\' || ch == '<' || ch == '>' || ch == '"' }
+  lower = text.downcase
+  unless lower.starts_with?("https://") || lower.starts_with?("http://")
+    host = host_part(lower)
+    parts = host.split('.')
+    return nil if parts.size < 2 || parts.any? { |l| l.empty? } || !top_level?(parts[parts.size - 1])
+    host.each_char { |ch| return nil unless ch.ascii_letter? || ch.ascii_number? || ch == '-' || ch == '.' }
+    text = "https://" + text
+  end
+  host_of(text).empty? || userinfo?(text) ? nil : text
+end
+
+# The text of a link or image address that goodnet opens itself: a web address only.
+pub def web_address?(address : String) : Bool
+  address.starts_with?("https://") || address.starts_with?("http://")
+end
+
+# A row of the page menu: its label, its key, and whether it can be chosen (a row that cannot is listed, dimmed).
+# words are the page's own in the label, which are what gives way when it is too long.
+pub class PageMenuRow < Widget
+  getter label : String
+  getter shortcut : String
+  getter enabled : Bool
+  getter checked : Bool
+  # The label as drawn, once the row has measured it.
+  getter shown : String
+  getter hover : HoverFade = HoverFade.new
+
+  def initialize(@label : String, @enabled : Bool, @action : -> Nil, @motion : MenuMotion, @theme : -> Theme, @shortcut : String = "", @checked : Bool = false, @words : String = "")
+    @shown = @label
+  end
+
+  pub def focus_changed : Nil
+    @motion.follow(@hover, focused)
+  end
+
+  pub def preferred(c : Canvas) : Size
+    after = @shortcut.empty? ? 0_f32 : SHORTCUT_GAP + c.measure(@shortcut).w
+    after = SHORTCUT_GAP + 11_f32 if @checked
+    room = ROW_W_MAX - 2 * LABEL_X - after
+    if @words.empty?
+      @shown = fit_text(c, @label, room)
+    else
+      at = @label.byte_index(@words, 0) || 0
+      head = @label[0, at]
+      tail = @label[at + @words.bytesize, @label.bytesize - at - @words.bytesize]
+      @shown = head + fit_text(c, @words, room - c.measure(head).w - c.measure(tail).w) + tail
+    end
+    Size.new((LABEL_X + c.measure(@shown).w + after + LABEL_X).ceil, UiSize.menu_row_h())
+  end
+
+  pub def choose : Nil
+    @action.call
+  end
+
+  pub def focusable? : Bool
+    @enabled
+  end
+
+  pub def handle(e : Event, ui : Context) : Bool
+    return false unless @enabled
+    press(self, e) { choose }
+  end
+
+  pub def draw(c : Canvas) : Nil
+    t = @theme.call
+    b = bounds
+    draw_highlight(c, b, ROW_RADIUS, @hover, pressed, t.row_selected, ROW_BLEED) if @enabled
+    t = chosen_theme(t, pressed ? 1_f32 : @hover.level) if @enabled
+    ty = b.y + ((b.h - c.line_height) / 2).round
+    c.text(b.x + LABEL_X, ty, @shown, @enabled ? t.fg : t.muted)
+    if @checked
+      c.stroke_shape(tick_shape(Rect.new(b.x + b.w - LABEL_X - 23, b.y, b.w, b.h), @motion.density), t.fg, TICK_STROKE)
+    elsif !@shortcut.empty?
+      c.text(b.x + b.w - LABEL_X - c.measure(@shortcut).w, ty, @shortcut, t.muted)
+    end
+  end
+end
+
+pub class PageMenu
+  # The menu opened last; for tests, which find its rows here.
+  @@shown : PageMenu? = nil
+
+  getter popup : Popup?
+  getter rows : Array(PageMenuRow)
+  getter motion : MenuMotion
+
+  # Opens the menu at the anchor (logical units). ctx is what the page's engine reported for the click, facts what
+  # goodnet knows; developer says whether Inspect is listed; answer gets the command to run once (0 for none); run gets goodnet's own
+  # action for a row goodnet runs. Nil when there is nothing to list, and then the caller answers none.
+  pub def self.open(owner : WinWindow, theme_of : -> Theme, popup_theme : Theme?, by_key : Bool, anchor : Rect, ctx : PageContext, facts : PageFacts, developer : Bool, answer : Proc(Int32, Nil), run : Proc(PageAction, String, Nil)) : Popup?
+    menu = PageMenu.new(ctx, facts, developer, answer, run, theme_of)
+    return nil if menu.rows.empty?
+    width = menu_width(owner.canvas, menu.items)
+    p = Popup.open(owner, menu.root, Rect.new(anchor.x, anchor.y, width, anchor.h), theme: popup_theme)
+    menu.popup = p
+    @@shown = menu
+    p.highlight_first if by_key
+    p.on_closed do
+      menu.finish(0)
+      @@shown = nil if @@shown == menu
+      nil
+    end
+    p
+  end
+
+  pub def self.shown : PageMenu?
+    @@shown
+  end
+
+  @theme : -> Theme
+  @root : Widget
+  @items : Array(Widget)
+
+  def initialize(@ctx : PageContext, @facts : PageFacts, @developer : Bool, @answer : Proc(Int32, Nil), @run : Proc(PageAction, String, Nil), theme_of : -> Theme)
+    @popup = nil
+    @rows = [] of PageMenuRow
+    @motion = MenuMotion.new
+    @theme = theme_of
+    @answered = false
+    @items = build
+    @root = Box.new(Axis::Column, @items, padding: MENU_PAD)
+  end
+
+  pub def root : Widget
+    @root
+  end
+
+  pub def items : Array(Widget)
+    @items
+  end
+
+  pub def popup=(p : Popup) : Nil
+    @popup = p
+    @motion.popup = p
+  end
+
+  # The row with this label, or nil.
+  pub def row(label : String) : PageMenuRow?
+    @rows.each { |r| return r if r.label == label }
+    nil
+  end
+
+  # A letter key: the highlight goes to the next row that starts with it, and the only such row is chosen.
+  # False when no row does.
+  pub def letter(ch : Char) : Bool
+    p = @popup
+    return false unless p && p.open?
+    fits = @rows.select { |r| r.enabled && !r.label.empty? && r.label.chars[0].downcase == ch.downcase }
+    return false if fits.empty?
+    if fits.size == 1
+      fits[0].choose
+      return true
+    end
+    at = fits.index { |r| r == p.highlighted }
+    row = fits[at ? (at + 1) % fits.size : 0]
+    p.window.ui.focus(row)
+    row.reveal
+    true
+  end
+
+  # Gives the menu's answer once: a command id, or 0 for none.
+  pub def finish(command : Int32) : Nil
+    return if @answered
+    @answered = true
+    @answer.call(command)
+  end
+
+  pub def close : Nil
+    if p = @popup
+      p.close("page menu row") if p.open?
+    end
+  end
+
+  # A WebView2 row chosen: its command runs, and the menu closes.
+  def pick(command : Int32) : Nil
+    finish(command)
+    close
+  end
+
+  # A goodnet row chosen: the menu answers none, closes, then goodnet does its action.
+  def act(action : PageAction, word : String = "") : Nil
+    finish(0)
+    close
+    @run.call(action, word)
+  end
+
+  def add(items : Array(Widget), label : String, enabled : Bool, shortcut : String = "", checked : Bool = false, words : String = "", &action : -> Nil) : Nil
+    r = PageMenuRow.new(label, enabled, action, @motion, @theme, shortcut, checked, words)
+    @rows << r
+    items << r
+  end
+
+  # The row of a WebView2 item the page's menu has under this name, with WebView2's enabled state and check mark;
+  # none when WebView2 gives no such item.
+  def command(items : Array(Widget), name : String, label : String, shortcut : String = "") : Nil
+    item = @ctx.item(name)
+    return unless item
+    id = item.id
+    add(items, label, item.enabled, shortcut, item.kind == CHECK_KIND && item.checked) { pick(id) }
+  end
+
+  # The same, but a row that could not be chosen is left out.
+  def live_command(items : Array(Widget), name : String, label : String, shortcut : String = "") : Nil
+    item = @ctx.item(name)
+    command(items, name, label, shortcut) if item && item.enabled
+  end
+
+  def goodnet_page? : Bool
+    @ctx.page.starts_with?("goodnet:")
+  end
+
+  # The engine's own viewer shows a PDF as a page of its extension, with the PDF as its frame.
+  def pdf? : Bool
+    @ctx.page.starts_with?("chrome-extension://") && !@facts.address.empty? && !@facts.address.starts_with?("chrome-extension://")
+  end
+
+  def media? : Bool
+    @ctx.target == AUDIO_TARGET || @ctx.target == VIDEO_TARGET
+  end
+
+  # The link under the pointer; "" for none. One that runs a script reaches the menu as about:blank#blocked,
+  # and there is nothing to open or copy.
+  def link : String
+    l = @ctx.link || ""
+    l.starts_with?("about:") || l.starts_with?("javascript:") ? "" : l
+  end
+
+  def selection : String
+    @ctx.selection || ""
+  end
+
+  # The menu's groups, in order, each one set off from the next by a separator; a group with no rows is left out.
+  def build : Array(Widget)
+    groups = [] of Array(Widget)
+    groups << spelling_rows
+    groups << link_rows
+    groups << media_rows
+    groups << image_rows
+    groups << edit_rows
+    groups << navigation_rows
+    groups << page_rows
+    groups << frame_rows
+    groups << hide_rows
+    groups << developer_rows
+    out = [] of Widget
+    groups.each do |g|
+      next if g.empty?
+      out << MenuSeparator.new(@theme) unless out.empty?
+      g.each { |w| out << w }
+    end
+    out
+  end
+
+  # Words for a misspelled one in an editable field, at the top of the menu. WebView2 lists its places for them,
+  # so the word is misspelled, but gives them no label: then Windows' own spell checker is asked, and goodnet
+  # puts the word chosen where the misspelled one is selected.
+  def spelling_rows : Array(Widget)
+    items = [] of Widget
+    return items unless @ctx.editable
+    marked = false
+    @ctx.items.each do |m|
+      next unless m.name.downcase.starts_with?("spellcheck") && m.kind != SEPARATOR_KIND
+      marked = true
+      next if m.label.empty?
+      id = m.id
+      add(items, plain_words(m.label.split('&').join("")), m.enabled) { pick(id) }
+    end
+    word = selection.strip
+    return items unless marked && items.empty? && !word.empty? && !word.includes?(" ") && @ctx.frame == @ctx.page
+    @facts.spelling.call(word).first(SUGGESTIONS_MAX).each do |w|
+      add(items, w, true) { act(PageAction::Spelling, w) }
+    end
+    items
+  end
+
+  def link_rows : Array(Widget)
+    items = [] of Widget
+    to = link
+    return items if to.empty?
+    if web_address?(to)
+      add(items, "Open link in new tab", true) { act(PageAction::LinkTab) }
+      add(items, "Open beside", true) { act(PageAction::LinkBeside) } if @facts.beside
+      add(items, "Peek", true) { act(PageAction::LinkPeek) } if @facts.peek
+      add(items, "Open link in new window", true) { act(PageAction::LinkWindow) }
+      add(items, "Open link in private window", true) { act(PageAction::LinkPrivate) } unless @facts.private_window
+      live_command(items, "saveLinkAs", "Save link as")
+    elsif goodnet_page? && to.starts_with?("goodnet://")
+      add(items, "Open link in new tab", true) { act(PageAction::LinkTab) }
+    end
+    command(items, "copyLinkLocation", to.downcase.starts_with?("mailto:") ? "Copy email address" : "Copy link address")
+    add(items, "Copy clean link", true) { act(PageAction::CleanLink) } if clean_link(to) != to
+    items
+  end
+
+  # A video's or a sound's rows.
+  def media_rows : Array(Widget)
+    items = [] of Widget
+    return items unless media?
+    what = @ctx.target == VIDEO_TARGET ? "video" : "audio"
+    live_command(items, "loop", "Loop")
+    live_command(items, "showAllControls", "Show controls")
+    # The engine's own name for it is misspelled.
+    live_command(items, "pictureInPciture", "Picture in picture")
+    live_command(items, "pictureInPicture", "Picture in picture")
+    source = @ctx.source || ""
+    add(items, "Open #{what} in new tab", true) { act(PageAction::SourceTab) } if web_address?(source)
+    live_command(items, "saveMediaAs", "Save #{what} as")
+    live_command(items, "copyLink", "Copy #{what} address")
+    frame_of_video(items)
+    items
+  end
+
+  # WebView2 saves and copies the picture a video shows now. The rows have no name but its label.
+  def frame_of_video(items : Array(Widget)) : Nil
+    @ctx.items.each do |m|
+      next unless m.name == "other" && m.kind == 0 && m.enabled
+      label = plain_words(m.label.split('&').join("")).rstrip(ELLIPSIS)
+      next if label.empty?
+      id = m.id
+      add(items, label, true) { pick(id) }
+    end
+  end
+
+  # A picture's rows. A canvas has no address of its own, but WebView2 saves and copies what it shows.
+  def image_rows : Array(Widget)
+    items = [] of Widget
+    return items if media?
+    source = @ctx.source || ""
+    add(items, "Open image in new tab", true) { act(PageAction::SourceTab) } if web_address?(source)
+    command(items, "saveImageAs", "Save image as")
+    command(items, "copyImage", "Copy image")
+    command(items, "copyImageLocation", "Copy image address")
+    add(items, "Search Google for this image", true) { act(PageAction::SearchImage) } if web_address?(source)
+    items
+  end
+
+  # Undo and Redo while there is something to, Cut, Copy, Paste, Paste as plain text, Select all and the emoji
+  # panel of Windows for an editable field; Copy and a link to the text for a selection; then the address the selection is, and the
+  # search for it.
+  def edit_rows : Array(Widget)
+    items = [] of Widget
+    words = quoted_words(selection)
+    if @ctx.editable
+      live_command(items, "undo", "Undo", "Ctrl+Z")
+      live_command(items, "redo", "Redo", "Ctrl+Shift+Z")
+      command(items, "cut", "Cut", "Ctrl+X")
+      command(items, "copy", "Copy", "Ctrl+C")
+      command(items, "paste", "Paste", "Ctrl+V")
+      command(items, "pasteAndMatchStyle", "Paste as plain text", "Ctrl+Shift+V")
+      command(items, "selectAll", "Select all", "Ctrl+A")
+      command(items, "emoji", "Emoji", "Win+.")
+    elsif !selection.empty?
+      command(items, "copy", "Copy", "Ctrl+C")
+      add(items, "Copy link to this text", true) { act(PageAction::TextLink) } if !words.empty? && !pdf? && !goodnet_page? && web_address?(page_address) && @ctx.frame == @ctx.page
+      command(items, "selectAll", "Select all", "Ctrl+A")
+    end
+    unless words.empty?
+      if to = selected_address(selection)
+        add(items, "Go to #{host_of(to)}", true, "", false, host_of(to)) { act(PageAction::GoTo, to) }
+      end
+      add(items, search_label(selection), true, "", false, words) { act(PageAction::Search) }
+    end
+    items
+  end
+
+  # goodnet's own steps, as its list of the tab's places goes further back than the engine's after a restart.
+  def navigation_rows : Array(Widget)
+    items = [] of Widget
+    return items unless plain_page?
+    add(items, "Back", @facts.can_back, key_text(Command::Back)) { act(PageAction::Back) }
+    add(items, "Forward", @facts.can_forward, key_text(Command::Forward)) { act(PageAction::Forward) }
+    add(items, "Reload", true, key_text(Command::Reload)) { act(PageAction::Reload) }
+    items
+  end
+
+  # Save page as and Print from WebView2; Bookmark this page, its QR code and its source for a plain web page (not a link, image,
+  # selection or field) that goodnet can bookmark. A PDF has rows of its viewer's own instead (save, turn), which have no
+  # name but WebView2's label.
+  def page_rows : Array(Widget)
+    items = [] of Widget
+    if pdf?
+      @ctx.items.each do |m|
+        next unless m.name == "other" && m.kind == 0 && m.enabled
+        id = m.id
+        add(items, plain_words(m.label.split('&').join("")), true) { pick(id) }
+      end
+    end
+    unless goodnet_page?
+      command(items, "saveAs", "Save page as")
+    end
+    command(items, "print", "Print", key_text(Command::Print)) unless @ctx.editable
+    if plain_page? && !goodnet_page? && bookmark_url?(page_address)
+      add(items, @facts.bookmarked ? "Edit bookmark" : "Bookmark this page", true, key_text(Command::Bookmark)) { act(PageAction::Bookmark) }
+      add(items, @facts.news, true) { act(PageAction::TellNews) } unless @facts.news.empty? || pdf?
+      if web_address?(page_address)
+        add(items, "Show QR code", true) { act(PageAction::ShowCode) }
+        add(items, "View page source", true, "Ctrl+U") { act(PageAction::Source) } unless pdf?
+      end
+    end
+    items
+  end
+
+  # A page inside the page (a map, a video, a form) can be opened on its own.
+  def frame_rows : Array(Widget)
+    items = [] of Widget
+    if plain_page? && !pdf? && !goodnet_page? && web_address?(@ctx.frame) && without_mark(@ctx.frame) != without_mark(@ctx.page)
+      add(items, "Open frame in new tab", true) { act(PageAction::FrameTab) }
+    end
+    items
+  end
+
+  # Whatever is under the pointer, as what one wants to be rid of is a link or a picture as often as not; not for text that is
+  # typed or selected.
+  def hide_rows : Array(Widget)
+    items = [] of Widget
+    add(items, "Hide this part", true) { act(PageAction::HidePart) } if @facts.hideable && !pdf? && !goodnet_page? && !@ctx.editable && selection.empty?
+    items
+  end
+
+  def without_mark(address : String) : String
+    at = address.byte_index("#", 0)
+    at ? address[0, at] : address
+  end
+
+  def page_address : String
+    @facts.address.empty? ? @ctx.page : @facts.address
+  end
+
+  # The pointer is on the page itself, and WebView2 has something to list for it.
+  def plain_page? : Bool
+    link.empty? && (@ctx.source || "").empty? && selection.empty? && !@ctx.editable && !media? && @ctx.item("saveImageAs").nil? && !@ctx.items.empty?
+  end
+
+  def developer_rows : Array(Widget)
+    items = [] of Widget
+    command(items, "inspectElement", "Inspect") if @developer && !goodnet_page?
+    items
+  end
+end

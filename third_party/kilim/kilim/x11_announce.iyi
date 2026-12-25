@@ -1,0 +1,203 @@
+# Says a text to a Linux screen reader (Orca) as an announcement on the accessibility bus
+# (AT-SPI). Orca asks back who says it, so the app is one object there: its name and that
+# it is an application. Nothing connects before the first text.
+
+module kilim/x11_announce
+
+import kilim/dbus::*
+import kilim/x11_bus::{SessionBus, BUS}
+import kilim/speaker::{Speaker}
+
+ROOT = "/org/a11y/atspi/accessible/root"
+REGISTRY = "org.a11y.atspi.Registry"
+NULL_OBJECT = "/org/a11y/atspi/null"
+
+# The serials of the questions; what follows them counts on.
+HELLO = 1_u32
+QUESTION = 2_u32
+
+ROLE_APPLICATION = 75_u32
+# ATSPI_LIVE_ASSERTIVE: now, not when the reader is done.
+ASSERTIVE = 2_u32
+
+pub class Announcer < Speaker
+  def initialize(@name : String)
+  end
+
+  # What the loop polls; -1 when there is nothing to hear.
+  pub def fd : Int32
+    (b = @bus) ? b.fd : -1
+  end
+
+  # An older text the bus has not taken yet is dropped for this one.
+  pub def say(text : String) : Nil
+    @hear ||= -> { pump }
+    @waiting = text
+    return speak if @ready
+    return if @bus
+    # Where is the accessibility bus? The session bus starts it if need be.
+    connect(ENV["DBUS_SESSION_BUS_ADDRESS"]?, dbus_call(QUESTION, "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus", "GetAddress", "", DbusWriter.new))
+  end
+
+  def connect(address : String?, calls : Array(UInt8)) : Nil
+    b = SessionBus.new(calls)
+    @bus = b.open(address) ? b : nil
+  end
+
+  pub def close : Nil
+    if b = @bus
+      b.close
+    end
+    @bus = nil
+    @me = ""
+    @found = false
+    @ready = false
+  end
+
+  # pump for the window's loop, which so does not bring it into programs that say nothing.
+  pub def hear : Nil
+    if f = @hear
+      f.call
+    end
+  end
+
+  # Takes what has arrived.
+  pub def pump : Nil
+    return unless b = @bus
+    b.read
+    while @bus == b && (m = b.next_message)
+      handle(b, m)
+    end
+    close if @bus == b && b.lost
+  end
+
+  def handle(b : SessionBus, m : DbusMessage) : Nil
+    if m.type == METHOD_CALL
+      answer(b, m)
+    elsif m.type == ERROR && m.reply_to == QUESTION
+      # No accessibility here.
+      close
+    elsif m.type != METHOD_RETURN
+    elsif !@found
+      return unless m.reply_to == QUESTION
+      address = m.body.string
+      close
+      @found = true
+      connect(address, [] of UInt8)
+    elsif m.reply_to == HELLO
+      @me = m.body.string
+      body = DbusWriter.new
+      object(body, @me, ROOT)
+      b.say(dbus_call(QUESTION, REGISTRY, ROOT, "org.a11y.atspi.Socket", "Embed", "(so)", body))
+    elsif m.reply_to == QUESTION
+      m.body.align(8)
+      @desktop = {m.body.string, m.body.string}
+      @ready = true
+      speak
+    end
+  end
+
+  # An (so): whose object, and which.
+  def object(w : DbusWriter, name : String, path : String) : Nil
+    w.align(8)
+    w.string(name)
+    w.string(path)
+  end
+
+  def serial : UInt32
+    @serial += 1
+  end
+
+  def speak : Nil
+    return unless (b = @bus) && (text = @waiting)
+    @waiting = nil
+    w = DbusWriter.new
+    w.string("")
+    w.u32(ASSERTIVE)
+    w.u32(0_u32)
+    w.signature("s")
+    w.string(text)
+    w.array(8) { }
+    b.say(dbus_signal(serial, ROOT, "org.a11y.atspi.Event.Object", "Announcement", "siiva{sv}", w))
+  end
+
+  # What the reader wants to know about the one object there is.
+  def answer(b : SessionBus, m : DbusMessage) : Nil
+    w = DbusWriter.new
+    sig = case m.member
+          when "Get" then property(m.body, w)
+          when "Set" then ""
+          when "GetRole"
+            w.u32(ROLE_APPLICATION)
+            "u"
+          when "GetRoleName", "GetLocalizedRoleName"
+            w.string("application")
+            "s"
+          when "GetState"
+            w.array(4) { 2.times { w.u32(0_u32) } }
+            "au"
+          when "GetInterfaces"
+            w.array(4) { ["org.a11y.atspi.Accessible", "org.a11y.atspi.Application"].each { |i| w.string(i) } }
+            "as"
+          when "GetAttributes"
+            w.array(8) { }
+            "a{ss}"
+          when "GetRelationSet"
+            w.array(8) { }
+            "a(ua(so))"
+          when "GetItems"
+            w.array(8) { }
+            "a((so)(so)(so)iiassusau)"
+          when "GetChildren"
+            w.array(8) { }
+            "a(so)"
+          when "GetApplication"
+            object(w, @me, ROOT)
+            "(so)"
+          when "GetIndexInParent"
+            w.u32(0xFFFF_FFFF_u32)
+            "i"
+          end
+    if sig
+      b.say(dbus_reply(serial, m, sig, w))
+    else
+      b.say(dbus_reply(serial, m, "", DbusWriter.new, "org.freedesktop.DBus.Error.UnknownMethod"))
+    end
+  end
+
+  # Writes the variant of the property asked for; nil for one there is not.
+  def property(asked : DbusReader, w : DbusWriter) : String?
+    asked.string
+    case asked.string
+    when "Name"        then text(w, @name)
+    when "ToolkitName" then text(w, "kilim")
+    when "AtspiVersion" then text(w, "2.1")
+    when "Description", "Locale", "Version", "AccessibleId", "HelpText" then text(w, "")
+    when "ChildCount", "Id"
+      w.signature("i")
+      w.u32(0_u32)
+    when "Parent"
+      w.signature("(so)")
+      object(w, @desktop[0], @desktop[1])
+    else
+      return nil
+    end
+    "v"
+  end
+
+  def text(w : DbusWriter, s : String) : Nil
+    w.signature("s")
+    w.string(s)
+  end
+
+  @bus : SessionBus? = nil
+  @waiting : String? = nil
+  @hear : (-> Nil)? = nil
+  # The name the accessibility bus gave the app, and the object it is a child of there.
+  @me : String = ""
+  @desktop : Tuple(String, String) = {"", NULL_OBJECT}
+  # Is @bus the accessibility bus (else the session's, asked for it), and is the app in it?
+  @found : Bool = false
+  @ready : Bool = false
+  @serial : UInt32 = QUESTION
+end

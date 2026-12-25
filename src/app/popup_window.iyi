@@ -1,0 +1,704 @@
+# A sign-in popup: a page's sized new window, opened as a small window
+# of its own with one tab, no toolbar and no tabs to see. Its bar shows the address its
+# page committed last (src/frame/popup_bar), and nothing it has not committed. Its
+# page keeps window.opener. The window cannot be resized or maximized; its page area is
+# the size asked for, at least POPUP_MIN_W x POPUP_MIN_H and at most what the opener's
+# monitor holds. It goes where the page asked, kept on the opener's monitor, or centred
+# on the opener window, and is activated only when the page asked on a click. It closes
+# when its page calls window.close(), with Ctrl+W or Ctrl+F4, with the browser window
+# that opened it, and when the page that asked navigates or closes before its view is
+# made. Its page's own new windows open as the opener tab's. A permission its page asks for has
+# the card a tab's request has, under the bar, and a dialog of its page the card a tab's has, over
+# the page. A page with a leave check is asked before the user closes the window, or the browser
+# window that opened it. An address that does not load has goodnet's card in place of the engine's page, as in a tab, and is
+# loaded again by itself once the network is back. A video, or the page itself, that asks for the full screen gets it, with the
+# window's title row and bar gone and a notice that names the site and says how to leave.
+
+module src/app/popup_window
+
+import src/frame/ui_size::{UiSize}
+import github.com/tuntii/kilim/kilim/geom::{Rect}
+import github.com/tuntii/kilim/kilim/popup::{Popup}
+import github.com/tuntii/kilim/kilim/window::{Window}
+import github.com/tuntii/kilim/kilim/win32::{WM_SYSCOMMAND, SC_MAXIMIZE, WM_GETMINMAXINFO, WM_SIZE, SIZE_MINIMIZED}
+import github.com/tuntii/kilim/kilim/win_window::{HitArea, WindowOptions, quiet_mode?}
+import src/app/app_icon::{set_app_icon, drop_app_icon}
+import src/app/browser_window::{BrowserWindow, OpenedWindow, NETWORK_TRIES, page_cut, window_title}
+import src/app/full_screen::{FullScreen}
+import src/app/find_bar_keys::{FindBarKeys}
+import src/app/native::{active?, key_place, engine_window, EngineWindow, activate_again, FIND_BAR_MS, bring_to_front, come_to_front, held_modifiers, set_dark_title_bar, take_focus, window_rect, work_area, move_window, keep_min_client}
+import src/app/shortcuts::{Command, Shortcut, shortcuts, PASSED_ON, find_shortcut, command_for, VK_W, VK_F4, VK_F5, VK_F6, VK_R, VK_ESCAPE}
+import src/frame/dialog_card::{DialogCard}
+import src/frame/error_card::{ErrorCard}
+import src/frame/layout::{PageFrame, PAGE_MARGIN}
+import src/nav/url_parts::{host_of, title_host_of}
+import src/frame/palette::{Palette}
+import src/frame/popup_bar::{PopupBar, PopupFrame, PopupTitle, POPUP_MIN_W, POPUP_MIN_H}
+import src/frame/site_permission_card::{SitePermissionCard}
+import src/permissions/request::{PagePermission}
+import src/tabs/load_error::{ErrorKind}
+import src/tabs/tab::{Tab}
+import src/tabs/tab_events::{TabEvent, TabEventKind, TabEvents, TabField, TabIds}
+import src/tabs/tab_list::{TabList}
+import src/tabs/tab_pages::{TabPages, shown_title}
+import src/ui/page_host::{PageHost}
+import src/web/network::{Network}
+import src/web/web_view::{NewWindowRequest, WebEnv, WebView}
+import src/web/shim::{WV_MOD_CTRL, WV_MOD_SHIFT, hwnd_number}
+
+WM_DESTROY     = 0x0002_u32
+WM_MOVE        = 0x0003_u32
+WM_ACTIVATE    = 0x0006_u32
+WM_SETFOCUS    = 0x0007_u32
+WM_KEYDOWN     = 0x0100_u32
+WM_CHAR        = 0x0102_u32
+WM_SYSKEYDOWN  = 0x0104_u32
+WM_LBUTTONUP   = 0x0202_u32
+WM_DPICHANGED  = 0x02E0_u32
+WA_INACTIVE    = 0_u64
+SC_SIZE        = 0xF000_u64
+SC_MOVE        = 0xF010_u64
+
+# The page area of a popup that gave no size ('popup' alone), in units.
+pub POPUP_DEFAULT_W = 500
+pub POPUP_DEFAULT_H = 600
+# Room kept for the window's border when the page area is fitted to a monitor.
+BORDER_ROOM = 16_f32
+# The title row until the page commits, and the bar's address while nothing was.
+pub POPUP_LOADING = "Loading"
+pub POPUP_BLANK = "about:blank"
+
+# A popup window's keys, from the page or the frame.
+pub def popup_shortcuts : Array(Shortcut)
+  [
+    Shortcut.new(VK_W, WV_MOD_CTRL, Command::CloseTab),
+    Shortcut.new(VK_F4, WV_MOD_CTRL, Command::CloseTab),
+    Shortcut.new(VK_F5, 0, Command::Reload),
+    Shortcut.new(VK_R, WV_MOD_CTRL, Command::Reload),
+    Shortcut.new(VK_W, WV_MOD_CTRL | WV_MOD_SHIFT, Command::CloseWindow),
+  ] + shortcuts(false).select { |s| PASSED_ON.includes?(s.command) }
+end
+
+# The page area for a request of w x h units (sized: false for none), kept between the
+# minimum and max_w x max_h; the minimum wins over a smaller maximum.
+pub def popup_page_size(sized : Bool, w : Int32, h : Int32, max_w : Int32, max_h : Int32) : Tuple(Int32, Int32)
+  pw = sized ? w : POPUP_DEFAULT_W
+  ph = sized ? h : POPUP_DEFAULT_H
+  pw = max_w if pw > max_w
+  ph = max_h if ph > max_h
+  pw = POPUP_MIN_W if pw < POPUP_MIN_W
+  ph = POPUP_MIN_H if ph < POPUP_MIN_H
+  {pw, ph}
+end
+
+# The window's client size for a page area of w x h units.
+def client_for(w : Int32, h : Int32) : Tuple(Int32, Int32)
+  {w + (2 * PAGE_MARGIN).to_i, h + (UiSize.popup_title_h() + UiSize.popup_bar_h() + PAGE_MARGIN).to_i}
+end
+
+# Where a window w x h wide (screen pixels) goes on the work area x, y, width, height:
+# at at if given, else centred on the opener's rect; then moved inside the work area.
+pub def popup_origin(at : Tuple(Int32, Int32)?, w : Int32, h : Int32, opener : Tuple(Int32, Int32, Int32, Int32), work : Tuple(Int32, Int32, Int32, Int32)) : Tuple(Int32, Int32)
+  x, y = at || {opener[0] + (opener[2] - w) // 2, opener[1] + (opener[3] - h) // 2}
+  {inside(x, w, work[0], work[2]), inside(y, h, work[1], work[3])}
+end
+
+def inside(v : Int32, size : Int32, start : Int32, room : Int32) : Int32
+  v = start + room - size if v > start + room - size
+  v < start ? start : v
+end
+
+pub class PopupWindow < OpenedWindow
+  getter window : Window
+  getter id : Int32
+  getter tabs : TabList
+  getter tab : Tab
+  getter bar : PopupBar
+  getter title_row : PopupTitle
+  getter host : PageHost
+  getter pages : TabPages
+  # The page's full screen.
+  getter full_screen : FullScreen
+  getter opener : BrowserWindow
+  getter opener_tab : Tab
+  getter request : NewWindowRequest
+  # Whether show asked for the activation: only for a request made on a click. Quiet
+  # mode never activates.
+  getter asked_active : Bool = false
+
+  @frame : PopupFrame
+  @listener : Int32
+  @closing : Bool = false
+  @find_keys : FindBarKeys = FindBarKeys.new
+  # A navigation of the page has committed.
+  @committed : Bool = false
+  # The card of the page's permission request while it is up, the requests it answers together,
+  # and the timer that shows it again, or -1.
+  getter permission : SitePermissionCard? = nil
+  @permission_group : Array(PagePermission) = [] of PagePermission
+  @permission_timer : Int32 = -1
+  # The card of the page's dialog while it is up: the page waits for its answer.
+  getter dialog : DialogCard? = nil
+  # Over the engine's error page of an address that did not load, once made; and the timer that looks for the network then (-1: none).
+  getter error_card : ErrorCard? = nil
+  @net_timer : Int32 = -1
+  # Who waits for the page's say on the window closing.
+  @leave_done : Array(Proc(Bool, Nil)) = [] of Proc(Bool, Nil)
+  @minimized : Bool = false
+  # Where the page goes before the pages exist (the window's first layout).
+  @first_place : Tuple(Int32, Int32, Int32, Int32)? = nil
+
+  # Made hidden; dressed and shown by the opener. The request is loaded into the tab's
+  # view once it is made.
+  def initialize(@opener : BrowserWindow, @opener_tab : Tab, req : NewWindowRequest, env : WebEnv)
+    @request = req
+    @id = TabIds.next_window
+    @tabs = TabList.new(@id)
+    @tab = Tab.new(@id, "", @opener_tab.id, @opener.private?)
+    palette = @opener.title_bar.palette
+    @title_row = PopupTitle.new(palette)
+    @bar = PopupBar.new(palette)
+    @host = PageHost.new
+    @frame = PopupFrame.new(@title_row, @bar, PageFrame.new(@host))
+    @host.on_place { |x, y, w, h| @first_place = {x, y, w, h}; nil }
+    d = @opener.window.density
+    work = work_area(@opener.window)
+    max_w = (work[2] / d - 2 * PAGE_MARGIN - BORDER_ROOM).to_i
+    max_h = (work[3] / d - UiSize.popup_title_h() - UiSize.popup_bar_h() - PAGE_MARGIN - BORDER_ROOM).to_i
+    pw, ph = popup_page_size(req.sized, req.w, req.h, max_w, max_h)
+    cw, ch = client_for(pw, ph)
+    @window = Window.new(window_title("", @opener.private?), cw, ch, @frame, WindowOptions.new(visible: false, custom_frame: true, resizable: false))
+    @window.private_texts = @opener.private?
+    @full_screen = FullScreen.new(@window, @frame, -> { false })
+    @pages = TabPages.new(@window, @tabs)
+    @frame.on_cut { |hole| @pages.cut = page_cut(@window.density, 0_f32, 0_f32, hole); nil }
+    @pages.env = env
+    # A private window's popups are made in its environment and checked to be private.
+    @pages.private = @opener.private?
+    @pages.on_unsafe { |_t| @opener.popup_unsafe; close; nil }
+    # A page that wants to be kept is shown to the user, who may have closed the browser window.
+    @pages.on_objected { |t| t.leaving = false; bring_to_front(@window); nil }
+    @pages.on_picture_back { |_t| come_to_front(@window); nil }
+    # A popup has no card for that, so the browser's own error page shows for a crashed page.
+    @pages.hide_crashed = false
+    @pages.on_ready { |_t, v| view_ready(v); nil }
+    @pages.on_address { |_t| refresh; nil }
+    @pages.on_nav_start { |_t| @opener.page_left(@tab.page); nil }
+    @host.on_place { |x, y, w, h| @pages.place(x, y, w, h, @host.radius); nil }
+    @host.density = @window.density
+    @listener = TabEvents.listen { |e| tab_event(e); nil }
+    @tabs.add(@tab)
+    @tabs.activate(@tab.id)
+    if r = @first_place
+      @pages.place(r[0], r[1], r[2], r[3], @host.radius)
+    end
+    set_app_icon(@window)
+    @window.on_message { |msg, wp, lp| message(msg, wp, lp) }
+    @window.on_close { user_close }
+    @window.on_hit_test { |x, y| @frame.full ? HitArea::Client : @title_row.hit_area(x, y) }
+    @window.on_caption_button { |area, pressed| @title_row.caption_button(area, pressed); nil }
+    place(req, d)
+    @pages.adopt(@tab, req)
+    refresh
+  end
+
+  # Where the page asked, in screen units of the opener's monitor, or centred on the
+  # opener window; on the opener's monitor either way. Quiet mode keeps it off the
+  # screen, centred on the opener.
+  def place(req : NewWindowRequest, d : Float32) : Nil
+    _x, _y, w, h = window_rect(@window)
+    opener = window_rect(@opener.window)
+    if quiet_mode?
+      move_window(@window, opener[0] + (opener[2] - w) // 2, opener[1] + (opener[3] - h) // 2)
+      return
+    end
+    at = nil
+    rx = req.x
+    ry = req.y
+    at = {(rx * d).round.to_i, (ry * d).round.to_i} if rx && ry
+    x, y = popup_origin(at, w, h, opener, work_area(@opener.window))
+    move_window(@window, x, y)
+  end
+
+  pub def follow_guests : Nil
+    refresh unless @window.closed?
+  end
+
+  pub def dress(palette : Palette, background : UInt32, scheme : Int32) : Nil
+    return if @window.closed?
+    set_dark_title_bar(@window, palette.dark)
+    @title_row.palette = palette
+    @bar.palette = palette
+    @pages.dress(background, scheme)
+    @host.palette = palette
+  end
+
+  # The interface font or size changed: the title and bar are laid out again, and the page gets
+  # the new font and size through script. The window keeps its size until it opens again.
+  pub def text_changed(script : String) : Nil
+    return if @window.closed?
+    @title_row.invalidate
+    @bar.invalidate
+    @frame.invalidate
+    @pages.text_script = script
+  end
+
+  # Shown, and activated only for a request made on a click; otherwise it stays behind
+  # what the user is in (SW_SHOWNOACTIVATE).
+  pub def show : Nil
+    @asked_active = @request.user_initiated
+    @window.show(@asked_active)
+  end
+
+  pub def closed? : Bool
+    @window.closed?
+  end
+
+  # Closes the page and the window.
+  pub def close : Nil
+    shut_down
+    @window.close
+  end
+
+  pub def asks? : Bool
+    !@closing && (!@leave_done.empty? || @pages.askable?(@tab))
+  end
+
+  pub def close_kept : Nil
+    @tab.let_go = false
+  end
+
+  # Asks the page whether the window may close (TabPages#ask); one that is being asked already is
+  # not asked again, and its answer goes to all who wait.
+  pub def ask_close(&done : Bool -> Nil) : Bool
+    return false if @closing
+    asked = !@leave_done.empty?
+    @leave_done << done
+    if asked
+      bring_to_front(@window)
+      return true
+    end
+    @tab.leaving = true
+    return true if @pages.ask(@tab) { |left| leave_answered(left); nil }
+    @tab.leaving = false
+    @leave_done.clear
+    false
+  end
+
+  def leave_answered(left : Bool) : Nil
+    @tab.leaving = false
+    waiting = @leave_done.dup
+    @leave_done.clear
+    waiting.each { |f| f.call(left) }
+  end
+
+  # The user closes the window: true when it may go now. Its page is asked first, and the window
+  # goes when it lets go.
+  def user_close : Bool
+    return true if @closing
+    return false unless @leave_done.empty?
+    !ask_close { |left| close if left; nil }
+  end
+
+  # The view could not be made, or its request was blocked meanwhile (its opener's page
+  # closed or navigated): the popup has nothing to show and closes.
+  def view_ready(v : WebView?) : Nil
+    if v.nil? || @tab.settling
+      close
+      return
+    end
+    v.on_close_requested { close; nil }
+    v.on_new_window { |r| @opener.popup_request(@tab, @opener_tab, r); nil }
+    v.on_accelerator { |id| page_command(id); nil }
+    v.on_cert_error { refresh; nil }
+    # The keys of a dialog's card go through the frame.
+    v.on_focus { |got| take_focus(@window) if got && @dialog; nil }
+    give_shortcuts
+    v.move_focus if active?(@window)
+  end
+
+  pub def opener_tab_id : Int32
+    @opener_tab.id
+  end
+
+  pub def number : Int64
+    hwnd_number(@window)
+  end
+
+  # The page that asked for this window navigated or is closing before the window's view
+  # was made: the request is blocked and the window closes.
+  pub def opener_left(page : WebView) : Nil
+    close if @request.view == page && !@request.answered?
+  end
+
+  def tab_event(e : TabEvent) : Nil
+    return unless e.window_id == @id && e.kind == TabEventKind::Updated
+    refresh_dialog if e.field == TabField::Dialogs
+    refresh_permission if e.field == TabField::Permissions
+    follow_page_full if e.field == TabField::FullScreen
+    refresh_error if e.field == TabField::LoadError || e.field == TabField::Loading
+    refresh if e.field == TabField::Title || e.field == TabField::Url || e.field == TabField::Favicon
+  end
+
+  # Whether the address did not load, and the window tells why.
+  pub def error_shown? : Bool
+    e = @tab.load_error
+    !e.nil? && !e.kind.nil?
+  end
+
+  # The address did not load, more is known of why, it is being loaded again, or another page came.
+  def refresh_error : Nil
+    return if @closing
+    e = @tab.load_error
+    cover = @frame.page.cover
+    return if e.nil? && cover.nil?
+    if e
+      card = @error_card || ErrorCard.new(-> { load_again; nil }, -> { @bar.palette })
+      @error_card = card
+      told = cover == card ? card.spoken : ""
+      card.show(e.kind, host_of(e.url), e.name, @tab.loading)
+      @frame.page.cover = card
+      @pages.frame_visible = false
+      await_network
+      @window.ui.focus(card.button) if error_shown? && card.spoken != told
+    else
+      @frame.page.cover = nil
+      @pages.frame_visible = true
+      @window.ui.focus(nil)
+    end
+    give_keys if active?(@window)
+  end
+
+  def load_again : Nil
+    @pages.reload(@tab) unless @tab.loading
+  end
+
+  # As in a browser window (BrowserWindow#await_network).
+  def await_network : Nil
+    return if @net_timer >= 0 || @closing
+    @net_timer = @window.after(Network.look_ms) do
+      @net_timer = -1
+      e = @tab.load_error
+      if e && e.kind == ErrorKind::Offline && !@closing
+        if !Network.online?
+          e.tries = 0
+        elsif !@tab.loading && e.tries < NETWORK_TRIES
+          e.tries += 1
+          load_again
+        end
+        await_network
+      end
+      nil
+    end
+  end
+
+  # The keyboard belongs to the page, or to the window while a card is up over it.
+  def give_keys : Nil
+    if @dialog || error_shown?
+      take_focus(@window)
+    elsif p = @tab.page
+      p.move_focus
+    end
+  end
+
+  # The permission card has them after F6.
+  def card_has_keys? : Bool
+    c = @permission
+    !c.nil? && c.keys_here
+  end
+
+  # The text of the full screen notice while it shows.
+  pub def notice : String?
+    @frame.notice_text
+  end
+
+  # The page wants the whole window, or does not any more. Escape is the window's while it has it.
+  def follow_page_full : Nil
+    return if @closing
+    @full_screen.page(@tab.page_full?, host_of(@tab.committed))
+    give_shortcuts
+  end
+
+  # The title row and the bar as far as the page committed. Until it commits, the
+  # title row reads "Loading" and the bar is empty, or, once the request is answered and
+  # a navigation ended, shows "about:blank" as not secure: the opener can script that
+  # first empty document. Then the bar shows the address committed last ("Not secure"
+  # alone for one without an address, a data: URL), never with the lock after a
+  # certificate error of the view or for an address that did not load, and the title row the
+  # page's title.
+  def refresh : Nil
+    return if @closing
+    @committed = true if @tab.nav_committed
+    if @committed
+      if @tab.committed.empty?
+        @bar.unnamed
+      else
+        @bar.url = @tab.committed
+      end
+    elsif @request.answered? && !@tab.last_nav_ok.nil?
+      @bar.url = POPUP_BLANK
+    else
+      @bar.url = ""
+    end
+    p = @tab.page
+    @bar.trusted = p ? p.trusted?(@tab.committed) && !p.error_page : true
+    t = @committed ? shown_title(@tab.title) : POPUP_LOADING
+    @title_row.title = t
+    # The icon is the page's, so it shows only once the page committed.
+    @title_row.favicon = @committed ? @tab.favicon : nil
+    @window.title = window_title(t, @opener.private?, title_host_of(@tab.committed))
+  end
+
+  # The keys the page leaves to the window: Escape too while the permission card is up or the page is full screen.
+  def give_shortcuts : Nil
+    keys = popup_shortcuts
+    if @permission
+      keys << Shortcut.new(VK_ESCAPE, 0, Command::ClosePopup)
+      keys << Shortcut.new(VK_F6, 0, Command::NextPart)
+    elsif @tab.page_full?
+      keys << Shortcut.new(VK_ESCAPE, 0, Command::ClosePopup)
+    end
+    if p = @tab.page
+      p.accelerators = keys.map { |s| s.encoded }
+    end
+  end
+
+  # Shows the card of the page's first dialog over the page, or takes down one that is answered. It
+  # takes the place of the permission card, which comes back after it.
+  def refresh_dialog : Nil
+    return if @closing
+    want = @tab.dialogs.first?
+    if c = @dialog
+      return if want && c.dialog == want
+      @dialog = nil
+      if p = c.popup
+        p.close("the dialog card")
+      end
+    end
+    return if want.nil? || @minimized
+    card = DialogCard.open(@window, -> { @bar.palette }, want, @host.bounds)
+    @dialog = card
+    if p = card.popup
+      p.on_closed do
+        @dialog = nil if @dialog == card
+        refresh_cards_soon
+        if (v = @tab.page) && want.answered? && @dialog.nil? && !@closing && active?(@window)
+          v.move_focus
+        end
+        nil
+      end
+    end
+    take_focus(@window)
+  end
+
+  # Shows the card of the page's waiting request under the bar, or takes down one that no longer
+  # matches: the rules of a browser window's card (BrowserWindow#refresh_permission).
+  def refresh_permission : Nil
+    return if @closing || @dialog
+    group = @opener.permission_group(@tab)
+    if c = @permission
+      return if !group.empty? && group == @permission_group
+      @permission = nil
+      if p = c.popup
+        p.close("the permission card")
+      end
+    end
+    show_permission(group) unless group.empty? || @minimized
+  end
+
+  def show_permission(group : Array(PagePermission)) : Nil
+    card = @opener.permission_card_for(@tab, group)
+    p = Popup.open(@window, card, @bar.bounds, keep: true, theme: @opener.popup_theme, anchor_now: -> { permission_anchor })
+    card.popup = p
+    p.on_closed do
+      @permission = nil if @permission == card
+      if card.keys_here && !card.live? && active?(@window) && (page = @tab.page)
+        page.move_focus
+      end
+      card.closed
+      give_shortcuts
+      refresh_cards_soon
+      nil
+    end
+    @permission = card
+    @permission_group = group
+    give_shortcuts
+  end
+
+  # Under the bar, while the window is open; nil closes the card.
+  def permission_anchor : Rect?
+    @closing || @minimized ? nil : @bar.bounds
+  end
+
+  # A card that closed with its question unanswered comes back.
+  def refresh_cards_soon : Nil
+    return if @permission_timer >= 0 || @closing
+    @permission_timer = @window.after(100) do
+      @permission_timer = -1
+      refresh_dialog
+      refresh_permission
+      nil
+    end
+  end
+
+  def page_command(id : Int32) : Nil
+    if c = command_for(id)
+      command(c)
+    end
+  end
+
+  # Ctrl+W and Ctrl+F4 close the window, F5 and Ctrl+R reload the page, Escape dismisses the
+  # permission card, else ends the page's full screen. A new tab and the like come in the window the page is from.
+  pub def command(c : Command) : Nil
+    # For all windows, and none has to come to the front for it.
+    return @opener.command(c) if c == Command::Guests
+    if PASSED_ON.includes?(c)
+      come_to_front(@opener.window)
+      return @opener.command(c)
+    end
+    case c
+    when Command::CloseTab, Command::CloseWindow
+      close if user_close
+    when Command::Reload
+      @pages.reload(@tab)
+    when Command::ClosePopup
+      if card = @permission
+        card.escape
+      else
+        @tab.leave_page_full
+      end
+    when Command::NextPart
+      # F6 gives the card the keys, and the page again.
+      if card = @permission
+        if card.keys_here
+          card.leave_keys
+          if p = @tab.page
+            p.move_focus
+          end
+        elsif card.ready?
+          take_focus(@window)
+          card.take_keys
+        end
+      end
+    end
+  end
+
+  # A key pressed in the frame: the card that is up has its keys, else one of the window's
+  # shortcuts runs.
+  pub def key_down(vk : Int32, repeat : Bool = false) : Int64?
+    if card = @dialog
+      held = held_modifiers
+      return 0_i64 if (held == 0 || held == WV_MOD_SHIFT) && card.window_key(vk, held == WV_MOD_SHIFT, repeat)
+    end
+    if card = @permission
+      return 0_i64 if card.window_key(vk, held_modifiers, repeat)
+      if vk == VK_F6 && held_modifiers == 0
+        command(Command::NextPart) unless repeat
+        return 0_i64
+      end
+    end
+    if vk == VK_ESCAPE && held_modifiers == 0 && @tab.page_full?
+      command(Command::ClosePopup)
+      return 0_i64
+    end
+    s = find_shortcut(popup_shortcuts, vk, held_modifiers)
+    return nil unless s
+    command(s.command)
+    0_i64
+  end
+
+  # As in a browser window (BrowserWindow#follow_find_bar).
+  def follow_find_bar : Nil
+    @window.after(FIND_BAR_MS) do
+      unless @closing
+        case engine_window(@window)
+        when EngineWindow::Shown
+          if c = @find_keys.pressed(popup_shortcuts)
+            if p = @tab.page
+              p.end_find_bar
+            end
+            activate_again(@window)
+            command(c)
+          end
+          follow_find_bar unless @closing
+        when EngineWindow::Hidden
+          @find_keys.gone? ? activate_again(@window) : follow_find_bar
+        end
+      end
+      nil
+    end
+  end
+
+  def message(msg : UInt32, wp : UInt64, lp : Int64) : Int64?
+    case msg
+    when WM_GETMINMAXINFO
+      d = @window.density
+      w, h = client_for(POPUP_MIN_W, POPUP_MIN_H)
+      keep_min_client(@window, lp, (w * d).round.to_i, (h * d).round.to_i)
+      return 0_i64
+    when WM_SYSCOMMAND
+      # Never maximized, also by the keyboard or a snap.
+      what = wp & 0xFFF0_u64
+      return 0_i64 if what == SC_MAXIMIZE
+      return 0_i64 if @full_screen.on? && !@minimized && (what == SC_MOVE || what == SC_SIZE)
+    when WM_ACTIVATE
+      # The page has the keyboard focus whenever the window is active, unless a dialog's card or an error's is up.
+      if wp & 0xFFFF_u64 != WA_INACTIVE
+        if card = @permission
+          card.leave_keys
+        end
+        give_keys
+        return 0_i64 if @dialog || @tab.page
+      else
+        @find_keys.start(popup_shortcuts)
+        follow_find_bar
+      end
+    when WM_SETFOCUS, WM_LBUTTONUP
+      # The window has the keyboard only for a card; a press on its rows, or a page hidden for a moment, leaves it here.
+      @window.after(0) { give_keys if !@closing && active?(@window) && !card_has_keys? && !key_place(@window).page?; nil }
+    when WM_MOVE
+      if p = @tab.page
+        p.parent_moved
+      end
+    when WM_DPICHANGED
+      @host.density = (wp & 0xFFFF_u64).to_f32 / 96_f32
+      set_app_icon(@window, (wp & 0xFFFF_u64).to_u32)
+    when WM_SIZE
+      @minimized = wp == SIZE_MINIMIZED
+      refresh_cards_soon unless @minimized
+      # The page may have left its full screen while the window was minimised.
+      @window.after(0) { @full_screen.settle unless @closing; nil } if @full_screen.on? && !@minimized
+    when WM_KEYDOWN, WM_SYSKEYDOWN
+      return key_down(wp.to_i32, (lp >> 30) & 1 != 0)
+    when WM_CHAR
+      if card = @dialog
+        return 0_i64 if card.typed((wp & 0xFFFF_u64).to_u16)
+      end
+    when WM_DESTROY
+      shut_down
+      drop_app_icon(@window)
+    end
+    nil
+  end
+
+  # The page closes and the tab leaves; the request, if still waiting, is blocked.
+  def shut_down : Nil
+    return if @closing
+    @closing = true
+    @full_screen.quiet
+    TabEvents.unlisten(@listener)
+    if @permission_timer >= 0
+      @window.cancel_timer(@permission_timer)
+      @permission_timer = -1
+    end
+    if @net_timer >= 0
+      @window.cancel_timer(@net_timer)
+      @net_timer = -1
+    end
+    @opener.page_left(@tab.page)
+    @pages.close_all
+    @tabs.tabs.dup.each { |t| @tabs.remove(t.id, true) }
+    # Whoever waits for the page's say need not wait any more.
+    leave_answered(true)
+  end
+end

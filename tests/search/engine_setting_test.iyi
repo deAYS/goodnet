@@ -1,0 +1,221 @@
+# The search engine setting in settings.json: DuckDuckGo with no file or no key; a name picks
+# its engine; an unknown name gives DuckDuckGo and one line; a custom engine is refused for an
+# address that is not https, has no %s or two, a keyword that clashes (g is Google's, a
+# bookmark's alias, goodnet, an internet domain ending), or a name that is empty; a good one
+# round-trips through the file and its keyword joins the shared namespace; the file gets only
+# the keys that changed and keeps the others, and a file that is not an object is left alone
+# (read or written); an address needs a host (no user name) with %s after it, and a name has no
+# control characters; a custom keyword a bookmark's alias also has is given up, in the engine
+# only; a blocked write leaves the file and no temporary one. Prints `engine setting ok` and exits 0, or the reason and 1.
+
+module tests/search/engine_setting_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/json::{JSON}
+import src/search/custom_check::{CustomProblem, custom_problem}
+import src/search/engine_setting::{EngineSetting}
+import src/search/engines::{CustomEngine, CustomSlot, ENGINES, engine_for}
+import src/settings/file_swap::{FileSwap}
+import src/settings/settings_file::{SettingsFile, merged_problems}
+import src/store/aliases::{alias_problem}
+import tests/support/session_rig::{temp_folder, remove_folder}
+
+def fail(why : String) : NoReturn
+  puts "engine setting FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def kept(dir : String, name : String, text : String) : SettingsFile
+  path = File.join(dir, name)
+  File.write(path, text)
+  SettingsFile.new(path)
+end
+
+def nobody(a : String) : String?
+  nil
+end
+
+def kind_of(c : CustomEngine, owner : Proc(String, String?) = ->(a : String) { nil }) : CustomProblem?
+  p = custom_problem(c, owner)
+  p ? p[0] : nil
+end
+
+def custom_of(s : EngineSetting) : CustomEngine
+  c = s.custom
+  fail("no custom engine is kept") if c.nil?
+  c
+end
+
+def keys_of(path : String) : Array(String)
+  doc = JSON.parse?(File.read(path))
+  fail("#{path} is not JSON") if doc.nil?
+  doc.as_h.keys.sorted
+end
+
+def main : Int32
+  dir = temp_folder("engine-setting")
+  none = SettingsFile.new(File.join(dir, "missing.json"))
+  c = none.engine_choice
+  expect(c.id == "duckduckgo" && c.engine.name == "DuckDuckGo" && none.problems.empty?, "a missing file is not DuckDuckGo without a problem")
+  expect(SettingsFile.new("").engine_choice.engine.keyword == "ddg", "no path is not DuckDuckGo")
+  expect(kept(dir, "a.json", "{\"keep_history\":\"1y\"}").engine_choice.id == "duckduckgo", "a file without the key")
+  puts "the default is DuckDuckGo"
+
+  g = kept(dir, "b.json", "{\"search_engine\":\"google\"}")
+  expect(g.engine_choice.engine.name == "Google" && g.problems.empty?, "google gave #{g.engine_choice.engine.name}")
+  ["duckduckgo", "google", "bing", "brave", "startpage", "ecosia"].each_with_index do |id, i|
+    got = kept(dir, "n#{i}.json", "{\"search_engine\":\"#{id}\"}").engine_choice.engine
+    expect(got.template == ENGINES[i].template, "#{id} gave #{got.name}")
+  end
+  puts "a name gives its engine"
+
+  [{"c.json", "{\"search_engine\":\"yahoo\"}"}, {"d.json", "{\"search_engine\":3}"}, {"e.json", "{\"search_engine\":\"custom\"}"}].each do |bad|
+    s = kept(dir, bad[0], bad[1])
+    got = s.engine_choice
+    expect(got.engine.name == "DuckDuckGo" && s.problems.size == 1, "#{bad[1]} gave #{got.engine.name} and #{s.problems.inspect}")
+  end
+  puts "an unknown name gives DuckDuckGo and one line"
+
+  ok = CustomEngine.new("Mine", "https://search.example/?q=%s", "mine")
+  expect(kind_of(ok).nil?, "a good engine was refused: #{custom_problem(ok, ->(a : String) { nil }).inspect}")
+  expect(kind_of(CustomEngine.new("Mine", "http://x/?q=%s", "mine")) == CustomProblem::NotHttps, "http was not refused")
+  expect(kind_of(CustomEngine.new("Mine", "ftp://x/?q=%s", "mine")) == CustomProblem::NotHttps, "ftp was not refused")
+  expect(kind_of(CustomEngine.new("Mine", "https://x/ q=%s", "mine")) == CustomProblem::NotHttps, "a space was not refused")
+  expect(kind_of(CustomEngine.new("Mine", "https://x/?q=", "mine")) == CustomProblem::NoPlaceholder, "no %s was not refused")
+  expect(kind_of(CustomEngine.new("Mine", "https://x/?q=%s&r=%s", "mine")) == CustomProblem::TwoPlaceholders, "two %s were not refused")
+  expect(kind_of(CustomEngine.new("", "https://x/?q=%s", "mine")) == CustomProblem::Name, "an empty name was not refused")
+  expect(kind_of(CustomEngine.new("N" * 41, "https://x/?q=%s", "mine")) == CustomProblem::Name, "a long name was not refused")
+  # The address needs a host, no user name before it, and %s after the host.
+  ["https://%s", "https://?q=%s", "https:///%s", "https://u@%s", "https://u@x/%s", "https://#%s"].each do |t|
+    expect(!kind_of(CustomEngine.new("Mine", t, "mine")).nil?, "#{t} was not refused")
+  end
+  expect(kind_of(CustomEngine.new("Mine", "https://%s", "mine")) == CustomProblem::NotHttps, "https://%s gave #{kind_of(CustomEngine.new("Mine", "https://%s", "mine"))}")
+  expect(kind_of(CustomEngine.new("Mine", "https://?q=%s", "mine")) == CustomProblem::NotHttps, "a missing host was not refused")
+  expect(kind_of(CustomEngine.new("Mine", "https://u@x.test/?q=%s", "mine")) == CustomProblem::NotHttps, "a user name was not refused")
+  expect(kind_of(CustomEngine.new("Mine", "https://x.test:8443/s?q=%s", "mine")).nil? && kind_of(CustomEngine.new("Mine", "https://x.test/%s", "mine")).nil? && kind_of(CustomEngine.new("Mine", "https://x.test?q=%s", "mine")).nil?, "a good address was refused")
+  # A backslash is a slash to browsers; a host is a name with an optional digits-only port.
+  ["https://good.com\\.evil.com/%s", "https://:443/%s", "https://-x.com/%s", "https://a_b.com/%s", "https://x.test:/%s", "https://x.test:8a/%s", "https://a:b:c/%s"].each do |t|
+    expect(!kind_of(CustomEngine.new("Mine", t, "mine")).nil?, "#{t} was not refused")
+  end
+  expect(kind_of(CustomEngine.new("Mine", "https://good.com\\.evil.com/%s", "mine")) == CustomProblem::NotHttps, "a backslash was not NotHttps")
+  expect(kind_of(CustomEngine.new("Mine", "https://example.com:8443/s?q=%s", "mine")).nil?, "a port was refused")
+  expect(kind_of(CustomEngine.new("Mine", "https://xn--bcher-kva.example/?q=%s", "mine")).nil?, "a punycode host was refused")
+  expect([9, 0, 31, 127, 133].all? { |o| kind_of(CustomEngine.new("Mi#{o.chr}ne", "https://x/?q=%s", "mine")) == CustomProblem::Name }, "a name with a control character was not refused")
+  gk = custom_problem(CustomEngine.new("Mine", "https://x/?q=%s", "g"), ->(a : String) { nil })
+  expect(!gk.nil? && gk[0] == CustomProblem::Keyword && gk[1] == "g is already used by Google", "keyword g gave #{gk.inspect}")
+  ["goodnet", "com", "", "UP", "has space", "thirteen-chars"].each do |kw|
+    expect(kind_of(CustomEngine.new("Mine", "https://x/?q=%s", kw)) == CustomProblem::Keyword, "keyword #{kw.inspect} was not refused")
+  end
+  held = ->(a : String) { a == "notes1" ? "Wiki page" : nil }
+  wk = custom_problem(CustomEngine.new("Mine", "https://x/?q=%s", "notes1"), held)
+  expect(!wk.nil? && wk[0] == CustomProblem::Keyword && wk[1] == "notes1 is already used by Wiki page", "a bookmark's alias gave #{wk.inspect}")
+  puts "the custom engine's address, name and keyword are checked"
+
+  # Round trip, and only the changed keys.
+  path = File.join(dir, "settings.json")
+  File.write(path, "{\"keep_history\":\"1y\",\"later\":[1,2]}")
+  s = SettingsFile.new(path)
+  set = EngineSetting.new(s)
+  expect(set.id == "duckduckgo" && File.read(path).includes?("later"), "a file was changed on reading")
+  expect(set.choose("google") && set.engine.name == "Google", "choosing google")
+  expect(keys_of(path) == ["keep_history", "later", "search_engine"], "keys after google: #{keys_of(path)}")
+  expect(SettingsFile.new(path).engine_choice.engine.name == "Google", "google did not round-trip")
+  expect(!set.choose("nothing") && !set.choose("custom") && set.engine.name == "Google", "a name that is not an engine changed the choice")
+  expect(set.choose_custom(CustomEngine.new(" Mine ", " https://search.example/?q=%s ", " mine "), ->(a : String) { nil }).nil?, "the good engine was refused")
+  expect(set.id == "custom" && set.engine.name == "Mine" && set.engine.template == "https://search.example/?q=%s" && set.engine.keyword == "mine", "the custom engine is #{set.engine.inspect}")
+  expect(keys_of(path) == ["custom_search", "keep_history", "later", "search_engine"], "keys after custom: #{keys_of(path)}")
+  again = EngineSetting.new(SettingsFile.new(path))
+  expect(again.id == "custom" && again.engine.name == "Mine" && custom_of(again).keyword == "mine", "the custom engine did not round-trip")
+  found = engine_for("mine")
+  expect(!found.nil? && found.name == "Mine", "the keyword is not an engine's")
+  taken = alias_problem("mine", ->(a : String) { nil })
+  expect(!taken.nil? && taken[1] == "mine is already used by Mine", "an alias may take the engine's keyword: #{taken.inspect}")
+  # Its own keyword is not a clash when it is saved again.
+  expect(again.choose_custom(CustomEngine.new("Mine 2", "https://search.example/2?q=%s", "mine"), ->(a : String) { nil }).nil?, "the engine's own keyword clashed with itself")
+  refused = again.choose_custom(CustomEngine.new("Bad", "http://x/%s", "bad"), ->(a : String) { nil })
+  expect(!refused.nil? && refused[0] == CustomProblem::NotHttps && again.engine.name == "Mine 2", "a refused engine changed the choice")
+  puts "a good engine round-trips and its keyword joins the shared namespace"
+
+  expect(again.choose("bing") && custom_of(again).name == "Mine 2" && keys_of(path).includes?("custom_search"), "Bing dropped the saved custom engine")
+  expect(again.choose("duckduckgo"), "back to DuckDuckGo")
+  expect(keys_of(path) == ["custom_search", "keep_history", "later"], "keys after DuckDuckGo: #{keys_of(path)}")
+  expect(File.read(path).includes?("\"keep_history\":\"1y\""), "keep_history was not kept")
+  puts "the file holds only the changed keys and keeps the rest"
+
+  # A file that holds nothing but the defaults is not made.
+  fresh = File.join(dir, "fresh.json")
+  untouched = EngineSetting.new(SettingsFile.new(fresh))
+  untouched.choose("duckduckgo")
+  expect(!File.exists?(fresh), "the default made a file")
+  untouched.choose("ecosia")
+  expect(File.read(fresh).strip == "{\"search_engine\":\"ecosia\"}", "a new file is #{File.read(fresh).inspect}")
+  expect(!File.exists?(fresh + ".new"), "a temporary file was left")
+
+  # A failed write leaves no temporary file, and a good one leaves none either.
+  stuck = File.join(dir, "stuck.json")
+  File.write(stuck, "{\"keep_history\":\"1y\"}")
+  Dir.mkdir_p(stuck + ".new")
+  blocked = EngineSetting.new(SettingsFile.new(stuck))
+  blocked.choose("bing")
+  expect(blocked.save_failed? && File.read(stuck) == "{\"keep_history\":\"1y\"}", "a blocked write changed the file")
+  Dir.delete(stuck + ".new")
+  leftover = File.join(dir, "leftover.new")
+  File.write(leftover, "half")
+  expect(FileSwap.flush(leftover), "a file could not be flushed")
+  FileSwap.discard(leftover)
+  expect(!File.exists?(leftover), "discard left the file")
+  expect(blocked.choose("google") && !blocked.save_failed? && !File.exists?(stuck + ".new"), "a write after a failure left a temporary file")
+
+  # A keyword the file gives the custom engine that a bookmark's alias has: the bookmark keeps it.
+  clash = kept(dir, "clash.json", "{\"search_engine\":\"custom\",\"custom_search\":{\"name\":\"Mine\",\"template\":\"https://x.test/?q=%s\",\"keyword\":\"wk\"}}")
+  cs = EngineSetting.new(clash)
+  expect(cs.id == "custom" && engine_for("wk") != nil, "the custom engine did not load with its keyword")
+  none_held = cs.drop_clashing_keyword(->(a : String) { nil })
+  expect(none_held.nil? && custom_of(cs).keyword == "wk", "a keyword nobody holds was dropped")
+  line = cs.drop_clashing_keyword(->(a : String) { a == "wk" ? "Wiki" : nil })
+  expect(!line.nil? && line.includes?("wk") && line.includes?("Wiki"), "no line for the clash: #{line.inspect}")
+  expect(custom_of(cs).keyword == "" && cs.engine.keyword == "" && cs.engine.template == "https://x.test/?q=%s" && cs.id == "custom", "the engine did not stay without its keyword")
+  expect(engine_for("wk").nil? && engine_for("").nil?, "the keyword still answers as an engine")
+  expect(cs.drop_clashing_keyword(->(a : String) { "Wiki" }).nil?, "a second clash was told for an engine with no keyword")
+  # Saved again later (another engine chosen), the engine with no keyword is still readable.
+  expect(cs.choose("bing") && SettingsFile.new(clash.path).engine_choice.custom != nil && clash.problems.empty?, "an engine with no keyword was lost when saved: #{clash.problems}")
+  CustomSlot.saved = nil
+
+  # A file that is not an object is set aside as .bad, on the read path too.
+  ["[1,2]", "\"text\"", "42", "null", "not json at all"].each_with_index do |text, i|
+    odd = kept(dir, "odd#{i}.json", text)
+    expect(odd.read.empty? && odd.problems.size == 1, "#{text} gave #{odd.problems.inspect}")
+    expect(odd.engine_choice.id == "duckduckgo" && odd.keep_history.to_s == "Days90", "#{text} changed a setting")
+    expect(File.read(File.join(dir, "odd#{i}.json.bad")) == text && !File.exists?(File.join(dir, "odd#{i}.json")), "#{text} was not set aside")
+    # The two reads of a start find the same fault; it is told once.
+    again = kept(dir, "twice#{i}.json", text)
+    again.keep_history
+    first = again.problems.dup
+    again.engine_choice
+    expect(merged_problems(first, again.problems).size == 1, "#{text} was told #{merged_problems(first, again.problems)}")
+  end
+
+  # A file that is not an object is set aside, and the choice is written to a new file.
+  junk = File.join(dir, "junk.json")
+  File.write(junk, "not json at all")
+  lost = EngineSetting.new(SettingsFile.new(junk))
+  lost.choose("bing")
+  expect(File.read(junk + ".bad") == "not json at all" && lost.engine.name == "Bing" && !lost.save_failed?, "a file that is not an object was not set aside")
+  expect(File.read(junk).includes?("\"search_engine\":\"bing\""), "the choice was not written after the set aside")
+
+  # A custom engine in the file that cannot be used.
+  bad = kept(dir, "bad.json", "{\"search_engine\":\"custom\",\"custom_search\":{\"name\":\"X\",\"template\":\"http://x/%s\",\"keyword\":\"x\"}}")
+  b = bad.engine_choice
+  expect(b.engine.name == "DuckDuckGo" && b.custom.nil? && bad.problems.size == 1, "a bad custom gave #{b.engine.name} and #{bad.problems.inspect}")
+  CustomSlot.saved = nil
+  remove_folder(dir)
+  puts "engine setting ok"
+  0
+end
+
+exit main

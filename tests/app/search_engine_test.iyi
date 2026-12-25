@@ -1,0 +1,160 @@
+# The search engine setting across a real window (pages from https://gn.test/, no real input and
+# no network: kilim's own events and window messages, and the page view's navigator seam
+# records what would open): with DuckDuckGo chosen, `cats` and Enter opens DuckDuckGo's
+# address; after choosing Google `cats` and Enter opens Google's, the popup's search row says
+# "Google" and the choice is in settings.json; a second start (the launch parser reading the
+# same file) forwards `cats` as a Google search and the running goodnet opens it; the keyword
+# `ddg cats` still searches DuckDuckGo; setting the engine on the app switches every window;
+# a custom engine and its keyword work the same way.
+# Prints `search engine ok` and exits 0, or the reason and 1.
+
+@[Unsafe("sends window messages to the test window")]
+module tests/app/search_engine_test
+
+import std/file::{File}
+import github.com/tuntii/kilim/kilim/event::*
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import github.com/tuntii/kilim/kilim/win32
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/app/launch::{Forward, parse_launch}
+import src/frame/suggest_popup::{SuggestPopup}
+import src/search/engine_setting::{EngineSetting}
+import src/search/engines::{CustomEngine, CustomSlot, ENGINES}
+import src/settings/settings_file::{SettingsFile}
+import src/web/web_view::{WebView}
+import tests/support/private_rig::{Rig}
+import tests/support/record_rig::{HOST, Folders, make_app, arrived}
+
+WM_KEYDOWN_T = 0x0100_u32
+VK_RETURN_T = 0x0D
+
+def expect(ok : Bool, what : String) : Nil
+  Rig.expect(ok, what)
+end
+
+def press(bw : BrowserWindow, vk : Int32) : Nil
+  HeldKeys.fake = [] of Int32
+  LibWin.SendMessageW(bw.window.handle, WM_KEYDOWN_T, vk.to_u64, 1_i64)
+end
+
+def type_more(bw : BrowserWindow, text : String) : Nil
+  bw.window.ui.focus(bw.address_box)
+  bw.window.inject TextInput.new(text)
+end
+
+def start_over(bw : BrowserWindow, text : String) : Nil
+  bw.window.ui.focus(bw.address_box)
+  bw.address_box.select_all
+  bw.window.inject KeyDown.new(Key::Delete, Mods.new)
+  text.each_char { |ch| type_more(bw, ch.to_s) }
+end
+
+def popup_of(bw : BrowserWindow, what : String) : SuggestPopup
+  pop = bw.suggest_popup
+  Rig.fail("no popup #{what}") if pop.nil?
+  pop.as(SuggestPopup)
+end
+
+# Types the text, waits for the store's answer, presses Enter and gives the address it opened.
+def search(bw : BrowserWindow, seen : Array(String), text : String) : String?
+  seen.clear
+  start_over(bw, text)
+  Rig.settle(bw, 300)
+  press(bw, VK_RETURN_T)
+  seen.last?
+end
+
+def main : Int32
+  Rig.name = "search_engine"
+  f = Folders.new("search-engine")
+  f.page("a.html", "<!doctype html><title>Alpha page</title>")
+  app = make_app(f)
+  bw = app.open(HOST + "a.html")
+  t = bw.active_tab
+  Rig.pump(bw, "the first page") { !t.page.nil? && !t.loading && t.last_nav_ok == true && app.store.open? }
+  seen = [] of String
+  WebView.navigator = ->(_v : WebView, url : String) { seen << url; nil }
+
+  expect(app.engine.name == "DuckDuckGo", "the engine at first is #{app.engine.name}")
+  got = search(bw, seen, "cats")
+  expect(got == "https://duckduckgo.com/?q=cats", "cats opened #{got.inspect} with DuckDuckGo")
+  puts "cats searches DuckDuckGo at first"
+
+  # Choosing Google applies at once, in the box, the popup and the file.
+  expect(bw.choose_engine("google"), "Google was refused")
+  expect(app.engine.name == "Google" && app.engine_setting.id == "google", "the app engine is #{app.engine.name}")
+  start_over(bw, "cats")
+  Rig.settle(bw, 300)
+  pop = popup_of(bw, "after typing cats")
+  expect(pop.rows[0].engine == "Google", "the search row says #{pop.rows[0].engine.inspect}")
+  expect(pop.rows[0].url == "https://www.google.com/search?q=cats", "the search row opens #{pop.rows[0].url}")
+  press(bw, VK_RETURN_T)
+  expect(seen.last? == "https://www.google.com/search?q=cats", "cats opened #{seen.last?.inspect} with Google")
+  expect(File.read(f.settings).includes?("\"search_engine\":\"google\""), "settings.json is #{File.read(f.settings)}")
+  puts "after choosing Google cats searches Google and the popup says Google"
+
+  # A second start forwards what was typed, and the running goodnet makes the address with
+  # the engine it has now, whatever the file says (here the file is out of date).
+  File.write(f.settings, "{\"search_engine\":\"bing\"}")
+  template = SettingsFile.new(f.settings).engine_choice.engine.template
+  expect(template == "https://www.bing.com/search?q=%s", "the file's template is #{template}")
+  request = parse_launch(["cats and dogs"], template)
+  expect(request.text == "cats and dogs", "a second start forwards #{request.text.inspect}")
+  tabs = bw.tabs.tabs.size
+  seen.clear
+  app.forwarded(Forward.new(request.text, false))
+  expect(bw.tabs.tabs.size == tabs + 1, "the forwarded search did not open a tab")
+  Rig.pump(bw, "the forwarded search") { seen.last? == "https://www.google.com/search?q=cats%20and%20dogs" || bw.active_tab.url == "https://www.google.com/search?q=cats%20and%20dogs" }
+  expect(bw.active_tab.url == "https://www.google.com/search?q=cats%20and%20dogs", "the running goodnet opened #{bw.active_tab.url.inspect}")
+  File.write(f.settings, "{\"search_engine\":\"google\"}")
+  puts "a second start forwards cats as a Google search"
+
+  # Keywords still reach their own engines.
+  start_over(bw, "ddg cats")
+  expect(!bw.address_box.chip.nil? && bw.address_text == "cats", "ddg cats is chip #{bw.address_box.chip.nil?} and #{bw.address_text.inspect}")
+  Rig.settle(bw, 300)
+  seen.clear
+  press(bw, VK_RETURN_T)
+  expect(seen.last? == "https://duckduckgo.com/?q=cats", "ddg cats opened #{seen.last?.inspect}")
+  puts "ddg cats still searches DuckDuckGo"
+
+  # Setting the engine on the app switches every window at once.
+  other = app.open(HOST + "a.html")
+  app.engine = ENGINES[2]
+  expect(bw.engine_setting.engine.name == "Bing" && other.engine_setting.engine.name == "Bing", "the windows have #{bw.engine_setting.engine.name} and #{other.engine_setting.engine.name}")
+  got = search(other, seen, "cats")
+  expect(got == "https://www.bing.com/search?q=cats", "the other window opened #{got.inspect}")
+  got = search(bw, seen, "cats")
+  expect(got == "https://www.bing.com/search?q=cats", "the first window opened #{got.inspect}")
+  puts "setting the engine on the app switches every window"
+
+  # A custom engine and its keyword.
+  bad = bw.choose_custom(CustomEngine.new("Mine", "https://search.example/?q=%s", "g"))
+  expect(!bad.nil? && bad[1] == "g is already used by Google" && app.engine.name == "Bing", "keyword g gave #{bad.inspect}")
+  expect(bw.choose_custom(CustomEngine.new("Mine", "https://search.example/?q=%s", "mine")).nil?, "the custom engine was refused")
+  got = search(bw, seen, "cats")
+  expect(got == "https://search.example/?q=cats", "cats opened #{got.inspect} with the custom engine")
+  start_over(bw, "b cats")
+  Rig.settle(bw, 300)
+  seen.clear
+  press(bw, VK_RETURN_T)
+  expect(seen.last? == "https://www.bing.com/search?q=cats", "b cats opened #{seen.last?.inspect}")
+  start_over(bw, "mine dogs")
+  Rig.settle(bw, 300)
+  seen.clear
+  press(bw, VK_RETURN_T)
+  expect(seen.last? == "https://search.example/?q=dogs", "mine dogs opened #{seen.last?.inspect}")
+  puts "a custom engine and its keyword work"
+
+  WebView.navigator = nil
+  CustomSlot.saved = nil
+  app.live.dup.each { |w| w.tabs.tabs.dup.each { |x| w.close_tab(x.id, ask: false) } }
+  bw.window.after(10000) { Rig.fail("the window did not close"); nil }
+  app.run
+  Rig.remove(f.root)
+  puts "search engine ok"
+  0
+end
+
+exit main

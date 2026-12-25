@@ -1,0 +1,93 @@
+# The copy's limits and its read token, on files a test writes in a temp folder: a source with its sidecars over the
+# cap is refused with nothing made (and at the cap it is copied); a copy still going past its 60 s budget fails with
+# nothing left; the copy folder is made with the user's access, and a folder that is there is not taken over; and a
+# read takes only the copy make_copy returned: it reads while the copy is held, and fails once it is released or for
+# a copy that was refused. Prints `import copy limits ok` and exits 0, or the reason and 1.
+
+module tests/import/copy_limits_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import src/import/copy::{make_copy, CopyStatus, COPY_MAX_BYTES, COPY_MAX_MS}
+import src/import/sqlite_read::{read_rows, ReadStatus, CHROMIUM_COUNTS}
+import src/settings/owner_only::{make_owner_only_folder, owner_only?}
+import tests/support/import_rig::{CHROMIUM_SCHEMA, chromium_rows, make_db, put}
+import tests/support/session_rig::{temp_folder}
+
+def fail(why : String) : NoReturn
+  puts "import copy limits FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def main : Int32
+  root = temp_folder("copy_limits")
+  imports = File.join(root, "import")
+  src = File.join(root, "browser", "History")
+  put(src, "12345")
+  put(src + "-wal", "123456")
+
+  # The limits: 512 MB and 60 s.
+  expect(COPY_MAX_BYTES == 536870912_i64, "the cap is #{COPY_MAX_BYTES}")
+  expect(COPY_MAX_MS == 60000_i64, "the budget is #{COPY_MAX_MS}")
+
+  # Over the cap (the file and its -wal are 11 bytes; the cap is 10): refused, and no folder is made.
+  over = make_copy(imports, src, nil, nil, 10_i64)
+  expect(over.status == CopyStatus::TooBig, "an over-cap copy was #{over.status}")
+  expect(!Dir.exists?(imports), "a refused copy made the import folder")
+
+  # At the cap it is copied.
+  at_cap = make_copy(imports, src, nil, nil, 11_i64)
+  expect(at_cap.status == CopyStatus::Ok, "a copy at the cap was #{at_cap.status}")
+  at_cap.release
+
+  # Past 60 s: the clock runs past the budget during the first pass, so the copy fails there with nothing left.
+  now = [0_i64]
+  clock = -> { now[0] }
+  passes = [0]
+  slow = -> {
+    passes[0] += 1
+    now[0] = COPY_MAX_MS + 1_i64
+    nil
+  }
+  late = make_copy(imports, src, nil, slow, COPY_MAX_BYTES, COPY_MAX_MS, clock)
+  expect(late.status == CopyStatus::Failed, "a copy past its budget was #{late.status}")
+  expect(passes[0] == 1, "the copy went on after its budget: #{passes[0]} passes")
+  expect(Dir.children(imports).empty?, "a copy past its budget left a folder")
+
+  # Within the budget, the same clock copies.
+  now[0] = 0_i64
+  inside = make_copy(imports, src, nil, nil, COPY_MAX_BYTES, COPY_MAX_MS, clock)
+  expect(inside.status == CopyStatus::Ok, "a copy within its budget was #{inside.status}")
+  expect(owner_only?(inside.folder), "the copy folder is not the user's alone")
+  inside.release
+
+  # The owner-only folder is made with the user's access, and a folder that is there is not taken over.
+  probe = File.join(root, "probe")
+  expect(make_owner_only_folder(probe), "the owner-only folder was not made")
+  expect(owner_only?(probe), "the new folder is not the user's alone")
+  expect(!make_owner_only_folder(probe), "an existing folder was made again")
+
+  # A read takes only the copy: rows while it is held; none once it is released, and none for a refused copy.
+  db = File.join(root, "fixture", "History")
+  expect(make_db(db, CHROMIUM_SCHEMA + chromium_rows(2, 2), false), "the fixture was not made")
+  c = make_copy(imports, db)
+  expect(c.status == CopyStatus::Ok, "the fixture copy was #{c.status}")
+  held = read_rows(c, CHROMIUM_COUNTS, 0_i64, 1)
+  expect(held.status == ReadStatus::Ok && held.rows.size == 1 && held.rows[0][0] == "2", "a held copy did not read: #{held.status}")
+  c.release
+  gone = read_rows(c, CHROMIUM_COUNTS, 0_i64, 1)
+  expect(gone.status == ReadStatus::Failed && gone.rows.empty?, "a released copy was read: #{gone.status}")
+  big = make_copy(imports, db, nil, nil, 1_i64)
+  expect(big.status == CopyStatus::TooBig, "a copy over 1 byte was #{big.status}")
+  refused = read_rows(big, CHROMIUM_COUNTS, 0_i64, 1)
+  expect(refused.status == ReadStatus::Failed && refused.rows.empty?, "a refused copy was read: #{refused.status}")
+
+  puts "import copy limits ok"
+  0
+end
+
+exit main

@@ -1,0 +1,218 @@
+# Ctrl+K from a page when the user moves on, and the window's own wiring of the key events, in
+# a real window with local pages (https://gn.test/, no network, no real input):
+# - control: a press the page never answers opens the bar at the 75 ms deadline, once;
+# - the same press, when before the deadline the user switches tab, closes the tab, the page
+#   loses the focus or the window closes, opens nothing: not at the deadline, not by a late
+#   letter, and the next press (back on the page) works;
+# - the wiring: with no test hook on the views, a real Ctrl+K opens the bar on a page that does
+#   not use the key, and not on one that does, in the first tab, in a tab made later, and in a
+#   tab that slept and woke;
+# - a crashed tab: its page never answers, so the deadline opens the bar, once; reloaded it
+#   answers again; a sleeping tab (not the active one) opens nothing for a press that is
+#   told of it, and answers again once woken;
+# - about:blank: a real Ctrl+K opens the bar once, by the letter or by the deadline.
+# Prints `ctrl_k_moveon ok` and exits 0, or the reason and 1.
+
+module tests/app/ctrl_k_moveon_test
+
+import src/app/browser_window::{BrowserWindow}
+import src/app/native::{tick_ms}
+import src/tabs/tab::{Tab}
+import tests/support/key_rig::{Seen, watch, bar_open?, shut, press, focus_page, js, letter_of}
+import tests/support/private_rig::{Rig}
+import tests/support/record_rig::{HOST, Folders, make_app, arrived}
+import tests/support/view_seams::{test_key}
+
+def expect(ok : Bool, what : String) : Nil
+  Rig.expect(ok, what)
+end
+
+def make_pages(f : Folders) : Nil
+  f.page("plain.html", "<!doctype html><title>plain</title><body><input id=i>")
+  f.page("b.html", "<!doctype html><title>b</title><body><input id=i>")
+  f.page("prevent.html", "<!doctype html><title>prevent</title><body><input id=i><script>document.addEventListener('keydown',e=>{if(e.ctrlKey&&e.key==='k')e.preventDefault()})</script>")
+end
+
+# A press the page does not answer in time: the key is not sent, the shim's accelerator
+# handling alone sees it, and the window has heard of it before this returns.
+def lone_press(bw : BrowserWindow, t : Tab, seen : Seen) : Nil
+  n = seen.presses.size
+  press(Rig.page_of(t), 0, false)
+  Rig.pump(bw, "the press to reach the window", 3000) { seen.presses.size == n + 1 }
+  expect(seen.presses.last[1], "the press had no document")
+end
+
+# Nothing opens for the press after the deadline and well past it, and no letter comes.
+def stays_shut(bw : BrowserWindow, what : String) : Nil
+  Rig.settle(bw, 400)
+  expect(!bar_open?(bw), "#{what}: the bar opened")
+end
+
+def main : Int32
+  Rig.name = "ctrl_k_moveon"
+  f = Folders.new("ctrl-k-moveon")
+  make_pages(f)
+  app = make_app(f)
+  bw = app.open(HOST + "plain.html")
+  a = bw.active_tab
+  Rig.pump(bw, "the first page", 30000) { !a.page.nil? && a.committed == HOST + "plain.html" && !a.loading && a.last_nav_ok == true }
+  seen = Seen.new
+  watch(bw, a, seen)
+  focus_page(bw, a)
+
+  # Control: the same press with nobody moving opens the bar at the deadline, once.
+  lone_press(bw, a, seen)
+  Rig.pump(bw, "the bar at the deadline", 3000) { bar_open?(bw) }
+  Rig.settle(bw, 300)
+  expect(bar_open?(bw) && seen.letters.empty?, "the control press: bar #{bar_open?(bw)}, letters #{seen.letters}")
+  shut(bw)
+  puts "a press nobody answers opens the bar at the deadline"
+
+  # The tab changes before the deadline.
+  b = bw.new_tab(HOST + "b.html", active: false)
+  bw.pages.ensure(b)
+  Rig.pump(bw, "tab b", 30000) { !b.page.nil? && !b.loading && b.last_nav_ok == true }
+  focus_page(bw, a)
+  lone_press(bw, a, seen)
+  bw.activate(b.id)
+  stays_shut(bw, "tab switch")
+  bw.activate(a.id)
+  stays_shut(bw, "tab switch and back")
+  expect(seen.letters.empty?, "a letter came with no key sent: #{seen.letters}")
+  puts "a tab switch drops the press"
+
+  # The page loses the focus before the deadline.
+  focus_page(bw, a)
+  lone_press(bw, a, seen)
+  bw.page_focus(false)
+  stays_shut(bw, "focus loss")
+  puts "the page losing the focus drops the press"
+
+  # A U that comes after the user moved on opens nothing either.
+  focus_page(bw, a)
+  lone_press(bw, a, seen)
+  bw.page_focus(false)
+  test_key(Rig.page_of(a), 1, 'U'.ord)
+  stays_shut(bw, "a letter after the focus loss")
+  puts "a late U after moving on opens nothing"
+
+  # The next press works.
+  letter = letter_of(bw, a, seen, "the press after moving on")
+  expect(letter == 'U', "the press after moving on: #{letter}")
+  puts "the next press, back on the page, opens the bar"
+
+  # The active tab closes with the press waiting.
+  c = bw.new_tab(HOST + "b.html", active: true)
+  bw.pages.ensure(c)
+  Rig.pump(bw, "tab c", 30000) { !c.page.nil? && !c.loading && c.last_nav_ok == true }
+  cseen = Seen.new
+  watch(bw, c, cseen)
+  focus_page(bw, c)
+  lone_press(bw, c, cseen)
+  bw.close_tab(c.id)
+  stays_shut(bw, "tab close")
+  expect(bw.active_tab == a || bw.active_tab == b, "the closed tab is still the active one")
+  puts "closing the tab drops the press"
+
+  # Wiring: no hook of the test on the views, the window's own.
+  bw.activate(b.id)
+  Rig.pump(bw, "tab b shown", 5000) { bw.active_tab == b }
+  js(bw, b, "i.focus(); 1")
+  wired_press(bw, b, "tab b, the window's own wiring", true)
+  puts "wired: a real Ctrl+K opens the bar on a page that does not use it (a tab made later)"
+  d = bw.new_tab(HOST + "prevent.html", active: true)
+  bw.pages.ensure(d)
+  Rig.pump(bw, "the preventing page", 30000) { !d.page.nil? && !d.loading && d.last_nav_ok == true }
+  js(bw, d, "i.focus(); 1")
+  wired_press(bw, d, "the preventing page", false)
+  puts "wired: a page that prevents the key keeps the bar shut"
+
+  # A tab that slept and woke.
+  bw.activate(a.id)
+  expect(bw.pages.put_to_sleep(b), "tab b would not sleep")
+  expect(b.page.nil?, "a sleeping tab has a page")
+  n = bw.command_bar_open? ? 1 : 0
+  bw.page_key_pressed(b, 41, true)
+  bw.page_key_verdict(b, 41, 'U')
+  stays_shut(bw, "a sleeping tab's press")
+  expect(n == 0, "the bar was open")
+  bw.activate(b.id)
+  Rig.pump(bw, "tab b awake", 30000) { !b.page.nil? && !b.loading && b.last_nav_ok == true }
+  js(bw, b, "i.focus(); 1")
+  wired_press(bw, b, "the woken tab", true)
+  puts "a sleeping tab: a press told of it opens nothing, and it answers again once woken"
+
+  # A crashed tab.
+  bw.activate(a.id)
+  Rig.pump(bw, "tab a shown", 5000) { bw.active_tab == a }
+  focus_page(bw, a)
+  Rig.page_of(a).devtools("Page.crash", "{}")
+  Rig.pump(bw, "tab a to crash") { a.crashed }
+  bw.page_key_pressed(a, 42, true)
+  expect(!bar_open?(bw), "the bar opened before the deadline")
+  Rig.pump(bw, "the deadline for the crashed page", 3000) { bar_open?(bw) }
+  Rig.settle(bw, 300)
+  expect(bar_open?(bw), "the bar closed again")
+  shut(bw)
+  Rig.settle(bw, 300)
+  expect(!bar_open?(bw), "the bar opened a second time for the crashed page")
+  bw.pages.reload_crashed(a)
+  Rig.pump(bw, "tab a reloaded", 30000) { !a.crashed && !a.loading && a.last_nav_ok == true }
+  js(bw, a, "i.focus(); 1")
+  wired_press(bw, a, "the reloaded tab", true)
+  puts "a crashed tab: the deadline opens the bar once, and it answers again once reloaded"
+
+  # about:blank, with the window's own wiring.
+  Rig.page_of(a).run_script("location.href = 'about:blank'") { |_r| nil }
+  Rig.pump(bw, "about:blank", 30000) { a.committed == "about:blank" && !a.loading }
+  focus_page(bw, a)
+  press(Rig.page_of(a))
+  Rig.pump(bw, "the bar on about:blank", 3000) { bar_open?(bw) }
+  Rig.settle(bw, 300)
+  expect(bar_open?(bw), "the bar closed again on about:blank")
+  shut(bw)
+  Rig.settle(bw, 300)
+  expect(!bar_open?(bw), "the bar opened a second time on about:blank")
+  puts "about:blank: Ctrl+K opens the bar, once"
+
+  # The window closes with the press waiting.
+  Rig.page_of(a).run_script("location.href = '#{HOST}plain.html'") { |_r| nil }
+  arrived(bw, a, HOST + "plain.html", "plain again")
+  seen2 = Seen.new
+  watch(bw, a, seen2)
+  focus_page(bw, a)
+  lone_press(bw, a, seen2)
+  bw.window.after(1500) { Rig.fail("the window did not close"); nil }
+  app.quit
+  app.run
+  Rig.remove(f.root)
+  expect(!bar_open?(bw), "the bar opened as the window closed")
+  puts "ctrl_k_moveon ok"
+  0
+end
+
+# A real Ctrl+K on the page with the window's own wiring (no hook on the view): the bar opens
+# when the page does not use the key, within a second, and stays shut when it does.
+def wired_press(bw : BrowserWindow, t : Tab, what : String, opens : Bool) : Nil
+  Rig.pump(bw, "#{what}: the page's focus", 10000) { bw.page_focused }
+  2.times do |i|
+    focus_page(bw, t)
+    press(Rig.page_of(t))
+    start = tick_ms
+    if opens
+      Rig.pump(bw, "#{what}: the bar", 1500) { bar_open?(bw) || tick_ms - start > 1200 }
+      if bar_open?(bw)
+        shut(bw)
+        return
+      end
+      # The first key after the focus moved may be lost.
+      expect(i == 0, "#{what}: no bar after a second try")
+    else
+      Rig.settle(bw, 500)
+      expect(!bar_open?(bw), "#{what}: the bar opened")
+      return
+    end
+  end
+end
+
+exit main

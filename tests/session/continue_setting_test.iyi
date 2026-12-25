@@ -1,0 +1,154 @@
+# "Continue where you left off" at a start, with a real engine and pages served from a temporary
+# folder as https://gn.test/ (no network, no real input, no window brought forward):
+# - with the setting off in settings.json, a normal start opens one new tab (the file's windows
+#   stay out), and the session file is still written after it, so a crash can bring things back;
+# - a start after a crash (the running flag left set) brings every tab back, whatever the setting;
+# - an update restart (restart: true) brings every tab back, whatever the setting;
+# - with the setting on, a normal start brings every tab back.
+# Prints `continue setting ok` and exits 0, or the reason and 1.
+
+module tests/session/continue_setting_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/json::{Any}
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import github.com/tuntii/kilim/kilim/win_window::{WinApp}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/app/native::{tick_ms}
+import src/app/placement::{Monitor, Place}
+import src/frame/palette::{ThemeChoice}
+import src/session/session_file::{SessionFile}
+import src/session/session_model::{SessionData, SavedWindow, SavedTab, SavedEntry, SavedClosed, encode, decode}
+import src/web/web_view::{WebView}
+import tests/support/private_rig::{Rig}
+import tests/support/session_rig::{temp_folder}
+
+HOST = "https://gn.test/"
+
+def expect(ok : Bool, what : String) : Nil
+  Rig.expect(ok, what)
+end
+
+def pump(what : String, ms : Int32 = 30000, &cond : -> Bool) : Nil
+  start = tick_ms
+  until cond.call
+    Rig.fail("still waiting for #{what} after #{ms // 1000} s") if tick_ms - start > ms
+    WinApp.step
+    sleep(10)
+  end
+end
+
+def address(w : Int32, t : Int32) : String
+  "#{HOST}p.html?w=#{w}&t=#{t}"
+end
+
+def saved(w : Int32, t : Int32) : SavedTab
+  url = address(w, t)
+  title = "W#{w} T#{t}"
+  SavedTab.new(url, title, false, [SavedEntry.new(url, title)], 0)
+end
+
+def window_of(w : Int32, count : Int32, active : Int32) : SavedWindow
+  tabs = (0...count).map { |t| saved(w, t) }
+  SavedWindow.new(nil, nil, tabs, active)
+end
+
+def data_of(windows : Array(SavedWindow), running : Bool) : SessionData
+  SessionData.new(windows, 0, [] of SavedClosed, 0_i64, running)
+end
+
+# The windows the app has now that were not there before.
+def fresh(app : GoodnetApp, before : Array(Int32)) : Array(BrowserWindow)
+  app.live.reject { |w| before.includes?(w.id) }
+end
+
+def ids(app : GoodnetApp) : Array(Int32)
+  app.live.map { |w| w.id }
+end
+
+# Closes windows without a question, waits until they are gone and until the session file is
+# written, so no later write puts them back in the file the next step writes.
+def close_all(app : GoodnetApp, list : Array(BrowserWindow)) : Nil
+  list.each { |w| w.close_empty }
+  pump("windows to close", 60000) { list.all? { |w| w.window.closed? } }
+  pump("the session file to settle", 30000) { !app.session.busy? }
+end
+
+def write_file(path : String, d : SessionData) : Nil
+  SessionFile.new(path).write_sync(encode(d))
+end
+
+def total_tabs(list : Array(BrowserWindow)) : Int32
+  list.map { |w| w.tabs.tabs.size }.sum
+end
+
+def main : Int32
+  Rig.name = "continue setting"
+  HeldKeys.fake = [] of Int32
+  dir = temp_folder("continue")
+  pages = File.join(dir, "pages")
+  Dir.mkdir_p(pages)
+  File.write(File.join(pages, "p.html"), "<!doctype html><title>page</title>")
+  WebView.map_host("gn.test", pages)
+  path = File.join(dir, "keep", "session.json")
+  settings = File.join(dir, "settings", "settings.json")
+  Dir.mkdir_p(File.dirname(path))
+  Dir.mkdir_p(File.dirname(settings))
+  # The setting off, as settings.json holds it: only the values that differ from the defaults.
+  File.write(settings, "{\"continue_where_left_off\":false}")
+  app = GoodnetApp.new(File.join(dir, "data"), ThemeChoice::Light, -> { false }, agent_root: File.join(dir, "agents"), private_root: File.join(dir, "temp"), state_path: File.join(dir, "state.json"), session_path: path, settings_path: settings)
+  app.notice = ->(_text : String) { nil }
+  app.monitor_source = -> { [Monitor.new("D1", 96, 0, 0, 1920, 1040, true)] }
+  app.place_applier = ->(_bw : BrowserWindow, p : Place) { nil }
+  app.maximizer = ->(_bw : BrowserWindow) { nil }
+  expect(!app.continue_where_left, "the setting off in settings.json was not read at start")
+
+  # A normal start with the setting off: one new tab, and the file is still written.
+  write_file(path, data_of([window_of(0, 3, 0), window_of(1, 3, 0)], false))
+  before = ids(app)
+  n = app.bring_back(nil)
+  normal = fresh(app, before)
+  expect(n == 0, "a normal start with the setting off brought back #{n} tabs")
+  expect(normal.size == 1 && normal[0].tabs.tabs.size == 1 && normal[0].active_tab.url.empty?, "a normal start with the setting off did not open one new tab: #{normal.size} windows")
+  pump("the session file to be written", 30000) { app.session.writes >= 1 && !app.session.busy? }
+  d = decode(File.read(path)).data
+  expect(!d.nil? && d.running, "the session file was not written after the start with the setting off")
+  puts "a normal start with the setting off opens one new tab, and the session file is still written"
+  close_all(app, normal)
+
+  # A start after a crash: every tab comes back, whatever the setting says.
+  before = ids(app)
+  write_file(path, data_of([window_of(0, 3, 0), window_of(1, 3, 2)], true))
+  n = app.bring_back(nil)
+  crashed = fresh(app, before)
+  expect(n == 6 && total_tabs(crashed) == 6, "a start after a crash brought back #{n} tabs")
+  puts "a start after a crash brings every tab back with the setting off"
+  close_all(app, crashed)
+
+  # An update restart: every tab comes back, whatever the setting says.
+  before = ids(app)
+  write_file(path, data_of([window_of(0, 2, 1), window_of(1, 3, 0)], false))
+  n = app.bring_back(nil, true)
+  restarted = fresh(app, before)
+  expect(n == 5 && total_tabs(restarted) == 5, "an update restart brought back #{n} tabs")
+  puts "an update restart brings every tab back with the setting off"
+  close_all(app, restarted)
+
+  # With the setting on, a normal start brings every tab back.
+  app.continue_where_left = true
+  before = ids(app)
+  write_file(path, data_of([window_of(0, 3, 0), window_of(1, 2, 1)], false))
+  n = app.bring_back(nil)
+  on = fresh(app, before)
+  expect(n == 5 && total_tabs(on) == 5, "with the setting on a normal start brought back #{n} tabs")
+  puts "with the setting on a normal start brings every tab back"
+  close_all(app, on)
+
+  app.continue_where_left = false
+  puts "continue setting ok"
+  0
+end
+
+exit main

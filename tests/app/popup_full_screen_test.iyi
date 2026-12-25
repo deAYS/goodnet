@@ -1,0 +1,147 @@
+# A page's full screen in a popup window, with a real page: the window covers its monitor and the page all of the window,
+# with no title row or bar; a notice over the page names the site and says that Escape leaves; Escape, the page itself, a
+# navigation and the window's close end it, and the window is back where it was, with its bar. Prints `popup full screen
+# ok` and exits 0, or the reason and 1.
+@[Unsafe("sends window messages to its own windows and reads their rects and regions")]
+module tests/app/popup_full_screen_test
+
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import github.com/tuntii/kilim/kilim/win32::*
+import github.com/tuntii/kilim/kilim/win_window::{HitArea}
+import src/app/browser_window::{BrowserWindow}
+import src/app/full_screen::{leave_page_text}
+import src/app/native::{window_rect}
+import src/app/popup_window::{PopupWindow}
+import src/app/shortcuts::{Command}
+import src/tabs/tab::{Tab}
+import tests/support/key_rig::{js}
+import tests/support/page_click::{PageClick}
+import tests/support/private_rig::{Rig}
+import tests/support/record_rig::{Folders, HOST, make_app}
+import tests/support/view_seams::{test_accelerator}
+
+@[Link("user32")]
+@[Link("gdi32")]
+lib LibPopupFull
+  fun GetWindowRgn(hwnd : Void*, rgn : Void*) : Int32
+  fun CreateRectRgn(l : Int32, t : Int32, r : Int32, b : Int32) : Void*
+  fun PtInRegion(rgn : Void*, x : Int32, y : Int32) : Int32
+  fun DeleteObject(o : Void*) : Int32
+end
+
+FILL = "<style>html,body{margin:0;height:100%}</style>"
+OPENER = "<!doctype html><title>opener</title>#{FILL}<body onclick=\"window.open('video.html', '_blank', 'width=500,height=400')\">"
+VIDEO = "<!doctype html><title>video</title>#{FILL}<body><div id=v style='width:300px;height:200px;background:#804020'>v</div>" +
+        "<script>addEventListener('click', () => document.getElementById('v').requestFullscreen().catch(e => { window.why = String(e) }))</script>"
+
+SC_MOVE_T = 0xF010_u64
+
+def expect(ok : Bool, what : String) : Nil
+  Rig.expect(ok, what)
+end
+
+# Whether the point (pixels of the client area) is the page's own window's, not the frame's.
+def page_has?(pw : PopupWindow, x : Int32, y : Int32) : Bool
+  h = pw.pages.frame_handle
+  return false if h.nil?
+  rgn = LibPopupFull.CreateRectRgn(0, 0, 0, 0)
+  kind = LibPopupFull.GetWindowRgn(h.ptr, rgn)
+  inside = kind == 0 || LibPopupFull.PtInRegion(rgn, x, y) != 0
+  LibPopupFull.DeleteObject(rgn)
+  inside
+end
+
+def play(bw : BrowserWindow, pw : PopupWindow) : Nil
+  # The engine may refuse a first click's request while the page is still coming to the front.
+  tries = 0
+  until pw.tab.page_full?
+    Rig.fail("the page did not get full screen: #{js(bw, pw.tab, "String(window.why)")}") if tries == 5
+    Rig.page_of(pw.tab).move_focus
+    Rig.settle(bw, 40)
+    PageClick.click_until(bw, pw.tab, "left", "a click on the video") { pw.tab.page_full? }
+    Rig.settle(bw, 700)
+    tries += 1
+  end
+end
+
+def monitor_size(pw : PopupWindow) : Tuple(Int32, Int32)
+  m = LibWin::MonitorInfo.new
+  m.size = sizeof(LibWin::MonitorInfo).to_u32
+  LibWin.GetMonitorInfoW(LibWin.MonitorFromWindow(pw.window.handle, 2_u32), pointerof(m))
+  {m.monitor_right - m.monitor_left, m.monitor_bottom - m.monitor_top}
+end
+
+def back(bw : BrowserWindow, pw : PopupWindow, at : Tuple(Int32, Int32, Int32, Int32), page : Tuple(Int32, Int32, Int32, Int32)?, what : String) : Nil
+  Rig.pump(bw, "#{what}: the end of the full screen", 5000) { !pw.full_screen.on? }
+  Rig.settle(bw, 100)
+  expect(window_rect(pw.window) == at, "#{what}: the window is at #{window_rect(pw.window)}, it was at #{at}")
+  expect(pw.tab.placed == page, "#{what}: the page is at #{pw.tab.placed}, it was at #{page}")
+  b = pw.bar.bounds
+  expect(b.h > 0 && pw.notice.nil?, "#{what}: the bar is #{b}, the notice #{pw.notice.inspect}")
+end
+
+def main : Int32
+  Rig.name = "popup full screen"
+  HeldKeys.fake = [] of Int32
+  f = Folders.new("popupfull")
+  f.page("opener.html", OPENER)
+  f.page("video.html", VIDEO)
+  f.page("next.html", "<!doctype html><title>next</title>")
+  app = make_app(f)
+  bw = app.open(HOST + "opener.html")
+  a = bw.active_tab
+  Rig.pump(bw, "the opener", 60000) { !a.page.nil? && !a.loading && a.last_nav_ok == true }
+  PageClick.click_until(bw, a, "left", "the click that opens the popup") { bw.popups.size == 1 }
+  pw = bw.popups[0].as(PopupWindow)
+  Rig.pump(bw, "the popup's page", 30000) { pw.tab.committed == HOST + "video.html" && !pw.tab.loading }
+  Rig.settle(bw, 300)
+  at = window_rect(pw.window)
+  page = pw.tab.placed
+
+  play(bw, pw)
+  w, h = monitor_size(pw)
+  r = window_rect(pw.window)
+  expect(pw.full_screen.on? && r[2] == w && r[3] == h, "the popup is #{r}, its monitor #{w} x #{h}")
+  expect(pw.tab.placed == {0, 0, w, h}, "the page is at #{pw.tab.placed} of #{w} x #{h}")
+  expect(js(bw, pw.tab, "innerWidth * devicePixelRatio | 0") == w.to_s, "the page is #{js(bw, pw.tab, "innerWidth")} wide")
+  expect(pw.notice == leave_page_text("gn.test"), "the notice is #{pw.notice.inspect}")
+  mid = (30 * pw.window.density).to_i
+  expect(!page_has?(pw, w // 2, mid) && page_has?(pw, 5, 5) && page_has?(pw, w // 2, h // 2), "the page's window covers the notice, or leaves more than it")
+  LibWin.SendMessageW(pw.window.handle, WM_SYSCOMMAND, SC_MOVE_T, 0_i64)
+  expect(window_rect(pw.window) == r, "a full screen popup was moved")
+  expect(test_accelerator(Rig.page_of(pw.tab), 27, 0, true) == Command::ClosePopup.value, "the page keeps Escape for itself")
+  pw.command(Command::ClosePopup)
+  back(bw, pw, at, page, "Escape")
+  expect(js(bw, pw.tab, "document.fullscreenElement === null") == "true", "the page still has its full screen after Escape")
+  expect(test_accelerator(Rig.page_of(pw.tab), 27, 0, true) != Command::ClosePopup.value, "the window keeps Escape after the full screen")
+  puts "the page has the monitor, the notice shows over it, and Escape gives the window back"
+
+  play(bw, pw)
+  Rig.pump(bw, "the notice to go", 8000) { pw.notice.nil? }
+  Rig.settle(bw, 100)
+  expect(page_has?(pw, w // 2, mid), "the page's window still leaves the notice's place")
+  js(bw, pw.tab, "document.exitFullscreen(), 1")
+  back(bw, pw, at, page, "the page's own end")
+  play(bw, pw)
+  js(bw, pw.tab, "location.href = 'next.html', 1")
+  back(bw, pw, at, page, "a navigation")
+  puts "it ends with the page's own say and with a navigation"
+
+  js(bw, pw.tab, "location.href = 'video.html', 1")
+  Rig.pump(bw, "the video's page again", 30000) { pw.tab.committed == HOST + "video.html" && !pw.tab.loading }
+  Rig.settle(bw, 300)
+  play(bw, pw)
+  pw.close
+  Rig.settle(bw, 300)
+  expect(pw.closed? && bw.popups.empty?, "the popup did not close while it was full screen")
+  puts "a full screen popup closes"
+  app.quit
+  Rig.pump(bw, "the window to close", 30000) { bw.window.closed? }
+  app.run
+  HeldKeys.fake = nil
+  Rig.remove(f.root)
+  puts "popup full screen ok"
+  0
+end
+
+exit main

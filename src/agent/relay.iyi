@@ -1,0 +1,213 @@
+# What `goodnet.exe --mcp` does: an MCP client starts it as a tool server and talks to
+# it over standard input and output; it passes those lines to the running goodnet over
+# the per-user pipe and brings the replies back. It opens no window and starts no
+# engine. If goodnet is not running it is started (a normal start) and the pipe waited
+# for; if goodnet runs with agent access off, it says where to turn it on and ends.
+# Both directions use raw reads and writes on the handles, with no iyi stream and no
+# allocation in the loops: iyi's input and output are not shared between threads.
+
+@[Unsafe("process list, process start, a named mutex and a message box for the --mcp relay (kernel32, user32)")]
+module src/agent/relay
+
+import std/env::{ENV}
+import std/process::{Process}
+import src/app/single_instance::{goodnet_running?}
+import src/agent/pipe::{PipeClient, pipe_name, test_mode?, last_error, std_kind, write_stdout, hard_exit, pump_stdin_to_pipe, wide, ERROR_FILE_NOT_FOUND, ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY}
+
+@[Link("kernel32")]
+@[Link("user32")]
+lib LibRelay
+  fun CreateToolhelp32Snapshot(flags : UInt32, pid : UInt32) : Void*
+  fun Process32FirstW(snapshot : Void*, entry : Void*) : Int32
+  fun Process32NextW(snapshot : Void*, entry : Void*) : Int32
+  fun GetCurrentProcessId : Int32
+  fun QueryFullProcessImageNameW(process : Void*, flags : Int32, name : UInt16*, size : Int32*) : Int32
+  fun CreateMutexW(attributes : Void*, owner : Int32, name : UInt16*) : Void*
+  fun OpenMutexW(access : UInt32, inherit : Int32, name : UInt16*) : Void*
+  fun CreateProcessW(app : UInt16*, command : UInt16*, process_attributes : Void*, thread_attributes : Void*, inherit : Int32, flags : Int32, environment : Void*, directory : UInt16*, startup : Void*, info : Void*) : Int32
+  fun OpenProcess(access : UInt32, inherit : Int32, pid : UInt32) : Void*
+  fun CloseHandle(handle : Void*) : Int32
+  fun MessageBoxW(hwnd : Void*, text : UInt16*, caption : UInt16*, type : UInt32) : Int32
+end
+
+# Exit codes: 2 not started by a client, 3 goodnet is not serving, 4 goodnet did not
+# come up in time, 5 the pipe is busy, 6 the pipe is served by someone else, 7 a write
+# to the pipe failed.
+pub OFF_TEXT = "goodnet: AI agent access is off. In goodnet, open the menu at the right of the toolbar and turn on \"Let AI agents use goodnet\"."
+pub NOT_RUNNING_TEXT = "goodnet: goodnet is not running. Start it, open the menu at the right of the toolbar and turn on \"Let AI agents use goodnet\"."
+pub NOT_STARTED_TEXT = "goodnet: goodnet did not start in time."
+pub DENIED_TEXT = "goodnet: this program may not open goodnet's pipe. If goodnet runs as administrator, start it normally, or run this program as administrator too."
+pub BUSY_TEXT = "goodnet: too many AI agents are connected to goodnet."
+pub STRANGER_TEXT = "goodnet: the program serving goodnet's pipe does not run as you, so nothing was sent."
+pub NO_CLIENT_TEXT = "goodnet --mcp is started by an AI app, not by hand."
+START_WAIT_MS = 10_000
+POLL_MS = 150
+SYNCHRONIZE = 0x100000_u32
+CREATE_NEW_PROCESS_GROUP = 0x200
+CREATE_BREAKAWAY_FROM_JOB = 0x01000000
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000_u32
+TH32CS_SNAPPROCESS = 2_u32
+
+# The mutex name that says goodnet is running: per user and session, like the pipe.
+pub def running_name(name : String) : String
+  "Local\\#{name}-up"
+end
+
+# Called by goodnet itself at its start: the mutex lives as long as the process.
+pub def mark_running : Nil
+  LibRelay.CreateMutexW(Pointer(Void).new(0_u64), 0, wide(running_name(pipe_name)).to_unsafe)
+  nil
+end
+
+# Whether a goodnet that marked itself is running.
+pub def running? : Bool
+  h = LibRelay.OpenMutexW(SYNCHRONIZE, 0, wide(running_name(pipe_name)).to_unsafe)
+  return false if h.address == 0
+  LibRelay.CloseHandle(h)
+  true
+end
+
+# Starts goodnet as a normal start (its own window), detached from this program's job
+# where the job allows it. The pipe handles are not inherited.
+def start_goodnet : Bool
+  exe = Process.executable
+  return false if exe.nil?
+  command = wide("\"#{exe}\"")
+  [CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP].each do |flags|
+    startup = Pointer(UInt8).malloc(104_u64)
+    info = Pointer(UInt8).malloc(24_u64)
+    i = 0
+    while i < 104
+      startup[i] = 0_u8
+      i += 1
+    end
+    startup.as(UInt32*).value = 104_u32
+    ok = LibRelay.CreateProcessW(Pointer(UInt16).new(0_u64), command.to_unsafe, Pointer(Void).new(0_u64), Pointer(Void).new(0_u64), 0, flags, Pointer(Void).new(0_u64), Pointer(UInt16).new(0_u64), startup.as(Void*), info.as(Void*))
+    if ok != 0
+      LibRelay.CloseHandle(info.as(Void**).value)
+      LibRelay.CloseHandle((info + 8).as(Void**).value)
+      return true
+    end
+  end
+  false
+end
+
+# The process id and full path of the program that started this one; 0 and "" when
+# Windows does not say.
+def parent : Tuple(UInt32, String)
+  snap = LibRelay.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0_u32)
+  return {0_u32, ""} if snap.address == 0xFFFFFFFFFFFFFFFF_u64
+  entry = Pointer(UInt8).malloc(568_u64)
+  i = 0
+  while i < 568
+    entry[i] = 0_u8
+    i += 1
+  end
+  entry.as(UInt32*).value = 568_u32
+  me = LibRelay.GetCurrentProcessId.to_u32
+  ppid = 0_u32
+  more = LibRelay.Process32FirstW(snap, entry.as(Void*)) != 0
+  while more
+    if (entry + 8).as(UInt32*).value == me
+      ppid = (entry + 32).as(UInt32*).value
+      break
+    end
+    more = LibRelay.Process32NextW(snap, entry.as(Void*)) != 0
+  end
+  LibRelay.CloseHandle(snap)
+  return {0_u32, ""} if ppid == 0_u32
+  h = LibRelay.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, ppid)
+  return {ppid, ""} if h.address == 0
+  buf = Pointer(UInt16).malloc(1024_u64)
+  size = 1024
+  path = ""
+  if LibRelay.QueryFullProcessImageNameW(h, 0, buf, pointerof(size)) != 0
+    path = String.build do |b|
+      k = 0
+      while k < size
+        b << buf[k].to_i32.chr
+        k += 1
+      end
+    end
+  end
+  LibRelay.CloseHandle(h)
+  {ppid, path}
+end
+
+# The first line the relay sends: who started it, so goodnet can show the program.
+pub def hello_line : String
+  pid, path = parent
+  "goodnet-hello 1 #{pid} #{path}"
+end
+
+# The client, or nil with the exit code and the line to say. Starts goodnet when it is
+# not running and the start is allowed.
+def reach(name : String) : Tuple(PipeClient?, Int32, String)
+  c = PipeClient.connect(name)
+  return {c, 0, ""} if c
+  case last_error
+  when ERROR_ACCESS_DENIED
+    return {nil, 6, DENIED_TEXT}
+  when ERROR_PIPE_BUSY
+    return {nil, 5, BUSY_TEXT}
+  end
+  return {nil, 3, OFF_TEXT} if running?
+  return {nil, 3, NOT_RUNNING_TEXT} if test_mode? && ENV["GOODNET_MCP_NO_START"]? == "1"
+  # A goodnet that has its start's mutex but no pipe yet is starting: it is waited for, not
+  # started again.
+  return {nil, 4, NOT_STARTED_TEXT} unless goodnet_running? || start_goodnet
+  waited = 0
+  while waited < START_WAIT_MS
+    sleep(POLL_MS)
+    waited += POLL_MS
+    c = PipeClient.connect(name)
+    return {c, 0, ""} if c
+    # goodnet came up and still has no pipe: it runs with agent access off.
+    return {nil, 3, OFF_TEXT} if running? && last_error == ERROR_FILE_NOT_FOUND
+  end
+  {nil, 4, NOT_STARTED_TEXT}
+end
+
+# Lines from standard input to the pipe on a thread of their own, and from the pipe to
+# standard output here, until one side ends. Never returns.
+def copy_lines(c : PipeClient) : Nil
+  addr = c.handle_address
+  group do |g|
+    g.spawn(unit: :new) { pump_stdin_to_pipe(addr); nil }
+    buf = Pointer(UInt8).malloc(65536_u64)
+    while (n = c.read(buf, 65536)) > 0
+      break unless write_stdout(buf, n)
+    end
+    # The thread may still wait on standard input, which nothing ends by itself.
+    hard_exit(0)
+  end
+end
+
+# The whole `--mcp` run: the exit code.
+pub def run_relay : Int32
+  kind = std_kind(-10)
+  unless kind == 1 || kind == 3
+    if kind == 0
+      LibRelay.MessageBoxW(Pointer(Void).new(0_u64), wide(NO_CLIENT_TEXT).to_unsafe, wide("goodnet").to_unsafe, 0x10_u32)
+    else
+      STDERR.puts NO_CLIENT_TEXT
+    end
+    return 2
+  end
+  name = pipe_name
+  c, code, text = reach(name)
+  if c.nil?
+    STDERR.puts text
+    return code
+  end
+  unless c.server_is_me?
+    STDERR.puts STRANGER_TEXT
+    return 6
+  end
+  unless c.write(hello_line + "\n")
+    STDERR.puts "goodnet: could not write to goodnet."
+    return 7
+  end
+  copy_lines(c)
+  0
+end

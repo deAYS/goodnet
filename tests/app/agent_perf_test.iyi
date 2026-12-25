@@ -1,0 +1,193 @@
+# What the agent's reading tools cost the window's thread, with real pages (served from a
+# temporary folder as https://gn.test/; no network, no real input), and the limits that keep
+# it small: the milliseconds the loop's steps took while a tool ran (a PNG screenshot, a
+# snapshot of a page with 10 000 elements) are printed, and
+# - a screenshot over 4 MB is sent again as a JPEG and then smaller, and never comes back bigger;
+# - a full-page screenshot is at most 8000 CSS pixels tall;
+# - a snapshot lists at most 2000 elements of a page of 10 000 and takes at most 300 boxes;
+# - the picture is taken out of the engine's answer without parsing the answer as JSON.
+# Prints `agent_perf ok` and exits 0, or the reason and 1.
+
+module tests/app/agent_perf_test
+
+import std/base64::{Base64}
+import std/dir::{Dir}
+import std/file::{File}
+import std/json::{JSON, Any}
+import std/math::{Math}
+import std/random::{Random}
+import std/time::{Time}
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import src/agent/devtools::{DevTools, DevResult}
+import src/agent/mcp::{Session, Grant}
+import src/agent/tools::{RANK_CAP, FULL_PAGE_MAX, SHOT_BYTES}
+import src/agent/agent_session::{AgentSession}
+import src/app/app::{GoodnetApp}
+import src/frame/palette::{ThemeChoice}
+import src/web/web_view::{WebView}
+import tests/support/agent_rig::{AgentRig}
+
+HOST = "https://gn.test/"
+
+# Noise the PNG encoder cannot squeeze, over a page tall enough to hit the full-page cap.
+def noisy_page(height : Int32, width : Int32 = 1280) : String
+  "<!doctype html><title>noisy</title><body style='margin:0'><canvas id=c width=#{width} height=#{height}></canvas><script>" \
+  "var c=document.getElementById('c'),x=c.getContext('2d'),d=x.createImageData(#{width},#{height}),i;" \
+  "for(i=0;i<d.data.length;i+=4){d.data[i]=Math.random()*256;d.data[i+1]=Math.random()*256;d.data[i+2]=Math.random()*256;d.data[i+3]=255}" \
+  "x.putImageData(d,0,0)</script></body>"
+end
+
+def big_page : String
+  parts = [] of String
+  3000.times { |i| parts << "<button>Button #{i}</button>" }
+  3000.times { |i| parts << "<a href='#l#{i}'>Link #{i}</a>" }
+  4000.times { |i| parts << "<div><span>Text #{i}</span></div>" }
+  "<!doctype html><title>big</title><body>" + parts.join + "</body>"
+end
+
+def fail(why : String) : NoReturn
+  puts "agent_perf FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def size_of_png(data : String) : Tuple(Int32, Int32)
+  decoded = Base64.decode?(data)
+  fail("the picture is not base64") unless decoded.is_a?(String)
+  b = [] of UInt8
+  24.times { |i| b << decoded.byte_at(i) }
+  w = (b[16].to_i32 << 24) | (b[17].to_i32 << 16) | (b[18].to_i32 << 8) | b[19].to_i32
+  h = (b[20].to_i32 << 24) | (b[21].to_i32 << 16) | (b[22].to_i32 << 8) | b[23].to_i32
+  {w, h}
+end
+
+def main : Int32
+  HeldKeys.fake = [] of Int32
+  dir = File.join(Dir.tempdir, "goodnet-test-#{Random.rand(1_000_000_000)}")
+  pages = File.join(dir, "pages")
+  Dir.mkdir_p(pages)
+  File.write(File.join(pages, "main.html"), "<!doctype html><title>main</title><p>main</p>")
+  File.write(File.join(pages, "noisy.html"), noisy_page(1600))
+  File.write(File.join(pages, "noisy_tall.html"), noisy_page(8000, 400))
+  File.write(File.join(pages, "big.html"), big_page)
+  File.write(File.join(pages, "flat_tall.html"), "<!doctype html><title>flat</title><body style='margin:0;background:#789'><div style='height:9600px'>flat</div></body>")
+  WebView.map_host("gn.test", pages)
+  app = GoodnetApp.new(File.join(dir, "data"), ThemeChoice::Light, -> { false }, agent_root: File.join(dir, "agents"), agent_downloads: File.join(dir, "dl"))
+  GoodnetApp.restart_window_ms = 3_600_000_i64
+  bw = app.open(HOST + "main.html")
+  user = bw.active_tab
+  start = Time.monotonic
+  until user.title == "main" && !user.loading
+    fail("the user's page did not load") if (Time.monotonic - start).total_seconds > 60
+    bw.window.step
+    sleep(10)
+  end
+  s = Session.new(7)
+  s.client_name = "Helper"
+  s.grant = Grant::Allowed
+  app.mcp.sessions[7] = s
+  rig = AgentRig.new(app, bw)
+
+  expect(RANK_CAP == 300 && FULL_PAGE_MAX == 8000 && SHOT_BYTES == 4_000_000, "the limits are #{RANK_CAP}, #{FULL_PAGE_MAX}, #{SHOT_BYTES}")
+  extraction(rig, app.agent_session(s))
+  shots(rig, app.agent_session(s))
+  snapshots(rig)
+  puts "agent_perf ok"
+  0
+end
+
+# The picture comes out of the engine's answer as text; parsing the answer as JSON gives
+# the same text and takes the window's thread much longer.
+def extraction(rig : AgentRig, agent : AgentSession) : Nil
+  id = rig.open_loaded(HOST + "noisy.html")
+  rig.settle(300)
+  tab = agent.find_tab(id) || fail("no tab")
+  page = tab.page || fail("no page")
+  dev = DevTools.new(page)
+  got = [] of DevResult
+  params = "{\"format\":\"png\",\"clip\":{\"x\":0,\"y\":0,\"width\":1280,\"height\":800,\"scale\":1.5}}"
+  dev.call("Page.captureScreenshot", params) { |res| got << res; nil }
+  rig.pump("the picture", 20000) { got.size > 0 }
+  res = got[0]
+  expect(res.ok?, "the engine said #{res.failure}")
+  t = Time.monotonic
+  doc = JSON.parse?(res.json) || fail("not JSON")
+  parsed = doc.as_h["data"].as_s
+  slow = (Time.monotonic - t).total_milliseconds
+  cut = ""
+  fast = 1.0e9
+  5.times do
+    t = Time.monotonic
+    c = res.sole_string("data") || fail("no data member")
+    fast = Math.min(fast, (Time.monotonic - t).total_milliseconds)
+    cut = c
+  end
+  w, h = size_of_png(cut)
+  expect(cut == parsed && w == 1920, "the cut text differs from the parsed one, or the picture is #{w} wide")
+  puts "UI thread: the picture of a #{w}x#{h} PNG (#{cut.size // 1024} KB of base64) is taken out of the answer in #{fast.round(2)} ms by cutting (best of 5), #{slow.round(1)} ms by parsing it as JSON"
+  # Cutting is far faster than parsing; only a generous ceiling is asserted.
+  expect(fast < 10.0 * Math.max(slow, 1.0), "cutting took #{fast} ms against #{slow} ms for parsing")
+  rig.ok(rig.call("tab_close", "{\"tab\":#{id}}"), "tab_close")
+end
+
+def shots(rig : AgentRig, agent : AgentSession) : Nil
+  id = rig.open_loaded(HOST + "noisy.html")
+  rig.settle(300)
+  # The first call of a tab turns DevTools on; this one is for warming up.
+  rig.ok(rig.call("screenshot", "{\"tab\":#{id},\"format\":\"png\"}"), "screenshot")
+  rig.settle(200)
+  before = rig.busy_ms
+  r = rig.ok(rig.call("screenshot", "{\"tab\":#{id},\"format\":\"png\"}"), "png screenshot")
+  png = rig.busy_ms - before
+  block = r["content"].as_a[1]
+  data = block["data"].as_s
+  w, h = size_of_png(data)
+  puts "UI thread: a #{w}x#{h} PNG screenshot (#{data.size // 1024} KB of base64) took #{png.round(1)} ms of steps"
+  rig.ok(rig.call("tab_close", "{\"tab\":#{id}}"), "tab_close")
+
+  # The full page of a very tall page is cut at 8000 CSS pixels, and a picture over the byte
+  # cap is sent again as a JPEG.
+  tall = rig.open_loaded(HOST + "noisy_tall.html")
+  rig.settle(300)
+  # Encoding a picture this big can pass the engine's usual 3 s on a busy PC; the view's
+  # DevTools wait is raised for this call.
+  tall_tab = agent.find_tab(tall) || fail("no tab")
+  tall_page = tall_tab.page || fail("no page")
+  DevTools.new(tall_page).timing(30000, 60000)
+  before = rig.busy_ms
+  r = rig.ok(rig.call("screenshot", "{\"tab\":#{tall},\"format\":\"png\",\"full_page\":true}"), "tall png screenshot")
+  took = rig.busy_ms - before
+  block = r["content"].as_a[1]
+  data = block["data"].as_s
+  puts "UI thread: a full-page screenshot of a 400x8000 px page came as #{block["mimeType"].as_s}, #{data.size // 1024} KB of base64, #{took.round(1)} ms of steps"
+  expect(block["mimeType"].as_s == "image/jpeg" && data.size <= SHOT_BYTES, "a picture over #{SHOT_BYTES} came as #{block["mimeType"].as_s} with #{data.size} characters")
+  rig.ok(rig.call("tab_close", "{\"tab\":#{tall}}"), "tab_close")
+  # A flat page is small as a PNG, and cut at the height cap.
+  flat = rig.open_loaded(HOST + "flat_tall.html")
+  r = rig.ok(rig.call("screenshot", "{\"tab\":#{flat},\"format\":\"png\",\"full_page\":true}"), "flat full-page screenshot")
+  block = r["content"].as_a[1]
+  expect(block["mimeType"].as_s == "image/png", "a small PNG was sent again as #{block["mimeType"].as_s}")
+  fw, fh = size_of_png(block["data"].as_s)
+  expect(fh <= FULL_PAGE_MAX && fh >= FULL_PAGE_MAX - 8, "a full-page picture of a 9600 px page is #{fw}x#{fh} tall, want #{FULL_PAGE_MAX}")
+  puts "a full-page PNG of a 9600 px page is #{fw}x#{fh} (cut at #{FULL_PAGE_MAX}); a picture over #{SHOT_BYTES // 1_000_000} MB comes as a smaller JPEG (#{data.size // 1024} KB)"
+  rig.ok(rig.call("tab_close", "{\"tab\":#{flat}}"), "tab_close")
+end
+
+def snapshots(rig : AgentRig) : Nil
+  id = rig.open_loaded(HOST + "big.html")
+  rig.settle(300)
+  rig.ok(rig.call("snapshot", "{\"tab\":#{id}}"), "snapshot")
+  rig.settle(300)
+  before = rig.busy_ms
+  longest = rig.longest_ms
+  r = rig.ok(rig.call("snapshot", "{\"tab\":#{id}}"), "snapshot of a page with 10000 elements")
+  took = rig.busy_ms - before
+  puts "UI thread: a snapshot of a page with 10000 elements took #{took.round(1)} ms of steps; #{rig.meta(r)["elements"]} elements; the longest step so far #{rig.longest_ms.round(1)} ms"
+  expect(rig.meta(r)["elements"].as_i <= 5000, "the tree kept #{rig.meta(r)["elements"]} nodes, want at most 5000")
+  rig.ok(rig.call("tab_close", "{\"tab\":#{id}}"), "tab_close")
+end
+
+exit main

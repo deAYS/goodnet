@@ -1,0 +1,174 @@
+# The message bridge in a real view (src/content/bridge.iyi, the shim's WebMessageReceived): a
+# goodnet://settings page's message is answered and its answer reaches the page; after the page
+# reloads, its earlier token is refused and its new one is answered; a web page's message gets no
+# answer. Runs on the shim's message loop, in a kilim window that is never shown, with the engine's
+# data in a temp folder and no network. Prints `bridge view ok` and exits 0, or the reason and 1.
+
+module tests/content/bridge_view_test
+
+import std/file::{File}
+import github.com/tuntii/kilim
+import src/web/shim::{hwnd_of}
+import src/web/web_view::{WebEnv, WebView}
+import tests/support/content_seams::{allow_internal}
+import tests/support/store_rig::{wait, settle}
+import tests/support/session_rig::{temp_folder, remove_folder}
+
+# What the page's script sets up: the list of the answers it gets, kept in the page.
+SETUP = "window.__replies=[];window.chrome.webview.addEventListener('message',function(e){window.__replies.push(e.data)});'ready'"
+
+# The answers so far, as JSON text (the array itself).
+REPLIES = "window.__replies||[]"
+
+def fail(why : String) : NoReturn
+  puts "bridge view FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def make_env(dir : String) : WebEnv
+  got = [] of WebEnv
+  failed = [] of String
+  WebEnv.create(dir, extensions: false) do |env, err|
+    if env
+      got << env
+    else
+      failed << (err || "no environment")
+    end
+    nil
+  end
+  expect(wait(60000) { !got.empty? || !failed.empty? }, "no environment in #{dir}")
+  expect(failed.empty?, "environment in #{dir}: #{failed}")
+  got[0]
+end
+
+# The titles the view showed and the navigations that ended.
+class Record
+  getter titles : Array(String) = [] of String
+  getter dones : Int32 = 0
+
+  def watch(v : WebView) : Nil
+    v.on_title { |t| @titles << t; nil }
+    v.on_nav_done { |ok, u, id, status| @dones += 1; nil }
+  end
+end
+
+def new_view(win : Kilim::Window::Window, env : WebEnv, rec : Record) : WebView
+  views = [] of WebView
+  WebView.create(env, hwnd_of(win)) do |v|
+    views << v if v
+    nil
+  end
+  expect(wait(20000) { !views.empty? }, "no view")
+  rec.watch(views[0])
+  views[0]
+end
+
+# The result of a script in the page, as the engine gives it (JSON text).
+def run(v : WebView, js : String) : String
+  got = [] of String
+  v.run_script(js) { |r| got << r; nil }
+  expect(wait(10000) { !got.empty? }, "the script did not finish: #{js}")
+  got[0]
+end
+
+# A message of type settings.get with an id and a token, posted by the page's own script.
+def post(id : Int32, token : String) : String
+  "window.chrome.webview.postMessage(JSON.stringify({type:'settings.get',id:#{id},token:'#{token}'}));'sent'"
+end
+
+# Waits until the page's answers include need, and returns them as JSON text.
+def answers(v : WebView, need : String) : String
+  last = [""]
+  expect(wait(10000) { last[0] = run(v, REPLIES); last[0].includes?(need) }, "the page's answers lack #{need}: #{last[0]}")
+  last[0]
+end
+
+# The token the page holds, without its quotes (the engine gives a string as JSON).
+def token_of(v : WebView) : String
+  json = run(v, "document.querySelector('meta[name=\"goodnet-token\"]').content")
+  expect(json.size == 34, "the page has no token: #{json}")
+  json[1, 32]
+end
+
+def main : Int32
+  win = Kilim.window("bridge_view_test", 300, 200, Kilim.column)
+  dir = temp_folder("bridge-view")
+  env = make_env(File.join(dir, "normal"))
+
+  # A goodnet page's message is answered, and the answer reaches the page.
+  rec = Record.new
+  v = new_view(win, env, rec)
+  allow_internal(v, "goodnet://settings")
+  v.navigate("goodnet://settings")
+  expect(wait(20000) { rec.titles.includes?("Settings") }, "the settings page did not show: #{rec.titles}")
+  # The page's scripts and styles load after its title, so the navigation ends after it.
+  expect(wait(20000) { rec.dones > 0 }, "the settings page did not finish loading")
+  first = token_of(v)
+  run(v, SETUP)
+  expect(run(v, post(7, first)) == "\"sent\"", "the page could not post")
+  text = answers(v, "\"id\":7")
+  expect(text.includes?("\"ok\":true"), "the settings page's message was not answered ok: #{text}")
+  puts "a settings page's message is answered"
+
+  # After a reload, the earlier token is refused and the new token is answered.
+  done_before = rec.dones
+  expect(v.reload, "the reload did not start")
+  expect(wait(20000) { rec.dones > done_before }, "the reload did not finish")
+  second = token_of(v)
+  expect(second != first, "the reloaded page has the same token")
+  run(v, SETUP)
+  run(v, post(21, first))
+  run(v, post(22, second))
+  text = answers(v, "\"id\":22")
+  expect(text.includes?("\"id\":21") && text.includes?("\"code\":\"token\""), "an earlier token was not refused: #{text}")
+  expect(text.includes?("\"id\":22") && text.includes?("\"ok\":true"), "the new token was not answered ok: #{text}")
+  puts "a token from an earlier navigation is refused"
+
+  # An answer is not delivered to a later document: the view goes on to goodnet://history, the
+  # message the settings page sent before the move arrives late and is refused, and a message
+  # with the history page's own token is answered.
+  done_before = rec.dones
+  expect(v.navigate("goodnet://history"), "the history page did not start")
+  expect(wait(20000) { rec.dones > done_before }, "the history page did not finish")
+  expect(run(v, "location.href").includes?("goodnet://history"), "the view did not show the history page")
+  hist = token_of(v)
+  expect(hist != second, "the history page has the settings page's token")
+  run(v, SETUP)
+  v.content_message(true, "goodnet://settings/
+#{second}
+{\"type\":\"settings.get\",\"id\":41,\"token\":\"#{second}\"}")
+  v.content_message(true, "goodnet://settings/
+#{hist}
+{\"type\":\"settings.get\",\"id\":42,\"token\":\"#{hist}\"}")
+  text = answers(v, "\"id\":42")
+  expect(text.includes?("\"ok\":true"), "the history page's own message was not answered ok: #{text}")
+  settle(1500)
+  expect(!run(v, REPLIES).includes?("\"id\":41"), "an answer for the settings page reached the history page: #{run(v, REPLIES)}")
+  puts "an answer for an earlier document is not delivered after the view moves on"
+
+  # A page that asks more in a second than the browser takes gets every answer, a little later.
+  run(v, "import('/js/bridge.js').then((m) => Promise.all(Array.from({ length: 120 }, () => m.send('history.icons', { hosts: 'x' })))).then((all) => { window.many = all.filter((r) => r.ok).length; })")
+  expect(wait(20000) { run(v, "window.many === undefined") == "false" }, "120 messages at once were not answered")
+  expect(run(v, "window.many") == "120", "of 120 messages at once #{run(v, "window.many")} were answered")
+  puts "120 messages at once are all answered"
+
+  # A web page has nothing to send a message with.
+  web = Record.new
+  wv = new_view(win, env, web)
+  wv.navigate("data:text/html,<title>web</title>")
+  expect(wait(20000) { web.titles.includes?("web") }, "the web page did not show")
+  expect(run(wv, "typeof window.chrome.webview") == "\"undefined\"", "a web page can send messages to goodnet")
+  puts "a web page cannot send a message"
+
+  wv.close
+  v.close
+  remove_folder(dir)
+  puts "bridge view ok"
+  0
+end
+
+exit main

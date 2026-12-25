@@ -1,0 +1,98 @@
+# Idle benchmark: how often an untouched window wakes up, per second.
+# Run: iyi run bench/idle.iyi
+#
+# `loop` counts the passes of kilim's own event loop. `process` is what the system
+# counted for the whole program, so a library that polls by itself shows as well. Windows
+# has no simple count: its column stays empty.
+
+@[Unsafe("reads the system's counters for this process")]
+module bench/idle
+
+import std/static_array
+import bench/timing::{todo_tree}
+import kilim/widget::{Widget}
+import kilim/box::{Box, Axis}
+import kilim/textbox::{Textbox}
+import kilim/window::{Window, BACKEND}
+
+# The window's first events (map, focus, expose) are over by then. On macOS AppKit is busy
+# for up to nine seconds after a program's first window opens (on CI's runners).
+SETTLE_MS = 1000
+FIRST_SETTLE_MS = {{ flag?(:darwin) ? 12000 : 1000 }}
+WATCH_MS = 4000
+
+{% if flag?(:darwin) %}
+  lib LibUsage
+    fun getpid : Int32
+    fun proc_pid_rusage(pid : Int32, flavor : Int32, usage : Int64*) : Int32
+  end
+{% elsif !flag?(:win32) %}
+  lib LibUsage
+    fun getrusage(who : Int32, usage : Int64*) : Int32
+  end
+{% end %}
+
+# How often the process was woken so far; -1 on Windows.
+def wakeups : Int64
+  {% if flag?(:darwin) %}
+    # macOS leaves getrusage's count at 0. ri_interrupt_wkups of a rusage_info_v0.
+    usage = uninitialized StaticArray(Int64, 12)
+    LibUsage.proc_pid_rusage(LibUsage.getpid, 0, pointerof(usage).as(Int64*))
+    usage[5]
+  {% elsif flag?(:win32) %}
+    -1_i64
+  {% else %}
+    # ru_nvcsw of a struct rusage: every sleep of every thread.
+    usage = uninitialized StaticArray(Int64, 18)
+    LibUsage.getrusage(0, pointerof(usage).as(Int64*))
+    usage[16]
+  {% end %}
+end
+
+# Counts the run loop's passes: it hands over inbox values once in each.
+class CountedWindow < Window
+  getter passes = 0
+
+  def deliver : Nil
+    @passes += 1
+    super
+  end
+end
+
+def per_second(n : Int64) : String
+  ((n * 10_000.0 / WATCH_MS).round / 10).to_s
+end
+
+# Opens a window on `root`, lets the block set it up, leaves it alone and prints a row.
+def watch(name : String, root : Widget, settle : Int32 = SETTLE_MS, &setup : CountedWindow -> Nil) : Nil
+  win = CountedWindow.new("kilim idle bench", 480, 420, root)
+  setup.call(win)
+  passes = 0
+  woken = 0_i64
+  # Less the bench's own: the pass this timer fires in, not counted yet, and the wake-up
+  # for the next one.
+  win.after(settle) { passes = win.passes + 1; woken = wakeups + 1; nil }
+  win.after(settle + WATCH_MS) do
+    passes = win.passes - passes
+    woken = wakeups - woken
+    win.close
+  end
+  win.run
+  process = wakeups < 0 ? "" : per_second(woken)
+  puts "| #{name} | #{per_second(passes.to_i64)} | #{process} |"
+end
+
+def main : Int32
+  puts ""
+  puts "### Idle wake-ups per second (#{BACKEND})"
+  puts ""
+  puts "| case | loop | process |"
+  puts "|---|---:|---:|"
+  watch("nothing to do", todo_tree(100), FIRST_SETTLE_MS) { |_win| nil }
+  watch("an inbox is open", todo_tree(100)) { |win| win.inbox(Int32) { |_n| nil }; nil }
+  tb = Textbox.new("type here")
+  watch("a text field has the focus (its caret blinks)", Box.new(Axis::Column, [tb] of Widget)) { |win| win.ui.focus(tb); nil }
+  0
+end
+
+exit main

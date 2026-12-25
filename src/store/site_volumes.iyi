@@ -1,0 +1,173 @@
+# The volumes the user keeps for sites ("Keep for <site>" on the volume card), in volumes.json of the data folder. Each has when
+# it was set and when a tab last used it: "Clear browsing data" takes those set in its time with the history, and leaves no
+# word of a visit in it with the others. A site not used for a year goes, and with more than SITES_MOST the longest unused.
+# Only normal windows have it: a private window neither reads nor changes it.
+
+module src/store/site_volumes
+
+import std/file::{File}
+import std/json::{JSON, Any}
+import src/settings/file_swap::{FileSwap}
+import src/tabs/tab_volume::{volume_site, VOLUME_AS_IS}
+import src/web/shim::{VOLUME_MOST}
+
+pub SITES_MOST = 300
+pub UNUSED_MS = 365_i64 * 86_400_000_i64
+# A use is noted once a day at most, so a site that is only visited does not have the file written each time.
+USED_STEP_MS = 86_400_000_i64
+# How long a change waits to be written, as a slider makes many.
+pub SAVE_MS = 1500
+
+struct KeptVolume
+  getter percent : Int32
+  getter set : Int64
+  getter used : Int64
+
+  def initialize(@percent : Int32, @set : Int64, @used : Int64)
+  end
+end
+
+pub class SiteVolumes
+  @kept : Hash(String, KeptVolume) = {} of String => KeptVolume
+  @path : String
+  @later : Proc(Int32, Proc(Nil), Nil)
+  @now : Proc(Int64)
+  @dirty : Bool = false
+  @waits : Bool = false
+  # A file that is there and could not be read is not written over.
+  @locked : Bool = false
+
+  # path "" keeps them in memory only.
+  def initialize(@path : String, @later : Proc(Int32, Proc(Nil), Nil), @now : Proc(Int64))
+    load unless @path.empty?
+  end
+
+  # The volume kept for the site, nil for none.
+  pub def [](site : String) : Int32?
+    k = @kept[site]?
+    k ? k.percent : nil
+  end
+
+  pub def size : Int32
+    @kept.size
+  end
+
+  # Keeps a volume for the site. One of 100 is as good as none and is not written, but is remembered while goodnet runs, so
+  # that the switch stays on while the user looks for the right volume.
+  pub def keep(site : String, percent : Int32) : Nil
+    was = @kept[site]?
+    return if was && was.percent == percent
+    now = @now.call
+    @kept[site] = KeptVolume.new(percent.clamp(0, VOLUME_MOST), now, now)
+    trim(now)
+    changed
+  end
+
+  pub def drop(site : String) : Nil
+    return unless @kept.has_key?(site)
+    @kept.delete(site)
+    changed
+  end
+
+  # A tab opens a page of the site.
+  pub def used(site : String) : Nil
+    k = @kept[site]?
+    now = @now.call
+    return if k.nil? || (now - k.used).abs < USED_STEP_MS
+    @kept[site] = KeptVolume.new(k.percent, k.set, now)
+    changed
+  end
+
+  # Forgets those set from from_ms to to_ms, and of the others that they were used then.
+  pub def clear(from_ms : Int64, to_ms : Int64) : Nil
+    return if @kept.empty?
+    left = {} of String => KeptVolume
+    @kept.each do |site, k|
+      next if k.set >= from_ms && k.set <= to_ms
+      left[site] = k.used >= from_ms && k.used <= to_ms ? KeptVolume.new(k.percent, k.set, k.set) : k
+    end
+    @kept = left
+    @dirty = true
+    save
+  end
+
+  def trim(now : Int64) : Nil
+    @kept = @kept.reject { |_site, k| now - k.used > UNUSED_MS }
+    while @kept.size > SITES_MOST
+      oldest = ""
+      at = 0_i64
+      @kept.each do |site, k|
+        if oldest.empty? || k.used < at
+          oldest = site
+          at = k.used
+        end
+      end
+      @kept.delete(oldest)
+    end
+  end
+
+  def changed : Nil
+    @dirty = true
+    return if @waits
+    @waits = true
+    @later.call(SAVE_MS, -> { @waits = false; save; nil })
+  end
+
+  # Writes what changed, at once.
+  pub def save : Nil
+    return if !@dirty || @path.empty? || @locked
+    @dirty = false
+    tmp = @path + ".tmp"
+    # A write that fails is tried again with the next change.
+    if File.write?(tmp, to_json).nil?
+      @dirty = true unless FileSwap.replace(tmp, @path)
+    else
+      @dirty = true
+    end
+  end
+
+  def load : Nil
+    text = FileSwap.read_text(@path)
+    unless text.is_a?(String)
+      @locked = !File.info?(@path).nil?
+      return
+    end
+    doc = JSON.parse?(text)
+    root = doc ? doc.as_h? : nil
+    list = root ? root["sites"]? : nil
+    sites = list ? list.as_h? : nil
+    return if sites.nil?
+    now = @now.call
+    sites.each do |site, v|
+      h = v.as_h?
+      # A name that is no site would be no JSON either as it is written (to_json).
+      next if h.nil? || (site != "file" && volume_site("https://#{site}/") != site)
+      percent = number(h, "percent")
+      set = number(h, "set")
+      used = number(h, "used")
+      next if percent.nil? || set.nil? || used.nil? || percent < 0 || percent > VOLUME_MOST
+      # A clock that was ahead does not make one stay for ever.
+      @kept[site] = KeptVolume.new(percent.to_i32, set > now ? now : set, used > now ? now : used)
+    end
+    trim(now)
+  end
+
+  def number(h : Hash(String, Any), name : String) : Int64?
+    v = h[name]?
+    v ? v.as_i64? : nil
+  end
+
+  def to_json : String
+    String.build do |b|
+      b << "{\"sites\":{"
+      first = true
+      @kept.each do |site, k|
+        next if k.percent == VOLUME_AS_IS
+        b << ',' unless first
+        first = false
+        b << '"' << site << "\":{\"percent\":" << k.percent << ",\"set\":" << k.set << ",\"used\":" << k.used << '}'
+      end
+      b << "}}\n"
+    end
+  end
+end

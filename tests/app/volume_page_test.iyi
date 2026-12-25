@@ -1,0 +1,380 @@
+# The volume of a tab with the real engine: what a page plays and what it notices. Nothing is heard: the browser of a test is
+# muted, and what would reach the speakers is read bytes of the graphs by a tap (TAP) put into the page before anything else.
+# - A page at 100 % has no script: its functions are the engine's own, also after another tab had another volume.
+# - Up to 100 % an element is turned down and its page reads, sets and hears of its own volume as ever, also at 0 %.
+# - Above, the sound of an element, of a stream (MSE) and of a page that has it in a graph of its own is that much louder, a loud
+#   one stays under full scale, and a mute of the page holds.
+# - The page is never silent for it: when the louder way stops, or the element gets a source of another site, it has its own sound
+#   at once. Such a source cannot be louder: the tab goes back to 100 % and knows why.
+# - Web Audio that played before the volume was changed has it too, also in a frame of another site, and is as it was at 100 %.
+# - Another site is at 100 %, going back and a reload have the volume again, Back to a page from before a change has the one of
+#   now, and so has a page that was still on its way when it was changed.
+# Prints `volume page ok` and exits 0, or the reason and 1.
+
+module tests/app/volume_page_test
+
+import std/file::{File}
+import std/math::{Math}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/tabs/tab::{Tab}
+import src/tabs/tab_volume::{VolumeStop}
+import src/web/web_view::{WebView}
+import tests/support/download_server::{DownloadServer}
+import tests/support/private_rig::{Rig}
+import tests/support/record_rig::{Folders, make_app}
+
+HERE = "https://gn.test/"
+THERE = "https://other.test/"
+
+# Reads what reaches the end of every graph of the page: `ends()` is the loudest sample of the next moments, all graphs together.
+# raw() is the volume the engine has for an element, told the volumes the page heard of.
+TAP = "(() => { const join = AudioNode.prototype.connect, part = AudioNode.prototype.disconnect, own = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'volume'); window.taps = []; window.raw = el => own.get.call(el);" \
+  " AudioNode.prototype.connect = function (to) { if (to instanceof AudioDestinationNode && this.context instanceof AudioContext) { const a = new AnalyserNode(this.context, { fftSize: 4096 }); join.call(this, a); a.of = this; taps.push(a); } return join.apply(this, arguments); };" \
+  " AudioNode.prototype.disconnect = function (to) { const r = part.apply(this, arguments); if (to instanceof AudioDestinationNode) taps = taps.filter(a => { if (a.of === this) part.call(this, a); return a.of !== this; }); return r; };" \
+  " window.ends = async () => { const b = new Float32Array(4096); await new Promise(r => setTimeout(r, 250)); let p = 0; for (let i = 0; i < 8; i++) { let s = 0; for (const a of taps) { a.getFloatTimeDomainData(b); let q = 0; for (const x of b) q = Math.max(q, Math.abs(x)); s += q; } p = Math.max(p, s); await new Promise(r => setTimeout(r, 40)); } return Math.round(p * 100) / 100; };" \
+  " window.told = []; })()"
+
+PLAY = "<script>window.go = () => { v.play(); }; window.game = () => { const c = window.c = new AudioContext(), o = new OscillatorNode(c, { frequency: 330 }), g = window.g = new GainNode(c, { gain: 0.2 }); o.connect(g).connect(c.destination); o.start(); };" \
+  "addEventListener('volumechange', e => window.told && told.push(e.target.volume), true);</script>"
+
+# A second of a sine of 440 Hz, 16 bit mono, whose loudest sample is this much of the full scale.
+def wave(level : Float64) : String
+  n = 48000
+  bytes = [] of UInt8
+  word = ->(v : Int32) { 2.times { |i| bytes << ((v >> (8 * i)) & 0xFF).to_u8 }; nil }
+  long = ->(v : Int32) { 4.times { |i| bytes << ((v >> (8 * i)) & 0xFF).to_u8 }; nil }
+  "RIFF".each_byte { |b| bytes << b }
+  long.call(36 + 2 * n)
+  "WAVEfmt ".each_byte { |b| bytes << b }
+  long.call(16)
+  word.call(1)
+  word.call(1)
+  long.call(48000)
+  long.call(96000)
+  word.call(2)
+  word.call(16)
+  "data".each_byte { |b| bytes << b }
+  long.call(2 * n)
+  n.times { |i| word.call((level * 32767.0 * Math.sin(2.0 * Math::PI * 440.0 * i / 48000.0)).round.to_i32 & 0xFFFF) }
+  String.new(bytes)
+end
+
+def expect(ok : Bool, what : String) : Nil
+  Rig.expect(ok, what)
+end
+
+# A call of the page with the user's hand in it, waited for; its answer as text.
+def call(bw : BrowserWindow, t : Tab, js : String) : String
+  got = [] of String
+  text = js.gsub("\\", "\\\\").gsub("\"", "\\\"")
+  sent = Rig.page_of(t).dev_call("Runtime.evaluate", "{\"expression\":\"#{text}\",\"awaitPromise\":true,\"returnByValue\":true,\"userGesture\":true}") { |hr, json| got << (hr == 0 ? json : "failed #{hr}"); nil }
+  expect(sent, "#{js} was not sent")
+  Rig.pump(bw, js, 15000) { got.size > 0 }
+  at = got[0].index("\"value\":")
+  return got[0] if at.nil?
+  rest = got[0][at + 8, got[0].bytesize - at - 8]
+  rest = rest[0, rest.index('}') || rest.bytesize]
+  rest.strip('"')
+end
+
+# The figure that stands at a place of the text.
+def figure(s : String, at : Int32) : String
+  n = at
+  while n < s.bytesize && (s[n].digit? || ".e+-".includes?(s[n, 1]))
+    n += 1
+  end
+  s[at, n - at]
+end
+
+# The volume the engine itself has for the element v, whatever the page is told: read in a world of its own, where nothing is
+# replaced. The page's own raw() is only right where the script came after the tap.
+def engine(bw : BrowserWindow, t : Tab) : Float64
+  page = Rig.page_of(t)
+  got = [] of String
+  page.dev_call("Page.getFrameTree", "{}") do |_hr, tree|
+    at = tree.index("\"id\":\"") || Rig.fail("no frame: #{tree}")
+    id = tree[at + 6, tree.bytesize - at - 6]
+    id = id[0, id.index('"') || 0]
+    page.dev_call("Page.createIsolatedWorld", "{\"frameId\":\"#{id}\",\"worldName\":\"volume test\"}") do |_hr2, made|
+      key = "\"executionContextId\":"
+      w = made.index(key) || Rig.fail("no world: #{made}")
+      n = figure(made, w + key.bytesize).to_i? || 0
+      page.dev_call("Runtime.evaluate", "{\"expression\":\"document.getElementById('v').volume\",\"contextId\":#{n},\"returnByValue\":true}") { |_hr3, json| got << json; nil }
+      nil
+    end
+    nil
+  end
+  Rig.pump(bw, "the engine's volume", 5000) { got.size > 0 }
+  at = got[0].index("\"value\":") || Rig.fail("no volume: #{got[0]}")
+  figure(got[0], at + 8).to_f? || Rig.fail("no volume: #{got[0]}")
+end
+
+# How loud the graphs of the page are behind the script's gains, for a page that began with the script: its ears (which have
+# another size than the tap's) are found in what the page holds.
+def behind(bw : BrowserWindow, t : Tab) : Float64
+  page = Rig.page_of(t)
+  got = [] of String
+  field = ->(json : String) {
+    at = json.index("\"objectId\":\"") || Rig.fail("no object: #{json}")
+    rest = json[at + 12, json.bytesize - at - 12]
+    rest[0, rest.index('"') || 0]
+  }
+  page.dev_call("Runtime.evaluate", "{\"expression\":\"AnalyserNode.prototype\"}") do |_hr, a|
+    page.dev_call("Runtime.queryObjects", "{\"prototypeObjectId\":\"#{field.call(a)}\"}") do |_hr2, b|
+      page.dev_call("Runtime.callFunctionOn", "{\"objectId\":\"#{field.call(b)}\",\"returnByValue\":true,\"functionDeclaration\":\"function () { let p = 0; const b = new Float32Array(32768); for (const a of this) try { if (a.fftSize !== 32768) continue; a.getFloatTimeDomainData(b); for (const x of b) p = Math.max(p, Math.abs(x)); } catch (e) {} return p; }\"}") { |_hr3, json| got << json; nil }
+      nil
+    end
+    nil
+  end
+  Rig.pump(bw, "the ears", 10000) { got.size > 0 }
+  at = got[0].index("\"value\":")
+  at ? (figure(got[0], at + 8).to_f? || 0.0) : 0.0
+end
+
+def number(bw : BrowserWindow, t : Tab, js : String) : Float64
+  s = call(bw, t, js)
+  s.to_f? || Rig.fail("#{js} gave #{s}")
+end
+
+def near(a : Float64, b : Float64, off : Float64 = 0.03) : Bool
+  (a - b).abs <= off
+end
+
+def go(bw : BrowserWindow, t : Tab, url : String) : Nil
+  before = t.documents
+  Rig.page_of(t).navigate(url)
+  Rig.pump(bw, url) { t.documents > before && t.committed == url && !t.loading }
+end
+
+# The same for a page that begins at 100 %, so that the tap is there before the script.
+def fresh(bw : BrowserWindow, t : Tab, url : String) : Nil
+  bw.pages.set_volume(t, 100)
+  go(bw, t, url)
+end
+
+# What the page's tap hears once it is near what is wanted, or after a while.
+def heard(bw : BrowserWindow, t : Tab, want : Float64) : Float64
+  got = 0.0
+  8.times do
+    got = number(bw, t, "ends()")
+    break if near(got, want)
+  end
+  got
+end
+
+# Whether the page has the engine's own functions: what stands in for one has no name in its text.
+def native(bw : BrowserWindow, t : Tab) : Bool
+  call(bw, t, "[HTMLMediaElement.prototype, 'volume', AudioContext.prototype, 'createMediaElementSource', HTMLMediaElement.prototype, 'play'].reduce((n, x, i, a) => i % 2 ? n : n && /^function (get )?[a-zA-Z]+\\(\\) \\{ \\[native code\\]/.test(Function.prototype.toString.call((d => d.get || d.value)(Object.getOwnPropertyDescriptor(x, a[i + 1])))), true)") == "true"
+end
+
+def set(bw : BrowserWindow, t : Tab, percent : Int32) : Nil
+  bw.pages.set_volume(t, percent)
+  Rig.settle(bw, 250)
+end
+
+def element(bw : BrowserWindow, t : Tab) : Nil
+  fresh(bw, t, HERE + "same.html")
+  expect(native(bw, t), "a page at 100 % has a function that is not the engine's own")
+  call(bw, t, "go()")
+  set(bw, t, 60)
+  expect(near(number(bw, t, "raw(v)"), 0.6, 0.001), "at 60 % the element is at #{call(bw, t, "raw(v)")}")
+  expect(call(bw, t, "v.volume") == "1", "at 60 % the page reads #{call(bw, t, "v.volume")} as its volume")
+  expect(call(bw, t, "v.volume = 0.5; new Promise(r => setTimeout(() => r(raw(v) + ' ' + v.volume + ' ' + told.join()), 200))").starts_with?("0.3 0.5 "), "the page set 0.5 at 60 %, and it is #{call(bw, t, "raw(v) + ' ' + v.volume")}")
+  expect(call(bw, t, "(() => { try { v.volume = 2; } catch (e) { return e.name; } return 'taken'; })()") == "IndexSizeError", "a volume of 2 was taken")
+  set(bw, t, 0)
+  # Silence, yet another value for each the page sets: it is told of a change of its slider as ever.
+  expect(call(bw, t, "told.length = 0; v.volume = 0.4; new Promise(r => setTimeout(() => r(told.join() + ' ' + (raw(v) < 0.00001)), 200))") == "0.4 true", "the page at 0 % set 0.4 and heard of #{call(bw, t, "told.join() + ' at ' + raw(v)")}")
+  call(bw, t, "v.volume = 1")
+  puts "element: turned down behind the page's back"
+end
+
+def louder(bw : BrowserWindow, t : Tab) : Nil
+  set(bw, t, 180)
+  got = heard(bw, t, 0.36)
+  expect(near(got, 0.36), "a tone of 0.2 at 180 % is #{got}")
+  expect(number(bw, t, "raw(v)") < 0.00001, "the element sounds beside its louder self: #{call(bw, t, "raw(v)")}")
+  expect(call(bw, t, "v.muted = true; ends()") == "0", "a page at 180 % muted its element and is heard")
+  call(bw, t, "v.muted = false")
+  expect(near(heard(bw, t, 0.36), 0.36), "the element is not heard again after the page's mute")
+  # Half of its own volume leaves room: 90 % of the element is enough, and nothing is taken from it.
+  expect(call(bw, t, "v.volume = 0.5; ends().then(e => e + ' ' + Math.round(raw(v) * 100))") == "0 90", "at half volume and 180 % it is #{call(bw, t, "ends().then(e => e + ' ' + raw(v))")}")
+  call(bw, t, "v.volume = 1")
+  expect(near(heard(bw, t, 0.36), 0.36), "the element is not louder again")
+  # Something stops the louder way: the element has its own sound again.
+  call(bw, t, "taps[taps.length - 1].context.suspend()")
+  # At once: what was taken being only zeros is seen too, but after 3 seconds.
+  Rig.pump(bw, "the element's own sound when the louder one stops", 1500) { call(bw, t, "raw(v)") == "1" }
+  call(bw, t, "taps[taps.length - 1].context.resume()")
+  expect(near(heard(bw, t, 0.36), 0.36), "the louder sound did not come back")
+  # A loud one stays under full scale.
+  set(bw, t, 300)
+  call(bw, t, "v.src = 'loud.wav'; v.play()")
+  Rig.settle(bw, 600)
+  got = number(bw, t, "ends()")
+  expect(got > 0.9 && got <= 1.0, "a tone of 0.9 at 300 % is #{got}")
+  expect(t.volume == 300 && t.heard_volume == 300 && t.volume_stop.none?, "the tab is at #{t.heard_volume} %, #{t.volume_stop}")
+  # The page takes the sound into a graph of its own: once, not twice.
+  call(bw, t, "v.src = 'tone.wav'; v.play()")
+  set(bw, t, 180)
+  call(bw, t, "(() => { const x = window.x = new AudioContext(); x.createMediaElementSource(v).connect(x.destination); })()")
+  got = heard(bw, t, 0.36)
+  expect(near(got, 0.36) && call(bw, t, "raw(v)") == "1", "in a graph of the page's own it is #{got}, the element at #{call(bw, t, "raw(v)")}")
+  puts "louder: 180 % is 1.8 times as loud, 300 % of a loud one stays under full scale, and it is never silent for it"
+end
+
+# A sound of a site that says nothing of other sites reading it.
+def other_site(bw : BrowserWindow, t : Tab) : Nil
+  fresh(bw, t, HERE + "foreign.html")
+  call(bw, t, "go()")
+  Rig.settle(bw, 400)
+  set(bw, t, 180)
+  Rig.pump(bw, "the word that it cannot be louder", 5000) { t.volume_stop.other_site? }
+  expect(t.volume == 100 && engine(bw, t) == 1.0, "a sound of another site: the tab is at #{t.volume}, the element at #{engine(bw, t)}")
+  set(bw, t, 40)
+  expect(near(engine(bw, t), 0.4, 0.001), "a sound of another site is not turned down: #{engine(bw, t)}")
+  puts "another site's sound: quieter, not louder, and the tab says why"
+end
+
+def stream(bw : BrowserWindow, t : Tab) : Nil
+  fresh(bw, t, HERE + "stream.html")
+  call(bw, t, "feed().then(x => { window.fed = x; }, e => { window.fed = String(e); }); 1")
+  Rig.pump(bw, "the stream", 15000) { call(bw, t, "window.fed || ''") != "" }
+  expect(call(bw, t, "fed") == "fed", "the stream was not fed: #{call(bw, t, "fed")}")
+  set(bw, t, 150)
+  got = heard(bw, t, 0.3)
+  expect(near(got, 0.3, 0.05), "a stream of 0.2 at 150 % is #{got}")
+  puts "a stream (MSE) is louder too"
+end
+
+def web_audio(bw : BrowserWindow, t : Tab) : Nil
+  fresh(bw, t, HERE + "plain.html")
+  call(bw, t, "game()")
+  expect(near(heard(bw, t, 0.2), 0.2), "the game is not at 0.2")
+  set(bw, t, 50)
+  got = heard(bw, t, 0.1)
+  expect(near(got, 0.1, 0.02), "a game that played before is #{got} at 50 %")
+  # What the page does with its own nodes goes on.
+  expect(call(bw, t, "(() => { g.disconnect(c.destination); let e = ''; try { g.disconnect(c.destination); } catch (x) { e = x.name; } return e + ' ' + (g.connect(c.destination) === c.destination); })()") == "InvalidAccessError true", "the page's own disconnect and connect are not as they were")
+  set(bw, t, 200)
+  got = heard(bw, t, 0.4)
+  expect(near(got, 0.4), "the game is #{got} at 200 %")
+  set(bw, t, 100)
+  Rig.settle(bw, 5600)
+  got = heard(bw, t, 0.2)
+  expect(near(got, 0.2, 0.01) && native(bw, t), "back at 100 % the game is #{got}, its functions the engine's own: #{native(bw, t)}")
+  expect(call(bw, t, "(() => { g.disconnect(c.destination); return 'off'; })()") == "off", "back at 100 % its node is not at the end of the graph")
+  puts "Web Audio: found in the middle of the game, and as it was at 100 %"
+end
+
+# The page in the frame says what it hears itself.
+def frame(bw : BrowserWindow, t : Tab) : Nil
+  fresh(bw, t, HERE + "frame.html")
+  Rig.settle(bw, 500)
+  ask = ->(what : String) { call(bw, t, "new Promise(r => { onmessage = e => r(e.data); frames[0].postMessage('#{what}', '*'); })") }
+  expect(ask.call("game") == "playing", "the frame's game did not start")
+  first = ask.call("ends").to_f? || 0.0
+  expect(near(first, 0.2), "the frame's game is #{first}")
+  set(bw, t, 200)
+  got = 0.0
+  8.times do
+    got = ask.call("ends").to_f? || 0.0
+    break if near(got, 0.4)
+  end
+  expect(near(got, 0.4), "a game in a frame of another site is #{got} at 200 %")
+  puts "a frame of another site has the volume too"
+end
+
+def sites(bw : BrowserWindow, t : Tab) : Nil
+  go(bw, t, HERE + "same.html")
+  page = Rig.page_of(t)
+  set(bw, t, 100)
+  go(bw, t, HERE + "same.html?first")
+  expect(t.volume == 100 && page.volume_script == 100, "a page of the site begins at #{t.volume}, its script at #{page.volume_script}")
+  go(bw, t, HERE + "same.html?second")
+  call(bw, t, "go()")
+  set(bw, t, 40)
+  # Back to a document that never had the script: it has the volume of the site now.
+  page.back
+  Rig.pump(bw, "the first document again") { t.committed.ends_with?("?first") && !t.loading }
+  Rig.settle(bw, 400)
+  expect(t.volume == 40 && near(engine(bw, t), 0.4, 0.001), "the document from before is at #{t.volume}, its element at #{engine(bw, t)}")
+  set(bw, t, 100)
+  page.forward
+  Rig.pump(bw, "the second document again") { t.committed.ends_with?("?second") && !t.loading }
+  Rig.settle(bw, 400)
+  expect(engine(bw, t) == 1.0, "a document kept at 40 % is still at #{engine(bw, t)}")
+  set(bw, t, 60)
+  go(bw, t, THERE + "same.html")
+  expect(t.volume == 100 && engine(bw, t) == 1.0, "another site is at #{t.volume} %")
+  Rig.settle(bw, 200)
+  expect(native(bw, t), "another site has the script")
+  expect(!page.volume_touched?, "another site is still spoken to")
+  go(bw, t, HERE + "same.html")
+  expect(t.volume == 60 && near(engine(bw, t), 0.6, 0.001), "the site again is at #{t.volume} %, its element at #{engine(bw, t)}")
+  before = t.documents
+  page.reload
+  Rig.pump(bw, "the reload") { t.documents > before && !t.loading }
+  expect(near(engine(bw, t), 0.6, 0.001), "after a reload the element is at #{engine(bw, t)}")
+  # Set to 100 % while the page loads anew: the new document may have begun with the volume of before.
+  before = t.documents
+  page.reload
+  bw.pages.set_volume(t, 100)
+  Rig.pump(bw, "the second reload") { t.documents > before && !t.loading }
+  Rig.settle(bw, 300)
+  expect(t.volume == 100 && engine(bw, t) == 1.0, "set to 100 % while it loaded, the page is at #{engine(bw, t)}")
+  set(bw, t, 60)
+  go(bw, t, HERE + "same.html?third")
+  # A game that begins on a page of the site has the volume from its first sound.
+  call(bw, t, "game()")
+  Rig.settle(bw, 600)
+  got = behind(bw, t)
+  expect(near(got, 0.12, 0.02), "a game of 0.2 on a page that begins at 60 % is #{got}")
+  puts "sites: another is at 100 % with no script; back, forward and a reload have the volume of now"
+end
+
+def main : Int32
+  Rig.name = "volume page"
+  f = Folders.new("volume-page")
+  f.page("plain.html", "<!doctype html><title>plain</title>#{PLAY}")
+  f.page("same.html", "<!doctype html><title>same</title><audio id=v src=tone.wav loop></audio>#{PLAY}")
+  f.page("frame.html", "<!doctype html><title>frame</title><iframe src='#{THERE}inner.html' allow=autoplay></iframe>")
+  f.page("inner.html", "<!doctype html><script>#{TAP}</script>#{PLAY}<script>onmessage = async e => { let a = 'playing'; if (e.data === 'game') game(); else a = String(await ends()); e.source.postMessage(a, '*'); }</script>")
+  # A stream as a page makes one: recorded here from an oscillator, fed to a MediaSource.
+  f.page("stream.html", "<!doctype html><title>stream</title><audio id=v></audio>#{PLAY}<script>window.feed = async () => {" \
+    " const c = new AudioContext(), o = new OscillatorNode(c), g = new GainNode(c, { gain: 0.2 }), d = new MediaStreamAudioDestinationNode(c); o.connect(g).connect(d); o.start();" \
+    " const r = new MediaRecorder(d.stream, { mimeType: 'audio/webm;codecs=opus' }), parts = []; r.ondataavailable = e => parts.push(e.data); r.start(); await new Promise(k => setTimeout(k, 3500)); await new Promise(k => { r.onstop = k; r.stop(); }); await c.close();" \
+    " const m = new MediaSource(); v.src = URL.createObjectURL(m); await new Promise(k => m.onsourceopen = k); const b = m.addSourceBuffer('audio/webm;codecs=opus'); b.appendBuffer(await new Blob(parts).arrayBuffer()); await new Promise(k => b.onupdateend = k); await v.play();" \
+    " v.addEventListener('timeupdate', () => { if (v.currentTime > 2.5) v.currentTime = 0.3; }); return 'fed'; }</script>")
+  File.write(File.join(f.pages, "tone.wav"), wave(0.2))
+  srv = DownloadServer.new
+  srv.images["/tone.wav"] = wave(0.2)
+  f.page("foreign.html", "<!doctype html><title>foreign</title><audio id=v src='#{srv.url("/tone.wav")}' loop></audio>#{PLAY}")
+  File.write(File.join(f.pages, "loud.wav"), wave(0.9))
+  WebView.map_host("other.test", f.pages)
+  app = make_app(f)
+  bw = app.open(HERE + "plain.html")
+  t = bw.active_tab
+  Rig.loaded(bw, t, "plain")
+  page = Rig.page_of(t)
+  page.dev_call("Page.enable", "{}") { |_hr, _json| nil }
+  got = false
+  page.dev_call("Page.addScriptToEvaluateOnNewDocument", "{\"source\":\"#{TAP}\"}") { |hr, _json| got = hr == 0; nil }
+  Rig.pump(bw, "the tap") { got }
+  expect(!page.volume_touched?, "a page at 100 % has the script")
+  element(bw, t)
+  louder(bw, t)
+  group do |g|
+    srv.start(g)
+    other_site(bw, t)
+    srv.stop
+  end
+  stream(bw, t)
+  web_audio(bw, t)
+  frame(bw, t)
+  sites(bw, t)
+  puts "volume page ok"
+  exit 0
+end
+
+exit main

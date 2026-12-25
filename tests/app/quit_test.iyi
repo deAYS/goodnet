@@ -1,0 +1,512 @@
+# Closing the last window and quitting.
+# - A window with no downloads and no private windows closes without a question.
+# - A running download (a private tab's too, an agent tab's never) in the last window, or
+#   a private window beside the last normal one, asks once: heading, plain text, two buttons
+#   with the second highlighted; Escape and a popup closing it keep goodnet open; a press in
+#   the first 400 ms is ignored; Quit closes everything, private windows included, and the
+#   private folder is gone. Both reasons share one card. A second close while it is up adds
+#   none. Closing one of several windows, a private window beside others, the last private
+#   window without downloads, a window a tab move emptied: no question.
+# - Ctrl+Shift+Q asks once for all windows and a yes covers every window; a leave prompt
+#   answered Stay after the yes cancels it and the next close asks again.
+# - The end of a run waits for the private engine's folder (a stand-in that exits after
+#   300 ms), for 2000 ms at most (one that never does), and not at all without one.
+# Prints `quit ok` and exits 0, or the reason and 1.
+
+module tests/app/quit_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import src/agent/environment::{pending_folders}
+import src/app/app::{GoodnetApp, QUIT_HEADING, QUIT_PRIVATE, QUIT_BUTTONS, QUIT_PRIVATE_BUTTONS, END_WAIT_MS}
+import src/downloads/download_list::{DlState, ShimRow, running_text}
+import src/app/browser_window::{BrowserWindow}
+import src/app/native::{tick_ms}
+import src/app/private_environment::{PrivateEnvironment, PRIVATE_LIST}
+import src/frame/choice_card::{ChoiceCard}
+import src/frame/palette::{ThemeChoice}
+import src/tabs/tab::{Tab, AgentTag}
+import src/app/update_host::{UpdateHost}
+import src/update/keys::{trusted_keys}
+import src/web/web_view::{WebEnv}
+import tests/support/private_rig::{Rig, B_URL}
+
+def fail_now(why : String) : NoReturn
+  Rig.fail(why)
+end
+
+def expect(ok : Bool, what : String) : Nil
+  Rig.expect(ok, what)
+end
+
+def window(w : BrowserWindow?) : BrowserWindow
+  fail_now("no window") if w.nil?
+  w.as(BrowserWindow)
+end
+
+def card_of : ChoiceCard
+  c = ChoiceCard.shown
+  fail_now("no card is up") if c.nil?
+  c.as(ChoiceCard)
+end
+
+def labels(c : ChoiceCard) : Array(String)
+  c.buttons.map { |b| b.label }
+end
+
+# The app whose list the downloads of the test tabs go to; a tab's download is a row of the
+# list, as the shim's events make it, named after the tab.
+class Feed
+  @@app : GoodnetApp? = nil
+  @@live = {} of Int32 => Bool
+
+  def self.app=(a : GoodnetApp) : GoodnetApp
+    @@app = a
+  end
+
+  def self.row(t : Tab, state : DlState) : ShimRow
+    flags = (t.private? ? 1 : 0) | (t.agent_tab? ? 2 : 0)
+    ShimRow.new(1_000_i64, state == DlState::InProgress ? 0_i64 : 2_000_i64, 100_i64, 10_i64, state, flags, "https://site.test/f.zip", "", "C:\dl\\" + name_of(t), "application/zip")
+  end
+
+  def self.name_of(t : Tab) : String
+    "file-#{t.id}.zip"
+  end
+
+  # Every download of an earlier part of the test ended (its window is gone).
+  def self.end_all : Nil
+    a = @@app
+    return if a.nil?
+    a.downloads.running.each { |d| a.downloads.apply(d.handle, ShimRow.new(d.start_time, 2_000_i64, 100_i64, 100_i64, DlState::Complete, 0, d.url, "", d.path, d.mime)) }
+    @@live.clear
+  end
+
+  def self.set(t : Tab, on : Bool) : Nil
+    a = @@app
+    return if a.nil?
+    return if !on && !@@live[t.id]?
+    @@live[t.id] = on
+    a.downloads.apply(t.id, row(t, on ? DlState::InProgress : DlState::Complete))
+  end
+end
+
+def downloading(t : Tab, on : Bool) : Nil
+  Feed.set(t, on)
+end
+
+# The question's words for the files going on now.
+def quit_line(app : GoodnetApp) : String
+  running_text(app.downloads.running_files.map { |d| d.filename })
+end
+
+# The window's first page is there and its state is settled.
+def ready(w : BrowserWindow) : Nil
+  Rig.pump(w, "the window's page") { !w.active_tab.page.nil? && !w.active_tab.loading }
+  Rig.settle(w, 200)
+end
+
+# Steps the loop of bw for ms.
+def wait(bw : BrowserWindow, ms : Int32) : Nil
+  Rig.settle(bw, ms)
+end
+
+def closed(app : GoodnetApp, bw : BrowserWindow, w : BrowserWindow) : Nil
+  Rig.pump(bw, "the window to close") { w.window.closed? }
+end
+
+# The window is asked to close; the question, if any, is up when this returns.
+def ask(bw : BrowserWindow, w : BrowserWindow) : Nil
+  w.close_window
+  Rig.pump(bw, "the question") { !ChoiceCard.shown.nil? }
+end
+
+def quiet(bw : BrowserWindow, w : BrowserWindow, why : String) : Nil
+  w.close_window
+  Rig.pump(bw, why) { w.window.closed? }
+  expect(ChoiceCard.shown.nil?, "#{why}: a question came up")
+end
+
+def plain(app : GoodnetApp, clock : Array(Int64)) : Nil
+  Feed.end_all
+  a = app.open
+  b = app.open
+  ready(a)
+  ready(b)
+  # Closing one of two windows asks nothing, even with a download running.
+  downloading(a.active_tab, true)
+  quiet(b, a, "one of two windows")
+  # The download goes on, a download of the app and not of its window; here it ends.
+  Feed.end_all
+  expect(app.window_count == 1, "#{app.window_count} windows after closing one of two")
+  # No downloads, no private windows: the last window closes by itself.
+  quiet(b, b, "the only window")
+  expect(app.window_count == 0, "#{app.window_count} windows after the last closed")
+  puts "no question: one of two windows with a download, and the only window with nothing to lose"
+end
+
+def downloads(app : GoodnetApp, clock : Array(Int64)) : Nil
+  Feed.end_all
+  w = app.open
+  other = app.open
+  ready(w)
+  other.window.close
+  Rig.pump(w, "the other window") { other.window.closed? }
+  t = w.active_tab
+  # A download that ended, and one only in an agent tab, ask nothing: checked through the count.
+  downloading(t, true)
+  downloading(t, false)
+  expect(app.running_downloads == 0, "an ended download counted")
+  t.opened_by = AgentTag.new(1, "Agent")
+  downloading(t, true)
+  expect(app.running_downloads == 0, "an agent tab's download counted")
+  t.opened_by = nil
+  Feed.end_all
+  downloading(t, true)
+  expect(app.running_downloads == 1, "a download was not counted")
+  w.new_tab("data:text/html,<title>again</title>")
+  ready(w)
+  # A page's late busy report can clear a mark set before it: both are set again and
+  # counted with no step of the loop between.
+  downloading(t, true)
+  downloading(w.active_tab, true)
+  expect(app.running_downloads == 2, "two downloads counted #{app.running_downloads}")
+  downloading(w.active_tab, false)
+
+  clock[0] = 10_000_i64
+  downloading(t, true)
+  w.close_window
+  Rig.pump(w, "the question") { downloading(t, true) if ChoiceCard.shown.nil?; !ChoiceCard.shown.nil? }
+  c = card_of
+  expect(c.heading == QUIT_HEADING && c.paragraphs == [quit_line(app)] && c.paragraphs[0].starts_with?("1 download is still running: file-"), "the card says #{c.heading} #{c.paragraphs}")
+  expect(labels(c) == QUIT_BUTTONS && labels(c) == ["Quit", "Keep goodnet open"], "the buttons are #{labels(c)}")
+  expect(c.safe == 1, "the safe button is #{c.safe}")
+  # A second close while the question is up adds none.
+  w.close_window
+  # Nothing is there to wait for: a short run of the loop shows that no second card came.
+  wait(w, 150)
+  expect(ChoiceCard.shown == c && !c.answered? && !w.window.closed?, "a second close changed the question")
+  # A press in the first 400 ms is ignored.
+  c.buttons[0].choose
+  expect(!c.answered?, "a press in the first 400 ms was taken")
+  clock[0] = 10_500_i64
+  # Another popup closing it, or a minimise, keeps goodnet open.
+  if p = c.popup
+    p.close("another popup")
+  end
+  expect(c.answered? && !w.window.closed?, "closing the card did not keep the window")
+  Rig.pump(w, "the card to go", 15000) { ChoiceCard.shown.nil? }
+  expect(ChoiceCard.shown.nil?, "the card stayed")
+
+  # Quit closes the window.
+  clock[0] = 20_000_i64
+  ask(w, w)
+  c = card_of
+  clock[0] = 20_500_i64
+  c.buttons[0].choose
+  closed(app, w, w)
+  expect(app.window_count == 0, "#{app.window_count} windows after Quit")
+  puts "downloads: one question with the plain text; a second close, a press at 0 ms and a popup closing it change nothing; Quit closes"
+end
+
+def several(app : GoodnetApp, clock : Array(Int64)) : Nil
+  Feed.end_all
+  a = app.open
+  b = app.open
+  ready(a)
+  ready(b)
+  downloading(a.active_tab, true)
+  downloading(b.active_tab, true)
+  clock[0] = 30_000_i64
+  # Ctrl+Shift+Q: one question for both windows.
+  app.quit
+  Rig.pump(a, "the question") { !ChoiceCard.shown.nil? }
+  c = card_of
+  expect(c.paragraphs == [quit_line(app)] && c.paragraphs[0].starts_with?("2 downloads are still running: file-"), "the card says #{c.paragraphs}")
+  app.quit
+  expect(ChoiceCard.shown == c, "a second quit made another card")
+  if p = c.popup
+    p.close("a minimise")
+  end
+  Rig.pump(a, "the card to go", 15000) { ChoiceCard.shown.nil? }
+  expect(!a.window.closed? && !b.window.closed? && ChoiceCard.shown.nil?, "Keep closed a window")
+  app.quit
+  Rig.pump(a, "the question") { !ChoiceCard.shown.nil? }
+  c = card_of
+  clock[0] = 30_500_i64
+  c.buttons[0].choose
+  Rig.pump(a, "both windows to close") { a.window.closed? && b.window.closed? }
+  expect(ChoiceCard.shown.nil?, "the second window asked again")
+  puts "quit: one question for two windows, Keep closes nothing, Quit closes both with no second question"
+end
+
+def stayed(app : GoodnetApp, clock : Array(Int64)) : Nil
+  Feed.end_all
+  w = app.open
+  ready(w)
+  downloading(w.active_tab, true)
+  clock[0] = 40_000_i64
+  app.quit
+  Rig.pump(w, "the question") { !ChoiceCard.shown.nil? }
+  clock[0] = 40_500_i64
+  card_of.buttons[0].choose
+  # A page's leave prompt answered Stay before the window closed: the quit is off, and the
+  # close that follows asks again.
+  # The question comes again from the close request the window posts to itself (request_close)
+  # when the answer is Stay; if that post were missing the pump below would time out.
+  w.window_asked(w.active_tab, false)
+  Rig.pump(w, "the question again") { !ChoiceCard.shown.nil? }
+  expect(!w.window.closed?, "the window closed after Stay")
+  clock[0] = 41_000_i64
+  card_of.buttons[0].choose
+  closed(app, w, w)
+  puts "stay: after a yes and a Stay the window stays and the next close asks again"
+end
+
+# An updater with an update ready that starts nothing.
+class ReadyUpdate < UpdateHost
+  def ready? : Bool
+    true
+  end
+
+  def apply(relaunch : Bool) : Bool
+    false
+  end
+end
+
+# Restart to update that the user calls off (Keep open while a download runs, or Stay in a page) is over: a
+# goodnet closed later stays closed.
+def called_off(app : GoodnetApp, clock : Array(Int64)) : Nil
+  Feed.end_all
+  mine = app.update
+  app.update = ReadyUpdate.new("", "0.1.0", trusted_keys, false, ->(ms : Int32, f : Proc(Nil)) { nil }, -> { 0_i64 })
+  w = app.open
+  ready(w)
+  downloading(w.active_tab, true)
+  clock[0] = 42_000_i64
+  app.restart_to_update
+  Rig.pump(w, "the question about the download") { !ChoiceCard.shown.nil? }
+  expect(app.update_restart, "a restart to update that waits for its answer is not one")
+  clock[0] = 42_500_i64
+  card_of.buttons[1].choose
+  expect(!app.update_restart, "after Keep open, closing goodnet later would start it again")
+  clock[0] = 43_000_i64
+  app.restart_to_update
+  Rig.pump(w, "the question again") { !ChoiceCard.shown.nil? }
+  clock[0] = 43_500_i64
+  card_of.buttons[0].choose
+  expect(app.update_restart, "a restart to update that was agreed to is not one")
+  w.window_asked(w.active_tab, false)
+  expect(!app.update_restart, "after Stay, closing goodnet later would start it again")
+  Rig.pump(w, "the question a third time") { !ChoiceCard.shown.nil? }
+  clock[0] = 44_000_i64
+  card_of.buttons[0].choose
+  closed(app, w, w)
+  app.update = mine
+  puts "restart to update: called off by Keep open or Stay, it does not start goodnet again later"
+end
+
+def emptied(app : GoodnetApp, clock : Array(Int64)) : Nil
+  Feed.end_all
+  a = app.open(B_URL)
+  b = app.open(B_URL)
+  Rig.loaded(a, a.active_tab, "b")
+  Rig.loaded(b, b.active_tab, "b")
+  downloading(b.active_tab, true)
+  # The only tab of a goes to b: a closes by itself, with a download running in b.
+  expect(app.move_tab(a.active_tab, a, b, 0), "the tab did not move")
+  Rig.pump(b, "the emptied window to close") { a.window.closed? }
+  expect(ChoiceCard.shown.nil?, "an emptied window asked")
+  expect(!b.window.closed?, "the other window closed")
+  b.tabs.tabs.each { |t| downloading(t, false) }
+  quiet(b, b, "the last window")
+  puts "emptied: a window a tab move emptied closes with no question"
+end
+
+def privates(app : GoodnetApp, troot : String, clock : Array(Int64)) : Nil
+  Feed.end_all
+  n = app.open(B_URL)
+  Rig.loaded(n, n.active_tab, "b")
+  p1 = window(app.open_private(B_URL))
+  Rig.pump(n, "the private window") { p1.window.visible? && !p1.active_tab.page.nil? && p1.active_tab.title == "b" && !p1.active_tab.loading }
+  p2 = window(app.open_private(B_URL))
+  Rig.pump(n, "the second private window") { p2.window.visible? && !p2.active_tab.page.nil? }
+  # The first private window's note comes up and is answered with its safe button.
+  Rig.pump(n, "the first-run note", 15000) { !ChoiceCard.shown.nil? }
+  note = card_of
+  note.finish(note.safe)
+  Rig.pump(n, "the note to close", 15000) { ChoiceCard.shown.nil? }
+  # A private window beside others closes with no question, and so does a normal window's
+  # sibling.
+  quiet(n, p2, "a private window beside others")
+  clock[0] = 50_000_i64
+  ask(n, n)
+  c = card_of
+  expect(c.heading == QUIT_HEADING && c.paragraphs == [QUIT_PRIVATE], "the card says #{c.heading} #{c.paragraphs}")
+  expect(labels(c) == QUIT_PRIVATE_BUTTONS && labels(c) == ["Quit", "Cancel"] && c.safe == 1, "the buttons are #{labels(c)}")
+  c.finish(1)
+  Rig.pump(n, "the card to go", 15000) { ChoiceCard.shown.nil? }
+  expect(!n.window.closed? && !p1.window.closed? && ChoiceCard.shown.nil?, "Cancel closed a window")
+  # Both reasons: both paragraphs, one card.
+  downloading(p1.active_tab, true)
+  expect(app.running_downloads == 1, "a private tab's download was not counted")
+  clock[0] = 51_000_i64
+  ask(n, n)
+  c = card_of
+  expect(c.paragraphs == [quit_line(app), QUIT_PRIVATE] && labels(c) == QUIT_BUTTONS, "the card says #{c.paragraphs} #{labels(c)}")
+  clock[0] = 51_500_i64
+  c.buttons[0].choose
+  Rig.pump(n, "every window to close") { n.window.closed? && p1.window.closed? }
+  expect(ChoiceCard.shown.nil?, "a second question came up")
+  # The run is over: its end waits for the engine's folder.
+  t0 = tick_ms
+  app.finish_private(30000)
+  waited = tick_ms - t0
+  expect(app.private_env.nil? && Rig.private_folders(troot).empty? && !File.exists?(File.join(troot, PRIVATE_LIST)), "the private folder is still there after #{waited} ms: #{Rig.private_folders(troot)} ending #{app.private_ending_count}")
+  expect(app.window_count == 0, "#{app.window_count} windows left")
+  puts "the engine ended #{waited} ms after the last window"
+  puts "private: the last normal window asks once with the private text; Cancel keeps all; with a download both texts; Quit closes every window and the folder is gone"
+end
+
+def last_private(app : GoodnetApp, troot : String) : Nil
+  Feed.end_all
+  n = app.open(B_URL)
+  Rig.loaded(n, n.active_tab, "b")
+  p1 = window(app.open_private(B_URL))
+  Rig.pump(n, "the private window") { p1.window.visible? && !p1.active_tab.page.nil? && p1.active_tab.title == "b" }
+  # The note was answered in the previous scenario and is not shown again.
+  # With no normal window and no download, the last private window closes with no question.
+  n.window.close
+  Rig.pump(p1, "the normal window") { n.window.closed? }
+  expect(ChoiceCard.shown.nil?, "closing the window asked")
+  quiet(p1, p1, "the last private window")
+  puts "private: the last private window closes with no question when nothing runs"
+end
+
+# The last private window closes while a normal window stays and private downloads remain: a
+# paused one is cancelled and does not hold the engine; a running one keeps the engine until it
+# ends, with no question, and the engine goes after that.
+def private_downloads(app : GoodnetApp, troot : String) : Nil
+  Feed.end_all
+  # The earlier scenarios ended the run by closing their last window; this one is a run that goes on.
+  app.cancel_end
+  n = app.open(B_URL)
+  Rig.loaded(n, n.active_tab, "b")
+  calls = [] of Tuple(Int32, Int32)
+  app.downloads.control = ->(h : Int32, a : Int32) { calls << {h, a}; true }
+  p1 = window(app.open_private(B_URL))
+  Rig.pump(n, "the private window") { p1.window.visible? && !p1.active_tab.page.nil? && p1.active_tab.title == "b" && !p1.active_tab.loading }
+  t = p1.active_tab
+  handle = t.id
+  app.downloads.apply(handle, Feed.row(t, DlState::Paused))
+  expect(app.running_downloads == 1 && !app.private_env.nil?, "the paused private download is not counted")
+  quiet(n, p1, "a private window with a paused download beside a normal one")
+  Rig.pump(n, "the engine to go") { app.private_env.nil? }
+  expect(calls == [{handle, 2}], "the paused download was not cancelled once: #{calls}")
+  Feed.end_all
+  # A running one: the engine stays, and no question comes up.
+  calls.clear
+  p2 = window(app.open_private(B_URL))
+  Rig.pump(n, "the second private window") { p2.window.visible? && !p2.active_tab.page.nil? && p2.active_tab.title == "b" && !p2.active_tab.loading }
+  t2 = p2.active_tab
+  app.downloads.apply(t2.id, Feed.row(t2, DlState::InProgress))
+  quiet(n, p2, "a private window with a running download beside a normal one")
+  Rig.settle(n, 1500)
+  expect(!app.private_env.nil? && calls.empty? && ChoiceCard.shown.nil?, "the engine did not wait for the running private download: #{calls}")
+  app.downloads.apply(t2.id, Feed.row(t2, DlState::Complete))
+  Rig.pump(n, "the engine to go after the download", 15000) { app.private_env.nil? }
+  Feed.end_all
+  app.finish_private(30000)
+  quiet(n, n, "the last window")
+  puts "private downloads: a paused one is cancelled and does not hold the engine; a running one holds it, with no question, until it ends"
+end
+
+def standin(root : String, app : GoodnetApp, exits_after : Int32) : PrivateEnvironment
+  pe = PrivateEnvironment.new(root)
+  env = WebEnv.new(nil)
+  pe.maker = ->(dir : String, done : Proc(WebEnv?, String?, Nil)) { File.write(File.join(dir, "Local State"), "x"); done.call(env, nil); nil }
+  pe.after = ->(ms : Int32, f : Proc(Nil)) { app.later(ms, f); nil }
+  got = [] of WebEnv?
+  pe.ensure { |e| got << e; nil }
+  expect(got.size == 1 && !got[0].nil?, "the stand-in engine was not made")
+  app.watch_ending(pe)
+  if exits_after >= 0
+    app.later(exits_after, -> { pe.exited(env, false); nil })
+  end
+  pe
+end
+
+def finishing(app : GoodnetApp, troot : String) : Nil
+  Feed.end_all
+  # The engine the last window left is let go first.
+  app.finish_private(30000)
+  now = [1000_i64]
+  app.end_clock = -> { now[0] }
+  app.end_pause = ->(ms : Int32) { now[0] += ms.to_i64; sleep(5); nil }
+  # No private engine: nothing is waited for.
+  start = now[0]
+  app.finish_private
+  expect(now[0] == start, "a run with no engine waited #{now[0] - start} ms")
+  # An engine that exits in 300 ms: the run ends once its folder is gone.
+  pe = standin(troot, app, 300)
+  folder = pe.folder
+  start = now[0]
+  app.finish_private
+  expect(app.private_ending_count == 0 && !Dir.exists?(folder), "the folder or the engine is still there")
+  expect(now[0] - start >= 300 && now[0] - start < END_WAIT_MS, "the run waited #{now[0] - start} ms")
+  expect(pending_folders(troot, PRIVATE_LIST).empty?, "the folder is still listed")
+  # An engine that never exits: the run ends after 2000 ms and the folder stays listed.
+  pe2 = standin(troot, app, -1)
+  start = now[0]
+  app.finish_private
+  waited = now[0] - start
+  expect(waited >= END_WAIT_MS && waited < END_WAIT_MS + 100, "the run waited #{waited} ms")
+  expect(app.private_ending_count == 1 && pending_folders(troot, PRIVATE_LIST).includes?(pe2.folder), "the folder is not left on the list")
+  late(app, troot, pe2)
+  pe2.abandon
+  puts "end of run: no engine waits for nothing; an engine exiting in 300 ms ends the wait after #{300} ms of the clock; one that never exits ends it at #{END_WAIT_MS} ms with the folder listed"
+end
+
+# After the wait ran out, an engine that never exits and a folder that cannot be deleted (the
+# test's own working folder) cost at most 3 pauses of 100 ms; the folder stays listed.
+def late(app : GoodnetApp, troot : String, pe : PrivateEnvironment) : Nil
+  folder = pe.folder
+  slept = [0]
+  pe.pause = ->(ms : Int32) { slept[0] += ms; nil }
+  home = Dir.current
+  Dir.cd(folder)
+  app.abandon_private
+  Dir.cd(home)
+  expect(slept[0] <= 300 && slept[0] < 2500, "the program paused #{slept[0]} ms for one engine")
+  expect(Dir.exists?(folder) && pending_folders(troot, PRIVATE_LIST).includes?(folder), "the locked folder is not left on the list")
+  expect(app.private_ending_count == 0, "the engine is still waited for")
+  puts "late end: an engine still ending after the wait is paused for #{slept[0]} ms in all and its locked folder stays listed"
+end
+
+def main : Int32
+  Rig.name = "quit"
+  HeldKeys.fake = [] of Int32
+  dir = Rig.pages_folder
+  troot = File.join(dir, "temp")
+  Dir.mkdir_p(troot)
+  clock = [1_i64]
+  ChoiceCard.clock = -> { clock[0] }
+  app = GoodnetApp.new(File.join(dir, "data"), ThemeChoice::Light, -> { false }, agent_root: troot, private_root: troot)
+  Feed.app = app
+  plain(app, clock)
+  downloads(app, clock)
+  several(app, clock)
+  stayed(app, clock)
+  called_off(app, clock)
+  emptied(app, clock)
+  privates(app, troot, clock)
+  last_private(app, troot)
+  private_downloads(app, troot)
+  finishing(app, troot)
+  HeldKeys.fake = nil
+  Rig.remove(dir)
+  puts "quit ok"
+  0
+end
+
+exit main

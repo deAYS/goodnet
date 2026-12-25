@@ -1,0 +1,168 @@
+# Runs one import of bookmarks at a time: the file is read and parsed on a job's thread (a
+# Chrome or Edge file from a copy in the temp folder), and when the job ends the items go into
+# the model on the UI thread, in a folder named after the source and the day, APPLY_CHUNK
+# items to a step so the window keeps drawing between steps. The caller is told one line to
+# show. Nothing is read from the window's thread but the finished result.
+
+module src/app/bookmark_import
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/time::{Time}
+import src/store/bookmarks::{Bookmarks, ImportResult, ImportRun}
+import src/store/import_job::{ImportJob, ImportKind, ImportStatus, STALE_MS}
+import src/store/import_html::{IMPORT_MAX_BYTES}
+import src/store/import_sources::{import_title}
+
+pub POLL_MS = 40
+# How many items go into the model in one step of the window's loop.
+pub APPLY_CHUNK = 5000
+pub LOADING_LINE = "Bookmarks are still loading. Try again in a moment."
+pub BUSY_LINE = "An import is already running."
+
+def count_text(n : Int32, one : String, many : String) : String
+  n == 1 ? "1 #{one}" : "#{n} #{many}"
+end
+
+# The line that says what an import did.
+pub def result_line(r : ImportResult, source : String) : String
+  if r.added == 0 && r.skipped == 0
+    line = "No bookmarks to import from #{source}."
+  else
+    line = "Imported #{count_text(r.added, "bookmark", "bookmarks")} into #{r.folder}."
+    if r.skipped > 0
+      if r.added == 0
+        line += r.skipped == 1 ? " It was already there." : " All #{r.skipped} were already there."
+      else
+        line += " #{r.skipped} #{r.skipped == 1 ? "was" : "were"} already there."
+      end
+    end
+  end
+  line += " #{count_text(r.refused, "address was", "addresses were")} not a web page and left out." if r.refused > 0
+  line += " #{count_text(r.too_long, "address was", "addresses were")} too long and left out." if r.too_long > 0
+  line += " #{r.left_out} did not fit." if r.left_out > 0
+  line
+end
+
+pub class BookmarkImporter
+  getter job : ImportJob?
+  # Where another browser's file is copied to before it is read.
+  property temp : String = Dir.tempdir
+  # The time that names the folder.
+  property clock : Proc(Time) = -> { Time.local }
+  # Tests only: how old a copy left by an earlier run must be to be swept, and how long the
+  # job's thread waits before it starts.
+  property stale_ms : Int64 = STALE_MS
+  property stall_ms : Int32 = 0
+  # The longest one step of the window's loop took in the last import, in milliseconds.
+  getter longest_ms : Float64 = 0.0
+  @bookmarks : Bookmarks
+  @later : Proc(Int32, Proc(Nil), Nil)
+  @name : String = ""
+  @kind : ImportKind = ImportKind::Html
+  @run : ImportRun? = nil
+  @working : Bool = false
+  @done : Proc(String, Nil)? = nil
+
+  def initialize(@bookmarks : Bookmarks, @later : Proc(Int32, Proc(Nil), Nil))
+  end
+
+  # An import is running: its file is being read or its items are being put in.
+  pub def busy? : Bool
+    @working
+  end
+
+  # Starts reading `path`; `name` is the source ("Chrome, Default") and `done` gets the line
+  # to show once the items are in. Without a job (one is running) the line comes at once.
+  pub def start(path : String, kind : ImportKind, name : String, &done : String -> Nil) : Nil
+    if busy?
+      done.call(BUSY_LINE)
+      return
+    end
+    job = ImportJob.new(path, kind, @temp)
+    job.stale_ms = @stale_ms
+    job.stall_ms = @stall_ms
+    @job = job
+    @working = true
+    @longest_ms = 0.0
+    @kind = kind
+    @name = name
+    @done = done
+    job.start
+    @later.call(POLL_MS, -> { poll; nil })
+    nil
+  end
+
+  def poll : Nil
+    job = @job
+    return if job.nil?
+    unless job.done?
+      @later.call(POLL_MS, -> { poll; nil })
+      return
+    end
+    began = Time.monotonic
+    @job = nil
+    job.join
+    line = begin_apply(job)
+    stepped(began)
+    if line
+      finish_with(line)
+    else
+      @later.call(1, -> { apply; nil })
+    end
+    nil
+  end
+
+  # One step of putting the items in.
+  def apply : Nil
+    run = @run
+    return if run.nil?
+    began = Time.monotonic
+    @bookmarks.import_step(run, APPLY_CHUNK)
+    if run.done?
+      @run = nil
+      line = result_line(@bookmarks.finish_import(run), @name)
+      stepped(began)
+      finish_with(line)
+    else
+      stepped(began)
+      @later.call(1, -> { apply; nil })
+    end
+    nil
+  end
+
+  def stepped(began : Time::Span) : Nil
+    took = (Time.monotonic - began).total_milliseconds
+    @longest_ms = took if took > @longest_ms
+  end
+
+  def finish_with(line : String) : Nil
+    @working = false
+    done = @done
+    @done = nil
+    done.call(line) if done
+    nil
+  end
+
+  # The line to show now when the job has nothing to put in; nil once a run is under way.
+  def begin_apply(job : ImportJob) : String?
+    case job.status
+    when ImportStatus::Unreadable
+      return "Could not read #{@name}.#{@kind == ImportKind::Chrome ? " Close #{browser_of(@name)} and try again." : ""}"
+    when ImportStatus::TooBig
+      return "#{@name} is too big to import (over #{job.limit_bytes // 1_048_576} MB)."
+    when ImportStatus::NotBookmarks
+      return "#{@name} is not a Chrome or Edge bookmarks file."
+    end
+    run = @bookmarks.begin_import(job.items, import_title(@name, @clock.call))
+    return LOADING_LINE if run.nil?
+    @run = run
+    nil
+  end
+
+  # "Chrome" of "Chrome, Default".
+  def browser_of(name : String) : String
+    comma = name.index(',')
+    comma ? name[0, comma] : "the other browser"
+  end
+end

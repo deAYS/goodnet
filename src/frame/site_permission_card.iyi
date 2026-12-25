@@ -1,0 +1,346 @@
+# The card a page's permission request gets under the address box: its heading, "<origin> wants to use
+# <kinds>", one row per kind with what it gives, "Your choice is kept for this site.", and Block and Allow.
+# Block has the focus, Tab moves between the two buttons, Enter and Space press the focused one. Escape
+# denies the request and keeps nothing for the site, which may ask again: only Block and Allow are the choice
+# the card says is kept. Allow is left out when the kinds offer none (notifications, unknown kinds). A kept popup: the card
+# never takes the system's focus. The origin and the kind names are drawn as text.
+# The origin is the request's origin as origin_of gives it ("" for an opaque one, shown as "This page"). top
+# is the origin of the tab's page: when the request is from another origin it is from a frame embedded in top,
+# and the card says so. Allow does nothing for CLICK_MS after the card opened, so a press meant for the page
+# under it does not allow; Block answers a press at once. A window hands the card no key in that time (window_key,
+# escape): a key then was meant for what the user was doing as the card came up.
+# While the page has the focus the card has no keys, as a page may ask at the very moment its user types: only F6, a key
+# no page can press, gives them to it (take_keys). The time in which no key counts starts again then, and Block has the
+# focus, so an answer takes a key pressed for the card, and Allow two. A line of the card says so.
+# The card answers once; closing it some other way (a tab change, the window going away) answers nothing,
+# so the request waits for the tab again.
+
+module src/frame/site_permission_card
+
+import github.com/tuntii/kilim/kilim/geom::{Rect, Size}
+import github.com/tuntii/kilim/kilim/canvas::{Canvas}
+import github.com/tuntii/kilim/kilim/widget::{Widget}
+import github.com/tuntii/kilim/kilim/popup::{Popup}
+import src/app/native::{tick_ms}
+import src/frame/card_keys::{VK_TAB, VK_RETURN, VK_ESCAPE, VK_SPACE}
+import src/frame/dialog_card::{CardButton, message_lines}
+import src/frame/palette::{Palette}
+import src/frame/text_fit::{fit_text, fit_host}
+import src/nav/url_parts::{host_of}
+import src/permissions/decisions::{offers_allow?}
+import src/permissions/kinds::{kinds_phrase, kind_name, name_of, line_of, CHOICE_LINE, PAGE_CHOICE_LINE, MORE_DOWNLOADS}
+import src/web/shim::{WV_MOD_SHIFT}
+
+pub SITE_PERMISSION_W = 380_f32
+PAD = 18_f32
+TEXT_GAP = 10_f32
+LINE_GAP = 3_f32
+ROW_GAP = 8_f32
+SECTION_GAP = 12_f32
+FOOT_GAP = 14_f32
+BUTTON_H = 30_f32
+BUTTON_GAP = 8_f32
+pub KEYS_LINE = "Press F6 to answer"
+ROW_LINES = 2
+HEADING_LINES = 2
+# The time after the card opens in which Allow does nothing: the same 400 ms as the other cards.
+pub CLICK_MS = 400_i64
+
+# The row's label: the kind's name with its first letter in capitals (plain ASCII; other names as they are).
+def label_of(kind : Int32) : String
+  name = name_of(kind)
+  return name if name.bytesize == 0
+  b = name.byte_at(0)
+  return name if b >= 128_u8
+  name[0, 1].upcase + name[1, name.size - 1]
+end
+
+pub class SitePermissionCard < Widget
+  # The clock the Allow guard reads (tick_ms); tests replace it.
+  @@clock : Proc(Int64) = -> { tick_ms }
+
+  getter block_button : CardButton
+  getter allow_button : CardButton?
+  getter origin : String
+  getter top : String
+  getter kinds : Array(Int32)
+  getter popup : Popup?
+  # The user brought the keys to the card with F6, and has not gone back to the page since.
+  getter keys_here : Bool = false
+  @palette : -> Palette
+  @on_answer : Proc(Bool, Nil)
+  @on_dismiss : Proc(Nil)?
+  @opened : Int64 = 0_i64
+  @open : Bool = true
+  @focus : Int32 = 0
+  @popup : Popup? = nil
+
+  # The time in milliseconds the Allow guard measures by; tests replace it.
+  pub def self.clock=(f : Proc(Int64)) : Nil
+    @@clock = f
+  end
+
+  # on_answer gets the button pressed; on_dismiss runs for Escape (without it, Escape is Block).
+  def initialize(@palette : -> Palette, @origin : String, @kinds : Array(Int32), @on_answer : Proc(Bool, Nil), @top : String = "", @on_dismiss : Proc(Nil)? = nil)
+    # A page may ask for the same thing twice before it is answered.
+    @kinds = @kinds.uniq
+    @opened = @@clock.call
+    @block_button = CardButton.new("Block", false, @palette, -> { answer_now(false) })
+    @block_button.parent = self
+    @allow_button = nil
+    if offers_allow?(@kinds)
+      allow = CardButton.new("Allow", true, @palette, -> { allow_now })
+      allow.parent = self
+      @allow_button = allow
+    end
+  end
+
+  # Whether the card is still open for an answer.
+  pub def live? : Bool
+    @open
+  end
+
+  pub def popup=(p : Popup) : Nil
+    @popup = p
+  end
+
+  # Whether a press on Allow counts yet.
+  pub def ready? : Bool
+    @@clock.call - @opened >= CLICK_MS
+  end
+
+  # Whether the request is from a frame in a page of another origin than the tab's top-level one.
+  pub def embedded? : Bool
+    !@top.empty? && @top != @origin
+  end
+
+  # The heading the card shows, with the origin and the kinds as text.
+  pub def heading : String
+    heading_of(@origin)
+  end
+
+  def heading_of(origin : String) : String
+    who = origin.empty? ? "This page" : origin
+    return "#{who} wants to download more files" if downloads?
+    "#{who} wants to use #{kinds_phrase(@kinds.map { |k| kind_name(k) || name_of(k) })}"
+  end
+
+  # The line under the heading for an embedded request: "embedded in <top-level origin>"; "" otherwise.
+  pub def embedded_line : String
+    embedded_in(@top)
+  end
+
+  def embedded_in(top : String) : String
+    embedded? ? "The request is from a frame embedded in #{top}." : ""
+  end
+
+  # The origin on one line of the card: a host too long for it loses its start, so its end, where the
+  # site's own name is, always shows.
+  def fit_origin(c : Canvas, origin : String, bold : Bool) : String
+    host = host_of(origin)
+    return origin if host.empty?
+    scheme = origin[0, origin.bytesize - host.bytesize]
+    room = SITE_PERMISSION_W - 2 * PAD - c.measure(scheme + ".", bold).w
+    scheme + fit_host(host, room) { |s| c.measure(s, bold).w }
+  end
+
+  # The rows: each kind's label and its line, for the kinds that need one.
+  pub def rows : Array(String)
+    return [line_of(MORE_DOWNLOADS)] if downloads?
+    @kinds.reject { |k| line_of(k).empty? }.map { |k| "#{label_of(k)}: #{line_of(k)}" }
+  end
+
+  # Whether the card asks about more of a page's downloads, an answer that is the page's alone.
+  def downloads? : Bool
+    @kinds.includes?(MORE_DOWNLOADS)
+  end
+
+  # How long the answer counts.
+  pub def choice_line : String
+    downloads? ? PAGE_CHOICE_LINE : CHOICE_LINE
+  end
+
+  # The buttons in Tab order: Block, then Allow when offered.
+  pub def buttons : Array(CardButton)
+    list = [@block_button] of CardButton
+    if a = @allow_button
+      list << a
+    end
+    list
+  end
+
+  pub def children : Array(Widget)
+    buttons.map { |b| b.as(Widget) }
+  end
+
+  pub def focused_index : Int32
+    @focus
+  end
+
+  # Gives the focus to the button at index i (0 is Block).
+  pub def focus_button(i : Int32) : Nil
+    return nil if i < 0 || i >= buttons.size
+    @focus = i
+    if p = @popup
+      p.window.ui.focus(buttons[i])
+    end
+    nil
+  end
+
+  # F6: the keys are the card's from CLICK_MS on.
+  pub def take_keys : Nil
+    @opened = @@clock.call
+    @keys_here = true
+    focus_button(0)
+    invalidate
+  end
+
+  # The page has the keys again.
+  pub def leave_keys : Nil
+    return unless @keys_here
+    @keys_here = false
+    if p = @popup
+      p.window.ui.focus(nil)
+    end
+    @focus = 0
+    invalidate
+  end
+
+  # A key pressed in the window's frame while none of its controls has the focus: the card's keys, with
+  # Shift or nothing held, are the card's. One pressed before CLICK_MS, or held down since, does nothing.
+  pub def window_key(vk : Int32, held : Int32, repeat : Bool) : Bool
+    return false unless @open && (held == 0 || held == WV_MOD_SHIFT)
+    return false unless vk == VK_ESCAPE || vk == VK_RETURN || vk == VK_SPACE || vk == VK_TAB
+    return true if repeat || !ready?
+    key(vk, held == WV_MOD_SHIFT)
+  end
+
+  # Escape pressed in the page: the card's own Escape, once CLICK_MS has passed.
+  pub def escape : Nil
+    key(VK_ESCAPE, false) if ready?
+    nil
+  end
+
+  # The key the window hands the card. Tab moves the focus, Enter and Space press the focused button,
+  # Escape dismisses the card. False for any other key, and once the card has answered.
+  pub def key(vk : Int32, shift : Bool) : Bool
+    return false unless @open
+    if vk == VK_ESCAPE
+      dismiss
+    elsif vk == VK_RETURN || vk == VK_SPACE
+      buttons[@focus].choose
+    elsif vk == VK_TAB
+      focus_button(@focus + 1 < buttons.size ? @focus + 1 : 0)
+    else
+      return false
+    end
+    true
+  end
+
+  # Allow, once the guard has passed; a press before that is ignored and the card stays open.
+  def allow_now : Nil
+    answer_now(true) if ready?
+    nil
+  end
+
+  # Answers the card once: the answer runs on_answer.
+  def answer_now(allow : Bool) : Nil
+    return nil unless @open
+    shut
+    @on_answer.call(allow)
+    nil
+  end
+
+  # Ends the card with no choice made: on_dismiss denies its requests.
+  def dismiss : Nil
+    if f = @on_dismiss
+      shut
+      f.call
+    else
+      answer_now(false)
+    end
+    nil
+  end
+
+  def shut : Nil
+    @open = false
+    if p = @popup
+      p.close("the permission card answered")
+    end
+    nil
+  end
+
+  # The popup closed some other way: the card is gone, and nothing is answered.
+  pub def closed : Nil
+    @open = false
+    nil
+  end
+
+  # The card's text from the top down, drawn when draw is true; returns the y below the last line of its
+  # text. Measured with draw false, so the size matches the drawn one.
+  def text_flow(c : Canvas, top : Float32, draw : Bool) : Float32
+    p = @palette.call
+    b = bounds
+    lh = c.line_height
+    step = lh + LINE_GAP
+    tw = SITE_PERMISSION_W - 2 * PAD
+    y = top + PAD
+    head = message_lines(c, heading_of(fit_origin(c, @origin, true)), tw, HEADING_LINES, true)
+    if draw
+      head.each_with_index { |l, i| c.text(b.x + PAD, y + i * step, l, p.text, true) }
+    end
+    y += head.size * step + TEXT_GAP
+    unless embedded_line.empty?
+      note = message_lines(c, embedded_in(fit_origin(c, @top, false)), tw, ROW_LINES)
+      if draw
+        note.each_with_index { |l, i| c.text(b.x + PAD, y + i * step, l, p.muted) }
+      end
+      y += note.size * step + TEXT_GAP
+    end
+    rows.each do |row|
+      wrapped = message_lines(c, row, tw, ROW_LINES)
+      if draw
+        wrapped.each_with_index { |l, i| c.text(b.x + PAD, y + i * step, l, p.text) }
+      end
+      y += wrapped.size * step + ROW_GAP
+    end
+    choice = fit_text(c, choice_line, tw)
+    c.text(b.x + PAD, y, choice, p.muted) if draw
+    y + step + SECTION_GAP
+  end
+
+  pub def preferred(c : Canvas) : Size
+    Size.new(SITE_PERMISSION_W - 2, text_flow(c, 0_f32, false) + FOOT_GAP + BUTTON_H + PAD)
+  end
+
+  pub def layout(r : Rect, c : Canvas) : Nil
+    super
+    fy = text_flow(c, r.y, false) + FOOT_GAP
+    right = r.x + r.w - PAD
+    x = right
+    list = buttons
+    i = list.size - 1
+    while i >= 0
+      btn = list[i]
+      s = btn.preferred(c)
+      btn.place(Rect.new(x - s.w, fy, s.w, s.h), c)
+      x = x - s.w - BUTTON_GAP
+      i -= 1
+    end
+    nil
+  end
+
+  pub def draw(c : Canvas) : Nil
+    p = @palette.call
+    b = bounds
+    c.fill_rect(b, p.menu)
+    text_flow(c, b.y, true)
+    buttons.each { |btn| btn.draw(c) }
+    unless @keys_here
+      r = @block_button.bounds
+      room = r.x - b.x - PAD - BUTTON_GAP
+      c.text(b.x + PAD, r.y + ((r.h - c.line_height) / 2).round, KEYS_LINE, p.muted) if c.measure(KEYS_LINE).w <= room
+    end
+    nil
+  end
+end

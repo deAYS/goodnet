@@ -1,0 +1,172 @@
+# A page that saves twelve files for one click, through the real shim, from a server on this PC:
+# - the first files are saved at once; then one card says that the page wants to download more, and
+#   nothing more is saved while it waits;
+# - Allow lets the rest through, and the page's next click asks nothing;
+# - a no holds in the tab when the page loads itself again, until the user comes to it anew;
+# - a page that starts files with no click gets one, and the card for the rest;
+# - Block refuses the rest for as long as the page is there, with no second card;
+# - no answer is a no: leaving the page takes the card away and saves nothing more;
+# - nothing of it is kept: after a reload the page is asked about again;
+# - with "Ask where to save each file" on, the files that waited for the card wait for the save dialog too.
+# Prints `many downloads ok` and exits 0, or the reason and 1.
+
+module tests/app/many_downloads_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/json::{Any}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/frame/site_permission_card::{SitePermissionCard}
+import src/tabs/tab::{Tab}
+import tests/support/download_server::{DownloadServer, pct}
+import tests/support/page_click::{PageClick}
+import tests/support/private_rig::{Rig}
+import tests/support/record_rig::{HOST, Folders, make_app}
+
+FILES = 12
+# The files a page may save for one click with no question.
+FREE = 5
+
+PAGE = "<!doctype html><title>files</title><style>html,body{margin:0;height:100%}</style><p>Download all</p><script>" +
+  "let run = 0, on = false; addEventListener('click', e => { if (!e.isTrusted || on) return; on = true; run++; let i = 0;" +
+  "const t = setInterval(() => { if (i++ >= 12) { clearInterval(t); on = false; return }" +
+  "const a = document.createElement('a'); a.href = '/size/50?h=' + encodeURIComponent('attachment; filename=\"r' + run + '-' + i + '.txt\"');" +
+  "a.download = ''; document.body.append(a); a.click(); a.remove() }, 150) })</script>"
+
+def expect(ok : Bool, what : String) : Nil
+  Rig.expect(ok, what)
+end
+
+def saved(app : GoodnetApp) : Int32
+  app.downloads.rows.count { |d| !d.running? }
+end
+
+def visit(bw : BrowserWindow, t : Tab, url : String) : Nil
+  bw.submit(url)
+  Rig.settle(bw, 100)
+  Rig.pump(bw, "the page", 30000) { t.committed == url && !t.loading }
+end
+
+# One click on the page; the card that comes of it.
+def card_after_click(bw : BrowserWindow, app : GoodnetApp, t : Tab, before : Int32, what : String) : SitePermissionCard
+  PageClick.click(bw, t, "left", what)
+  Rig.pump(bw, "the card of #{what}", 20000) { !bw.site_permission.nil? }
+  Rig.settle(bw, 2000)
+  expect(saved(app) - before == FREE, "#{what} saved #{saved(app) - before} files before the answer")
+  card = bw.site_permission
+  Rig.fail("the card of #{what} went") if card.nil?
+  card
+end
+
+def main : Int32
+  Rig.name = "many downloads"
+  f = Folders.new("manydownloads")
+  dl = File.join(f.root, "downloads")
+  Dir.mkdir_p(dl)
+  f.page("start.html", "<!doctype html><title>start</title>")
+  app = make_app(f, "", dl)
+  bw = app.open(HOST + "start.html")
+  t = bw.active_tab
+  Rig.pump(bw, "the first page", 60000) { !t.page.nil? && !t.loading && t.last_nav_ok == true && app.store.open? }
+  srv = DownloadServer.new
+  group do |g|
+    srv.start(g)
+    page = srv.url("/html?b=" + pct(PAGE))
+    visit(bw, t, page)
+
+    card = card_after_click(bw, app, t, 0, "the first click")
+    expect(card.heading == "#{srv.url("")} wants to download more files", "the card's heading is #{card.heading}")
+    expect(card.rows == ["Some are saved already. The rest wait for you."], "the card's rows are #{card.rows}")
+    expect(card.choice_line == "Your choice counts until you leave this page.", "the card's last line is #{card.choice_line}")
+    expect(card.buttons.map { |b| b.label } == ["Block", "Allow"], "the card's buttons are #{card.buttons.map { |b| b.label }}")
+    card.focus_button(1)
+    card.window_key(0x0D, 0, false)
+    Rig.pump(bw, "the rest of the files", 20000) { saved(app) == FILES }
+    puts "allowed: all #{FILES} files after one question"
+    PageClick.click(bw, t, "left", "the second click")
+    Rig.pump(bw, "the second twelve", 20000) { saved(app) == 2 * FILES }
+    expect(bw.site_permission.nil?, "an allowed page was asked about again")
+    puts "allowed: the next click asks nothing"
+
+    visit(bw, t, page + "&again=1")
+    n = saved(app)
+    card = card_after_click(bw, app, t, n, "a click on the page loaded again")
+    card.block_button.choose
+    Rig.settle(bw, 1500)
+    expect(saved(app) == n + FREE && bw.site_permission.nil?, "after Block #{saved(app) - n} files are saved, the card is #{bw.site_permission.nil? ? "gone" : "there"}")
+    PageClick.click(bw, t, "left", "a click after Block")
+    Rig.settle(bw, 2500)
+    expect(bw.site_permission.nil?, "a blocked page was asked about again")
+    expect(saved(app) - n < 2 * FILES, "a blocked page saved all its files")
+    puts "blocked: no second question, #{saved(app) - n} of #{2 * FILES} files"
+    if p = t.page
+      p.run_script("location.reload()") { |_r| nil }
+    end
+    Rig.settle(bw, 1500)
+    PageClick.click(bw, t, "left", "a click after the page loaded itself again")
+    Rig.settle(bw, 2500)
+    expect(bw.site_permission.nil?, "a blocked page asked again after it loaded itself anew")
+    puts "blocked: nor after the page loaded itself again"
+
+    visit(bw, t, page + "&again=2")
+    n = saved(app)
+    card_after_click(bw, app, t, n, "a click with no answer")
+    visit(bw, t, srv.url("/plain.txt"))
+    Rig.settle(bw, 800)
+    expect(bw.site_permission.nil? && saved(app) == n + FREE, "leaving the page: #{saved(app) - n} files, the card is #{bw.site_permission.nil? ? "gone" : "there"}")
+    puts "no answer: nothing more is saved"
+
+    # No click at all: three files as the page loads.
+    n = saved(app)
+    files = "<!doctype html><title>files</title><script>for (const n of [1, 2, 3]) setTimeout(() => { const a = document.createElement('a');" +
+      "a.href = '/size/50?h=' + encodeURIComponent('attachment; filename=\"load' + n + '.txt\"'); a.download = ''; document.body.append(a); a.click() }, 300 * n)</script><body>"
+    visit(bw, t, srv.url("/html?b=" + pct(files)))
+    Rig.pump(bw, "the card of a page nobody clicked", 20000) { !bw.site_permission.nil? }
+    Rig.settle(bw, 1200)
+    expect(saved(app) == n + 1, "with no click #{saved(app) - n} files were saved before the answer")
+    allow = (c = bw.site_permission) ? c.allow_button : nil
+    allow.choose if allow
+    Rig.pump(bw, "the other two files", 20000) { saved(app) == n + 3 }
+    puts "no click: one file, then the card, then the rest"
+
+    # With "Ask where to save each file" on, the files that waited for the card wait for the save dialog too: one for
+    # all of them, as the click is long past.
+    picked = File.join(f.root, "picked")
+    Dir.mkdir_p(picked)
+    asked = [] of String
+    answers = [] of Proc(String?, Nil)
+    app.save_chooser = ->(_w : BrowserWindow, name : String, answer : Proc(String?, Nil)) { asked << name; answers << answer; nil }
+    app.choose_setting("ask_where_to_save", Any.new(true))
+    visit(bw, t, page + "&again=3")
+    n = app.downloads.size
+    PageClick.click(bw, t, "left", "a click with the save dialog on")
+    done = 0
+    Rig.pump(bw, "the save dialogs of the first files", 20000) do
+      if answers.size > done
+        answers[done].call(nil)
+        done += 1
+      end
+      done == FREE && !bw.site_permission.nil?
+    end
+    Rig.settle(bw, 6000)
+    expect(asked.size == FREE, "#{asked.size} dialogs before the answer")
+    allow = (c = bw.site_permission) ? c.allow_button : nil
+    allow.choose if allow
+    Rig.pump(bw, "the save dialog of the files that waited", 20000) { asked.size == FREE + 1 }
+    Rig.settle(bw, 1000)
+    expect(asked.size == FREE + 1 && app.downloads.size == n, "before the dialog's answer #{asked.size - FREE} dialogs, #{app.downloads.size - n} files")
+    answers[FREE].call(File.join(picked, "one.txt"))
+    Rig.pump(bw, "the files in the chosen folder", 20000) { Dir.children(picked).size == FILES - FREE && app.downloads.rows.none? { |d| d.running? } }
+    puts "with the save dialog on: one dialog for the #{FILES - FREE} files that waited"
+    srv.stop
+  end
+  app.quit
+  Rig.pump(bw, "the window to close", 30000) { bw.window.closed? }
+  app.run
+  Rig.remove(f.root)
+  puts "many downloads ok"
+  0
+end
+
+exit main

@@ -1,0 +1,112 @@
+# The reader of Chrome's and Edge's `Bookmarks` file and the finding of their profiles, on a
+# fake `User Data` tree in a temp folder (the user's own files are never touched): three
+# roots, nested folders, Unicode titles, `date_added` as microseconds since 1601, a url with no
+# address, a broken or foreign JSON giving nil, JSON nested too deep giving nil, and
+# `chrome_sources` finding `Default` and `Profile 1` of both browsers (Default first) and
+# ignoring a folder without a `Bookmarks` file or whose `Bookmarks` is a folder. Prints
+# `import chrome ok` and exits 0, or the reason and 1.
+
+module tests/store/import_chrome_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/time::{Time}
+import src/store/import_chrome::{parse_chrome_bookmarks}
+import src/store/import_html::{ImportItem}
+import src/store/import_sources::{Source, chrome_sources, import_title}
+import tests/support/session_rig::{temp_folder, remove_folder}
+
+def fail(why : String) : NoReturn
+  puts "import chrome FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def url(name : String, address : String, date : String = "13340000000000000") : String
+  "{\"date_added\":\"#{date}\",\"id\":\"9\",\"name\":\"#{name}\",\"type\":\"url\",\"url\":\"#{address}\"}"
+end
+
+def folder(name : String, kids : Array(String)) : String
+  "{\"children\":[#{kids.join(",")}],\"date_added\":\"13340000000000000\",\"id\":\"8\",\"name\":\"#{name}\",\"type\":\"folder\"}"
+end
+
+def file_of(bar : Array(String), other : Array(String), synced : Array(String)) : String
+  "{\"checksum\":\"abc\",\"roots\":{\"bookmark_bar\":#{folder("Bookmarks bar", bar)},\"other\":#{folder("Other bookmarks", other)},\"synced\":#{folder("Mobile bookmarks", synced)}},\"version\":1}"
+end
+
+def path_of(i : ImportItem) : String
+  i.path.join("/")
+end
+
+def put(path : String, text : String) : Nil
+  Dir.mkdir_p(File.dirname(path))
+  File.write(path, text)
+end
+
+def main : Int32
+  text = file_of(
+    [url("Example", "https://example.test/"), folder("Nested", [url("Tíтл \u{1F600}", "https://u.test/p?q=é"), folder("Deeper", [url("Deep", "http://deep.test/")])])],
+    [url("Other", "https://other.test/", "0")],
+    [url("Phone", "https://phone.test/")])
+  items = parse_chrome_bookmarks(text)
+  fail("a good file was refused") if items.nil?
+  list = items.as(Array(ImportItem))
+  expect(list.size == 5, "read #{list.size} items, not 5")
+  expect(path_of(list[0]) == "Bookmarks bar" && list[0].title == "Example" && list[0].url == "https://example.test/", "first item")
+  expect(list[0].added_ms == 1_695_526_400_000_i64, "date_added gave #{list[0].added_ms}")
+  expect(path_of(list[1]) == "Bookmarks bar/Nested" && list[1].title == "Tíтл \u{1F600}", "unicode title: #{list[1].title} in #{path_of(list[1])}")
+  expect(list[1].url == "https://u.test/p?q=é", "unicode address #{list[1].url.inspect}")
+  expect(path_of(list[2]) == "Bookmarks bar/Nested/Deeper", "nested #{path_of(list[2])}")
+  expect(path_of(list[3]) == "Other bookmarks" && list[3].added_ms == 0_i64, "other bookmarks, date 0 is none")
+  expect(path_of(list[4]) == "Mobile bookmarks", "synced root")
+
+  expect(parse_chrome_bookmarks("{ not json").nil?, "broken JSON")
+  expect(parse_chrome_bookmarks("").nil? && parse_chrome_bookmarks("[]").nil? && parse_chrome_bookmarks("{\"a\":1}").nil?, "foreign JSON")
+  expect(parse_chrome_bookmarks("{\"roots\":5}").nil?, "roots that are no object")
+  deep = "[" * 5000 + "]" * 5000
+  expect(parse_chrome_bookmarks(deep).nil?, "JSON nested 5000 deep")
+  only = parse_chrome_bookmarks("{\"roots\":{\"bookmark_bar\":{\"type\":\"folder\",\"name\":\"B\",\"children\":[{\"type\":\"url\",\"name\":\"no address\"},{\"type\":\"cookie\"},5,null,{\"type\":\"url\",\"name\":\"n\",\"url\":7}]}}}")
+  expect(!only.nil? && only.as(Array(ImportItem)).empty?, "items without an address or of other kinds")
+
+  # Folders nested deeper than the model takes keep their items.
+  nested = url("bottom", "https://bottom.test/")
+  60.times { |k| nested = folder("f#{k}", [nested]) }
+  d = parse_chrome_bookmarks("{\"roots\":{\"bookmark_bar\":#{nested}}}")
+  expect(!d.nil? && d.as(Array(ImportItem)).size == 1 && d.as(Array(ImportItem))[0].path.size <= 24, "deep folders")
+
+  # Folders nested 300 deep: refused as too deep or read, never a crash.
+  tall = url("bottom", "https://bottom.test/")
+  300.times { |k| tall = folder("f#{k}", [tall]) }
+  t = parse_chrome_bookmarks("{\"roots\":{\"bookmark_bar\":#{tall}}}")
+  expect(t.nil? || (t.as(Array(ImportItem)).size <= 1 && t.as(Array(ImportItem)).all? { |i| i.path.size <= 24 }), "300 deep folders")
+
+  # The profiles of both browsers in a fake local application data folder.
+  root = temp_folder("import-chrome")
+  chrome = File.join(root, "Google\\Chrome\\User Data")
+  edge = File.join(root, "Microsoft\\Edge\\User Data")
+  put(File.join(chrome, "Profile 1\\Bookmarks"), text)
+  put(File.join(chrome, "Default\\Bookmarks"), text)
+  put(File.join(chrome, "Default\\Login Data"), "secret")
+  put(File.join(chrome, "System Profile\\Preferences"), "{}")
+  put(File.join(chrome, "Local State"), "{}")
+  Dir.mkdir_p(File.join(chrome, "Profile 7\\Bookmarks"))
+  put(File.join(edge, "Default\\Bookmarks"), text)
+  put(File.join(edge, "Profile 1\\Bookmarks"), text)
+  put(File.join(edge, "Profile 2\\History"), "x")
+  found = chrome_sources(root)
+  names = found.map { |s| s.name }
+  expect(names == ["Chrome, Default", "Chrome, Profile 1", "Edge, Default", "Edge, Profile 1"], "sources #{names}")
+  expect(found.all? { |s| s.file.ends_with?("\\Bookmarks") && File.file?(s.file) }, "a source names a file other than Bookmarks")
+  expect(found[0].file == File.join(chrome, "Default\\Bookmarks") || found[0].file.ends_with?("Default\\Bookmarks"), "file of the first #{found[0].file}")
+  expect(chrome_sources("").empty? && chrome_sources(File.join(root, "nowhere")).empty?, "no folder, no sources")
+  remove_folder(root)
+
+  expect(import_title("Chrome, Default", Time.utc(2026, 12, 16)) == "Chrome, Default, 16 Dec 2026", "title #{import_title("Chrome, Default", Time.utc(2026, 12, 16))}")
+  puts "import chrome ok"
+  0
+end
+
+exit main

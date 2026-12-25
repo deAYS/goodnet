@@ -1,0 +1,242 @@
+# The mark of a tab whose page is loading (src/frame/load_mark), in browser windows without a page engine, in real time:
+# - a page that is there within the wait shows nothing at any time, and moves nothing;
+# - one that takes longer has a ring with an arc that goes round, on the active tab, one in the background and a pinned one,
+#   on top in every look, folded, and in the sidebar;
+# - when it is ready the arc closes to a whole ring and is gone within 300 ms; the loop idles then;
+# - while the arc goes round no display frame is asked for: the window paints at most 31 times a second, however many tabs
+#   load, all arcs at the same angle;
+# - under Reduced and Off the ring is whole and stands still, and the loop idles while the page loads; so it is under Full
+#   once a page has taken more than 10 s;
+# - a tab that is not on screen (scrolled away, or in the layout that is not shown) keeps no loop running.
+# Prints `load_mark ok` and exits 0, or the reason and 1.
+
+module tests/frame/load_mark_test
+
+import github.com/tuntii/kilim/kilim/animation::{Motion, MotionLevel}
+import github.com/tuntii/kilim/kilim/clock::{Clock}
+import github.com/tuntii/kilim/kilim/event::*
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import github.com/tuntii/kilim/kilim/testing::{RecordCanvas}
+import src/app/native::{tick_ms}
+import src/app/browser_window::{BrowserWindow}
+import src/frame/layout::{LayoutMode}
+import src/frame/load_mark::{LoadMark, WAIT_MS, LONG_MS}
+import src/frame/tab_strip::{StripTab, TabStyle}
+
+def fail(why : String) : NoReturn
+  puts "load_mark FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def run(bw : BrowserWindow, ms : Int32) : Nil
+  start = tick_ms
+  while tick_ms - start < ms
+    bw.window.step
+    sleep(2)
+  end
+end
+
+def make(count : Int32, mode : LayoutMode = LayoutMode::Standard, style : TabStyle = TabStyle::Soft, folded : Bool = false) : BrowserWindow
+  level = Motion.level
+  Motion.level = MotionLevel::Off
+  bw = BrowserWindow.new(nil)
+  bw.show(false)
+  bw.window.inject Resize.new(1200_f32, 600_f32)
+  bw.layout = mode
+  bw.tab_style = style
+  bw.toggle_sidebar if folded != bw.tabs_folded?
+  (count - 1).times { bw.new_tab(active: false) }
+  bw.tabs.tabs[0].pinned = true
+  # Tabs of pages with no icon: the new tab's own has lines too.
+  bw.tabs.tabs.each { |t| t.new_page = false }
+  bw.activate(bw.tabs.tabs[1].id)
+  bw.window.ui.focus(nil)
+  bw.window.step
+  Motion.level = level
+  bw
+end
+
+def tab(bw : BrowserWindow, i : Int32) : StripTab
+  id = bw.tabs.tabs[i].id
+  list = bw.title_bar.tabs.tabs
+  if s = bw.frame.sidebar
+    list = s.tabs if bw.layout.vertical?
+  end
+  if t = list.find { |x| x.id == id }
+    return t
+  end
+  fail("tab #{i} has no widget")
+end
+
+def mark(bw : BrowserWindow, i : Int32) : LoadMark
+  tab(bw, i).mark
+end
+
+def loads(bw : BrowserWindow, which : Array(Int32)) : Nil
+  which.each { |i| bw.tabs.tabs[i].loading = true }
+  run(bw, WAIT_MS + 260)
+  which.each { |i| expect(!mark(bw, i).waiting?, "tab #{i} still waits for its mark") }
+end
+
+# The pictures the window painted in ms.
+def paints(bw : BrowserWindow, ms : Int32) : Int32
+  n = 0
+  start = tick_ms
+  while tick_ms - start < ms
+    n += 1 if bw.window.ui.needs_frame?
+    bw.window.step
+    n += 1 if bw.window.ui.needs_frame?
+    sleep(2)
+  end
+  n
+end
+
+def idle?(bw : BrowserWindow) : Bool
+  !bw.window.animating? && !bw.window.ui.needs_frame? && bw.tabs.tabs.none? { |t| x = bw.title_bar.tabs.tab_for(t.id); !x.nil? && x.mark.turning }
+end
+
+def quick : Nil
+  bw = make(3)
+  t = bw.tabs.tabs[1]
+  t.loading = true
+  expect(mark(bw, 1).waiting?, "a page that loads is not waited for")
+  run(bw, WAIT_MS - 150)
+  expect(mark(bw, 1).level == 0, "a mark at once")
+  t.loading = false
+  run(bw, 400)
+  m = mark(bw, 1)
+  expect(m.level == 0 && m.turns == 0 && !m.waiting?, "a page that was there at once has a mark: #{m.level}")
+  expect(idle?(bw), "it keeps the loop running")
+  bw.window.close
+  puts "quick: a page that is there at once shows nothing"
+end
+
+# How many strokes the tab at i draws.
+def strokes(bw : BrowserWindow, i : Int32) : Int32
+  c = RecordCanvas.new
+  tab(bw, i).draw(c)
+  c.calls.count { |op| op.starts_with?("stroke_shape") }
+end
+
+def everywhere : Nil
+  [LayoutMode::Standard, LayoutMode::Compact, LayoutMode::Vertical].each do |mode|
+    [TabStyle::Soft, TabStyle::Float, TabStyle::Pill, TabStyle::Quiet].each do |style|
+      next if mode.vertical? && !style.soft?
+      [false, true].each do |folded|
+        what = "#{mode} #{style} #{folded ? "folded" : "open"}"
+        bw = make(4, mode, style, folded)
+        bare = [0, 1, 2].map { |i| strokes(bw, i) }
+        loads(bw, [0, 1, 2])
+        [0, 1, 2].each do |i|
+          m = mark(bw, i)
+          expect(m.level == 1 && m.sweep < 180, "#{what}: tab #{i} shows #{m.level} of a mark, #{m.sweep} degrees")
+          expect(strokes(bw, i) == bare[i] + 2, "#{what}: tab #{i} draws #{strokes(bw, i) - bare[i]} strokes for its mark")
+        end
+        expect(mark(bw, 3).level == 0, "#{what}: a tab that does not load has a mark")
+        a = mark(bw, 0).angle
+        run(bw, 100)
+        expect(mark(bw, 0).angle != a && mark(bw, 0).angle == mark(bw, 2).angle, "#{what}: the arcs stand at #{mark(bw, 0).angle} and #{mark(bw, 2).angle}")
+        [0, 1, 2].each { |i| bw.tabs.tabs[i].loading = false }
+        top = 0_f32
+        start = tick_ms
+        while tick_ms - start < 340
+          bw.window.step
+          top = mark(bw, 2).sweep if mark(bw, 2).level > 0.5
+          sleep(2)
+        end
+        expect(top > 350, "#{what}: ready, the arc closed to #{top} degrees only")
+        expect(mark(bw, 2).level == 0 && strokes(bw, 2) == bare[2], "#{what}: the mark stays: #{mark(bw, 2).level}")
+        expect(idle?(bw), "#{what}: the loop is not idle after")
+        bw.window.close
+      end
+    end
+  end
+  puts "everywhere: a pinned, the active and a background tab, in each look and layout, open and folded"
+end
+
+def steps : Nil
+  bw = make(6)
+  loads(bw, [1, 2, 3, 4])
+  run(bw, 100)
+  expect(!bw.window.animating?, "the arcs run on the display's frames")
+  before = mark(bw, 1).turns
+  other = mark(bw, 4).turns
+  n = paints(bw, 1500)
+  turns = mark(bw, 1).turns - before
+  expect(turns >= 20 && turns <= 47, "the arc took #{turns} steps in 1.5 s")
+  expect(n <= turns + 3, "#{n} pictures for #{turns} steps of four arcs")
+  expect((mark(bw, 4).turns - other - turns).abs <= 1, "one arc took #{turns} steps, another #{mark(bw, 4).turns - other}")
+  # Again while it closes: the mark goes on without a new wait.
+  bw.tabs.tabs[1].loading = false
+  run(bw, 60)
+  bw.tabs.tabs[1].loading = true
+  run(bw, 250)
+  expect(mark(bw, 1).level == 1 && mark(bw, 1).sweep < 180, "loading again, the mark shows #{mark(bw, 1).level}, #{mark(bw, 1).sweep} degrees")
+  # A page that never ends.
+  Clock.fake = Clock.now_ms + LONG_MS + 1000
+  run(bw, 200)
+  expect(idle?(bw), "after 11 s the arcs still turn")
+  expect(mark(bw, 2).level == 1 && strokes(bw, 2) == 1, "after 11 s there is no ring that stands still")
+  Clock.fake = nil
+  bw.window.close
+  puts "steps: one picture for each step of all the arcs, about 30 a second, and none after 10 s"
+end
+
+def still : Nil
+  before = Motion.level
+  [MotionLevel::Reduced, MotionLevel::Off].each do |level|
+    Motion.level = level
+    bw = make(4)
+    loads(bw, [1])
+    expect(mark(bw, 1).level == 1 && mark(bw, 1).turns == 0 && idle?(bw), "#{level}: the mark is not still")
+    expect(strokes(bw, 1) == 1, "#{level}: #{strokes(bw, 1)} strokes for a still ring")
+    bw.tabs.tabs[1].loading = false
+    run(bw, 200)
+    expect(mark(bw, 1).level == 0 && idle?(bw), "#{level}: the mark stays")
+    bw.window.close
+  end
+  Motion.level = before
+  puts "still: a whole ring under Reduced and Off"
+end
+
+def unseen : Nil
+  bw = make(40)
+  bw.activate(bw.tabs.tabs[39].id)
+  run(bw, 400)
+  loads(bw, [2])
+  expect(mark(bw, 2).level == 1, "the scrolled away tab has no mark")
+  expect(idle?(bw), "a tab that is scrolled away turns its arc")
+  bw.activate(bw.tabs.tabs[2].id)
+  run(bw, 400)
+  expect(mark(bw, 2).turning && mark(bw, 2).turns > 0, "it does not turn once it is on screen")
+  bw.layout = LayoutMode::Vertical
+  run(bw, 700)
+  strip = bw.title_bar.tabs.tab_for(bw.tabs.tabs[2].id)
+  fail("no strip tab") unless strip
+  n = strip.mark.turns
+  run(bw, 200)
+  expect(strip.mark.turns == n && !strip.mark.turning, "the strip that is not shown turns its arc")
+  expect(mark(bw, 2).turning, "the sidebar's does not")
+  bw.window.close
+  puts "unseen: nothing turns where nobody sees it"
+end
+
+def main : Int32
+  before = Motion.level
+  Motion.level = MotionLevel::Full
+  HeldKeys.fake = [] of Int32
+  quick
+  everywhere
+  steps
+  still
+  unseen
+  Motion.level = before
+  puts "load_mark ok"
+  0
+end
+
+exit main

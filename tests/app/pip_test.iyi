@@ -1,0 +1,295 @@
+# A tab with a picture in picture out (the shim's busy bit 256; test_busy injects it, so no
+# picture window is ever opened here) keeps its page and its place. Pages are served from a
+# temporary folder as https://gn.test/ (no network).
+# - pip? follows the bit; the tab never sleeps by itself (timer, put_to_sleep),
+#   cannot move to another window or a new one, and keeps its view; clearing the bit gives
+#   all of it back, and a new document clears it. A private tab carries the bit the same way.
+# - A page's call of documentPictureInPicture.requestWindow keeps its own answer through the
+#   shim's wrapper (here a call that the engine refuses, so nothing opens).
+# - The router lets a request for the picture's window through without counting it towards
+#   the three a second, and still blocks an ordinary window nobody clicked for. The shim says
+#   a window is a picture's only for a request a click made and that is still unanswered, so
+#   a refused request followed by an about:blank window (here a page's own, with no click)
+#   takes the ordinary route: blocked, or counted. An agent's tab never lets one through,
+#   and a private tab's goes the same way as any.
+# - The shim closes a window let through as a picture's that was not one, with a window of
+#   this process standing in for the one the engine opens (every request here is blocked,
+#   so no real window opens): a refused request and a window.open in the same turn, two
+#   about:blank requests with a click while one is unanswered (the answer "opened" then
+#   takes neither), and a request whose document went before its answer. A single request
+#   that opened keeps its window until the tab closes. A frame's request is never let
+#   through, and a frame's picture goes when the frame is removed or loads another
+#   document, while the top document's stays. What this cannot show: that the engine's own
+#   window, which appears on the screen, is the one closed, and how late after the answer
+#   it can appear (it is looked for again 300 ms and 1500 ms after it).
+# Prints `pip ok` and exits 0, or the reason and 1.
+
+module tests/app/pip_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/random::{Random}
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/frame/palette::{ThemeChoice}
+import src/tabs/new_window_router::{Route, SPAM_LIMIT}
+import src/tabs/tab::{Tab, AgentTag, BlockReason, BUSY_PIP}
+import src/tabs/tab_rest::{UnloadAfter}
+import src/web/web_view::{NewWindowRequest, WebView}
+import tests/support/private_rig::{Rig, A_URL, B_URL, HOST}
+import tests/support/view_seams::{test_pip}
+
+PIP_URL = HOST + "pip.html"
+FRAME_URL = HOST + "frame.html"
+
+def fail(why : String) : NoReturn
+  Rig.fail(why)
+end
+
+def expect(ok : Bool, what : String) : Nil
+  Rig.expect(ok, what)
+end
+
+def page_of(t : Tab) : WebView
+  Rig.page_of(t)
+end
+
+def window_request(pip : Bool, user : Bool) : NewWindowRequest
+  NewWindowRequest.new("about:blank", user, false, nil, nil, 0, 0, false, nil, 0, false, pip)
+end
+
+def guards(app : GoodnetApp, bw : BrowserWindow, other : BrowserWindow, clock : Array(Int64)) : Nil
+  a = bw.new_tab(B_URL, active: false)
+  bw.pages.ensure(a)
+  Rig.loaded(bw, a, "b")
+  bw.activate(bw.tabs.tabs[0].id)
+  Rig.settle(bw, 300)
+  views = bw.pages.view_count
+  expect(!a.pip? && bw.pages.sleepable?(a) && bw.pages.movable?(a), "a plain tab is not free to sleep and move")
+
+  page_of(a).test_busy(BUSY_PIP)
+  expect(a.pip? && a.busy == BUSY_PIP, "the bit did not make the tab pip? (#{a.busy})")
+  expect(!bw.pages.sleepable?(a) && !bw.pages.put_to_sleep(a), "a tab with a picture out may sleep")
+  app.tab_saver.how = UnloadAfter::Minutes15
+  app.tab_saver.clock = -> { clock[0] }
+  clock[0] += 3_600_000_i64
+  app.tab_saver.check
+  Rig.settle(bw, 500)
+  expect(!a.asleep && !a.page.nil? && bw.pages.view_count == views, "the idle timer closed the view of a tab with a picture out")
+  expect(!bw.pages.movable?(a) && !bw.movable?(a) && !bw.can_move_to_new_window?(a), "a tab with a picture out may move")
+  expect(app.move_to_new_window(a, bw).nil?, "a tab with a picture out got a new window")
+  expect(!other.take_tab(a, bw, 0), "another window took a tab with a picture out")
+  expect(bw.tabs.find(a.id) == a && other.tabs.find(a.id).nil? && a.page == page_of(a), "the refused tab was disturbed")
+  puts "guards: a tab with a picture out never sleeps and does not move, its view stays"
+
+  page_of(a).test_busy(0)
+  expect(!a.pip? && bw.pages.sleepable?(a) && bw.pages.movable?(a), "the tab stayed fixed after the picture closed")
+
+  page_of(a).test_busy(BUSY_PIP | 128)
+  page_of(a).test_busy(128)
+  expect(!a.pip? && a.busy == 128, "the picture's bit stayed with a download's")
+  page_of(a).test_busy(BUSY_PIP)
+  page_of(a).run_script("location.href = '#{B_URL}?next'") { |_r| nil }
+  Rig.pump(bw, "the new document") { a.committed == B_URL + "?next" && !a.loading }
+  expect(a.busy == 0 && !a.pip?, "a new document left the picture's bit (#{a.busy})")
+  puts "bit: set and cleared apart from a download, and cleared by a new document"
+  bw.close_tab(a.id, ask: false)
+end
+
+def wrapper(bw : BrowserWindow) : Nil
+  t = bw.new_tab(PIP_URL, active: true)
+  Rig.pump(bw, "the page's answer") { t.title.ends_with?(" blank") || t.title == "nopip" || t.title == "answer resolved" }
+  expect(t.title != "nopip", "this WebView2 has no documentPictureInPicture")
+  expect(t.title == "answer TypeError wrapped requestWindow 0 blank", "the page got #{t.title.inspect}")
+  Rig.settle(bw, 200)
+  expect(!t.pip? && t.busy == 0, "a refused request set the bit")
+  # The page then opens an about:blank window of its own in the same turn: no click, so it is
+  # blocked and remembered, not let through as a picture's.
+  Rig.pump(bw, "the refused request's about:blank window") { t.title == "answer TypeError wrapped requestWindow 0 blank" && t.blocked.size == 1 }
+  expect(t.blocked[0].reason == BlockReason::NoClick, "the window after the refusal took the route #{t.blocked[0].reason}")
+  puts "wrapper: the page's own answer comes through and nothing opens"
+  bw.close_tab(t.id, ask: false)
+end
+
+def routing(bw : BrowserWindow) : Nil
+  t = bw.active_tab
+  r = bw.router
+  now = 5_000_000_i64
+  (SPAM_LIMIT * 3).times do
+    expect(r.route(window_request(true, true), t, now) == Route::Engine && r.reason.nil?, "a picture's window was not let through")
+  end
+  expect(t.opened_at.empty? && r.opened_at.empty?, "a picture's window was counted towards the limit")
+  expect(r.route(window_request(false, true), t, now) != Route::Blocked, "an ordinary window was blocked after the pictures")
+  r.opened_at.clear
+  t.opened_at.clear
+  expect(r.route(window_request(false, false), t, now) == Route::Blocked && r.reason == BlockReason::NoClick, "an ordinary window nobody clicked for was let through")
+  r.opened_at.clear
+  t.opened_at.clear
+  # A window that is not a picture's, with a click, is counted and opened as a tab.
+  expect(r.route(window_request(false, true), t, now) == Route::ForegroundTab && t.opened_at.size == 1 && r.opened_at.size == 1, "an about:blank window after a refusal was not counted")
+  r.opened_at.clear
+  t.opened_at.clear
+  # An agent's tab: a picture's window is refused, and nothing is counted.
+  agent = bw.new_tab(B_URL, active: false)
+  agent.opened_by = AgentTag.new(1, "Helper")
+  req = window_request(true, true)
+  bw.new_window(agent, req)
+  expect(req.blocked? && agent.opened_at.empty? && r.opened_at.empty?, "an agent's tab let a picture's window through")
+  bw.close_tab(agent.id, ask: false)
+  puts "router: a picture's window is let through and not counted, other windows are counted"
+end
+
+# The windows standing in for the engine's that are still open, read through the shown page.
+def stand_ins(bw : BrowserWindow) : Int32
+  test_pip(page_of(bw.active_tab), 4)
+end
+
+# Runs the scripts, each as a click of its own (a script run from here has the page's user
+# activation), and waits for n window requests.
+def ask_windows(bw : BrowserWindow, page : WebView, seen : Array(Bool), scripts : Array(String), n : Int32) : Nil
+  seen.clear
+  scripts.each { |js| page.run_script(js) { |_r| nil } }
+  Rig.pump(bw, "#{n} window requests") { seen.size >= n }
+  Rig.settle(bw, 100)
+end
+
+def strays(bw : BrowserWindow) : Nil
+  t = bw.new_tab(FRAME_URL, active: true)
+  Rig.loaded(bw, t, "frame")
+  page = page_of(t)
+  seen = [] of Bool
+  page.on_new_window do |req|
+    seen << req.pip
+    test_pip(page, 3) if req.pip
+    req.block
+    nil
+  end
+  Rig.pump(bw, "the page's frame") { test_pip(page, 1, 'z') == 0 }
+  expect(test_pip(page, 2) == 0, "this process could not stand in")
+
+  # A refused request (blocked here) and the page's own about:blank window in the same turn:
+  # one of them was let through, and neither stays.
+  ask_windows(bw, page, seen, ["documentPictureInPicture.requestWindow().catch(() => {}); window.open('about:blank'); 0"], 2)
+  expect(seen.count { |p| p } == 1 && seen.size == 2, "the requests were taken as pictures' #{seen}")
+  Rig.pump(bw, "the window let through to close after the refusal", 5000) { stand_ins(bw) == 0 }
+
+  # Two about:blank windows, both with a click, while a request is unanswered: the first is
+  # let through, the second takes the usual route, and "opened" takes neither as the
+  # picture's.
+  test_pip(page, 0, 'd')
+  ask_windows(bw, page, seen, ["window.open('about:blank'); 0", "window.open('about:blank'); 0"], 2)
+  expect(seen == [true, false], "two windows with a click went #{seen}")
+  expect(stand_ins(bw) == 1, "no window stands in")
+  test_pip(page, 0, 'x')
+  Rig.pump(bw, "the unclear window to close", 5000) { stand_ins(bw) == 0 }
+
+  # One window, and the document goes before the answer.
+  test_pip(page, 0, 'd')
+  ask_windows(bw, page, seen, ["window.open('about:blank'); 0"], 1)
+  expect(seen == [true] && stand_ins(bw) == 1, "a single window went #{seen}")
+  page.run_script("location.href = '#{FRAME_URL}?next'") { |_r| nil }
+  Rig.pump(bw, "the next document") { t.committed == FRAME_URL + "?next" && !t.loading }
+  Rig.pump(bw, "the window of the gone document to close", 5000) { stand_ins(bw) == 0 }
+  puts "strays: a window let through closes after a refusal, an unclear answer and a gone document"
+
+  # A frame cannot ask: its report is ignored and the window takes the usual route.
+  Rig.settle(bw, 300)
+  Rig.pump(bw, "the next document's frame") { test_pip(page, 1, 'z') == 0 }
+  test_pip(page, 1, 'd')
+  ask_windows(bw, page, seen, ["window.open('about:blank'); 0"], 1)
+  expect(seen == [false], "a frame's report let a window through")
+
+  # A frame's picture goes with the frame, and with its next document; the top's stays.
+  test_pip(page, 1, 'p')
+  Rig.pump(bw, "the frame's picture") { t.pip? }
+  page.run_script("document.querySelector('iframe').remove(); 0") { |_r| nil }
+  Rig.pump(bw, "the removed frame's picture to go", 5000) { !t.pip? }
+  page.run_script("const f = document.createElement('iframe'); f.src = 'b.html'; document.body.appendChild(f); 0") { |_r| nil }
+  Rig.pump(bw, "the new frame to load") { Rig.ask(bw, t, "(() => { const f = document.querySelector('iframe'); return !!f && !!f.contentDocument && f.contentDocument.title === 'b' && f.contentDocument.readyState === 'complete' })()", "the frame") == "true" }
+  Rig.pump(bw, "the new frame") { test_pip(page, 1, 'z') == 0 }
+  test_pip(page, 1, 'p')
+  Rig.pump(bw, "the new frame's picture") { t.pip? }
+  page.run_script("document.querySelector('iframe').src = 'a.html'; 0") { |_r| nil }
+  Rig.pump(bw, "the picture of the frame's last document to go", 5000) { !t.pip? }
+  test_pip(page, 0, 'p')
+  test_pip(page, 1, 'p')
+  Rig.pump(bw, "both pictures") { t.pip? }
+  page.run_script("document.querySelector('iframe').remove(); 0") { |_r| nil }
+  Rig.settle(bw, 500)
+  expect(t.pip?, "the top document's picture went with the frame")
+  test_pip(page, 0, 'q')
+  Rig.pump(bw, "the top document's picture to close", 5000) { !t.pip? }
+  puts "frames: a frame's report lets nothing through, a frame's picture goes with the frame and its document, the top's stays"
+
+  # A single window that opened is the picture's: it stays until the tab closes.
+  test_pip(page, 0, 'd')
+  ask_windows(bw, page, seen, ["window.open('about:blank'); 0"], 1)
+  expect(seen == [true] && stand_ins(bw) == 1, "the picture's window went #{seen}")
+  test_pip(page, 0, 'x')
+  Rig.settle(bw, 1800)
+  expect(stand_ins(bw) == 1, "the picture's own window was closed")
+  bw.close_tab(t.id, ask: false)
+  Rig.pump(bw, "the closed tab's picture window to close", 5000) { stand_ins(bw) == 0 }
+  puts "picture: a single window that opened stays until its tab closes"
+  test_pip(page_of(bw.active_tab), 5)
+end
+
+def private_tab(app : GoodnetApp, any : BrowserWindow) : Nil
+  w = app.open_private(B_URL)
+  fail("no private window") unless w
+  Rig.pump(any, "the private window's page") { !w.active_tab.page.nil? && w.active_tab.title == "b" && !w.active_tab.loading }
+  t = w.new_tab(A_URL, active: false)
+  w.pages.ensure(t)
+  Rig.pump(any, "the second private tab") { t.title == "a" && !t.loading }
+  w.activate(w.tabs.tabs[0].id)
+  Rig.settle(w, 300)
+  page_of(t).test_busy(BUSY_PIP)
+  expect(t.private? && t.pip? && !w.pages.sleepable?(t) && !w.pages.movable?(t) && !t.recordable?, "a private tab's picture is not guarded or not private")
+  page_of(t).test_busy(0)
+  expect(w.pages.sleepable?(t), "the private tab did not come free")
+  expect(w.router.route(window_request(true, true), t, 5_000_000_i64) == Route::Engine, "a private tab's picture was not let through")
+  expect(w.router.route(window_request(false, false), t, 5_000_000_i64) == Route::Blocked, "a private tab's ordinary window was let through")
+  puts "private: the bit is carried and the tab stays private"
+  w.close_window
+  Rig.pump(any, "the private window to close") { app.private_windows.empty? }
+end
+
+def main : Int32
+  Rig.name = "pip"
+  HeldKeys.fake = [] of Int32
+  dir = Rig.pages_folder
+  pages = File.join(dir, "pages")
+  File.write(File.join(pages, "pip.html"), "<!doctype html><title>pip</title><script>" +
+    "if (!window.documentPictureInPicture) { document.title = 'nopip' } else {" +
+    " const p = DocumentPictureInPicture.prototype.requestWindow;" +
+    " const bad = Reflect.apply(p, {}, []);" +
+    " bad.then(() => { document.title = 'answer resolved' }, e => { document.title = 'answer ' + e.name + ' ' + (/^function \\(\\)/.test(Function.prototype.toString.call(p)) ? 'wrapped ' : 'plain ') + p.name + ' ' + p.length; window.open('about:blank'); document.title += ' blank' }) }</script>")
+  File.write(File.join(pages, "frame.html"), "<!doctype html><title>frame</title><iframe src=\"b.html\"></iframe>")
+  troot = File.join(dir, "temp")
+  Dir.mkdir_p(troot)
+  app = GoodnetApp.new(File.join(dir, "data"), ThemeChoice::Light, -> { false }, agent_root: troot, private_root: troot)
+  bw = app.open(A_URL)
+  Rig.loaded(bw, bw.active_tab, "a")
+  other = app.open(B_URL)
+  Rig.loaded(other, other.active_tab, "b")
+  clock = [1_000_000_i64]
+  bw.pages.clock = -> { clock[0] }
+  Rig.settle(bw, 300)
+
+  guards(app, bw, other, clock)
+  routing(bw)
+  wrapper(bw)
+  strays(bw)
+  private_tab(app, bw)
+
+  bw.window.after(20000) { Rig.fail("the windows did not close"); nil }
+  app.quit
+  app.run
+  HeldKeys.fake = nil
+  Rig.remove(dir)
+  puts "pip ok"
+  0
+end
+
+exit main

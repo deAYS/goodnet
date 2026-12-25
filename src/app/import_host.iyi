@@ -1,0 +1,615 @@
+# The import the dialog and the Settings section run. A scan reads the counts of every profile on a
+# worker, through copies and the statements; a run reads each ticked profile on a worker, one profile at a time, and the
+# UI thread writes its visits and bookmarks into the store and the bookmarks model in short steps, so the window keeps
+# answering. Profiles are named by tokens the last scan issued; nothing here puts a path, a title or an address in a line.
+
+@[Unsafe("starts threads of the runtime and hands them their jobs by address")]
+module src/app/import_host
+
+import std/atomic
+import std/box::{Box}
+import std/dir::{Dir}
+import std/file::{File}
+import std/time::{Time}
+import github.com/tuntii/kilim/kilim/canvas::{Image}
+import src/nav/url_parts::{host_of}
+import src/import/copy::{make_copy, CopyStatus}
+import src/import/chromium::{chromium_counts, chromium_page, ChromiumStatus, ChromiumVisit}
+import src/import/favicons::{read_favicons, FAVICONS_NAME}
+import src/import/firefox::{firefox_counts, firefox_page, FIREFOX}
+import src/import/profiles::{ProfileEntry, ProfileState}
+import src/import/import_plan::{ImportPlan, PlanProfile, ImportState, count_of, group_digits}
+import src/store/import_sources::{history_profiles, chrome_sources, import_title, Source}
+import src/store/shortcut_art::{ShortcutArt, art_host?, ICON_SIDE}
+import src/store/import_job::{ImportJob, ImportKind, ImportStatus, IMPORT_PAGE}
+import src/store/import_html::{ImportItem}
+import src/store/bookmarks::{Bookmarks, ImportRun}
+import src/store/history_store::{HistoryStore, Transition}
+import src/app/bookmark_import::{APPLY_CHUNK}
+
+POLL_MS = 40
+# How many visits one step of the window's loop writes into the store.
+FEED_CHUNK = 1000
+WINSQLITE_LINE = "History was skipped: winsqlite3 is not available."
+FIREFOX_WINSQLITE_LINE = "Firefox history was skipped: winsqlite3 is not available."
+UNREADABLE_LINE = "This history is not one goodnet reads."
+PARTLY_LINE = "not all of the history could be read."
+COPY_LINE = "The file could not be copied."
+NO_HISTORY_LINE = "No history."
+MISSING_LINE = "The profile folder is not there."
+BOOKMARKS_LINE = "The bookmarks could not be read."
+CANCEL_LINE = "Import cancelled."
+CANCELLING_LINE = "Cancelling after this step."
+
+# The Bookmarks file of a profile of the scan, when its browser has one ("" for none).
+def bookmark_file_for(e : ProfileEntry, sources : Array(Source)) : String
+  return "" if e.browser == FIREFOX
+  found = sources.find { |s| s.name == e.label }
+  found.nil? ? "" : found.file
+end
+
+# The counts of every profile of a scan, read on a thread: the visits of each history (-1 for none) and the bookmarks
+# of each file (-1 for none), with the line that says what could not be counted.
+pub class ScanJob
+  getter visits : Array(Int64) = [] of Int64
+  getter bookmarks : Array(Int64) = [] of Int64
+  getter notes : Array(String) = [] of String
+  # Tests only: the name of each browser file read is added to this list.
+  property read_log : Array(String)? = nil
+  @entries : Array(ProfileEntry)
+  @files : Array(String)
+  @root : String
+  @flag : Atomic(Int32) = Atomic(Int32).new(0)
+  @thread : IyiThread? = nil
+  # What the thread takes the job from. The thread has only its address, which the garbage collector
+  # does not see, so it is held here.
+  @box : Void*? = nil
+
+  def initialize(@entries : Array(ProfileEntry), @files : Array(String), @root : String)
+  end
+
+  pub def done? : Bool
+    @flag.get_acquire == 1
+  end
+
+  pub def start : Nil
+    box = Box(ScanJob).box(self)
+    @box = box
+    addr = box.address
+    @thread = IyiThread.start(-> { ScanJob.run_at(addr); nil })
+    nil
+  end
+
+  pub def join : Nil
+    if t = @thread
+      t.join
+      @thread = nil
+    end
+    nil
+  end
+
+  def self.run_at(addr : UInt64) : Nil
+    Box(ScanJob).unbox(Pointer(Void).new(addr)).run
+  end
+
+  def run : Nil
+    i = 0
+    while i < @entries.size
+      read_one(i)
+      i += 1
+    end
+    @flag.set_release(1)
+    nil
+  end
+
+  def read_one(i : Int32) : Nil
+    e = @entries[i]
+    visits = -1_i64
+    note = ""
+    if e.state == ProfileState::Missing
+      note = MISSING_LINE
+    elsif !e.found?
+      note = NO_HISTORY_LINE
+    else
+      counted = history_count(e)
+      visits = counted[0]
+      note = counted[1]
+    end
+    marks = -1_i64
+    file = @files[i]
+    unless file.empty?
+      job = ImportJob.new(file, ImportKind::Chrome, @root)
+      job.read_log = @read_log
+      if job.work == ImportStatus::Done
+        marks = job.items.size.to_i64
+      else
+        note = BOOKMARKS_LINE if note.empty?
+      end
+    end
+    @visits << visits
+    @bookmarks << marks
+    @notes << note
+    nil
+  end
+
+  # The visit count of a history, through a copy that is released at once; -1 and the line when it cannot be counted.
+  def history_count(e : ProfileEntry) : Tuple(Int64, String)
+    copy = make_copy(@root, e.file, @read_log)
+    if copy.status != CopyStatus::Ok
+      copy.release
+      return {-1_i64, COPY_LINE}
+    end
+    firefox = e.browser == FIREFOX
+    counts = firefox ? firefox_counts(copy) : chromium_counts(copy)
+    copy.release
+    return {counts.visits, ""} if counts.status == ChromiumStatus::Ok
+    return {-1_i64, firefox ? FIREFOX_WINSQLITE_LINE : WINSQLITE_LINE} if counts.status == ChromiumStatus::Missing
+    {-1_i64, UNREADABLE_LINE}
+  end
+end
+
+# One profile of a run, read on a thread: its visits (through a copy, page by page), its bookmarks, and the icons of the
+# hosts they name that goodnet has none for. A stop ends the reading early; what was read is then not used.
+pub class ReadJob
+  getter visits : Array(ChromiumVisit) = [] of ChromiumVisit
+  getter items : Array(ImportItem) = [] of ImportItem
+  getter history_note : String = ""
+  getter bookmark_note : String = ""
+  # Tests only: the name of each browser file read is added to this list.
+  property read_log : Array(String)? = nil
+  # The store's icons, which the icons of the hosts are kept in; nil keeps none. The Favicons file of the profile ("" for none).
+  property art : ShortcutArt? = nil
+  property favicons : String = ""
+  @entry : ProfileEntry?
+  @file : String
+  @root : String
+  @label : String
+  @stop : Atomic(Int32) = Atomic(Int32).new(0)
+  @flag : Atomic(Int32) = Atomic(Int32).new(0)
+  @thread : IyiThread? = nil
+  # What the thread takes the job from. The thread has only its address, which the garbage collector
+  # does not see, so it is held here.
+  @box : Void*? = nil
+
+  def initialize(@entry : ProfileEntry?, @file : String, @root : String, @label : String)
+  end
+
+  pub def done? : Bool
+    @flag.get_acquire == 1
+  end
+
+  pub def stop : Nil
+    @stop.set_release(1)
+    nil
+  end
+
+  pub def stopped? : Bool
+    @stop.get_acquire == 1
+  end
+
+  pub def start : Nil
+    box = Box(ReadJob).box(self)
+    @box = box
+    addr = box.address
+    @thread = IyiThread.start(-> { ReadJob.run_at(addr); nil })
+    nil
+  end
+
+  pub def join : Nil
+    if t = @thread
+      t.join
+      @thread = nil
+    end
+    nil
+  end
+
+  def self.run_at(addr : UInt64) : Nil
+    Box(ReadJob).unbox(Pointer(Void).new(addr)).run
+  end
+
+  def run : Nil
+    if e = @entry
+      read_history(e)
+    end
+    read_bookmarks unless @file.empty?
+    read_icons unless @favicons.empty?
+    @flag.set_release(1)
+    nil
+  end
+
+  # The icons of the hosts the visits and bookmarks name, for the hosts that have no icon kept yet, from the Favicons
+  # file through a copy that is released at once. A problem with the file leaves the icons out and the import goes on.
+  def read_icons : Nil
+    return if stopped?
+    art = @art
+    return if art.nil?
+    wanted = wanted_hosts(art)
+    return if wanted.empty?
+    copy = make_copy(@root, @favicons, @read_log)
+    if copy.status == CopyStatus::Ok
+      read_favicons(copy, wanted, -> { stopped? }, ->(host : String, img : Image) { art.keep_icon(host, img); nil })
+    end
+    copy.release
+    nil
+  end
+
+  # The hosts of the visits and the bookmarks that goodnet can keep an icon for and has none or only a small one for, each once.
+  def wanted_hosts(art : ShortcutArt) : Array(String)
+    seen = {} of String => Bool
+    out = [] of String
+    @visits.each do |v|
+      h = host_of(v.url)
+      next if seen.has_key?(h)
+      seen[h] = true
+      out << h if art_host?(h) && art.icon_side(h) < ICON_SIDE
+    end
+    @items.each do |item|
+      if u = item.url
+        h = host_of(u)
+        next if seen.has_key?(h)
+        seen[h] = true
+        out << h if art_host?(h) && art.icon_side(h) < ICON_SIDE
+      end
+    end
+    out
+  end
+
+  def read_history(e : ProfileEntry) : Nil
+    copy = make_copy(@root, e.file, @read_log)
+    if copy.status != CopyStatus::Ok
+      @history_note = "#{@label}: skipped. #{COPY_LINE}"
+      copy.release
+      return
+    end
+    firefox = e.browser == FIREFOX
+    counts = firefox ? firefox_counts(copy) : chromium_counts(copy)
+    if counts.status == ChromiumStatus::Missing
+      @history_note = firefox ? FIREFOX_WINSQLITE_LINE : WINSQLITE_LINE
+    elsif counts.status != ChromiumStatus::Ok
+      @history_note = "#{@label}: skipped. #{UNREADABLE_LINE}"
+    else
+      after = 0_i64
+      more = true
+      while more && !stopped?
+        page = firefox ? firefox_page(copy, after, IMPORT_PAGE) : chromium_page(copy, after, IMPORT_PAGE)
+        unless page.status == ChromiumStatus::Ok
+          @history_note = "#{@label}: #{PARTLY_LINE}"
+          break
+        end
+        page.visits.each { |v| @visits << v }
+        after = page.last_id
+        more = page.rows >= IMPORT_PAGE
+      end
+    end
+    copy.release
+    nil
+  end
+
+  def read_bookmarks : Nil
+    job = ImportJob.new(@file, ImportKind::Chrome, @root)
+    job.read_log = @read_log
+    if job.work == ImportStatus::Done
+      @items = job.items
+    else
+      @bookmark_note = "#{@label}: #{BOOKMARKS_LINE}"
+    end
+    nil
+  end
+end
+
+# The import the dialog and Settings show. The app makes one with the roots it reads (the local and roaming application
+# data folders, and the copy folder) and asks it to scan, tick, run and cancel. Everything that touches the store or the
+# bookmarks runs on the UI thread, in steps that `later` schedules.
+pub class ImportHost
+  getter state : ImportState
+  # Called after each change the dialog and Settings draw (a scan, a tick, a step of a run).
+  property on_change : Proc(Nil)? = nil
+  # Tests only: the name of each browser file a scan or a run reads is added to this list.
+  property read_log : Array(String)? = nil
+  # The store's icons: the icons of a Chromium profile's pages are kept here for the hosts it brings in (nil: none).
+  property art : ShortcutArt? = nil
+  @bookmarks : Bookmarks
+  @store : HistoryStore
+  @later : Proc(Int32, Proc(Nil), Nil)
+  @local : String
+  @roaming : String
+  @root : String
+  @clock : Proc(Time)
+  @entries : Array(ProfileEntry) = [] of ProfileEntry
+  @files : Array(String) = [] of String
+  @scan_no : Int32 = 0
+  @scan : ScanJob? = nil
+  @scan_done : Array(Proc(Nil)) = [] of Proc(Nil)
+  @picks : Array(Int32) = [] of Int32
+  @at : Int32 = 0
+  @read : ReadJob? = nil
+  @cancel : Bool = false
+  @batch : Array(ChromiumVisit) = [] of ChromiumVisit
+  @batch_items : Array(ImportItem) = [] of ImportItem
+  @batch_label : String = ""
+  @batch_browser : String = ""
+  @batch_folder : String = ""
+  @fed : Int32 = 0
+  # The visits of the profiles written before the one that is on.
+  @written : Int64 = 0_i64
+  @bookmark_run : ImportRun? = nil
+  @ran_visits : Bool = false
+  @ran_marks : Bool = false
+  @added_visits : Int64 = 0_i64
+  @added_marks : Int64 = 0_i64
+  @skipped : Int64 = 0_i64
+  @names : Array(String) = [] of String
+  @issues : Array(String) = [] of String
+
+  def initialize(@bookmarks : Bookmarks, @store : HistoryStore, @later : Proc(Int32, Proc(Nil), Nil), @local : String, @roaming : String, @root : String, @clock : Proc(Time))
+    @state = ImportState.new
+  end
+
+  # Reads the profiles under the roots, and their counts, on a thread; done runs from the window's loop when the plan is
+  # ready. A scan asked for while one runs ends with it, and one asked for during a run ends at once.
+  pub def scan(done : Proc(Nil)) : Nil
+    if @state.running
+      done.call
+      return
+    end
+    @scan_done << done
+    return unless @scan.nil?
+    @scan_no += 1
+    @entries = history_profiles(@local, @roaming)
+    sources = chrome_sources(@local)
+    @files = @entries.map { |e| bookmark_file_for(e, sources) }
+    Dir.mkdir_p(@root) unless @root.empty?
+    job = ScanJob.new(@entries, @files, @root)
+    job.read_log = @read_log
+    @scan = job
+    job.start
+    @later.call(POLL_MS, -> { poll_scan; nil })
+    nil
+  end
+
+  def poll_scan : Nil
+    job = @scan
+    return if job.nil?
+    unless job.done?
+      @later.call(POLL_MS, -> { poll_scan; nil })
+      return
+    end
+    job.join
+    @scan = nil
+    @state.plan = build_plan(job)
+    done = @scan_done
+    @scan_done = [] of Proc(Nil)
+    changed
+    done.each { |f| f.call }
+    nil
+  end
+
+  def build_plan(job : ScanJob) : ImportPlan
+    list = [] of PlanProfile
+    @entries.each_with_index do |e, i|
+      list << PlanProfile.new("s#{@scan_no}p#{i}", e.browser, e.folder, job.visits[i], job.bookmarks[i], job.notes[i])
+    end
+    ImportPlan.new(list)
+  end
+
+  # Ticks or unticks one kind of the profile named by token. False when a run is on, or the token, kind or data is unknown.
+  pub def tick(token : String, kind : String, on : Bool) : Bool
+    plan = @state.plan
+    return false if plan.nil? || @state.running
+    ok = plan.tick(token, kind, on)
+    changed if ok
+    ok
+  end
+
+  # Starts the run of what is ticked. False, with nothing started, when a run or a scan is on, nothing is ticked, or
+  # there is no plan.
+  pub def run : Bool
+    plan = @state.plan
+    return false if plan.nil? || @state.running || !@scan.nil? || plan.nothing?
+    Dir.mkdir_p(@root) unless @root.empty?
+    @picks = plan.picks
+    @at = 0
+    @cancel = false
+    @ran_visits = plan.history_ticked?
+    @ran_marks = plan.bookmarks_ticked?
+    @added_visits = 0_i64
+    @added_marks = 0_i64
+    @skipped = 0_i64
+    @names = [] of String
+    @issues = [] of String
+    @state.running = true
+    @state.summary = ""
+    @state.missed = false
+    @state.line = "Starting the import."
+    @state.part = 0
+    @written = 0_i64
+    if a = @art
+      a.ready?
+    end
+    changed
+    begin_profile
+    true
+  end
+
+  # Stops the run after the step it is in: a profile being read is dropped, and a profile being written is finished.
+  pub def cancel : Bool
+    return false unless @state.running
+    @cancel = true
+    if job = @read
+      job.stop
+    end
+    @state.line = CANCELLING_LINE
+    changed
+    true
+  end
+
+  def begin_profile : Nil
+    plan = @state.plan
+    if plan.nil? || @cancel || @at >= @picks.size
+      finish
+      return
+    end
+    idx = @picks[@at]
+    p = plan.profiles[idx]
+    e = @entries[idx]
+    history : ProfileEntry? = nil
+    history = e if p.history_on && e.found?
+    file = p.bookmarks_on ? @files[idx] : ""
+    @batch_browser = p.browser
+    @batch_folder = p.folder
+    @batch_label = p.label
+    job = ReadJob.new(history, file, @root, p.label)
+    job.read_log = @read_log
+    # A Chromium profile's icons come from the Favicons beside its History, when its history or bookmarks are read.
+    if p.browser != FIREFOX && (p.history_on || p.bookmarks_on) && !e.file.empty?
+      job.favicons = File.join(File.dirname(e.file), FAVICONS_NAME)
+      job.art = @art
+    end
+    @read = job
+    @state.line = "#{p.label}: reading."
+    changed
+    job.start
+    @later.call(POLL_MS, -> { poll_read; nil })
+    nil
+  end
+
+  def poll_read : Nil
+    job = @read
+    return if job.nil?
+    unless job.done?
+      @later.call(POLL_MS, -> { poll_read; nil })
+      return
+    end
+    job.join
+    @read = nil
+    @issues << job.history_note unless job.history_note.empty?
+    @issues << job.bookmark_note unless job.bookmark_note.empty?
+    if @cancel || job.stopped?
+      finish
+      return
+    end
+    @batch = job.visits
+    @batch_items = job.items
+    @fed = 0
+    feed_step
+    nil
+  end
+
+  # Writes the next FEED_CHUNK visits of the profile into the store's batch; the last one ends the batch.
+  def feed_step : Nil
+    total = @batch.size
+    stop = @fed + FEED_CHUNK
+    stop = total if stop > total
+    while @fed < stop
+      v = @batch[@fed]
+      kind = v.typed ? Transition::Typed : Transition::Link
+      @store.import_visit(v.url, v.title, v.at_ms, kind, @batch_label, "#{@batch_browser}|#{@batch_folder}|#{v.id}")
+      @fed += 1
+    end
+    @state.part = part_of(@written + @fed.to_i64)
+    @state.line = "#{@batch_label}: #{group_digits(@fed.to_i64)} of #{group_digits(total.to_i64)} visits"
+    changed
+    if @fed < total
+      @later.call(1, -> { feed_step; nil })
+    else
+      @batch = [] of ChromiumVisit
+      @store.import_end do |added, skipped|
+        @added_visits += added.to_i64
+        @skipped += skipped.to_i64
+        after_history
+        nil
+      end
+    end
+    nil
+  end
+
+  def after_history : Nil
+    items = @batch_items
+    @batch_items = [] of ImportItem
+    if items.empty?
+      profile_done
+      return
+    end
+    run = @bookmarks.begin_import(items, import_title(@batch_label, @clock.call))
+    if run.nil?
+      @issues << "#{@batch_label}: the bookmarks are still loading, and were not imported."
+      profile_done
+      return
+    end
+    @bookmark_run = run
+    bookmark_step
+    nil
+  end
+
+  def bookmark_step : Nil
+    run = @bookmark_run
+    return if run.nil?
+    @bookmarks.import_step(run, APPLY_CHUNK)
+    unless run.done?
+      @later.call(1, -> { bookmark_step; nil })
+      return
+    end
+    @bookmark_run = nil
+    result = @bookmarks.finish_import(run)
+    @added_marks += result.added.to_i64
+    @skipped += result.skipped.to_i64
+    profile_done
+    nil
+  end
+
+  # The share of the ticked visits that n is. A run of bookmarks only goes by its profiles.
+  def part_of(n : Int64) : Int32
+    plan = @state.plan
+    return 0 if plan.nil?
+    all = plan.visits
+    return (@at * 100) // (@picks.size > 0 ? @picks.size : 1) if all <= 0
+    share = (n * 100_i64) // all
+    share > 100_i64 ? 100 : share.to_i32
+  end
+
+  def profile_done : Nil
+    @written += @fed.to_i64
+    @fed = 0
+    @names << @batch_label
+    @batch = [] of ChromiumVisit
+    @at += 1
+    @state.part = part_of(@written)
+    changed
+    begin_profile
+    nil
+  end
+
+  def finish : Nil
+    @state.running = false
+    @state.line = ""
+    @read = nil
+    @state.summary = summary_line
+    @state.missed = !@issues.empty?
+    changed
+    nil
+  end
+
+  # "Imported 812 bookmarks and 14,203 visits from Chrome, Default. Skipped 0." A cancelled run says so first.
+  pub def summary_line : String
+    parts = [] of String
+    parts << count_of(@added_marks, "bookmark", "bookmarks") if @ran_marks
+    parts << count_of(@added_visits, "visit", "visits") if @ran_visits
+    head = ""
+    if @names.empty?
+      head = "Nothing was imported."
+    else
+      head = "Imported #{parts.join(" and ")} from #{@names.join(" and ")}."
+    end
+    head = "#{CANCEL_LINE} #{head}" if @cancel
+    line = "#{head} Skipped #{group_digits(@skipped)}."
+    @issues.each { |i| line += " #{i}" }
+    line
+  end
+
+  def changed : Nil
+    if f = @on_change
+      f.call
+    end
+    nil
+  end
+end

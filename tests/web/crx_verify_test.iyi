@@ -1,0 +1,141 @@
+# The CRX3 verifier (native/wvshim/crx.cpp, through src/web/extension_shim): a test package
+# verifies with its developer key's ID and the Web Store's publisher key (the test seam makes a
+# test key the accepted one); each refusal gives its reason, and a file that cannot be read is
+# told so. Prints `crx_verify ok` and exits 0, or the reason and 1.
+
+module tests/web/crx_verify_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/random::{Random}
+import src/web/extension_shim::{verify_bytes, verify_package, CrxPackage, CrxRefusal, refusal_text, MAX_PACKAGE_BYTES}
+import tests/support/crx_fixture::{key_spki, id_of, base64_of, use_publisher, build, unsigned_package, fake_archive, le32, replace_at, bytes_of, text_of, delimited}
+
+NOT_SIGNED = "The Web Store did not sign this package."
+OTHER = "This package is for another extension."
+NOT_CRX = "This is not a Chrome Web Store package."
+
+def fail(why : String) : NoReturn
+  puts "crx_verify FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+# The refusal's sentence, or "ok" for a verified package.
+def reason(verdict : CrxPackage | CrxRefusal) : String
+  return refusal_text(verdict) if verdict.is_a?(CrxRefusal)
+  "ok"
+end
+
+def refused_as(verdict : CrxPackage | CrxRefusal, sentence : String, what : String) : Nil
+  got = reason(verdict)
+  expect(got == sentence, "#{what}: expected \"#{sentence}\", got \"#{got}\"")
+end
+
+# The package with one more field at the end of its header. The signatures cover the signed header
+# and the archive, not this field, so the package verifies unless the field itself is refused.
+def with_header_field(pkg : String, field : Array(UInt8)) : String
+  bytes = bytes_of(pkg)
+  header_size = bytes[8].to_i32 + (bytes[9].to_i32 << 8) + (bytes[10].to_i32 << 16) + (bytes[11].to_i32 << 24)
+  header = bytes[12, header_size] + field
+  archive = bytes[12 + header_size, bytes.size - 12 - header_size]
+  text_of([67_u8, 114_u8, 50_u8, 52_u8] + le32(3_u32) + le32(header.size.to_u32) + header + archive)
+end
+
+# An unknown field 5 of wire type 0 whose varint is ten bytes: nine with the continuation bit, then last.
+def ten_byte_field(last : UInt8) : Array(UInt8)
+  field = [40_u8]
+  9.times { field << 128_u8 }
+  field << last
+  field
+end
+
+def main : Int32
+  expect(use_publisher(1), "the test publisher key 1 is not made")
+  archive = fake_archive(4096, 7_u64)
+  dev0 = key_spki(0, 0)
+  dev1 = key_spki(0, 1)
+  id0 = id_of(dev0)
+  id1 = id_of(dev1)
+  expect(dev0.bytesize > 0 && dev1.bytesize > 0, "a test developer key is not made")
+
+  # A valid package: the ID is the developer key's ID (derived here from SHA-256, not by the
+  # shim), the key is the developer key's SPKI in base64, and the zip starts at the offset.
+  pkg = build(archive, 0, 1)
+  expect(pkg.bytesize > 0, "the test package is not built")
+  verdict = verify_bytes(pkg, id0)
+  refused_as(verdict, "ok", "a valid package")
+  expect(verdict.is_a?(CrxPackage), "a valid package is not a package")
+  good = verdict.as(CrxPackage)
+  expect(good.id == id0, "the ID #{good.id} is not the key's ID #{id0}")
+  expect(good.key == base64_of(dev0), "the key is not the developer key in base64")
+  bytes = bytes_of(pkg)
+  header_size = bytes[8].to_i64 + (bytes[9].to_i64 << 8) + (bytes[10].to_i64 << 16) + (bytes[11].to_i64 << 24)
+  expect(good.archive_offset == 12_i64 + header_size, "the zip offset is #{good.archive_offset}")
+  expect(pkg[good.archive_offset.to_i32, 4] == text_of([80_u8, 75_u8, 3_u8, 4_u8]), "the zip does not start at the offset")
+  puts "valid package: ID #{good.id}, key #{good.key.bytesize} chars, zip at #{good.archive_offset}"
+
+  # A wrong ID is another extension's package, even with every signature right.
+  refused_as(verify_bytes(pkg, id1), OTHER, "a wrong expected ID")
+  refused_as(verify_bytes(pkg, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), OTHER, "an expected ID of all a")
+
+  # The second developer key, with its own publisher proof, verifies under its own ID only.
+  pkg1 = build(archive, 1, 1)
+  refused_as(verify_bytes(pkg1, id0), OTHER, "a second developer key for the first ID")
+  refused_as(verify_bytes(pkg1, id1), "ok", "a second developer key for its own ID")
+
+  # No publisher proof, and a publisher proof from another key, are both refused.
+  refused_as(verify_bytes(build(archive, 0, 0), id0), NOT_SIGNED, "no publisher proof")
+  expect(use_publisher(2), "the test publisher key 2 is not made")
+  refused_as(verify_bytes(pkg, id0), NOT_SIGNED, "a publisher proof from another key")
+  expect(use_publisher(1), "the test publisher key 1 is not made again")
+  refused_as(verify_bytes(pkg, id0), "ok", "the first publisher key accepted again")
+
+  # Not a CRX3 package: a CRX2 header, a plain zip, an unsigned CRX3 and a header with a zip
+  # end-of-directory token are all refused as not a Web Store package.
+  refused_as(verify_bytes(replace_at(pkg, 4, le32(2_u32)), id0), NOT_CRX, "a CRX2 header")
+  refused_as(verify_bytes(archive, id0), NOT_CRX, "a plain zip")
+  refused_as(verify_bytes(unsigned_package(archive), id0), NOT_CRX, "an unsigned CRX3")
+  token_header = delimited(10000_u32, delimited(1_u32, bytes_of("0123456789abcdef"))) + delimited(5_u32, [80_u8, 75_u8, 5_u8, 6_u8])
+  token_package = text_of([67_u8, 114_u8, 50_u8, 52_u8] + le32(3_u32) + le32(token_header.size.to_u32) + token_header) + archive
+  refused_as(verify_bytes(token_package, id0), NOT_CRX, "a header with an end-of-directory token")
+
+  # Header lengths that run past the cap, past the file, or past the bytes are refused safely.
+  refused_as(verify_bytes(replace_at(pkg, 8, le32(65537_u32)), id0), NOT_CRX, "a header of 65537 bytes")
+  refused_as(verify_bytes(replace_at(pkg, 8, le32(4294967295_u32)), id0), NOT_CRX, "a header of 4 GB")
+  refused_as(verify_bytes(replace_at(pkg, 8, le32(pkg.bytesize.to_u32)), id0), NOT_CRX, "a header past the file")
+  refused_as(verify_bytes("Cr24", id0), NOT_CRX, "four bytes")
+  refused_as(verify_bytes("", id0), NOT_CRX, "no bytes")
+
+  # Key limits: an RSA-1024 developer key and a P-384 publisher key are refused.
+  refused_as(verify_bytes(build(archive, 2, 1), id_of(key_spki(0, 2))), NOT_CRX, "an RSA-1024 developer key")
+  refused_as(verify_bytes(build(archive, 0, 3), id0), NOT_CRX, "a P-384 publisher key")
+
+  # A file: its bytes are verified as the bytes are, and a missing file is unreadable.
+  path = File.join(Dir.tempdir, "goodnet-test-crx-#{Random.rand(1_000_000_000)}.crx")
+  File.write?(path, pkg)
+  file_verdict = verify_package(path, id0)
+  refused_as(file_verdict, "ok", "a package read from a file")
+  File.delete(path)
+  refused_as(verify_package(path, id0), "This file could not be read.", "a file that is gone")
+
+  # A file over the size cap is unreadable: one byte past 100 MB is refused before it is read.
+  big = File.join(Dir.tempdir, "goodnet-test-crx-big-#{Random.rand(1_000_000_000)}.crx")
+  expect(File.write?(big, text_of(Array(UInt8).new(MAX_PACKAGE_BYTES + 1, 0_u8))).nil?, "the big file is not written")
+  refused_as(verify_package(big, id0), "This file could not be read.", "a file one byte over the cap")
+  File.delete(big)
+
+  # A ten-byte varint in an unknown header field: one ending in 1 is the largest 64-bit value and is
+  # read; one ending in 2 or more does not fit in 64 bits, and the header is refused.
+  refused_as(verify_bytes(with_header_field(pkg, ten_byte_field(1_u8)), id0), "ok", "a ten-byte varint ending in 1")
+  refused_as(verify_bytes(with_header_field(pkg, ten_byte_field(2_u8)), id0), NOT_CRX, "a ten-byte varint ending in 2")
+
+  use_publisher(0)
+  puts "crx_verify ok"
+  0
+end
+
+exit main

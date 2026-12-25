@@ -1,0 +1,165 @@
+# Ctrl+S opens and collapses the tab sidebar of the Vertical layout, with local pages (https://gn.test/) and no real input:
+# from the frame, and from a page once the page has let it go by. A page that uses Ctrl+S (an editor that saves) keeps it,
+# also one so busy that it answers after a third of a second.
+# The state is saved as the sidebar's own button saves it. Ctrl+Shift+S and a held key do nothing. In a layout with its tabs on
+# top the key folds these, leaves the sidebar as it was, is saved for that layout alone, and holds in a window opened later;
+# Ctrl+K says what it does next. The card of shortcuts lists it.
+# Prints `sidebar key ok` and exits 0, or the reason and 1.
+
+@[Unsafe("sends key messages to the test's own window through the Win32 API")]
+module tests/app/sidebar_key_test
+
+import std/json::{Any}
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import github.com/tuntii/kilim/kilim/win32::*
+import src/app/browser_window::{BrowserWindow}
+import src/app/commands::{FOLD_TABS, OPEN_TABS}
+import src/app/key_list::{key_lines}
+import src/tabs/tab::{Tab}
+import tests/support/key_rig::{Seen, watch, focus_page, js}
+import tests/support/private_rig::{Rig}
+import tests/support/real_press::{RealPress, CTRL_KEY}
+import tests/support/record_rig::{Folders, make_app, arrived}
+
+HOST_S = "https://gn.test/"
+
+# Ctrl+S in the frame, with what else is held.
+def frame_key(bw : BrowserWindow, held : Array(Int32) = [0x11], lp : Int64 = 1_i64) : Nil
+  bw.window.ui.focus(bw.address_box)
+  HeldKeys.fake = held
+  LibWin.SendMessageW(bw.window.handle, 0x0100_u32, 0x53_u64, lp)
+  HeldKeys.fake = [] of Int32
+  Rig.settle(bw, 60)
+end
+
+# Ctrl+S in the page.
+def page_key(bw : BrowserWindow) : Nil
+  RealPress.press(bw, 0x53, [CTRL_KEY])
+end
+
+# Presses until the page has answered; a key sent before the engine has the page's focus is lost, and goodnet then
+# takes it for one the page did not use.
+def answer(bw : BrowserWindow, t : Tab, seen : Seen, what : String) : Char
+  seen.letters.clear
+  was = bw.tabs_folded?
+  3.times do
+    focus_page(bw, t)
+    page_key(bw)
+    Rig.settle(bw, 400)
+    break unless seen.letters.empty?
+    bw.toggle_sidebar if bw.tabs_folded? != was
+  end
+  Rig.fail("#{what}: the page did not answer") if seen.letters.empty?
+  seen.letters[0]
+end
+
+def main : Int32
+  Rig.name = "sidebar key"
+  HeldKeys.fake = [] of Int32
+  f = Folders.new("sidebar-key")
+  f.page("plain.html", "<!doctype html><title>plain</title><body><input id=i>")
+  f.page("saves.html", "<!doctype html><title>saves</title><body><script>window.k=0;document.addEventListener('keydown',e=>{if(e.key==='s'&&e.ctrlKey){window.k++;e.preventDefault()}})</script>")
+  f.page("busy.html", "<!doctype html><title>busy</title><body><script>window.k=0;document.addEventListener('keydown',e=>{if(e.key==='s'&&e.ctrlKey){window.k++;e.preventDefault();const t=performance.now();while(performance.now()-t<300);}})</script>")
+  app = make_app(f)
+  app.choose_setting("motion", Any.new("off"))
+  app.choose_setting("layout", Any.new("vertical"))
+  bw = app.open(HOST_S + "plain.html")
+  t = bw.active_tab
+  arrived(bw, t, HOST_S + "plain.html", "the page")
+  Rig.expect(!bw.sidebar_collapsed?, "the sidebar starts collapsed")
+
+  frame_key(bw)
+  Rig.expect(bw.sidebar_collapsed?, "Ctrl+S in the frame did not collapse the sidebar")
+  Rig.expect(app.settings.value_of("tabs.sidebar_collapsed").as_bool? == true, "the collapsed sidebar is not saved")
+  frame_key(bw)
+  Rig.expect(!bw.sidebar_collapsed?, "a second Ctrl+S did not open it")
+  puts "the frame: collapses and opens, and is saved"
+
+  frame_key(bw, [0x11, 0x10])
+  Rig.expect(!bw.sidebar_collapsed?, "Ctrl+Shift+S collapsed the sidebar")
+  frame_key(bw, [0x11], 1_i64 | (1_i64 << 30))
+  Rig.expect(!bw.sidebar_collapsed?, "a held Ctrl+S collapsed the sidebar")
+
+  seen = Seen.new
+  watch(bw, t, seen)
+  l = answer(bw, t, seen, "a page that does not use Ctrl+S")
+  Rig.expect(l == 'U' && bw.sidebar_collapsed? && !bw.command_bar_open?, "after #{l} the sidebar is #{bw.sidebar_collapsed? ? "collapsed" : "open"}, a bar is up: #{bw.command_bar_open?}")
+  puts "a page that does not use it: the sidebar collapses"
+
+  bw.submit(HOST_S + "saves.html")
+  arrived(bw, t, HOST_S + "saves.html", "the page that saves")
+  watch(bw, t, seen)
+  l = answer(bw, t, seen, "a page that uses Ctrl+S")
+  Rig.expect(l == 'H' && bw.sidebar_collapsed? && js(bw, t, "window.k") != "0", "the page answered #{l}, the sidebar is #{bw.sidebar_collapsed? ? "collapsed" : "open"}")
+  puts "a page that uses it keeps it"
+
+  # An editor that is busy when it saves tells late that it took the key.
+  bw.submit(HOST_S + "busy.html")
+  arrived(bw, t, HOST_S + "busy.html", "the busy page that saves")
+  watch(bw, t, seen)
+  saved = 0
+  4.times do |i|
+    was = bw.sidebar_collapsed?
+    n = js(bw, t, "window.k").to_i
+    seen.letters.clear
+    focus_page(bw, t)
+    page_key(bw)
+    Rig.settle(bw, 1300)
+    # The first key may come before the engine has the page's focus, and is lost.
+    next if i == 0 && js(bw, t, "window.k").to_i == n
+    Rig.expect(js(bw, t, "window.k").to_i == n + 1, "the busy page saved #{js(bw, t, "window.k").to_i - n} times for one key")
+    Rig.expect(bw.sidebar_collapsed? == was, "the sidebar moved while a busy page saved with the key")
+    Rig.expect(seen.letters == ['H'], "the busy page answered #{seen.letters}")
+    saved += 1
+  end
+  Rig.expect(saved >= 3, "the busy page saved #{saved} times")
+  puts "a busy page that uses it keeps it too"
+
+  bw.submit("goodnet://history")
+  Rig.pump(bw, "goodnet's own page") { bw.active_tab.committed.starts_with?("goodnet://history") && !bw.active_tab.loading }
+  own = bw.active_tab
+  watch(bw, own, seen)
+  was = bw.sidebar_collapsed?
+  l = answer(bw, own, seen, "goodnet's own page")
+  Rig.expect(l == 'U' && bw.sidebar_collapsed? != was, "on goodnet's own page: #{l}, the sidebar is #{bw.sidebar_collapsed? ? "collapsed" : "open"}")
+  bw.toggle_sidebar unless bw.sidebar_collapsed?
+  puts "goodnet's own page lets it go by"
+
+  Rig.expect(bw.command_list.any? { |i| i.key == "Ctrl+S" }, "Ctrl+K does not offer it")
+  bw.toggle_full_screen
+  Rig.expect(bw.command_list.none? { |i| i.key == "Ctrl+S" }, "Ctrl+K offers it in full screen, which shows no sidebar")
+  bw.toggle_full_screen
+  Rig.expect(key_lines(false).any? { |i| i.keys.includes?("Ctrl+S") }, "the card of shortcuts does not list it")
+  app.choose_setting("layout", Any.new("standard"))
+  Rig.settle(bw, 200)
+  ["standard", "compact"].each do |l|
+    app.choose_setting("layout", Any.new(l))
+    Rig.settle(bw, 200)
+    Rig.expect(!bw.tabs_folded?, "#{l} starts folded")
+    Rig.expect(bw.command_list.any? { |i| i.key == "Ctrl+S" && i.name == FOLD_TABS }, "#{l}: Ctrl+K does not offer to fold the tabs")
+    frame_key(bw)
+    Rig.expect(bw.tabs_folded? && bw.sidebar_collapsed? && !bw.command_bar_open?, "#{l}: Ctrl+S did not fold the tabs, or changed the sidebar")
+    Rig.expect(bw.command_list.any? { |i| i.key == "Ctrl+S" && i.name == OPEN_TABS }, "#{l}: Ctrl+K does not offer to open the tabs")
+    other = l == "standard" ? "tabs.compact_folded" : "tabs.standard_folded"
+    Rig.expect(app.settings.value_of("tabs.#{l}_folded").as_bool? == true && app.settings.value_of(other).as_bool? == false, "#{l}: the fold is not saved, or for another layout too")
+    late = app.open
+    Rig.settle(late, 200)
+    Rig.expect(late.tabs_folded?, "#{l}: a window opened later has its tabs open")
+    late.window.close
+    frame_key(bw)
+    Rig.expect(!bw.tabs_folded? && app.settings.value_of("tabs.#{l}_folded").as_bool? == false, "#{l}: a second Ctrl+S did not open the tabs")
+    # From a page too, and the log has no line that says the key did nothing.
+    lines = [] of String
+    bw.page_key_log = ->(s : String) { lines << s; nil }
+    said = answer(bw, own, seen, "#{l}, a page")
+    Rig.expect(said == 'U' && bw.tabs_folded? && lines.empty?, "#{l}: pressed in a page (#{said}) the tabs are folded: #{bw.tabs_folded?}, the log says #{lines}")
+    bw.page_key_log = nil
+    bw.toggle_sidebar
+    Rig.settle(bw, 200)
+  end
+  puts "tabs on top: folded, saved and opened"
+  puts "sidebar key ok"
+  exit 0
+end
+
+exit main

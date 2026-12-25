@@ -1,0 +1,512 @@
+# The handlers of the downloads page: the rows of the page's window (newest first, the agents' group
+# last), a search, the actions on one row by its id, Clear list with its Undo, and the Open Downloads
+# folder. A page keeps its rows up to date through its watch: each change goes to every page that
+# watches, at most PUSH_GAP_MS apart, through the reply channel of the page's own message. A watch is
+# kept under the page's view and token, which the browser knows (the page names no key), and it is
+# let go by downloads.unwatch or when its view's document changes. Every action calls the app's
+# download actions or the list's own methods, so the app's checks run; a row is named by its id and
+# must belong to the page's window. Nothing here opens or runs a file.
+module src/content/downloads_page
+
+import std/json::{Any}
+import src/content/answer::{Answer}
+import src/downloads/download_list::{DownloadList, Download, DlState}
+import src/store/store_native::{search_form}
+import src/downloads/download_actions::{DownloadActions}
+import src/downloads/download_menu::{download_menu, download_label}
+import src/downloads/download_text::{sub_text, tile_text, day_index, day_label, trouble_line, RISKY_LINE, NOT_SECURE}
+
+# The least time between two pushes to the pages.
+pub PUSH_GAP_MS = 250_i64
+# While a file is on its way the pages are told this often also when none of its bytes come, so that its speed is true.
+pub BEAT_MS = 1000_i64
+# A press on Run anyway this soon after the risky line first showed is ignored.
+pub WARN_HOLD_MS = 400_i64
+# How long Undo of Clear list works.
+pub UNDO_CLEAR_MS = 10000_i64
+# The most rows a page holds, and the most encoded bytes of their JSON in one reply.
+pub ROWS_MAX = 200
+ROW_BUDGET = 200000
+# The actions that need the file, and the refusal when it is not there any more.
+FILE_ACTIONS = ["open", "run_anyway", "show", "copy_file", "recycle"]
+GONE = "gone"
+# The most watching pages kept; the oldest is dropped first.
+WATCHES_MAX = 8
+
+pub class WatchSub
+  getter push : Proc(String, Nil)
+  getter private_view : Bool
+  getter text : String
+  getter view : String
+  getter token : String
+
+  def initialize(@push : Proc(String, Nil), @private_view : Bool, @text : String, @view : String, @token : String)
+  end
+end
+
+pub class DownloadsPage
+  @@list : DownloadList? = nil
+  @@actions : DownloadActions? = nil
+  # Starts a timer: after ms milliseconds, fn runs. Nil when there is none; a change inside the gap
+  # then waits for the next change after it.
+  @@arm : Proc(Int64, Proc(Nil), Nil)? = nil
+  @@watches : Hash(String, WatchSub)? = nil
+  @@order : Array(String) = [] of String
+  @@last : Int64 = 0_i64
+  @@armed : Bool = false
+  # When the timer for the pending push was set; a timer that never fires is set again after a while.
+  @@armed_at : Int64 = 0_i64
+  # When the timer for the next look at what goes on was set; 0 when there is none.
+  @@beat_at : Int64 = 0_i64
+  # When the risky line of a row first showed, by row id: Run anyway waits WARN_HOLD_MS from it.
+  @@warned : Hash(Int32, Int64)? = nil
+  # The rows the last Clear list took off, with their window kind and the time it did.
+  @@cleared : Array(Download)? = nil
+  @@cleared_private : Bool = false
+  @@cleared_at : Int64 = 0_i64
+
+  # The list and the app's actions the pages use. Nothing attached: the pages list nothing and act on nothing.
+  pub def self.attach(list : DownloadList?, actions : DownloadActions?, arm : Proc(Int64, Proc(Nil), Nil)?) : Nil
+    @@list = list
+    @@actions = actions
+    @@arm = arm
+    @@watches = {} of String => WatchSub
+    @@warned = {} of Int32 => Int64
+    @@cleared = nil
+    @@order = [] of String
+    @@last = 0_i64
+    @@armed = false
+    @@beat_at = 0_i64
+    nil
+  end
+
+  # downloads.page: the page's rows, optionally those whose name or source matches a text, and a
+  # watch on them under the page's view and token (its later changes come as pushes).
+  pub def self.page(h : Hash(String, Any), private_view : Bool, done : Proc(Answer, Nil), push : Proc(String, Nil), view : String, token : String) : Nil
+    actions = @@actions
+    return done.call(Answer.refused("unavailable")) if @@list.nil? || actions.nil?
+    text = text_of(h, "text") || ""
+    watch(WatchSub.new(push, private_view, text, view, token))
+    done.call(Answer.done(snapshot(private_view, text, actions.now.call)))
+    arm_beat(actions.now.call)
+    nil
+  end
+
+  # downloads.unwatch: the page's watch is let go, so its view costs no more pushes.
+  pub def self.unwatch(view : String, token : String) : Nil
+    key = watch_key(view, token)
+    watches.delete(key)
+    @@order.delete(key)
+    nil
+  end
+
+  # A view's document changed or the view closed: every watch of the view is let go.
+  pub def self.drop_view(view : String) : Nil
+    table = watches
+    gone = table.keys.select { |k| table[k].view == view }
+    gone.each do |k|
+      table.delete(k)
+      @@order.delete(k)
+    end
+    nil
+  end
+
+  # downloads.act: one action on a row, by its id. Open on a risky type or an agent's file shows
+  # its warning (the reply says so) and runs nothing; Run anyway runs only after WARN_HOLD_MS. A finished file that is not
+  # there any more is refused as "gone", and the pages get their rows again, which say so.
+  pub def self.act(h : Hash(String, Any), private_view : Bool, done : Proc(Answer, Nil)) : Nil
+    list = @@list
+    actions = @@actions
+    return done.call(Answer.refused("unavailable")) if list.nil? || actions.nil?
+    id_v = h["row"]?
+    action = text_of(h, "action")
+    return done.call(Answer.refused("id")) if id_v.nil? || action.nil?
+    id = (id_v.as_i64? || 0_i64).to_i32
+    d = list.find(id)
+    return done.call(Answer.refused("row")) if d.nil? || !owns?(d, private_view)
+    answer = perform(list, actions, d, action, private_view)
+    changed if answer.ok || answer.code == GONE
+    done.call(answer)
+    nil
+  end
+
+  def self.perform(list : DownloadList, actions : DownloadActions, d : Download, action : String, private_view : Bool) : Answer
+    id = d.id
+    now = actions.now.call
+    return Answer.refused(GONE) if FILE_ACTIONS.includes?(action) && d.state == DlState::Complete && !d.exists
+    if action == "open"
+      if d.warn_on_open?
+        remember_warn(id, now)
+        return Answer.done(warn_data)
+      end
+      return Answer.refused("open") unless actions.open.call(id)
+      return Answer.done(empty_data)
+    end
+    if action == "run_anyway"
+      return Answer.refused("unavailable") unless d.warn_on_open?
+      shown = warned_at(d.id)
+      return Answer.refused("early") if shown.nil?
+      return Answer.refused("early") if now - shown < WARN_HOLD_MS
+      return Answer.refused("run") unless actions.run_anyway.call(id, shown)
+      return Answer.done(empty_data)
+    end
+    ok = false
+    if action == "show"
+      ok = actions.show.call(id)
+    elsif action == "review"
+      ok = actions.review.call(id)
+    elsif action == "pause"
+      ok = list.pause(id)
+    elsif action == "resume"
+      ok = list.resume(id)
+    elsif action == "cancel"
+      ok = list.cancel(id)
+    elsif action == "retry"
+      ok = list.retry(id)
+    elsif action == "copy_link"
+      ok = actions.copy_link.call(d.url, private_view)
+    elsif action == "copy_file"
+      ok = actions.copy_file.call(id, private_view)
+    elsif action == "recycle"
+      ok = actions.recycle.call(id)
+    elsif action == "undo_bin"
+      ok = actions.undo_bin.call(id)
+    elsif action == "drag"
+      ok = actions.drag.call(id, nil)
+    elsif action == "when_done" || action == "not_done"
+      ok = d.can_open_when_done?
+      d.open_when_done = ok && action == "when_done"
+    elsif action == "page"
+      ok = d.has_page? && actions.open_page.call(d.referrer, private_view)
+    end
+    return Answer.refused("action") unless ok
+    Answer.done(empty_data)
+  end
+
+  # downloads.clear: Clear list for the page's window, the agents' group too in a normal window;
+  # Undo gives the rows back for UNDO_CLEAR_MS.
+  pub def self.clear(h : Hash(String, Any), private_view : Bool, done : Proc(Answer, Nil)) : Nil
+    list = @@list
+    actions = @@actions
+    return done.call(Answer.refused("unavailable")) if list.nil? || actions.nil?
+    took_off(list.clear_list(private_view, !private_view), private_view, actions, done)
+  end
+
+  # downloads.remove: the rows named leave the list, less those that go on; Undo as for Clear list.
+  pub def self.remove(h : Hash(String, Any), private_view : Bool, done : Proc(Answer, Nil)) : Nil
+    list = @@list
+    actions = @@actions
+    return done.call(Answer.refused("unavailable")) if list.nil? || actions.nil?
+    gone = [] of Download
+    (text_of(h, "rows") || "").split(',').each do |part|
+      d = (id = part.to_i?) ? list.find(id) : nil
+      next if d.nil? || !owns?(d, private_view)
+      gone << d if list.remove(d.id)
+    end
+    return done.call(Answer.refused("row")) if gone.empty?
+    took_off(gone, private_view, actions, done)
+  end
+
+  # Rows left the list: Undo gives them back for UNDO_CLEAR_MS.
+  def self.took_off(gone : Array(Download), private_view : Bool, actions : DownloadActions, done : Proc(Answer, Nil)) : Nil
+    @@cleared = gone
+    @@cleared_private = private_view
+    @@cleared_at = actions.now.call
+    changed
+    wrapped = {} of String => Any
+    wrapped["count"] = Any.new(gone.size.to_i64)
+    done.call(Answer.done(Any.new(wrapped)))
+    nil
+  end
+
+  # downloads.undo_clear: the rows Clear list took off come back, while the time for Undo lasts.
+  pub def self.undo_clear(h : Hash(String, Any), private_view : Bool, done : Proc(Answer, Nil)) : Nil
+    list = @@list
+    actions = @@actions
+    return done.call(Answer.refused("unavailable")) if list.nil? || actions.nil?
+    back = @@cleared
+    return done.call(Answer.refused("expired")) if back.nil? || back.empty? || @@cleared_private != private_view
+    return done.call(Answer.refused("expired")) if actions.now.call - @@cleared_at > UNDO_CLEAR_MS
+    list.restore(back)
+    @@cleared = nil
+    changed
+    done.call(Answer.done(empty_data))
+    nil
+  end
+
+  # downloads.open_folder: the folder the files go to.
+  pub def self.open_folder(h : Hash(String, Any), private_view : Bool, done : Proc(Answer, Nil)) : Nil
+    actions = @@actions
+    return done.call(Answer.refused("unavailable")) if actions.nil?
+    return done.call(Answer.refused("folder")) unless actions.open_folder.call
+    done.call(Answer.done(empty_data))
+    nil
+  end
+
+  # Told of each change of the list: the pages watching get their rows at once when the last push
+  # is PUSH_GAP_MS old, else at the end of that wait (the arm timer), so no more than four in a second.
+  # Without a timer, a change inside the gap waits for the next change after it.
+  pub def self.changed : Nil
+    return if watches.empty?
+    actions = @@actions
+    return if actions.nil?
+    now = actions.now.call
+    # A push is already waiting for its timer, unless that timer has gone missing (its window closed).
+    return if @@armed && now - @@armed_at <= PUSH_GAP_MS * 4_i64
+    # A clock that went back counts the gap from now, so it is throttled like any other.
+    @@last = now if now < @@last
+    gap = now - @@last
+    arm = @@arm
+    if gap >= PUSH_GAP_MS
+      push_all(now)
+    elsif arm.nil?
+      return
+    else
+      @@armed = true
+      @@armed_at = now
+      arm.call(PUSH_GAP_MS - gap, -> { DownloadsPage.fire; nil })
+    end
+    nil
+  end
+
+  # The timer's end: the pending change goes out now.
+  pub def self.fire : Nil
+    @@armed = false
+    actions = @@actions
+    push_all(actions.now.call) unless actions.nil?
+    nil
+  end
+
+  def self.push_all(now : Int64) : Nil
+    @@last = now
+    actions = @@actions
+    return if actions.nil?
+    watches.values.each do |s|
+      data = snapshot(s.private_view, s.text, now)
+      s.push.call("{\"id\":0,\"ok\":true,\"push\":\"downloads\",\"data\":#{data.to_json}}")
+    end
+    arm_beat(now)
+    nil
+  end
+
+  def self.arm_beat(now : Int64) : Nil
+    arm = @@arm
+    list = @@list
+    # One is set already, unless it has gone missing with its window.
+    return if arm.nil? || list.nil? || watches.empty? || (@@beat_at > 0 && now - @@beat_at <= BEAT_MS * 4_i64)
+    return if list.running.none? { |d| d.going? }
+    @@beat_at = now
+    arm.call(BEAT_MS, -> { DownloadsPage.beat; nil })
+  end
+
+  # A second is over: the pages are told again, unless a change told them meanwhile.
+  pub def self.beat : Nil
+    @@beat_at = 0_i64
+    actions = @@actions
+    return if actions.nil?
+    now = actions.now.call
+    now - @@last >= BEAT_MS ? push_all(now) : arm_beat(now)
+  end
+
+  # The key of a watch: its view and its token, which only the page's own document has.
+  def self.watch_key(view : String, token : String) : String
+    "#{view}\n#{token}"
+  end
+
+  # Keeps the page's watch under its view and token; the oldest watches go when there are more than WATCHES_MAX.
+  def self.watch(sub : WatchSub) : Nil
+    table = watches
+    key = watch_key(sub.view, sub.token)
+    @@order.delete(key)
+    @@order << key
+    table[key] = sub
+    while @@order.size > WATCHES_MAX
+      old = @@order.shift
+      table.delete(old)
+    end
+    nil
+  end
+
+  def self.watches : Hash(String, WatchSub)
+    t = @@watches
+    return t unless t.nil?
+    fresh = {} of String => WatchSub
+    @@watches = fresh
+    fresh
+  end
+
+  # The rows a window's page shows, as the page draws them: newest first, the agents' group last,
+  # those matching text when it is not empty, at most ROWS_MAX of them. Each row counts by its
+  # encoded JSON size, and the rows that do not fit within ROW_BUDGET are left out, so a reply is
+  # trimmed rather than refused.
+  pub def self.snapshot(private_view : Bool, text : String, now : Int64) : Any
+    rows = visible(private_view, text)
+    list = [] of Any
+    bytes = 2
+    rows.each do |d|
+      break if list.size >= ROWS_MAX
+      row = Any.new(row_of(d, private_view, now))
+      cost = row.to_json.bytesize + 1
+      break if bytes + cost > ROW_BUDGET
+      bytes += cost
+      list << row
+    end
+    wrapped = {} of String => Any
+    wrapped["rows"] = Any.new(list)
+    wrapped["total"] = Any.new(rows.size.to_i64)
+    wrapped["private"] = Any.new(private_view)
+    Any.new(wrapped)
+  end
+
+  def self.visible(private_view : Bool, text : String) : Array(Download)
+    list = @@list
+    return [] of Download if list.nil?
+    all = list.shown_in(private_view)
+    all = all + list.agent_rows unless private_view
+    ws = search_form(text.strip).split(' ').reject(&.empty?)
+    return all if ws.empty?
+    all.select do |d|
+      name = search_form(d.filename)
+      ws.all? { |w| name.includes?(w) || d.source_host.includes?(w) }
+    end
+  end
+
+  # One row: its id, name, tile, state word, the line under the name, the progress in thousandths
+  # (-1 when no bar), the day it belongs to, the notes, and the buttons and menu items it offers.
+  def self.row_of(d : Download, private_view : Bool, now : Int64) : Hash(String, Any)
+    row = {} of String => Any
+    row["id"] = Any.new(d.id.to_i64)
+    row["name"] = Any.new(d.filename)
+    row["tile"] = Any.new(tile_text(d.filename))
+    row["state"] = Any.new(state_word(d))
+    row["line"] = Any.new(sub_text(d, now, true))
+    row["progress"] = Any.new(progress_of(d))
+    row["agent"] = Any.new(d.agent?)
+    shown_day = d.end_time > 0 ? d.end_time : d.start_time
+    row["day"] = Any.new(d.agent? ? -1_i64 : day_index(shown_day))
+    row["day_text"] = Any.new(d.agent? ? "" : day_label(shown_day, now))
+    warned = warn_shows(d, now)
+    row["warn"] = Any.new(warned)
+    row["note"] = Any.new(note_of(d, warned))
+    row["secure"] = Any.new(!(warned && d.insecure?))
+    row["buttons"] = Any.new(names_of(buttons_of(d, warned)))
+    row["menu"] = Any.new(menu_of(d, warned))
+    row
+  end
+
+  def self.state_word(d : Download) : String
+    case d.state
+    when DlState::InProgress then d.waiting ? "waiting" : "going"
+    when DlState::Paused then "paused"
+    when DlState::Interrupted then "interrupted"
+    when DlState::Complete then d.exists ? "done" : "moved"
+    when DlState::Cancelled then "cancelled"
+    else "failed"
+    end
+  end
+
+  def self.progress_of(d : Download) : Int64
+    return -1_i64 unless d.state == DlState::InProgress || d.state == DlState::Paused
+    return -1_i64 if d.waiting || d.total_bytes <= 0
+    got = d.bytes_received > d.total_bytes ? d.total_bytes : d.bytes_received
+    got * 1000_i64 // d.total_bytes
+  end
+
+  # Whether a row's warning shows: a risky file always (its first showing starts the hold), an
+  # agent's once its Open has been asked.
+  def self.warn_shows(d : Download, now : Int64) : Bool
+    return false unless d.warn_on_open?
+    if d.agent?
+      return warned_at(d.id) != nil
+    end
+    remember_warn(d.id, now)
+    true
+  end
+
+  def self.note_of(d : Download, warned : Bool) : String
+    line = trouble_line(d)
+    return line if !line.empty? && !(d.marked && warned)
+    return d.retry_note unless d.retry_note.empty?
+    warned ? RISKY_LINE : ""
+  end
+
+  def self.buttons_of(d : Download, warned : Bool) : Array(String)
+    out = [] of String
+    case d.state
+    when DlState::InProgress
+      d.waiting ? (out << "review") : (out << "pause" << "cancel")
+    when DlState::Paused, DlState::Interrupted
+      out << "resume" << "cancel"
+    when DlState::Complete
+      if !d.exists
+        d.in_bin? ? (out << "undo_bin") : (out << "retry" if d.retryable?)
+      elsif !d.marked
+        out << "show"
+      elsif warned
+        out << "show" << "run_anyway"
+      else
+        out << "open" << "show"
+      end
+    else
+      out << "retry" if d.retryable?
+    end
+    out
+  end
+
+  # The groups of the row's menu: each item with its action and its words.
+  def self.menu_of(d : Download, warned : Bool) : Array(Any)
+    download_menu(d, warned).map do |group|
+      Any.new(group.map do |name|
+        item = {} of String => Any
+        item["act"] = Any.new(name)
+        item["label"] = Any.new(download_label(name))
+        Any.new(item)
+      end)
+    end
+  end
+
+  def self.names_of(list : Array(String)) : Array(Any)
+    out = [] of Any
+    list.each { |n| out << Any.new(n) }
+    out
+  end
+
+  def self.owns?(d : Download, private_view : Bool) : Bool
+    return !private_view if d.agent?
+    d.private? == private_view
+  end
+
+  # When a row's risky line first showed, from its first snapshot or its first Open.
+  def self.remember_warn(id : Int32, now : Int64) : Nil
+    table = warned_table
+    table[id] = now unless table.has_key?(id)
+    nil
+  end
+
+  def self.warned_at(id : Int32) : Int64?
+    warned_table[id]?
+  end
+
+  def self.warned_table : Hash(Int32, Int64)
+    t = @@warned
+    return t unless t.nil?
+    fresh = {} of Int32 => Int64
+    @@warned = fresh
+    fresh
+  end
+
+  def self.warn_data : Any
+    wrapped = {} of String => Any
+    wrapped["warn"] = Any.new(true)
+    Any.new(wrapped)
+  end
+
+  pub def self.empty_data : Any
+    Any.new({} of String => Any)
+  end
+
+  def self.text_of(h : Hash(String, Any), key : String) : String?
+    v = h[key]?
+    v ? v.as_s? : nil
+  end
+end

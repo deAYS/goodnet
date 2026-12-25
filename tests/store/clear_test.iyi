@@ -1,0 +1,365 @@
+# Clearing a range of time from the history file: with visits 30 minutes, 3 hours, 3 days and 30
+# days ago, "last hour" removes only the first, "last day" the first two, "last 7 days" three, "all
+# time" every visit, address and typed count; an address with visits in and out of the range
+# keeps the outer ones and its frecency is recomputed; .bak and .bad are gone after; the downloads
+# rows follow the same range, and what is cleared stays gone after a reopen; the store answers
+# queries during the clear; clearing only the downloads leaves the visits; the counts of what was
+# removed come from the rewrite itself (a visit written meanwhile does not change them); a clear
+# queued behind a running compaction still runs when the store is closed, and one that a close cuts
+# short is made at the next open, before anything is read; a clear can wait for the store to open;
+# the line that says what was removed; a clear or a removal with a full disk reports a failure; a
+# clear a quit finished is not made again; a marker takes nothing visited after it was written,
+# whatever end it holds, and an empty one takes nothing. Prints `clear ok` and exits 0, or the
+# reason and 1.
+
+module tests/store/clear_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/time::{Time}
+import src/store/clearing::{Range, ClearChoice, Cleared, range_start, range_label, cleared_line, grouped, END_OF_TIME, NOT_TOUCHED}
+import src/store/history_store::{HistoryStore, QueryMode, Transition}
+import tests/support/store_seams::{test_clock, test_stall, test_abandon, test_disk_full}
+import tests/support/session_rig::{temp_folder, remove_folder}
+import tests/support/store_rig::{NOW, DAY, expect, wait, settle, open_in, ask, urls_of, folder_files, contains?, write_bytes, u32_at, le32}
+
+MIN = 60_000_i64
+HOUR = 3_600_000_i64
+ADDRESSES = ["https://a-hour.test/", "https://b-day.test/", "https://c-week.test/", "https://d-old.test/"]
+AGES = [30_i64 * MIN, 3_i64 * HOUR, 3_i64 * DAY, 30_i64 * DAY]
+MIXED = "https://mixed.test/"
+
+def open_at(dir : String) : HistoryStore
+  test_clock(NOW)
+  store = HistoryStore.new(dir)
+  store.clock = -> { NOW }
+  open_in(store)
+  store
+end
+
+# Four addresses with a visit each, a download row began with each, and an address with a typed
+# visit 30 minutes ago and a link visit 30 days ago.
+def populate(dir : String) : HistoryStore
+  store = open_at(dir)
+  ADDRESSES.each_with_index do |u, i|
+    store.visit(u, "Page #{i}", NOW - AGES[i], Transition::Link)
+    store.download(i + 1, NOW - AGES[i], text_row("file-#{i}"))
+  end
+  store.visit(MIXED, "Mixed", NOW - 30_i64 * DAY, Transition::Link)
+  store.visit(MIXED, "Mixed", NOW - 30_i64 * MIN, Transition::Typed)
+  expect(wait { store.stats.visits == 6 && store.stats.downloads == 4 }, "the rows were not written: #{store.stats.visits} visits, #{store.stats.downloads} downloads")
+  store
+end
+
+def text_row(text : String) : Array(UInt8)
+  found = [] of UInt8
+  text.each_char { |c| found << c.ord.to_u8 }
+  found
+end
+
+def clear(store : HistoryStore, range : Range, visits : Bool = true, downloads : Bool = true) : Nil
+  done = [] of Bool
+  store.clear_range(range_start(range, NOW), END_OF_TIME, visits, downloads) { |ok, _v, _a, _d| done << ok; nil }
+  expect(wait { !done.empty? } && done[0], "the clear of #{range_label(range)} failed")
+end
+
+def check_range(range : Range, gone : Array(Int32), downloads_left : Int32) : Nil
+  dir = temp_folder("clear-#{range}")
+  store = populate(dir)
+  File.write(File.join(dir, "history.log.bad"), "damaged https://a-hour.test/")
+  File.write(File.join(dir, "history.log.bak"), "old https://a-hour.test/")
+  clear(store, range)
+  seen = urls_of(ask(store, "", QueryMode::Recent))
+  ADDRESSES.each_with_index do |u, i|
+    expect(seen.includes?(u) != gone.includes?(i), "#{range_label(range)}: #{u} #{seen.includes?(u) ? "is still there" : "is gone"}")
+  end
+  s = store.stats
+  expect(s.downloads == downloads_left, "#{range_label(range)}: #{s.downloads} downloads are left, wanted #{downloads_left}")
+  expect(!File.exists?(File.join(dir, "history.log.bad")) && !File.exists?(File.join(dir, "history.log.bak")), "#{range_label(range)}: .bak or .bad is left: #{Dir.children(dir)}")
+  store.close
+  again = open_at(dir)
+  expect(again.stats.downloads == downloads_left, "a reopen has #{again.stats.downloads} downloads")
+  expect(urls_of(ask(again, "", QueryMode::Recent)) == seen, "a reopen has other addresses than the store had")
+  again.close
+  remove_folder(dir)
+  puts "#{range_label(range)}: removed addresses #{gone}, #{downloads_left} downloads left"
+end
+
+def check_all : Nil
+  dir = temp_folder("clear-all")
+  store = populate(dir)
+  clear(store, Range::All)
+  s = store.stats
+  expect(s.urls == 0 && s.visits == 0 && s.downloads == 0, "all time left #{s.urls} addresses, #{s.visits} visits, #{s.downloads} downloads")
+  expect(ask(store, "", QueryMode::Recent).rows.empty?, "all time left a row")
+  store.close
+  folder_files(dir).each do |name, bytes|
+    expect(!contains?(bytes, "a-hour") && !contains?(bytes, "mixed.test") && !contains?(bytes, "Page 2") && !contains?(bytes, "file-1"), "#{name} still holds a cleared address or row")
+  end
+  puts "all time: no address, visit, typed count or download row in any file"
+  remove_folder(dir)
+end
+
+# The address with a visit in the range and one out of it keeps the outer one, with its counts and
+# frecency worked again.
+def check_mixed : Nil
+  dir = temp_folder("clear-mixed")
+  store = populate(dir)
+  before = ask(store, "mixed", QueryMode::Recent).rows
+  expect(before.size == 1 && before[0].visits == 2 && before[0].typed == 1, "the mixed address before: #{before.map { |r| {r.visits, r.typed} }}")
+  clear(store, Range::Hour)
+  after = ask(store, "mixed", QueryMode::Recent).rows
+  expect(after.size == 1 && after[0].visits == 1 && after[0].typed == 0, "the mixed address after: #{after.map { |r| {r.visits, r.typed} }}")
+  expect(after[0].frecency < before[0].frecency, "its frecency did not fall: #{before[0].frecency} then #{after[0].frecency}")
+  expect(after[0].last_visit_ms == (NOW - 30_i64 * DAY) // 1000 * 1000, "its last visit is #{after[0].last_visit_ms}")
+  store.close
+  remove_folder(dir)
+  puts "an address in and out of the range keeps its outer visit, counts and frecency worked again"
+end
+
+def check_downloads_only : Nil
+  dir = temp_folder("clear-dl")
+  store = populate(dir)
+  clear(store, Range::All, visits: false, downloads: true)
+  s = store.stats
+  expect(s.downloads == 0 && s.visits == 6 && s.urls == 5, "downloads only: #{s.downloads} downloads, #{s.visits} visits, #{s.urls} addresses")
+  clear(store, Range::All, visits: true, downloads: false)
+  expect(store.stats.visits == 0, "history only left visits")
+  store.close
+  remove_folder(dir)
+  puts "the downloads and the history clear apart"
+end
+
+def check_queries_during : Nil
+  dir = temp_folder("clear-queries")
+  store = populate(dir)
+  test_stall(300)
+  done = [] of Bool
+  store.clear_range(range_start(Range::Day, NOW), END_OF_TIME, true, true) { |ok, _v, _a, _d| done << ok; nil }
+  asked = 0
+  while done.empty?
+    a = ask(store, "page")
+    expect(a.calls == 1, "a query during the clear did not answer")
+    asked += 1
+    settle(5)
+  end
+  test_stall(0)
+  expect(done[0] && asked > 0, "the clear did not end well")
+  store.close
+  remove_folder(dir)
+  puts "queries during the clear answered: #{asked}"
+end
+
+# What the rewrite took out is counted by the rewrite: a visit written while it runs is not
+# part of it.
+def check_counts : Nil
+  dir = temp_folder("clear-counts")
+  store = populate(dir)
+  test_stall(400)
+  got = [] of Int32
+  ended = [] of Bool
+  store.clear_range(range_start(Range::Hour, NOW), END_OF_TIME, true, true) do |ok, visits, addresses, downloads|
+    got << visits << addresses << downloads
+    ended << ok
+    nil
+  end
+  # The rewrite has taken what it removes once its new file is there: a visit after that is not in it.
+  expect(wait { File.exists?(File.join(dir, "history.log.new")) }, "the rewrite did not start: #{Dir.children(dir)}")
+  store.visit("https://meanwhile.test/", "Meanwhile", NOW - MIN, Transition::Link)
+  expect(wait { !ended.empty? } && ended[0], "the clear did not end well")
+  test_stall(0)
+  expect(got == [2, 1, 1], "the counts are #{got}, wanted 2 visits, 1 address and 1 download")
+  expect(wait { store.stats.visits == 5 }, "the store has #{store.stats.visits} visits after the clear and a visit meanwhile")
+  store.close
+  remove_folder(dir)
+  puts "the counts come from the rewrite: #{got}"
+end
+
+# A scheduled compaction is running and a clear waits behind it when the store is closed: the
+# clear still runs, so what it should remove is not on disk.
+def check_quit_behind_compaction : Nil
+  dir = temp_folder("clear-quit")
+  store = populate(dir)
+  test_stall(600)
+  store.compact(0_i64, 0_i64, 0_i64, true, false, false, 0) { |_ok| nil }
+  store.clear_range(range_start(Range::All, NOW), END_OF_TIME, true, true) { |_ok, _v, _a, _d| nil }
+  store.close(5000)
+  test_stall(0)
+  again = open_at(dir)
+  expect(again.stats.urls == 0 && again.stats.visits == 0 && again.stats.downloads == 0, "after the quit the store has #{again.stats.urls} addresses, #{again.stats.visits} visits, #{again.stats.downloads} downloads")
+  again.close
+  folder_files(dir).each do |name, bytes|
+    expect(!contains?(bytes, "a-hour") && !contains?(bytes, "mixed.test") && !contains?(bytes, "file-1"), "#{name} still holds a cleared address or row")
+  end
+  remove_folder(dir)
+  puts "a clear queued behind a compaction runs when the store is closed"
+end
+
+# A clear that the quit cannot finish in time is kept as a marker and made when the store
+# opens again, before any query is answered.
+def check_marker : Nil
+  dir = temp_folder("clear-marker")
+  store = populate(dir)
+  test_stall(6000)
+  store.clear_range(range_start(Range::All, NOW), END_OF_TIME, true, true) { |_ok, _v, _a, _d| nil }
+  settle(200)
+  store.close(8000)
+  test_stall(0)
+  marker = File.join(dir, "history.log.clear")
+  expect(File.exists?(marker), "no marker was left for the clear the quit cut short: #{Dir.children(dir)}")
+  expect(folder_files(dir).any? { |_n, bytes| contains?(bytes, "a-hour") }, "the clear was done after all, so the marker proves nothing")
+  kept = folder_files(dir)["history.log.clear"]
+  expect(!contains?(kept, "test"), "the marker holds an address")
+  ends = u32_at(kept, 8).to_i64 | (u32_at(kept, 12).to_i64 << 32)
+  expect(ends == NOW, "the marker's range ends at #{ends}, not when it was written")
+  again = open_at(dir)
+  expect(again.stats.urls == 0 && again.stats.visits == 0 && again.stats.downloads == 0, "the next open has #{again.stats.urls} addresses, #{again.stats.visits} visits, #{again.stats.downloads} downloads")
+  expect(ask(again, "", QueryMode::Recent).rows.empty?, "a query was answered with a row")
+  expect(!File.exists?(marker), "the marker is left after it was made")
+  again.close
+  folder_files(dir).each do |name, bytes|
+    expect(!contains?(bytes, "a-hour") && !contains?(bytes, "mixed.test") && !contains?(bytes, "file-1"), "#{name} still holds a cleared address or row")
+  end
+  remove_folder(dir)
+  puts "a clear cut short by a quit is made at the next open"
+end
+
+# A marker with an end in the year 2100, as an older version writes it, clears what there was
+# when it was written and nothing later. An empty marker clears nothing and goes.
+def check_marker_end : Nil
+  dir = temp_folder("clear-marker-end")
+  store = open_at(dir)
+  written = Time.utc.to_unix_ms
+  store.visit("https://before.test/", "Before", written - HOUR, Transition::Link)
+  store.visit("https://after.test/", "After", written + HOUR, Transition::Link)
+  store.download(1, written - HOUR, text_row("file-before"))
+  store.download(2, written + HOUR, text_row("file-after"))
+  expect(wait { store.stats.visits == 2 && store.stats.downloads == 2 }, "the rows were not written: #{store.stats.visits} visits, #{store.stats.downloads} downloads")
+  store.close
+  marker = File.join(dir, "history.log.clear")
+  # From 0 to END_OF_TIME; the visits (4), the backups (8) and the downloads (16).
+  write_bytes(marker, le32(0_u32) + le32(0_u32) + le32((END_OF_TIME & 0xFFFFFFFF_i64).to_u32) + le32((END_OF_TIME >> 32).to_u32) + le32(28_u32))
+  again = open_at(dir)
+  seen = urls_of(ask(again, "", QueryMode::Recent))
+  expect(!seen.includes?("https://before.test/"), "the marker's clear was not made")
+  expect(seen == ["https://after.test/"], "the marker took what was visited after it was written: #{seen} is left")
+  expect(again.stats.downloads == 1, "the marker left #{again.stats.downloads} downloads, wanted the later one")
+  expect(!File.exists?(marker), "the marker is left after its clear was made")
+  again.close
+  write_bytes(marker, [] of UInt8)
+  last = open_at(dir)
+  expect(last.stats.visits == 1 && last.stats.downloads == 1, "an empty marker left #{last.stats.visits} visits and #{last.stats.downloads} downloads")
+  expect(!File.exists?(marker), "an empty marker is left")
+  last.close
+  remove_folder(dir)
+  puts "a marker takes nothing visited after it was written, and an empty one nothing"
+end
+
+# Whether the file is there with this many bytes. Only its attributes are asked for, so the store
+# can write it meanwhile.
+def bytes_long?(path : String, bytes : Int64) : Bool
+  info = File.info?(path)
+  return false if info.nil?
+  info.size == bytes
+end
+
+# A clear that a quit finished is not listed in the marker of the next one the quit cuts short:
+# the marker then holds only the clear left, and the next open does not make the first again.
+def check_marker_left : Nil
+  dir = temp_folder("clear-marker-left")
+  store = populate(dir)
+  # Two stalls of 400 ms fit in the quit's time for clears, so the second one reaches its abandon.
+  test_stall(400)
+  store.compact(0_i64, 0_i64, 0_i64, true, false, false, 0) { |_ok| nil }
+  store.clear_range(range_start(Range::All, NOW), END_OF_TIME, true, true) { |_ok, _v, _a, _d| nil }
+  store.clear_range(0_i64, NOW - 10_i64 * DAY, true, false) { |_ok, _v, _a, _d| nil }
+  store.close(0)
+  marker = File.join(dir, "history.log.clear")
+  expect(wait { bytes_long?(marker, 20_i64) }, "the marker does not drop the first clear once it is done: #{Dir.children(dir)}")
+  test_abandon(3)
+  settle(1200)
+  expect(test_abandon(0) == 0, "the second clear was not cut short")
+  test_stall(0)
+  expect(folder_files(dir)["history.log.clear"].size == 20, "the marker does not hold only the clear left")
+  again = open_at(dir)
+  expect(again.stats.urls == 0 && again.stats.visits == 0 && again.stats.downloads == 0, "the next open has #{again.stats.urls} addresses, #{again.stats.visits} visits, #{again.stats.downloads} downloads")
+  expect(!File.exists?(marker), "the marker is left after the clears were made")
+  again.close
+  remove_folder(dir)
+  puts "a clear quit cut short after an earlier one is done: the marker holds only the one left"
+end
+
+# A clear or a removal that nothing could be written for reports a failure: the disk was full
+# for the visit, so the file holds no later write.
+def check_unwritten : Nil
+  dir = temp_folder("clear-unwritten")
+  store = populate(dir)
+  test_disk_full(true)
+  store.visit("https://full.test/", "Full", NOW, Transition::Link)
+  expect(wait { store.stats.visits == 7 }, "the visit was not kept in memory")
+  done = [] of Bool
+  store.clear_range(range_start(Range::All, NOW), END_OF_TIME, true, true) { |ok, _v, _a, _d| done << ok; nil }
+  expect(wait { !done.empty? } && !done[0], "a clear that wrote nothing reported success")
+  removed = [] of Bool
+  store.remove("https://a-hour.test/") { |ok| removed << ok; nil }
+  expect(wait { !removed.empty? } && !removed[0], "a removal that wrote nothing reported success")
+  test_disk_full(false)
+  store.close
+  remove_folder(dir)
+  puts "a clear and a removal with nothing written report a failure"
+end
+
+# A clear asked for before the store has opened waits for it.
+def check_after_open : Nil
+  dir = temp_folder("clear-after-open")
+  test_clock(NOW)
+  store = HistoryStore.new(dir)
+  seen = [] of Bool
+  store.after_open { |open| seen << open; nil }
+  expect(seen.empty?, "after_open ran before the store opened")
+  open_in(store)
+  expect(seen == [true], "after_open gave #{seen} when the store opened")
+  late = [] of Bool
+  store.after_open { |open| late << open; nil }
+  expect(late == [true], "after_open gave #{late} for an open store")
+  store.close
+  none = [] of Bool
+  HistoryStore.new("").after_open { |open| none << open; nil }
+  expect(none == [false], "after_open gave #{none} for a store with no folder")
+  remove_folder(dir)
+  puts "after_open runs once the store has opened"
+end
+
+def check_line : Nil
+  all = ClearChoice.new(Range::All, true, true, true, true, true)
+  expect(cleared_line(Cleared.new(1204, 90, 12, 8), ClearChoice.new(Range::All, true, true, true, false, false)) == "Removed 1,204 visits, 12 downloads from the list and 8 closed tabs.", "the line: #{cleared_line(Cleared.new(1204, 90, 12, 8), ClearChoice.new(Range::All, true, true, true, false, false))}")
+  expect(cleared_line(Cleared.new(1, 1, 1, 1), ClearChoice.new(Range::Day, true, false, false, false, false)) == "Removed 1 visit.", "one visit: #{cleared_line(Cleared.new(1, 1, 1, 1), ClearChoice.new(Range::Day, true, false, false, false, false))}")
+  expect(cleared_line(Cleared.new(0, 0, 0, 0), all) == "Removed 0 visits, 0 downloads from the list, 0 closed tabs, cookies and site data and cached files.", "all five: #{cleared_line(Cleared.new(0, 0, 0, 0), all)}")
+  expect(cleared_line(Cleared.new(5, 0, 0, 0), ClearChoice.new(Range::Hour, false, false, false, true, false)) == "Removed cookies and site data.", "cookies alone")
+  keys = ClearChoice.new(Range::All, false, false, false, false, false, passwords: true, forms: true)
+  expect(!keys.nothing? && cleared_line(Cleared.new(5, 0, 0, 0), keys) == "Removed what you typed in forms and saved passwords.", "forms and passwords: #{cleared_line(Cleared.new(5, 0, 0, 0), keys)}")
+  expect(!all.passwords && !all.forms && !ClearChoice.standard(Range::All).passwords && !ClearChoice.standard(Range::All).forms, "passwords or forms are cleared unasked")
+  expect(grouped(0) == "0" && grouped(999) == "999" && grouped(1000) == "1,000" && grouped(1234567) == "1,234,567", "grouped")
+  expect(range_start(Range::All, NOW) == 0_i64 && range_start(Range::Hour, NOW) == NOW - HOUR && range_start(Range::Day, NOW) == NOW - DAY && range_start(Range::Week, NOW) == NOW - 7_i64 * DAY, "range starts")
+  expect(NOT_TOUCHED.includes?("bookmarks") && !NOT_TOUCHED.includes?("passwords") && NOT_TOUCHED.includes?("open tabs"), "what it does not touch")
+  puts "the line says what was removed"
+end
+
+check_range(Range::Hour, [0], 3)
+check_range(Range::Day, [0, 1], 2)
+check_range(Range::Week, [0, 1, 2], 1)
+check_range(Range::All, [0, 1, 2, 3], 0)
+check_all
+check_mixed
+check_downloads_only
+check_queries_during
+check_counts
+check_quit_behind_compaction
+check_marker
+check_marker_end
+check_marker_left
+check_unwritten
+check_after_open
+check_line
+test_clock(0_i64)
+puts "clear ok"

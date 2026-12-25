@@ -1,0 +1,156 @@
+# Extension memory and processes: a test extension's worker process is listed in its
+# memory reading; turning it off stops the process within 2 s and the reading falls back to no worker; turning it
+# on again brings the worker back; removing it frees its folder, its package, its index entry and its process. Then
+# five test extensions with no tabs: the browser's private bytes are printed, with no gate, and asserted only
+# against a sanity ceiling (10 times five of the 131 MB measured for one). Test extensions are built in the
+# test's temp folder (no network). Prints the figures and `extension memory ok`, and exits 0, or the reason and 1.
+
+module tests/extensions/memory_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import github.com/tuntii/kilim
+import src/app/native::{tick_ms}
+import src/app/extensions_host::{ExtensionsHost}
+import src/app/process_memory::{private_bytes}
+import src/extensions/store::{ExtensionStore}
+import src/extensions/index::{ExtRecord}
+import src/extensions/memory_share::{ExtMemory}
+import src/web/shim::{hwnd_of}
+import src/web/web_view::{WebEnv, WebView}
+import tests/support/extension_rig::{make_env, developer_id, record_of, StepQueue}
+import tests/support/mark_extension::{package_marked, add_folder, loaded}
+import tests/support/session_rig::{temp_folder, remove_folder}
+import tests/support/store_rig::{expect, wait}
+
+# Measured: 98 to 131 MB per loaded extension; the sanity ceiling is ten times five of them.
+MB = 1024_u64 * 1024_u64
+FIVE_CEILING = 10_u64 * 5_u64 * 131_u64 * MB
+# The rule: a turned-off extension's processes exit within this many milliseconds.
+EXIT_MS = 2000
+VERSION = "1.0.0"
+
+# One reading of the extension's memory: its worker's process and bytes, or nil when the reading has no entry.
+def reading(host : ExtensionsHost, queue : StepQueue, id : String) : ExtMemory?
+  got = [] of Hash(String, ExtMemory)
+  host.read_memory { |h| got << h; nil }
+  expect(wait(20000) { queue.run_due; !got.empty? }, "the memory reading did not answer")
+  got[0][id]?
+end
+
+# The engine's process IDs of the environment, now.
+def pids(env : WebEnv, queue : StepQueue) : Array(Int32)
+  got = [] of Array(Int32)
+  expect(env.process_infos { |list, hr| got << list; nil }, "the process list is not available")
+  expect(wait(20000) { queue.run_due; !got.empty? }, "the process list did not answer")
+  got[0]
+end
+
+# The private bytes of every process of the environment, now.
+def browser_bytes(env : WebEnv, queue : StepQueue) : UInt64
+  total = 0_u64
+  pids(env, queue).each { |pid| total += private_bytes(pid.to_u32) || 0_u64 }
+  total
+end
+
+# Waits until the worker of id has a process; the reading it had.
+def worker_up(host : ExtensionsHost, queue : StepQueue, id : String) : ExtMemory
+  found = [] of ExtMemory
+  expect(wait(60000) { queue.run_due; m = reading(host, queue, id); found << m if m && m.pid > 0; !found.empty? }, "the worker of #{id} did not start")
+  found[0]
+end
+
+# Waits until none of pids is still listed, within ms milliseconds; true when they are gone.
+def gone_within(env : WebEnv, queue : StepQueue, pid : Int32, ms : Int32) : Bool
+  wait(ms) { queue.run_due; !pids(env, queue).includes?(pid) }
+end
+
+def main : Int32
+  dir = temp_folder("ext-memory")
+  root = File.join(dir, "extensions")
+  id = developer_id(0)
+  made = ExtensionStore.new(root).install_bytes(package_marked(0, "Memory", VERSION), id)
+  expect(made.is_a?(ExtRecord), "the test package is refused: #{made}")
+
+  env = make_env(File.join(dir, "profile"), true)
+  queue = StepQueue.new
+  host = ExtensionsHost.new(env, root, ->(ms : Int32, f : Proc(Nil)) { queue.later(ms, f); nil }, -> { tick_ms })
+  host.start
+  expect(wait(60000) { queue.run_due; host.finished? }, "the start did not finish")
+  expect(host.loaded == [id], "the start loaded #{host.loaded}: #{host.lines}")
+
+  # Its worker is listed in its reading, with the bytes it holds.
+  up = worker_up(host, queue, id)
+  puts "the worker runs in process #{up.pid}, holding #{up.bytes / MB} MB (#{up.state})"
+
+  # Turned off: the processes exit within 2 s and the reading has no worker.
+  off = [] of Bool
+  host.set_enabled(id, false) { |ok| off << ok; nil }
+  expect(wait(60000) { queue.run_due; !off.empty? }, "turning off did not answer")
+  expect(off == [true], "turning off said #{off}")
+  expect(gone_within(env, queue, up.pid, EXIT_MS), "the worker process #{up.pid} still runs #{EXIT_MS} ms after it was turned off")
+  after_off = reading(host, queue, id)
+  expect(after_off.nil? || after_off.as(ExtMemory).pid < 0, "the reading still has a worker after it was turned off")
+  puts "turning off stops the worker within #{EXIT_MS} ms; the reading falls back to no worker"
+
+  # Turned on again, the worker comes back.
+  on = [] of Bool
+  host.set_enabled(id, true) { |ok| on << ok; nil }
+  expect(wait(60000) { queue.run_due; !on.empty? }, "turning on did not answer")
+  expect(on == [true], "turning on said #{on}")
+  again = worker_up(host, queue, id)
+  puts "turning on starts the worker again in process #{again.pid}"
+
+  # Removed: the folder, the package, the index entry and the process are all gone.
+  removed = [] of Bool
+  host.remove_extension(id, ->(ok : Bool) { removed << ok; nil })
+  expect(wait(60000) { queue.run_due; !removed.empty? }, "the removal did not answer")
+  expect(removed == [true], "the removal said #{removed}")
+  expect(!Dir.exists?(File.join(root, id)), "the extension's folder is still there")
+  expect(!File.exists?(File.join(root, "packages", "#{id}-#{VERSION}.crx")), "the extension's package is still there")
+  expect(record_of(root, id).nil?, "the extension's index entry is still there")
+  expect(gone_within(env, queue, again.pid, EXIT_MS), "the worker process #{again.pid} still runs #{EXIT_MS} ms after the removal")
+  puts "removing it frees its folder, its package, its index entry and its process"
+  env.release
+
+  # Five test extensions with no tabs: the browser's private bytes, printed; asserted only against the sanity ceiling.
+  five_dir = temp_folder("ext-memory-five")
+  five_env = make_env(File.join(five_dir, "profile"), true)
+  five_queue = StepQueue.new
+  # The browser runs from its first view on, as in the app: a page is loaded before anything is measured.
+  pages = File.join(five_dir, "pages")
+  Dir.mkdir_p(pages)
+  File.write(File.join(pages, "page.html"), "<!doctype html><title>page</title><p>page</p>")
+  WebView.map_host("gn.test", pages)
+  win = Kilim.window("extension_memory_test", 900, 700, Kilim.column)
+  views = [] of WebView
+  WebView.create(five_env, hwnd_of(win)) do |v|
+    views << v if v
+    nil
+  end
+  expect(wait(20000) { !views.empty? }, "no view")
+  view = views[0]
+  expect(view.navigate("https://gn.test/page.html"), "the page did not start")
+  loaded(view, "the page")
+  base = browser_bytes(five_env, five_queue)
+  5.times do |i|
+    folder = File.join(five_dir, "five-#{i}")
+    Dir.mkdir_p(folder)
+    File.write(File.join(folder, "manifest.json"), "{\"manifest_version\":3,\"name\":\"Five #{i}\",\"version\":\"1.0.0\",\"background\":{\"service_worker\":\"background.js\"}}")
+    File.write(File.join(folder, "background.js"), "self.addEventListener('install', function () {});")
+    add_folder(five_env, folder)
+  end
+  # The five workers start on their own; the loop runs for a few seconds before they are read.
+  wait(5000) { five_queue.run_due; false }
+  with_five = browser_bytes(five_env, five_queue)
+  puts "the browser with no tabs: #{base / MB} MB with none, #{with_five / MB} MB with five test extensions (printed, no gate)"
+  expect(with_five < base + FIVE_CEILING, "the five extensions take #{(with_five - base) / MB} MB, over the sanity ceiling")
+  view.close
+  five_env.release
+  remove_folder(five_dir)
+  remove_folder(dir)
+  puts "extension memory ok"
+  0
+end
+
+exit main

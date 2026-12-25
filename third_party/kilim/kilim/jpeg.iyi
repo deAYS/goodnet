@@ -1,0 +1,600 @@
+# A baseline JPEG decoder in iyi alone, behind `Image.from_jpeg`. It reads
+# what baseline and extended sequential Huffman files hold: 8-bit samples,
+# one to four components, any sampling factors, interleaved or one-component
+# scans, restart markers. Progressive, lossless and arithmetic-coded files answer
+# nil, as does anything damaged. Colours are YCbCr, RGB, CMYK or YCCK, told apart as
+# libjpeg does.
+#
+# It follows libjpeg where that shows: the chroma is doubled with libjpeg's
+# "fancy" (triangle) filter and colours are converted with its fixed-point
+# factors, so a picture comes out within a step or two of libjpeg's. The
+# inverse DCT is a plain separable float one.
+
+module kilim/jpeg
+
+# Natural order of the coefficients, by their place in the zigzag.
+ZIGZAG = {
+   0,  1,  8, 16,  9,  2,  3, 10,
+  17, 24, 32, 25, 18, 11,  4,  5,
+  12, 19, 26, 33, 40, 48, 41, 34,
+  27, 20, 13,  6,  7, 14, 21, 28,
+  35, 42, 49, 56, 57, 50, 43, 36,
+  29, 22, 15, 23, 30, 37, 44, 51,
+  58, 59, 52, 45, 38, 31, 39, 46,
+  53, 60, 61, 54, 47, 55, 62, 63,
+}
+
+# COS[x * 8 + u] = C(u) cos((2x + 1) u pi / 16) / 2, C(0) = 1 / sqrt(2), else 1.
+COS = {
+  0.3535533906_f32, 0.4903926402_f32, 0.4619397663_f32, 0.4157348062_f32, 0.3535533906_f32, 0.2777851165_f32,
+  0.1913417162_f32, 0.0975451610_f32, 0.3535533906_f32, 0.4157348062_f32, 0.1913417162_f32, -0.0975451610_f32,
+  -0.3535533906_f32, -0.4903926402_f32, -0.4619397663_f32, -0.2777851165_f32, 0.3535533906_f32,
+  0.2777851165_f32, -0.1913417162_f32, -0.4903926402_f32, -0.3535533906_f32, 0.0975451610_f32,
+  0.4619397663_f32, 0.4157348062_f32, 0.3535533906_f32, 0.0975451610_f32, -0.4619397663_f32, -0.2777851165_f32,
+  0.3535533906_f32, 0.4157348062_f32, -0.1913417162_f32, -0.4903926402_f32, 0.3535533906_f32,
+  -0.0975451610_f32, -0.4619397663_f32, 0.2777851165_f32, 0.3535533906_f32, -0.4157348062_f32,
+  -0.1913417162_f32, 0.4903926402_f32, 0.3535533906_f32, -0.2777851165_f32, -0.1913417162_f32,
+  0.4903926402_f32, -0.3535533906_f32, -0.0975451610_f32, 0.4619397663_f32, -0.4157348062_f32,
+  0.3535533906_f32, -0.4157348062_f32, 0.1913417162_f32, 0.0975451610_f32, -0.3535533906_f32, 0.4903926402_f32,
+  -0.4619397663_f32, 0.2777851165_f32, 0.3535533906_f32, -0.4903926402_f32, 0.4619397663_f32,
+  -0.4157348062_f32, 0.3535533906_f32, -0.2777851165_f32, 0.1913417162_f32, -0.0975451610_f32,
+}
+
+# A decoded picture: width * height * 4 bytes of R, G, B, A (always 255).
+pub struct Picture
+  getter width : Int32
+  getter height : Int32
+  getter rgba : String
+
+  def initialize(@width : Int32, @height : Int32, @rgba : String)
+  end
+end
+
+# Whether *data* starts like a JPEG file.
+pub def jpeg?(data : String) : Bool
+  data.bytesize > 3 && data.byte_at(0) == 0xFF_u8 && data.byte_at(1) == 0xD8_u8 && data.byte_at(2) == 0xFF_u8
+end
+
+# The picture in *data*, or nil when it is not a JPEG this decoder reads.
+pub def decode(data : String) : Picture?
+  return nil unless jpeg?(data)
+  Decoder.new(data).run
+end
+
+# One Huffman table, as F.2.2.3 of the standard reads it: for each code
+# length, the largest code of that length and where its values start.
+class Huffman
+  def initialize(counts : Array(Int32), @values : Array(Int32))
+    @maxcode = Array(Int32).new(18, -1)
+    @valptr = Array(Int32).new(17, 0)
+    @mincode = Array(Int32).new(17, 0)
+    code = 0
+    k = 0
+    l = 1
+    while l <= 16
+      n = counts[l - 1]
+      if n > 0
+        @valptr[l] = k
+        @mincode[l] = code
+        code += n
+        k += n
+        @maxcode[l] = code - 1
+      end
+      code <<= 1
+      l += 1
+    end
+    @maxcode[17] = 0x7FFFFFFF
+  end
+
+  # The next value, or -1 when the bits make no code.
+  def decode(r : Bits) : Int32
+    code = r.bit
+    l = 1
+    while code > @maxcode[l]
+      code = (code << 1) | r.bit
+      l += 1
+      return -1 if l > 16
+    end
+    i = @valptr[l] + code - @mincode[l]
+    return -1 if i < 0 || i >= @values.size
+    @values[i]
+  end
+end
+
+# The entropy-coded bits of a scan: 0xFF00 is a 0xFF byte, a marker ends
+# them (zeros are read past it, as libjpeg does).
+class Bits
+  getter pos : Int32
+  getter marker : Int32 = 0
+
+  def initialize(@data : String, @pos : Int32)
+    @buf = 0
+    @count = 0
+  end
+
+  def bit : Int32
+    if @count == 0
+      @buf = next_byte
+      @count = 8
+    end
+    @count -= 1
+    (@buf >> @count) & 1
+  end
+
+  def bits(n : Int32) : Int32
+    v = 0
+    n.times { v = (v << 1) | bit }
+    v
+  end
+
+  # n bits as a signed coefficient (F.2.2.1, EXTEND).
+  def receive(n : Int32) : Int32
+    return 0 if n == 0
+    v = bits(n)
+    v < (1 << (n - 1)) ? v - (1 << n) + 1 : v
+  end
+
+  def next_byte : Int32
+    return 0 if @marker != 0 || @pos >= @data.bytesize
+    b = @data.byte_at(@pos).to_i32
+    @pos += 1
+    return b unless b == 0xFF
+    # Any number of FF bytes may stand before a marker. Before a 00 they are one FF of data,
+    # as libjpeg reads them.
+    while @pos < @data.bytesize && @data.byte_at(@pos) == 0xFF_u8
+      @pos += 1
+    end
+    b2 = @pos < @data.bytesize ? @data.byte_at(@pos).to_i32 : 0xD9
+    if b2 == 0
+      @pos += 1
+      return 0xFF
+    end
+    @marker = b2
+    @pos -= 1
+    0
+  end
+
+  # After a restart interval: past the RSTn marker, to a fresh byte.
+  def restart : Nil
+    @count = 0
+    @buf = 0
+    if @marker == 0
+      # Bits left in the last byte were padding; the marker comes next.
+      while @pos + 1 < @data.bytesize && !(@data.byte_at(@pos) == 0xFF_u8 && @data.byte_at(@pos + 1) != 0_u8 && @data.byte_at(@pos + 1) != 0xFF_u8)
+        @pos += 1
+      end
+      @marker = @pos + 1 < @data.bytesize ? @data.byte_at(@pos + 1).to_i32 : 0
+    end
+    if @marker >= 0xD0 && @marker <= 0xD7
+      @pos += 2
+      @marker = 0
+    end
+  end
+
+  # Where the next marker is, once the scan has ended.
+  def finish : Int32
+    while @pos + 1 < @data.bytesize && !(@data.byte_at(@pos) == 0xFF_u8 && @data.byte_at(@pos + 1) != 0_u8 &&
+          !(@data.byte_at(@pos + 1) >= 0xD0_u8 && @data.byte_at(@pos + 1) <= 0xD7_u8))
+      @pos += 1
+    end
+    @pos
+  end
+end
+
+# One colour component: its sampling, its quantization table and the plane
+# of samples it decodes into, whole blocks of 8x8.
+class Component
+  getter id : Int32
+  getter h : Int32
+  getter v : Int32
+  getter tq : Int32
+  property td : Int32 = 0
+  property ta : Int32 = 0
+  property pred : Int32 = 0
+  property plane : Array(UInt8) = [] of UInt8
+  property stride : Int32 = 0
+  property bw : Int32 = 0
+  property bh : Int32 = 0
+
+  def initialize(@id : Int32, @h : Int32, @v : Int32, @tq : Int32)
+  end
+end
+
+class Decoder
+  def initialize(@data : String)
+    @pos = 2
+    @quant = Array(Array(Int32)).new(4) { Array(Int32).new(64, 1) }
+    @dc = Array(Huffman?).new(4, nil)
+    @ac = Array(Huffman?).new(4, nil)
+    @comps = [] of Component
+    @width = 0
+    @height = 0
+    @hmax = 1
+    @vmax = 1
+    @mcux = 0
+    @mcuy = 0
+    @restart = 0
+    # A JFIF header, and the colour transform an Adobe marker names; -1: no marker.
+    @jfif = false
+    @adobe = -1
+    @block = Array(Int32).new(64, 0)
+    @tmp = Array(Float32).new(64, 0_f32)
+  end
+
+  # 0 past the end: a cut segment reads as zeros, which the checks after it refuse.
+  def byte(at : Int32) : Int32
+    at < @data.bytesize ? @data.byte_at(at).to_i32 : 0
+  end
+
+  def word(at : Int32) : Int32
+    (byte(at) << 8) | byte(at + 1)
+  end
+
+  # Whether the segment at *at* starts with *name*.
+  def named?(at : Int32, name : String) : Bool
+    name.bytesize.times { |i| return false unless byte(at + i) == name.byte_at(i) }
+    true
+  end
+
+  def run : Picture?
+    n = @data.bytesize
+    while @pos + 4 <= n
+      return nil unless byte(@pos) == 0xFF
+      m = byte(@pos + 1)
+      if m == 0xFF
+        @pos += 1
+        next
+      end
+      if m == 0xD9 || (m >= 0xD0 && m <= 0xD7) || m == 0x01
+        break if m == 0xD9
+        @pos += 2
+        next
+      end
+      len = word(@pos + 2)
+      body = @pos + 4
+      stop = @pos + 2 + len
+      return nil if len < 2 || stop > n
+      case m
+      when 0xC0, 0xC1
+        return nil unless frame(body)
+      when 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF
+        return nil # progressive, lossless, hierarchical or arithmetic
+      when 0xC4
+        return nil unless huffman(body, stop)
+      when 0xDB
+        return nil unless quant(body, stop)
+      when 0xDD
+        @restart = word(body)
+      when 0xE0
+        @jfif = true if named?(body, "JFIF")
+      when 0xEE
+        @adobe = byte(body + 11) if len >= 14 && named?(body, "Adobe")
+      when 0xDA
+        after = scan(body)
+        return nil if after < 0
+        @pos = after
+        next
+      end
+      @pos = stop
+    end
+    return nil if @comps.empty? || @width == 0
+    picture
+  end
+
+  def frame(at : Int32) : Bool
+    # A second frame header would add components sized for another picture.
+    return false unless @comps.empty? && byte(at) == 8
+    @height = word(at + 1)
+    @width = word(at + 3)
+    nc = byte(at + 5)
+    return false if @width == 0 || @height == 0 || nc < 1 || nc > 4 || @width > 8192 || @height > 8192
+    nc.times do |i|
+      p = at + 6 + i * 3
+      hv = byte(p + 1)
+      h = hv >> 4
+      v = hv & 15
+      return false if h < 1 || h > 4 || v < 1 || v > 4 || byte(p + 2) > 3
+      @comps << Component.new(byte(p), h, v, byte(p + 2))
+    end
+    @hmax = @comps.max_of(&.h)
+    @vmax = @comps.max_of(&.v)
+    # upsample scales by whole factors; 3:2 and the like would read past a plane.
+    return false if @comps.any? { |c| @hmax % c.h != 0 || @vmax % c.v != 0 }
+    @mcux = (@width + 8 * @hmax - 1) // (8 * @hmax)
+    @mcuy = (@height + 8 * @vmax - 1) // (8 * @vmax)
+    @comps.each do |c|
+      c.bw = @mcux * c.h
+      c.bh = @mcuy * c.v
+      c.stride = c.bw * 8
+      c.plane = Array(UInt8).new(c.stride * c.bh * 8, 0_u8)
+    end
+    true
+  end
+
+  def huffman(at : Int32, stop : Int32) : Bool
+    p = at
+    while p < stop
+      tc = byte(p) >> 4
+      th = byte(p) & 15
+      return false if tc > 1 || th > 3 || p + 17 > stop
+      counts = Array(Int32).new(16) { |i| byte(p + 1 + i) }
+      total = counts.sum
+      return false if p + 17 + total > stop
+      values = Array(Int32).new(total) { |i| byte(p + 17 + i) }
+      t = Huffman.new(counts, values)
+      if tc == 0
+        @dc[th] = t
+      else
+        @ac[th] = t
+      end
+      p += 17 + total
+    end
+    true
+  end
+
+  def quant(at : Int32, stop : Int32) : Bool
+    p = at
+    while p < stop
+      pq = byte(p) >> 4
+      tq = byte(p) & 15
+      return false if tq > 3
+      t = @quant[tq]
+      64.times do |i|
+        t[ZIGZAG[i]] = pq == 0 ? byte(p + 1 + i) : word(p + 1 + i * 2)
+      end
+      p += 1 + (pq == 0 ? 64 : 128)
+    end
+    true
+  end
+
+  # Decodes one scan; where the data after it starts, or -1.
+  def scan(at : Int32) : Int32
+    return -1 if @comps.empty?
+    ns = byte(at)
+    return -1 if ns < 1 || ns > 4
+    sc = [] of Component
+    ns.times do |i|
+      cid = byte(at + 1 + i * 2)
+      t = byte(at + 2 + i * 2)
+      c = @comps.find { |x| x.id == cid }
+      return -1 if c.nil?
+      c.td = t >> 4
+      c.ta = t & 15
+      return -1 if c.td > 3 || c.ta > 3 || @dc[c.td].nil? || @ac[c.ta].nil?
+      sc << c
+    end
+    r = Bits.new(@data, at + 1 + ns * 2 + 3)
+    @comps.each { |c| c.pred = 0 }
+    if ns == 1
+      c = sc[0]
+      # One component alone: its blocks in raster order over its own size.
+      bx = ((@width * c.h + @hmax - 1) // @hmax + 7) // 8
+      by = ((@height * c.v + @vmax - 1) // @vmax + 7) // 8
+      total = bx * by
+      i = 0
+      while i < total
+        return -1 unless block(r, c, (i % bx) * 8, (i // bx) * 8)
+        i += 1
+        restart(r, sc) if @restart > 0 && i % @restart == 0 && i < total
+      end
+    else
+      total = @mcux * @mcuy
+      i = 0
+      while i < total
+        mx = i % @mcux
+        my = i // @mcux
+        sc.each do |c|
+          c.v.times do |v|
+            c.h.times do |h|
+              return -1 unless block(r, c, (mx * c.h + h) * 8, (my * c.v + v) * 8)
+            end
+          end
+        end
+        i += 1
+        restart(r, sc) if @restart > 0 && i % @restart == 0 && i < total
+      end
+    end
+    r.finish
+  end
+
+  def restart(r : Bits, sc : Array(Component)) : Nil
+    r.restart
+    sc.each { |c| c.pred = 0 }
+  end
+
+  # One 8x8 block of component c, into its plane at (x, y).
+  def block(r : Bits, c : Component, x : Int32, y : Int32) : Bool
+    dc = @dc[c.td]
+    ac = @ac[c.ta]
+    return false if dc.nil? || ac.nil?
+    b = @block
+    64.times { |i| b[i] = 0 }
+    q = @quant[c.tq]
+    s = dc.decode(r)
+    return false if s < 0 || s > 11
+    c.pred += r.receive(s)
+    # An 8-bit picture's DC stays within 11 bits; a damaged one would overflow pred * q.
+    return false if c.pred > 2047 || c.pred < -2048
+    b[0] = c.pred * q[0]
+    k = 1
+    while k < 64
+      rs = ac.decode(r)
+      return false if rs < 0
+      run = rs >> 4
+      size = rs & 15
+      if size == 0
+        break unless run == 15
+        k += 16
+        next
+      end
+      k += run
+      return false if k > 63
+      z = ZIGZAG[k]
+      b[z] = r.receive(size) * q[z]
+      k += 1
+    end
+    idct(c, x, y)
+    true
+  end
+
+  # The block's samples: rows, then columns, of the 1-D inverse DCT.
+  def idct(c : Component, x0 : Int32, y0 : Int32) : Nil
+    b = @block
+    t = @tmp
+    # Rows: t[v * 8 + x] = sum over u of COS[x * 8 + u] * b[v * 8 + u].
+    8.times do |v|
+      row = v * 8
+      if b[row + 1] == 0 && b[row + 2] == 0 && b[row + 3] == 0 && b[row + 4] == 0 &&
+         b[row + 5] == 0 && b[row + 6] == 0 && b[row + 7] == 0
+        d = b[row].to_f32 * COS[0]
+        8.times { |x| t[row + x] = d }
+        next
+      end
+      8.times do |x|
+        s = 0_f32
+        8.times { |u| s += COS[x * 8 + u] * b[row + u].to_f32 }
+        t[row + x] = s
+      end
+    end
+    plane = c.plane
+    stride = c.stride
+    8.times do |x|
+      8.times do |y|
+        s = 0_f32
+        8.times { |v| s += COS[y * 8 + v] * t[v * 8 + x] }
+        # Clamped as a float: 16-bit tables can give sums past Int32, and to_i32 would panic.
+        s += 128.5_f32
+        s = 0_f32 if s < 0_f32
+        s = 255_f32 if s > 255_f32
+        plane[(y0 + y) * stride + x0 + x] = s.floor.to_i32.to_u8
+      end
+    end
+  end
+
+  # Whether the first three components are Y, Cb and Cr.
+  # shortcut: inks are taken as Adobe stores them, inverted, whatever the file says (as
+  # browsers and Pillow do), and no colour profile is read; add ICC if a print needs it.
+  def ycc? : Bool
+    return @adobe > 0 if @comps.size == 4
+    return true if @jfif
+    return @adobe != 0 if @adobe >= 0
+    @comps.map(&.id) != [0x52, 0x47, 0x42] # R, G, B
+  end
+
+  # Every component at full size, then RGB.
+  def picture : Picture
+    w = @width
+    h = @height
+    full = @comps.map { |c| upsample(c) }
+    dst = String.build(w * h * 4) do |io|
+      i = 0
+      n = w * h
+      if full.size >= 3
+        y = full[0]
+        cb = full[1]
+        cr = full[2]
+        ycc = ycc?
+        black = full[3]?
+        while i < n
+          if ycc
+            yy = y[i].to_i32
+            bx = cb[i].to_i32 - 128
+            rx = cr[i].to_i32 - 128
+            r = clamp(yy + ((91881 * rx + 32768) >> 16))
+            g = clamp(yy + ((-22554 * bx - 46802 * rx + 32768) >> 16))
+            b = clamp(yy + ((116130 * bx + 32768) >> 16))
+          else
+            r = y[i]
+            g = cb[i]
+            b = cr[i]
+          end
+          if black
+            # What each ink leaves of the light, times what black leaves. YCCK holds the inks
+            # themselves, CMYK what they leave.
+            k = black[i].to_i32
+            r = ((ycc ? 255 - r.to_i32 : r.to_i32) * k // 255).to_u8
+            g = ((ycc ? 255 - g.to_i32 : g.to_i32) * k // 255).to_u8
+            b = ((ycc ? 255 - b.to_i32 : b.to_i32) * k // 255).to_u8
+          end
+          io.write_byte(r)
+          io.write_byte(g)
+          io.write_byte(b)
+          io.write_byte(255_u8)
+          i += 1
+        end
+      else
+        g = full[0]
+        while i < n
+          v = g[i]
+          io.write_byte(v)
+          io.write_byte(v)
+          io.write_byte(v)
+          io.write_byte(255_u8)
+          i += 1
+        end
+      end
+    end
+    Picture.new(w, h, dst)
+  end
+
+  def clamp(v : Int32) : UInt8
+    return 0_u8 if v < 0
+    return 255_u8 if v > 255
+    v.to_u8
+  end
+
+  # Component c as w * h samples. Half-width (and half-height) chroma is
+  # doubled with libjpeg's triangle filter; any other ratio repeats samples.
+  def upsample(c : Component) : Array(UInt8)
+    w = @width
+    h = @height
+    sx = @hmax // c.h
+    sy = @vmax // c.v
+    src = c.plane
+    stride = c.stride
+    dst = Array(UInt8).new(w * h, 0_u8)
+    cw = (w + sx - 1) // sx
+    ch = (h + sy - 1) // sy
+    if sx == 1 && sy == 1
+      h.times do |y|
+        w.times { |x| dst[y * w + x] = src[y * stride + x] }
+      end
+    elsif sx == 2 && sy == 2 && cw > 1
+      sums = Array(Int32).new(cw, 0)
+      h.times do |y|
+        near = y // 2
+        far = y.even? ? near - 1 : near + 1
+        far = 0 if far < 0
+        far = ch - 1 if far > ch - 1
+        cw.times { |x| sums[x] = src[near * stride + x].to_i32 * 3 + src[far * stride + x].to_i32 }
+        row = y * w
+        cw.times do |x|
+          this = sums[x]
+          last = x > 0 ? sums[x - 1] : this
+          nxt = x < cw - 1 ? sums[x + 1] : this
+          left = x == 0 ? (this * 4 + 8) >> 4 : (this * 3 + last + 8) >> 4
+          right = x == cw - 1 ? (this * 4 + 7) >> 4 : (this * 3 + nxt + 7) >> 4
+          dst[row + 2 * x] = left.to_u8 if 2 * x < w
+          dst[row + 2 * x + 1] = right.to_u8 if 2 * x + 1 < w
+        end
+      end
+    elsif sx == 2 && sy == 1 && cw > 1
+      h.times do |y|
+        row = y * w
+        base = y * stride
+        cw.times do |x|
+          this = src[base + x].to_i32
+          left = x == 0 ? this : (this * 3 + src[base + x - 1].to_i32 + 1) >> 2
+          right = x == cw - 1 ? this : (this * 3 + src[base + x + 1].to_i32 + 2) >> 2
+          dst[row + 2 * x] = left.to_u8 if 2 * x < w
+          dst[row + 2 * x + 1] = right.to_u8 if 2 * x + 1 < w
+        end
+      end
+    else
+      h.times do |y|
+        w.times { |x| dst[y * w + x] = src[(y // sy) * stride + x // sx] }
+      end
+    end
+    dst
+  end
+end

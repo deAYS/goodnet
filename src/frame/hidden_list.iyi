@@ -1,0 +1,287 @@
+# The list of the parts the user has hidden on the site of the page shown, under the words in the address box ("2 parts hidden") or
+# from Ctrl+K: first those of this page, then the others of the site. A press on one brings it back, the last row all of them, and a
+# note offers Undo. While a row is pointed at, or the keys are on it, its part shows in the page at its place, with the blue edge
+# round it, and goes again after that (goodnetHide.peek in native/wvshim/hide_script.h).
+
+module src/frame/hidden_list
+
+import github.com/tuntii/kilim/kilim/animation::{Tween}
+import github.com/tuntii/kilim/kilim/box::{Box, Axis}
+import github.com/tuntii/kilim/kilim/canvas::{Canvas}
+import github.com/tuntii/kilim/kilim/event::*
+import github.com/tuntii/kilim/kilim/geom::{Rect, Size}
+import github.com/tuntii/kilim/kilim/popup::{Popup}
+import github.com/tuntii/kilim/kilim/theme::{Theme}
+import github.com/tuntii/kilim/kilim/widget::{Widget, Context}
+import src/app/browser_window::{BrowserWindow}
+import src/app/page_cover::{PageCover}
+import src/frame/hover::{HoverFade}
+import src/frame/main_menu::{MenuHeading, MenuMotion, MenuRow, MenuSeparator, draw_highlight, press, MENU_PAD, ROW_BLEED, ROW_RADIUS}
+import src/frame/page_menu::{plain_words}
+import src/frame/palette::{chosen_theme}
+import src/frame/restore_note::{RestoreNote}
+import src/frame/text_fit::{fit_text}
+import src/frame/ui_size::{UiSize}
+import src/store/hidden_parts::{HiddenPart, HiddenParts, hide_site}
+import src/tabs/tab::{Tab}
+import src/tabs/tab_events::{TabEvents, TabEvent, TabEventKind}
+
+pub LIST_W = 320_f32
+# As the heading over the rows.
+ROW_X = 10_f32
+NOTE_GAP = 16_f32
+# From the words in the address box to the list.
+DROP = 6_f32
+pub SHOW_AGAIN = "Show again"
+pub ELSEWHERE = "Not on this page"
+pub SHOW_ALL = "Show all again"
+# How long a row is pointed at before its part shows, so that a pointer on its way to another does not turn the page over.
+pub PEEK_MS = 120
+FADE_MS = 120_f32
+
+# A line of the list: the part's name, and at its right what a press does, once it is pointed at.
+pub class HiddenRow < Widget
+  getter part : HiddenPart
+  getter label : String
+  # Its part is on the page shown.
+  getter here : Bool
+  getter hover : HoverFade = HoverFade.new
+
+  def initialize(@part : HiddenPart, @here : Bool, @motion : MenuMotion, @theme : -> Theme, @pointed : HiddenRow, Bool -> Nil, @chosen : HiddenRow -> Nil)
+    @label = plain_words(@part.name)
+  end
+
+  pub def focus_changed : Nil
+    @motion.follow(@hover, focused)
+    @pointed.call(self, focused)
+  end
+
+  pub def focusable? : Bool
+    true
+  end
+
+  pub def preferred(c : Canvas) : Size
+    Size.new(LIST_W - 2 - 2 * MENU_PAD, UiSize.menu_row_h())
+  end
+
+  pub def choose : Nil
+    @chosen.call(self)
+  end
+
+  pub def handle(e : Event, ui : Context) : Bool
+    press(self, e) { choose }
+  end
+
+  pub def draw(c : Canvas) : Nil
+    t = @theme.call
+    b = bounds
+    draw_highlight(c, b, ROW_RADIUS, @hover, pressed, t.row_selected, ROW_BLEED)
+    level = pressed ? 1_f32 : @hover.level
+    t = chosen_theme(t, level)
+    ty = b.y + ((b.h - c.line_height) / 2).round
+    at_rest = @here ? "" : ELSEWHERE
+    note = level > 0.5_f32 || focused ? SHOW_AGAIN : at_rest
+    w = c.measure(SHOW_AGAIN).w
+    w = c.measure(ELSEWHERE).w unless @here
+    c.text(b.x + ROW_X, ty, fit_text(c, @label, b.w - 2 * ROW_X - NOTE_GAP - w), @here || level > 0.5_f32 ? t.fg : t.muted)
+    return if note.empty?
+    # The words of one row give way to the other ones half way.
+    seen = @here ? level : (level - 0.5_f32).abs * 2_f32
+    c.text(b.x + b.w - ROW_X - c.measure(note).w, ty, note, Theme.faded(t.muted, seen))
+  end
+
+  @pointed : HiddenRow, Bool -> Nil
+  @chosen : HiddenRow -> Nil
+end
+
+pub class HiddenList
+  # The list that is up; there is one at most.
+  @@shown : HiddenList? = nil
+
+  getter window : BrowserWindow
+  getter tab : Tab
+  getter site : String
+  getter popup : Popup? = nil
+  getter rows : Array(HiddenRow)
+  getter root : Widget
+  getter motion : MenuMotion = MenuMotion.new
+  # Makes the edges as they are first needed.
+  getter cover : PageCover? = nil
+  @parts : HiddenParts
+  # The rule whose part shows now, 0 for none, and the one that is pointed at.
+  getter peeked : Int32 = 0
+  @wanted : Int32 = 0
+  @edges : Array(Rect) = [] of Rect
+  @strength : Float32 = 0_f32
+  @fade : Tween? = nil
+  @listener : Int32 = -1
+
+  pub def self.shown : HiddenList?
+    @@shown
+  end
+
+  pub def self.open(window : BrowserWindow, by_key : Bool) : HiddenList?
+    if list = @@shown
+      list.close
+      return nil if list.window == window
+    end
+    tab = window.active_tab
+    parts = window.pages.hidden_parts
+    site = hide_site(tab.committed)
+    return nil if parts.nil? || site.nil? || parts.of(site).empty?
+    list = HiddenList.new(window, tab, site, parts)
+    list.up(by_key)
+    list
+  end
+
+  def initialize(@window : BrowserWindow, @tab : Tab, @site : String, @parts : HiddenParts)
+    @rows = [] of HiddenRow
+    @root = Box.new(Axis::Column, [] of Widget, padding: MENU_PAD)
+    w = @window
+    theme = -> { w.theme }
+    all = @parts.of(@site)
+    here, away = all.partition { |p| @tab.hides.includes?(p.id) }
+    (here + away).each do |p|
+      @rows << HiddenRow.new(p, here.includes?(p), @motion, theme, ->(r : HiddenRow, on : Bool) { pointed(r, on); nil }, ->(r : HiddenRow) { bring(r); nil })
+    end
+    items = [MenuHeading.new("Hidden on #{@site}", theme)] of Widget
+    @rows.each { |r| items << r }
+    if @rows.size > 1
+      items << MenuSeparator.new(theme)
+      items << MenuRow.new(SHOW_ALL, false, -> { bring_all; nil }, "", @motion, theme, true)
+    end
+    @root = Box.new(Axis::Column, items, padding: MENU_PAD)
+  end
+
+  def up(by_key : Bool) : Nil
+    chip = @window.toolbar.hidden_chip
+    at = chip.bounds.w > 0 ? chip.bounds : box_end
+    p = Popup.open(@window.window, @root, Rect.new(at.x + at.w - LIST_W, at.y, LIST_W, at.h + DROP), theme: @window.popup_theme)
+    @popup = p
+    @@shown = self
+    @motion.popup = p
+    chip.held = true
+    @listener = TabEvents.listen { |e| heard(e); nil }
+    @window.pages.on_hide_boxes { |t, boxes| t == @tab ? moved(boxes) : nil; nil }
+    p.on_closed { gone; nil }
+    @window.guard_popup(p)
+    p.highlight_first if by_key
+    @window.take_card_focus
+  end
+
+  # The right end of the address box, for a list with no words there to hang from.
+  def box_end : Rect
+    b = @window.toolbar.address.bounds
+    Rect.new(b.x + b.w - 1_f32, b.y, 1_f32, b.h)
+  end
+
+  pub def close : Nil
+    if p = @popup
+      p.close("the list of hidden parts ended") if p.open?
+    end
+  end
+
+  def gone : Nil
+    @@shown = nil if @@shown == self
+    @window.toolbar.hidden_chip.held = false
+    TabEvents.unlisten(@listener) if @listener >= 0
+    @listener = -1
+    @wanted = 0
+    show(0)
+    @window.card_closed
+  end
+
+  def heard(e : TabEvent) : Nil
+    case e.kind
+    when TabEventKind::Activated
+      close if e.window_id == @window.id && e.tab_id != @tab.id
+    when TabEventKind::Removed, TabEventKind::Detached
+      close if e.tab_id == @tab.id
+    when TabEventKind::Updated
+      close if e.tab_id == @tab.id && hide_site(@tab.committed) != @site
+    end
+  end
+
+  # ---- A part shown at its place ----
+
+  def pointed(r : HiddenRow, on : Bool) : Nil
+    if on
+      @wanted = r.here ? r.part.id : 0
+    elsif @wanted == r.part.id
+      @wanted = 0
+    end
+    @window.window.after(PEEK_MS) { show(@wanted); nil }
+  end
+
+  def show(id : Int32) : Nil
+    return if id == @peeked
+    @peeked = id
+    @window.pages.hide_call(@tab, "peek(#{id})") { |_said| nil } if @tab.hideable?
+    dim if id == 0
+  end
+
+  # The page tells where the part is that it shows.
+  def moved(boxes : Array(Rect)) : Nil
+    return if @peeked == 0 || boxes.empty?
+    c = @cover
+    if c.nil?
+      c = PageCover.new(@window.window)
+      @cover = c
+    end
+    if at = @window.placed
+      c.lay(at, false)
+    end
+    @edges = boxes
+    light(1_f32)
+  end
+
+  def dim : Nil
+    light(0_f32) unless @cover.nil?
+  end
+
+  def light(to : Float32) : Nil
+    c = @cover
+    return if c.nil?
+    blue = @window.title_bar.palette.primary
+    if t = @fade
+      t.cancel
+    end
+    if @strength == to
+      c.show(@edges, @strength, blue)
+      return
+    end
+    t = Tween.run(@window.window, @strength, to, FADE_MS) do |v|
+      @strength = v
+      c.show(@edges, v, blue)
+      nil
+    end
+    @fade = t
+    return unless to == 0_f32
+    t.on_done do
+      c.close
+      @cover = nil if @cover == c
+      nil
+    end
+  end
+
+  # ---- Bringing back ----
+
+  def bring(r : HiddenRow) : Nil
+    @wanted = 0
+    close
+    parts = @parts
+    site = @site
+    p = parts.remove(site, r.part.id)
+    return if p.nil?
+    RestoreNote.open(@window, "Shown again: #{r.label}", -> { parts.put(site, p); nil })
+  end
+
+  def bring_all : Nil
+    close
+    parts = @parts
+    site = @site
+    all = parts.of(site)
+    parts.remove_all(site)
+    RestoreNote.open(@window, "#{all.size} parts shown again", -> { all.reversed.each { |p| parts.put(site, p) }; nil })
+  end
+end

@@ -1,0 +1,685 @@
+# What a session file holds and how it is written and read: the windows, their tabs and
+# the recently closed list, as one text with a header line (a version and the SHA-256 of
+# the body) and a JSON body. Reading is strict about the shape and the size and never
+# raises: a text that does not fit says what is wrong with it.
+
+module src/session/session_model
+
+import std/digest::{SHA256}
+import std/json::{JSON, Any}
+import src/app/placement::{Place, on_a_desk?}
+import src/session/url_filter::{session_page_url, title_without_secrets}
+import src/tabs/tab_history::{MAX_ENTRIES, window_start}
+
+pub SESSION_VERSION = 1
+pub SESSION_MAX_BYTES = 8_388_608
+# Far above what anyone keeps open: a window past it would be gone at the next start.
+pub MAX_WINDOWS = 200
+pub MAX_TABS = 3000
+pub MAX_TITLE = 512
+pub CLOSED_MAX = 25
+# The zoom a tab may have, in percent; one outside is read as 100.
+MIN_ZOOM = 25
+MAX_ZOOM = 500
+# The highest stamp of a closed entry, and the highest count of stamps (seq), read from a
+# file (2^53): a bigger one would leave too little room above it for the stamps to come.
+pub MAX_STAMP = 9_007_199_254_740_992_i64
+# The first word of the header line.
+pub HEADER_WORD = "goodnet-session"
+# The longest monitor key read back.
+MAX_KEY = 256
+
+pub struct SavedEntry
+  getter url : String
+  getter title : String
+
+  def initialize(@url : String, @title : String = "")
+  end
+end
+
+pub struct SavedTab
+  getter url : String
+  getter title : String
+  getter pinned : Bool
+  getter history : Array(SavedEntry)
+  getter index : Int32
+  # The page's zoom in percent.
+  getter zoom : Int32
+  # Not 0: the tab was one of two shown side by side, and the other one has the same number (paired?). And the left one's
+  # part of the width, in thousandths; 0 for the right one.
+  getter pair : Int64
+  getter share : Int32
+
+  def initialize(@url : String, @title : String, @pinned : Bool, @history : Array(SavedEntry), @index : Int32, @zoom : Int32 = 100, @pair : Int64 = 0_i64, @share : Int32 = 0)
+  end
+
+  pub def with_pair(pair : Int64, share : Int32) : SavedTab
+    SavedTab.new(@url, @title, @pinned, @history, @index, @zoom, pair, share)
+  end
+end
+
+# Whether the tab at i and the one after it are the two of a pair. One whose other half was not kept is no pair.
+pub def paired?(tabs : Array(SavedTab), i : Int32) : Bool
+  return false if i < 0 || i + 1 >= tabs.size
+  a = tabs[i]
+  b = tabs[i + 1]
+  a.pair != 0_i64 && a.pair == b.pair && a.pinned == b.pinned && !paired_before?(tabs, i)
+end
+
+# Of three in a row with one number the first two are the pair.
+def paired_before?(tabs : Array(SavedTab), i : Int32) : Bool
+  i > 0 && tabs[i - 1].pair == tabs[i].pair && paired?(tabs, i - 1)
+end
+
+pub struct SavedWindow
+  getter place : Place?
+  getter monitor : String?
+  getter tabs : Array(SavedTab)
+  getter active : Int32
+
+  def initialize(@place : Place?, @monitor : String?, @tabs : Array(SavedTab), @active : Int32)
+  end
+end
+
+# How many places of the strip the tabs took: the two of a pair are one.
+pub def places_of(tabs : Array(SavedTab)) : Int32
+  n = tabs.size
+  tabs.each_index { |i| n -= 1 if paired?(tabs, i) }
+  n
+end
+
+pub enum ClosedKind
+  Tab
+  Window
+end
+
+pub struct SavedClosed
+  getter kind : ClosedKind
+  getter stamp : Int64
+  # Where a closed tab was in its window.
+  getter at : Int32
+  getter tab : SavedTab?
+  getter window : SavedWindow?
+  # When it was closed, in ms since 1970; 0 for an entry of a file that did not say.
+  getter closed_at : Int64
+
+  def initialize(@kind : ClosedKind, @stamp : Int64, @at : Int32, @tab : SavedTab?, @window : SavedWindow?, @closed_at : Int64 = 0_i64)
+  end
+end
+
+pub struct SessionData
+  getter windows : Array(SavedWindow)
+  getter active_window : Int32
+  getter closed : Array(SavedClosed)
+  getter seq : Int64
+  # goodnet was running when this was written: the last run did not end cleanly if it is
+  # still true at the next start.
+  getter running : Bool
+
+  def initialize(@windows : Array(SavedWindow), @active_window : Int32, @closed : Array(SavedClosed), @seq : Int64, @running : Bool)
+  end
+end
+
+pub enum Problem
+  TooBig
+  NoHeader
+  BadVersion
+  BadSum
+  BadJson
+  Shape
+end
+
+# What reading a text gave: the data, or what is wrong with it; and how many tabs were
+# left out for an address that is not kept.
+pub struct Decoded
+  getter data : SessionData?
+  getter problem : Problem?
+  getter dropped : Int32
+
+  def initialize(@data : SessionData?, @problem : Problem?, @dropped : Int32 = 0)
+  end
+end
+
+# The text without control characters, cut to MAX_TITLE characters, and without what an address that stands for a title is not
+# kept with.
+pub def clean_title(s : String) : String
+  out = String.build do |b|
+    n = 0
+    title_without_secrets(s).each_char do |c|
+      next if c.ord < 32 || c.ord == 127
+      break if n >= MAX_TITLE
+      b << c
+      n += 1
+    end
+  end
+  out
+end
+
+def quote(b : String::Builder, s : String) : Nil
+  b << '"'
+  s.each_char do |c|
+    if c == '"' || c == '\\'
+      b << '\\' << c
+    elsif c.ord < 32 || c.ord == 127
+      b << ' '
+    else
+      b << c
+    end
+  end
+  b << '"'
+  nil
+end
+
+def write_place(b : String::Builder, p : Place?) : Nil
+  if pl = p
+    b << "{\"x\":" << pl.x << ",\"y\":" << pl.y << ",\"w\":" << pl.w << ",\"h\":" << pl.h << ",\"max\":" << pl.maximized << '}'
+  else
+    b << "null"
+  end
+  nil
+end
+
+def write_tab(b : String::Builder, t : SavedTab) : Nil
+  b << "{\"url\":"
+  quote(b, t.url)
+  b << ",\"title\":"
+  quote(b, t.title)
+  b << ",\"pinned\":" << t.pinned
+  b << ",\"zoom\":" << t.zoom unless t.zoom == 100
+  b << ",\"pair\":" << t.pair unless t.pair == 0_i64
+  b << ",\"share\":" << t.share unless t.pair == 0_i64 || t.share == 0
+  b << ",\"index\":" << t.index << ",\"history\":["
+  t.history.each_with_index do |e, i|
+    b << ',' if i > 0
+    b << "{\"url\":"
+    quote(b, e.url)
+    b << ",\"title\":"
+    quote(b, e.title)
+    b << '}'
+  end
+  b << "]}"
+  nil
+end
+
+def write_window(b : String::Builder, w : SavedWindow) : Nil
+  b << "{\"place\":"
+  write_place(b, w.place)
+  b << ",\"monitor\":"
+  if m = w.monitor
+    quote(b, m)
+  else
+    b << "null"
+  end
+  b << ",\"active\":" << w.active << ",\"tabs\":["
+  w.tabs.each_with_index do |t, i|
+    b << ',' if i > 0
+    write_tab(b, t)
+  end
+  b << "]}"
+  nil
+end
+
+def body_of(d : SessionData) : String
+  String.build do |b|
+    b << "{\"running\":" << d.running << ",\"seq\":" << d.seq << ",\"active\":" << d.active_window << ",\"windows\":["
+    d.windows.each_with_index do |w, i|
+      b << ',' if i > 0
+      write_window(b, w)
+    end
+    b << "],\"closed\":["
+    d.closed.each_with_index do |c, i|
+      b << ',' if i > 0
+      b << "{\"kind\":\"" << (c.kind == ClosedKind::Tab ? "tab" : "window") << "\",\"stamp\":" << c.stamp << ",\"at\":" << c.at
+      b << ",\"closed_at\":" << c.closed_at if c.closed_at > 0_i64
+      if t = c.tab
+        b << ",\"tab\":"
+        write_tab(b, t)
+      end
+      if w = c.window
+        b << ",\"window\":"
+        write_window(b, w)
+      end
+      b << '}'
+    end
+    b << "]}\n"
+  end
+end
+
+# The header line, the SHA-256 of the body in it, a newline and the JSON body.
+pub def encode(d : SessionData) : String
+  body = body_of(d)
+  "#{HEADER_WORD} #{SESSION_VERSION} #{SHA256.hexdigest(body)}\n#{body}"
+end
+
+# ---- a session too big to be read back ----
+
+# The places a background tab keeps, the page it shows among them, before its list goes whole.
+CUT_PLACES = 5
+CUT_STEPS = 5
+
+# The text of the data in at most `limit` bytes; nil when even the least does not fit. Data
+# that fits is written whole. Else this goes, in this order, until the rest fits:
+# 1. the lists of places of closed tabs and of closed windows' tabs, but the page shown;
+# 2. of the open tabs in the background, all but CUT_PLACES places around the page shown;
+# 3. the rest of those lists;
+# 4. closed entries, the oldest first;
+# 5. the lists of the tabs their windows show.
+# Every open tab keeps its address, title, pin and window whatever goes.
+pub def encode_within(d : SessionData, limit : Int32) : String?
+  text = encode(d)
+  return text if text.bytesize <= limit
+  step = 1
+  while step <= CUT_STEPS
+    d = cut_step(d, step, limit)
+    # Encoding is the slow part: a step that is measured not to be enough is not encoded.
+    if step == CUT_STEPS || size_of(d) <= limit.to_i64
+      text = encode(d)
+      return text if text.bytesize <= limit
+    end
+    step += 1
+  end
+  nil
+end
+
+def cut_step(d : SessionData, step : Int32, limit : Int32) : SessionData
+  windows = d.windows
+  closed = d.closed
+  case step
+  when 1
+    closed = closed.map { |c| cut_closed(c) }
+  when 2
+    windows = windows.map { |w| cut_window(w, CUT_PLACES, false) }
+  when 3
+    windows = windows.map { |w| cut_window(w, 0, false) }
+  when 4
+    closed = newest_closed(closed, limit.to_i64 - size_of(SessionData.new(windows, d.active_window, [] of SavedClosed, d.seq, d.running)))
+  else
+    windows = windows.map { |w| cut_window(w, 0, true) }
+  end
+  SessionData.new(windows, d.active_window, closed, d.seq, d.running)
+end
+
+# The tab with at most `places` places around the page shown; with 0 it has no list, which is
+# read back as a list of the page alone.
+def cut_tab(t : SavedTab, places : Int32) : SavedTab
+  return SavedTab.new(t.url, t.title, t.pinned, [] of SavedEntry, 0, t.zoom, t.pair, t.share) if places == 0
+  return t if t.history.size <= places
+  start = t.index - places // 2
+  start = 0 if start < 0
+  start = t.history.size - places if start > t.history.size - places
+  SavedTab.new(t.url, t.title, t.pinned, t.history[start, places], t.index - start, t.zoom, t.pair, t.share)
+end
+
+# The window with its tabs cut; the one it shows is cut only with `shown`.
+def cut_window(w : SavedWindow, places : Int32, shown : Bool) : SavedWindow
+  tabs = [] of SavedTab
+  w.tabs.each_with_index { |t, i| tabs << (i == w.active && !shown ? t : cut_tab(t, places)) }
+  SavedWindow.new(w.place, w.monitor, tabs, w.active)
+end
+
+def cut_closed(c : SavedClosed) : SavedClosed
+  tab : SavedTab? = nil
+  window : SavedWindow? = nil
+  if t = c.tab
+    tab = cut_tab(t, 0)
+  end
+  if w = c.window
+    window = cut_window(w, 0, true)
+  end
+  SavedClosed.new(c.kind, c.stamp, c.at, tab, window, c.closed_at)
+end
+
+# The newest entries (the last ones) that fit in `room` bytes together.
+def newest_closed(list : Array(SavedClosed), room : Int64) : Array(SavedClosed)
+  from = list.size
+  while from > 0
+    room -= closed_size(list[from - 1])
+    break if room < 0_i64
+    from -= 1
+  end
+  list[from, list.size - from]
+end
+
+# The bytes the text of the data takes, or a little more: the sizes of the parts are the most
+# their names, marks and numbers take.
+def size_of(d : SessionData) : Int64
+  n = 300_i64
+  d.windows.each { |w| n += window_size(w) }
+  d.closed.each { |c| n += closed_size(c) }
+  n
+end
+
+def closed_size(c : SavedClosed) : Int64
+  n = 130_i64
+  if t = c.tab
+    n += tab_size(t)
+  end
+  if w = c.window
+    n += window_size(w)
+  end
+  n
+end
+
+def window_size(w : SavedWindow) : Int64
+  n = 160_i64
+  if m = w.monitor
+    n += quoted_size(m)
+  end
+  w.tabs.each { |t| n += tab_size(t) }
+  n
+end
+
+def tab_size(t : SavedTab) : Int64
+  n = 85_i64 + quoted_size(t.url) + quoted_size(t.title)
+  # The words of a pair and their numbers.
+  n += 40_i64 unless t.pair == 0_i64
+  t.history.each { |e| n += 18_i64 + quoted_size(e.url) + quoted_size(e.title) }
+  n
+end
+
+def quoted_size(s : String) : Int64
+  n = s.bytesize.to_i64 + 2_i64
+  i = 0
+  while i < s.bytesize
+    b = s.byte_at(i)
+    n += 1_i64 if b == 34_u8 || b == 92_u8
+    i += 1
+  end
+  n
+end
+
+# The checksum a text's header names ("" when it has none); two texts with the same one
+# have the same body.
+pub def header_sum(text : String) : String
+  nl = text.index('\n')
+  return "" if nl.nil?
+  parts = text[0, nl].split(' ')
+  parts.size == 3 ? parts[2] : ""
+end
+
+def hex_sum?(s : String) : Bool
+  return false unless s.bytesize == 64
+  s.each_char { |c| return false unless (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') }
+  true
+end
+
+# Reads the values of a parsed body; a value of the wrong kind sets `shape`.
+class Reader
+  getter shape : Bool = false
+  getter dropped : Int32 = 0
+
+  def bad : Nil
+    @shape = true
+  end
+
+  def int(h : Hash(String, Any), key : String, default : Int32) : Int32
+    v = h[key]?
+    return default if v.nil? || v.kind == "null"
+    n = v.as_i?
+    if n.nil?
+      bad
+      return default
+    end
+    n
+  end
+
+  def int64(h : Hash(String, Any), key : String) : Int64
+    v = h[key]?
+    return 0_i64 if v.nil? || v.kind == "null"
+    n = v.as_i64?
+    if n.nil?
+      bad
+      return 0_i64
+    end
+    n
+  end
+
+  def flag(h : Hash(String, Any), key : String) : Bool
+    v = h[key]?
+    return false if v.nil? || v.kind == "null"
+    b = v.as_bool?
+    if b.nil?
+      bad
+      return false
+    end
+    b
+  end
+
+  def text(h : Hash(String, Any), key : String) : String?
+    v = h[key]?
+    return nil if v.nil? || v.kind == "null"
+    s = v.as_s?
+    bad if s.nil?
+    s
+  end
+
+  def place(v : Any?) : Place?
+    return nil if v.nil?
+    h = v.as_h?
+    return nil if h.nil?
+    x = h["x"]?
+    y = h["y"]?
+    w = h["w"]?
+    ht = h["h"]?
+    return nil if x.nil? || y.nil? || w.nil? || ht.nil?
+    xi = x.as_i?
+    yi = y.as_i?
+    wi = w.as_i?
+    hi = ht.as_i?
+    return nil if xi.nil? || yi.nil? || wi.nil? || hi.nil?
+    return nil if wi < 1 || hi < 1 || wi > 100_000 || hi > 100_000
+    return nil unless on_a_desk?(xi) && on_a_desk?(yi)
+    max = false
+    if m = h["max"]?
+      max = m.as_bool? == true
+    end
+    Place.new(xi, yi, wi, hi, max)
+  end
+
+  # One saved tab; nil when its address is not kept (counted) or the shape is wrong.
+  def tab(v : Any) : SavedTab?
+    h = v.as_h?
+    if h.nil?
+      bad
+      return nil
+    end
+    raw = text(h, "url")
+    return nil if raw.nil?
+    url = session_page_url(raw)
+    if url.nil?
+      @dropped += 1
+      return nil
+    end
+    title = clean_title(text(h, "title") || "")
+    pinned = flag(h, "pinned")
+    zoom = int(h, "zoom", 100)
+    zoom = 100 if zoom < MIN_ZOOM || zoom > MAX_ZOOM
+    entries = [] of SavedEntry
+    shown = int(h, "index", 0)
+    if (hv = h["history"]?) && hv.kind != "null"
+      list = hv.as_a?
+      if list.nil?
+        bad
+      else
+        shown = 0 if shown < 0
+        shown = list.size - 1 if shown > list.size - 1
+        list.each do |ev|
+          eh = ev.as_h?
+          if eh.nil?
+            bad
+            next
+          end
+          eu = text(eh, "url")
+          next if eu.nil?
+          ef = session_page_url(eu)
+          next if ef.nil?
+          entries << SavedEntry.new(ef, clean_title(text(eh, "title") || ""))
+        end
+        if i = last_kept(list, shown, entries)
+          shown = i
+        end
+      end
+    end
+    if entries.empty?
+      entries << SavedEntry.new(url, title)
+      shown = 0
+    else
+      shown = entries.size - 1 if shown > entries.size - 1
+      shown = 0 if shown < 0
+      if entries.size > MAX_ENTRIES
+        start = window_start(entries.size, shown)
+        entries = entries[start, MAX_ENTRIES]
+        shown -= start
+      end
+    end
+    # A number that is none, or out of range, is no pair; the tab itself is good.
+    pair = whole(h, "pair")
+    pair = 0_i64 if pair < 0_i64 || pair > MAX_STAMP
+    share = whole(h, "share")
+    share = 0_i64 if share < 0_i64 || share > 999_i64
+    SavedTab.new(url, title, pinned, entries, shown, zoom, pair, share.to_i32)
+  end
+
+  def whole(h : Hash(String, Any), key : String) : Int64
+    v = h[key]?
+    v ? v.as_i64? || 0_i64 : 0_i64
+  end
+
+  # The index in the kept entries of the page shown when some were left out: the number of
+  # kept entries at or before the original index, less one, and 0 at least.
+  def last_kept(list : Array(Any), shown : Int32, kept : Array(SavedEntry)) : Int32?
+    return nil if kept.size == list.size
+    n = 0
+    list.each_with_index do |ev, i|
+      break if i > shown
+      if eh = ev.as_h?
+        if u = eh["url"]?
+          if s = u.as_s?
+            n += 1 if session_page_url(s)
+          end
+        end
+      end
+    end
+    n > 0 ? n - 1 : 0
+  end
+
+  def window(v : Any) : SavedWindow?
+    h = v.as_h?
+    if h.nil?
+      bad
+      return nil
+    end
+    tabs = [] of SavedTab
+    if (tv = h["tabs"]?) && tv.kind != "null"
+      list = tv.as_a?
+      if list.nil?
+        bad
+      else
+        list.each do |t|
+          break if tabs.size >= MAX_TABS
+          if st = tab(t)
+            tabs << st
+          end
+        end
+      end
+    end
+    monitor = text(h, "monitor")
+    monitor = nil if monitor && monitor.bytesize > MAX_KEY
+    active = int(h, "active", 0)
+    active = 0 if active < 0 || active >= tabs.size
+    SavedWindow.new(place(h["place"]?), monitor, tabs, active)
+  end
+
+  def closed(v : Any) : SavedClosed?
+    h = v.as_h?
+    if h.nil?
+      bad
+      return nil
+    end
+    kind = text(h, "kind")
+    stamp = int64(h, "stamp")
+    if stamp < 0_i64 || stamp > MAX_STAMP
+      @dropped += 1
+      return nil
+    end
+    at = int(h, "at", 0)
+    at = 0 if at < 0
+    closed_at = int64(h, "closed_at")
+    closed_at = 0_i64 if closed_at < 0_i64
+    if kind == "tab"
+      tv = h["tab"]?
+      return nil if tv.nil?
+      if t = tab(tv)
+        return SavedClosed.new(ClosedKind::Tab, stamp, at, t, nil, closed_at)
+      end
+    elsif kind == "window"
+      wv = h["window"]?
+      return nil if wv.nil?
+      if w = window(wv)
+        return SavedClosed.new(ClosedKind::Window, stamp, 0, nil, w, closed_at)
+      end
+    elsif !kind.nil?
+      @dropped += 1
+    end
+    nil
+  end
+end
+
+# The data a text holds, or what is wrong with it. A text over SESSION_MAX_BYTES is not
+# looked at. A tab with an address that is not kept is left out and counted; more windows,
+# tabs, history entries or closed entries than the limits are cut; an index or an active
+# tab out of range is made in range; titles lose control characters and are cut. A closed
+# entry with a stamp outside 0..MAX_STAMP is left out and counted, and seq is kept in that
+# range.
+pub def decode(text : String) : Decoded
+  return Decoded.new(nil, Problem::TooBig) if text.bytesize > SESSION_MAX_BYTES
+  nl = text.index('\n')
+  return Decoded.new(nil, Problem::NoHeader) if nl.nil?
+  head = text[0, nl]
+  return Decoded.new(nil, Problem::NoHeader) unless head.starts_with?(HEADER_WORD + " ")
+  parts = head.split(' ')
+  return Decoded.new(nil, Problem::NoHeader) unless parts.size == 3
+  version = parts[1].to_i?
+  return Decoded.new(nil, Problem::NoHeader) if version.nil?
+  return Decoded.new(nil, Problem::BadVersion) unless version == SESSION_VERSION
+  return Decoded.new(nil, Problem::NoHeader) unless hex_sum?(parts[2])
+  body = text[nl + 1, text.bytesize - nl - 1]
+  return Decoded.new(nil, Problem::BadSum) unless SHA256.hexdigest(body) == parts[2]
+  doc = JSON.parse?(body)
+  return Decoded.new(nil, Problem::BadJson) if doc.nil?
+  root = doc.as_h?
+  return Decoded.new(nil, Problem::Shape) if root.nil?
+  r = Reader.new
+  running = r.flag(root, "running")
+  seq = r.int64(root, "seq")
+  active = r.int(root, "active", 0)
+  wv = root["windows"]?
+  wlist = wv ? wv.as_a? : nil
+  return Decoded.new(nil, Problem::Shape) if wlist.nil?
+  windows = [] of SavedWindow
+  wlist.each do |w|
+    break if windows.size >= MAX_WINDOWS
+    if sw = r.window(w)
+      windows << sw
+    end
+  end
+  closed = [] of SavedClosed
+  if (cv = root["closed"]?) && cv.kind != "null"
+    clist = cv.as_a?
+    if clist.nil?
+      r.bad
+    else
+      clist.each do |c|
+        if sc = r.closed(c)
+          closed << sc
+        end
+      end
+    end
+  end
+  return Decoded.new(nil, Problem::Shape, r.dropped) if r.shape
+  closed = closed[closed.size - CLOSED_MAX, CLOSED_MAX] if closed.size > CLOSED_MAX
+  active = 0 if active < 0 || active >= windows.size
+  seq = 0_i64 if seq < 0_i64
+  seq = MAX_STAMP if seq > MAX_STAMP
+  Decoded.new(SessionData.new(windows, active, closed, seq, running), nil, r.dropped)
+end

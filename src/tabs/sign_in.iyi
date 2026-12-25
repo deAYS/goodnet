@@ -1,0 +1,211 @@
+# Which name a sign-in in a tab was made with, and whether it went through: the rules, without a page or a window. The script of the
+# page tells what was sent (native/wvshim/names_script.h), the names desk (src/frame/names_list) asks the page again and keeps what
+# comes out of it (src/store/site_names). What waits here is in memory only.
+#
+# What was only typed counts for nothing. A sign-in counts once its fields are gone twice, a second apart: while the same fields stand
+# in a new document, the answer is an error, or the user goes on in the same form, it failed, and a password that was typed into the
+# wrong field or a mistyped address is forgotten with it.
+
+module src/tabs/sign_in
+
+import src/nav/url_parts::{host_of}
+import src/tabs/tab_rest::{site_of}
+
+pub NAME_MAX = 254
+# Digits alone up to this many are a code, or a PIN.
+CODE_DIGITS = 8
+# How long the name of a first step waits for its password, and a sign-in for its end.
+pub STEP_MS = 600_000_i64
+pub SENT_MS = 90_000_i64
+# The two looks at the page that find no such field any more are this far apart at least.
+pub APART_MS = 900_i64
+# How many documents may come between the two steps when the second is on another site (the pages that lead there).
+STEP_DOCUMENTS = 4
+
+# The host names are kept for: that of a web page without "www.", nil for any other page.
+pub def names_host(url : String) : String?
+  return nil unless url.starts_with?("https://") || url.starts_with?("http://")
+  site_of(host_of(url))
+end
+
+# Whether the text may be kept as a name: not empty, no code, no card number, and nothing that looks like a password.
+pub def name_like?(text : String) : Bool
+  s = text.strip
+  return false if s.empty? || s.size > NAME_MAX
+  digits = 0
+  letters = 0
+  lower = false
+  upper = false
+  turns = 0
+  last = ' '
+  odd = false
+  s.each_char do |c|
+    return false if c.ord < 32 || c.ord == 127
+    kind = if c >= '0' && c <= '9'
+             digits += 1
+             'd'
+           elsif c.ord > 127 || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+             letters += 1
+             lower = true if c >= 'a' && c <= 'z'
+             upper = true if c >= 'A' && c <= 'Z'
+             'l'
+           else
+             odd = true unless "._-+@' \\/".includes?(c.to_s)
+             'm'
+           end
+    turns += 1 if (last == 'd' && kind == 'l') || (last == 'l' && kind == 'd')
+    last = kind
+  end
+  return true if mail?(s)
+  return false if odd || letters + digits == 0
+  # A telephone number or a customer's, but no code and no card.
+  if letters == 0
+    return false if digits <= CODE_DIGITS
+    return !card?(s)
+  end
+  # "Xk9mQ2vL": small and capital letters with digits in between are no name a person picked. "AnnaBerg85" is one.
+  !(lower && upper && turns >= 3)
+end
+
+# "somebody@host.name", with nothing in it that no address has.
+def mail?(s : String) : Bool
+  at = s.rindex('@')
+  return false if at.nil? || at == 0 || s.includes?(" ")
+  host = s[at + 1, s.bytesize - at - 1]
+  dot = host.index('.')
+  !dot.nil? && dot > 0 && !host.ends_with?(".") && !host.includes?("..") && !s[0, at].includes?("@")
+end
+
+# Whether its digits are those of a payment card: 13 to 19 with the right last one (Luhn).
+def card?(s : String) : Bool
+  list = [] of Int32
+  s.each_char { |c| list << c.ord - 48 if c >= '0' && c <= '9' }
+  return false if list.size < 13 || list.size > 19
+  sum = 0
+  list.reversed.each_with_index do |d, i|
+    n = i % 2 == 1 ? d * 2 : d
+    sum += n > 9 ? n - 9 : n
+  end
+  sum % 10 == 0
+end
+
+# Whether two hosts are of one site, as far as their names tell: one is part of the other, or both have the same two last parts.
+def akin?(a : String, b : String) : Bool
+  return true if a == b || a.ends_with?("." + b) || b.ends_with?("." + a)
+  x = a.split('.')
+  y = b.split('.')
+  x.size > 2 && y.size > 2 && x[x.size - 2] == y[y.size - 2] && x[x.size - 1] == y[y.size - 1] && x[x.size - 2].size > 3
+end
+
+# What the page says to a look: whether the fields that were sent are there.
+pub enum Seen
+  Gone
+  Password
+  Name
+end
+
+# What is to be done now about the sign-in that waits.
+pub enum SignInStep
+  # Nothing waits, or not any more.
+  Over
+  # The page is to be looked at again later.
+  Wait
+  # It went through: `went` gives the name.
+  Through
+end
+
+pub class SignIn
+  @step_host : String = ""
+  @step_name : String = ""
+  @step_at : Int64 = 0_i64
+  @step_documents : Int32 = 0
+
+  # What was sent: the host its name is kept for, the name ("" for none that may be kept), the document and the two fields.
+  getter host : String = ""
+  getter name : String = ""
+  getter document : String = ""
+  getter pass_field : String = "0"
+  getter name_field : String = "0"
+  getter waits : Bool = false
+  @sent_at : Int64 = 0_i64
+  # When the first look found nothing; -1 for none yet.
+  @gone_at : Int64 = -1_i64
+
+  # The first of two steps was sent.
+  pub def step(host : String, name : String, now : Int64) : Nil
+    @step_host = host
+    @step_name = name
+    @step_at = now
+    @step_documents = 0
+  end
+
+  # A sign-in was sent with a password. Without a name of its own it has that of the step before.
+  pub def sent(host : String, name : String, document : String, pass_field : String, name_field : String, now : Int64) : Nil
+    @waits = true
+    @host = host
+    @name = name_like?(name) ? name : ""
+    @document = document
+    @pass_field = pass_field
+    @name_field = name_field
+    @sent_at = now
+    @gone_at = -1_i64
+    if !@step_host.empty? && now - @step_at <= STEP_MS && (akin?(host, @step_host) || @step_documents <= STEP_DOCUMENTS)
+      # The field where the user typed it is on the page of the first step.
+      if name.empty?
+        @host = @step_host
+        @name = name_like?(@step_name) ? @step_name : ""
+      elsif name.downcase == @step_name.downcase
+        @host = @step_host
+      end
+    end
+  end
+
+  # It failed, or the user goes on in the same form.
+  pub def failed : Nil
+    @waits = false
+    @name = ""
+    @gone_at = -1_i64
+  end
+
+  pub def forget : Nil
+    failed
+    @step_host = ""
+    @step_name = ""
+  end
+
+  # A new document is shown: the looks begin anew.
+  pub def committed : Nil
+    @step_documents += 1
+    @gone_at = -1_i64
+  end
+
+  # Whether there is a sign-in to look at the page for.
+  pub def open?(now : Int64) : Bool
+    failed if @waits && now - @sent_at > SENT_MS
+    @waits
+  end
+
+  # The documents of the page have answered to a look: each with what it is and what it has.
+  pub def seen(answers : Array(Tuple(String, Seen)), now : Int64) : SignInStep
+    return SignInStep::Over unless open?(now)
+    return SignInStep::Wait if answers.empty?
+    there = answers.select { |a| !a[1].gone? }
+    if there.any? { |a| a[0] != @document }
+      failed
+      return SignInStep::Over
+    end
+    unless there.empty?
+      @gone_at = -1_i64
+      return SignInStep::Wait
+    end
+    if @gone_at < 0
+      @gone_at = now
+      return SignInStep::Wait
+    end
+    return SignInStep::Wait if now - @gone_at < APART_MS
+    @waits = false
+    @step_host = ""
+    @step_name = ""
+    SignInStep::Through
+  end
+end

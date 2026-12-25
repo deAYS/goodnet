@@ -1,0 +1,1205 @@
+# The tab strip with many tabs, its motion and its keys, in browser windows without a
+# page engine, 760 units wide, on a fake clock at Full motion, driven by injected
+# kilim events only:
+# - 40 tabs overflow: the right end fades at the start, both in the middle, drawn as
+#   ramps from the frame colour to clear over 18 units;
+# - a wheel notch down or right scrolls 96 units over 120 ms; a click on a faded end
+#   scrolls by the viewport less both fades and switches nothing; the new-tab button
+#   stays at the right end and opens a tab scrolled into view; a tab activated by
+#   command, and the active tab after a resize, are scrolled fully into view;
+# - a new tab grows from nothing to its width over 180 ms while its neighbours slide,
+#   and a click on its final place 10 ms in activates it;
+# - after a close with the mouse the widths hold: the next close button is under the
+#   same point and a second click there closes that tab, until the pointer moves out
+#   of the strip, when the tabs ease to their new widths;
+# - the strip's end holds too: two clicks on the last tab's close button never open a
+#   tab, an overflowing strip at its end moves only the next tab under the pointer, and
+#   the compact layout's toolbar stays; a new tab grows in the compact layout too;
+# - a middle click closes a tab, a middle press released elsewhere does not;
+# - inactive tabs under 96 have no close button, drawn or hit, under 64 no title; the
+#   active one always has both; lines between inactive tabs, none beside the active
+#   or a hovered one;
+# - Reduced: a new tab fades in within 100 ms at its place and nothing moves; Off: all
+#   at once;
+# - Tab reaches the active tab, Left and Right move a focus ring without switching,
+#   Enter switches and gives the page the focus; a strip tab's spoken name follows
+#   its tab;
+# - High Contrast: the fades, lines and focus ring take that palette's colours;
+# - on every frame, seen as a row of pixels: a tab that opens has its tile with it; a title's
+#   end fades to nothing and leaves no trace of a ground that is not there; the active tab's
+#   close button shows as far as the gliding tile has reached it; the tile is whole when it
+#   comes from a pinned tab, and no scrolling tab shows over the pinned ones; Quiet's fill of a
+#   moving tab fades out before the motion ends and hides the tabs it is over;
+# - with 100 tabs a close button click, the layout and a drawing take under 4 ms
+#   (median of 20).
+# After each motion the window's frame loop goes idle.
+# Prints `strip_motion ok` and exits 0, or the reason and 1.
+
+module tests/frame/strip_motion_test
+
+import std/time::{Time}
+import github.com/tuntii/kilim/kilim/canvas::{Color, Shape}
+import github.com/tuntii/kilim/kilim/geom::{Rect}
+import github.com/tuntii/kilim/kilim/event::*
+import github.com/tuntii/kilim/kilim/testing::{RecordCanvas}
+import github.com/tuntii/kilim/kilim/clock::{Clock}
+import github.com/tuntii/kilim/kilim/animation::{Motion, MotionLevel, Ease}
+import github.com/tuntii/kilim/kilim/theme::{Theme}
+import src/app/browser_window::{BrowserWindow}
+import src/frame/layout::{LayoutMode}
+import src/frame/strip_layout::*
+import src/frame/tab_strip::{TabStrip, StripTab, TabStyle, quiet_held, pill_active, tile_in}
+import src/frame/palette::{Palette, contrast_palette}
+import src/frame/themes::{ThemeFamily, AccentChoice, palette_for}
+import src/tabs/tab::{Tab, TabFocus, MutedReason}
+
+# The fake display's frame period, in ms.
+PERIOD = 10.0
+# The strip is 760 wide: the goodnet button and its gap come before it.
+WIDE = 804_f32
+HIGH = 600_f32
+
+def fail(why : String) : NoReturn
+  puts "strip_motion FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def near(a : Float32, b : Float32, within : Float32 = 0.01_f32) : Bool
+  (a - b).abs < within
+end
+
+def show(r : Rect?) : String
+  return "nil" unless r
+  "(#{r.x}, #{r.y}, #{r.w}, #{r.h})"
+end
+
+# Records the colours of ramps, fills and rounded outlines too.
+class ColourCanvas < RecordCanvas
+  getter ramps : Array(Tuple(Rect, Color, Color)) = [] of Tuple(Rect, Color, Color)
+  # The lines, from x, y to x, y.
+  getter strokes : Array(Tuple(Float32, Float32, Float32, Float32)) = [] of Tuple(Float32, Float32, Float32, Float32)
+  # The 24 wide ones, at the end of a title; the strip's own ends are 9 wide.
+  getter titles : Array(Tuple(Rect, Color, Color)) = [] of Tuple(Rect, Color, Color)
+  getter fills : Array(Tuple(Rect, Color)) = [] of Tuple(Rect, Color)
+  getter outlines : Array(Tuple(Rect, Color)) = [] of Tuple(Rect, Color)
+
+  pub def fill_gradient_rect(r : Rect, from : Color, to : Color) : Nil
+    super
+    (r.w == 24 ? @titles : @ramps) << {r, from, to}
+  end
+
+  pub def fill_rect(r : Rect, c : Color) : Nil
+    super
+    @fills << {r, c}
+  end
+
+  pub def line(x1 : Float32, y1 : Float32, x2 : Float32, y2 : Float32, c : Color) : Nil
+    super
+    @strokes << {x1, y1, x2, y2}
+  end
+
+  pub def stroke_round_rect(r : Rect, radius : Float32, c : Color) : Nil
+    super
+    @outlines << {r, c}
+  end
+end
+
+# The fake clock, moved on by the tests.
+class Fake
+  @@now = 1000.0
+
+  def self.now : Float64
+    @@now
+  end
+
+  def self.start : Nil
+    Clock.fake = @@now
+    Clock.fake_period = PERIOD
+  end
+
+  # Steps the window one frame at a time for ms, handing the block the time since the
+  # start after each frame.
+  def self.run(bw : BrowserWindow, ms : Float64, &at : Float64 -> Nil) : Nil
+    t = 0.0
+    while t < ms - 0.001
+      t += PERIOD
+      @@now += PERIOD
+      Clock.fake = @@now
+      bw.window.step
+      at.call(t)
+    end
+  end
+end
+
+def at?(t : Float64, mark : Float64) : Bool
+  (t - mark).abs < 0.01
+end
+
+# A window wide units wide with count tabs, the one at active active, in the compact
+# layout or not, laid out without motion.
+def open(count : Int32, active : Int32, wide : Float32 = WIDE, compact : Bool = false) : BrowserWindow
+  level = Motion.level
+  Motion.level = MotionLevel::Off
+  bw = BrowserWindow.new(nil)
+  bw.show(false)
+  bw.window.inject Resize.new(wide, HIGH)
+  bw.layout = LayoutMode::Compact if compact
+  (count - 1).times { bw.new_tab(active: false) }
+  bw.activate(bw.tabs.tabs[active].id)
+  bw.window.step
+  Motion.level = level
+  expect(bw.window.animatable?, "the test window cannot animate")
+  expect(near(bw.title_bar.bounds.w, wide), "the title row is #{bw.title_bar.bounds.w} wide")
+  expect(bw.toolbar.inline == compact, "the toolbar is in the title row: #{bw.toolbar.inline}")
+  expect(bw.title_bar.tabs.tabs.size == count, "the strip shows #{bw.title_bar.tabs.tabs.size} tabs, want #{count}")
+  bw
+end
+
+def strip(bw : BrowserWindow) : TabStrip
+  bw.title_bar.tabs
+end
+
+def id_at(bw : BrowserWindow, i : Int32) : Int32
+  bw.tabs.tabs[i].id
+end
+
+def strip_tab(bw : BrowserWindow, id : Int32) : StripTab
+  t = strip(bw).tab_for(id)
+  fail("the strip does not show tab #{id}") unless t
+  t
+end
+
+def final(bw : BrowserWindow, id : Int32) : Rect
+  r = strip(bw).final_rect(id)
+  fail("tab #{id} has no place") unless r
+  r
+end
+
+def drawn(bw : BrowserWindow, id : Int32) : Rect
+  r = strip(bw).drawn_rect(id)
+  fail("tab #{id} is not drawn") unless r
+  r
+end
+
+def click(bw : BrowserWindow, x : Float32, y : Float32, button : MouseButton = MouseButton::Left) : Nil
+  bw.window.inject MouseMove.new(x, y)
+  bw.window.inject MouseDown.new(x, y, button)
+  bw.window.inject MouseUp.new(x, y, button)
+end
+
+def centre(r : Rect) : Tuple(Float32, Float32)
+  {r.x + r.w / 2, r.y + r.h / 2}
+end
+
+# Runs frames until every motion of the window has ended; the loop is then idle.
+def idle(bw : BrowserWindow, what : String) : Nil
+  Fake.run(bw, 400.0) { |t| nil }
+  expect(!strip(bw).moving?, "#{what}: the strip still moves")
+  expect(!bw.window.animating?, "#{what}: the frame loop is not idle")
+end
+
+def at_rest(bw : BrowserWindow, what : String) : Nil
+  bw.tabs.tabs.each do |t|
+    f = final(bw, t.id)
+    d = drawn(bw, t.id)
+    expect(f == d, "#{what}: tab #{t.id} is drawn at #{show(d)}, going to #{show(f)}")
+  end
+end
+
+# Pinning and unpinning a tab moves every tab from where it was drawn straight to its new place, in every style.
+def check_pin_moves : Nil
+  [TabStyle::Soft, TabStyle::Float, TabStyle::Pill, TabStyle::Quiet].each do |style|
+    bw = open(4, 3)
+    strip(bw).tab_style = style
+    idle(bw, "#{style}")
+    # A tab in the middle and the active one, pinned and unpinned.
+    [id_at(bw, 2), id_at(bw, 3)].each do |id|
+      ["pinned", "unpinned"].each do |act|
+        was = bw.tabs.tabs.map { |t| {t.id, drawn(bw, t.id).x} }
+        bw.toggle_pin(bw.tabs.tabs.find { |t| t.id == id }.as(Tab))
+        seen = false
+        Fake.run(bw, PERIOD) do |t|
+          seen = true
+          was.each do |w|
+            x = drawn(bw, w[0]).x
+            to = final(bw, w[0]).x
+            low = (w[1] < to ? w[1] : to) - 1_f32
+            high = (w[1] > to ? w[1] : to) + 1_f32
+            expect(x >= low && x <= high, "#{style}, #{act}: tab #{w[0]} went from #{w[1]} to #{x} on its way to #{to}")
+            expect((to - w[1]).abs < 8 || (x - w[1]).abs < 0.8_f32 * (to - w[1]).abs, "#{style}, #{act}: tab #{w[0]} jumped from #{w[1]} to #{x}, its place is #{to}")
+          end
+        end
+        expect(seen, "no frame was looked at")
+        idle(bw, "#{style}, #{act}")
+        at_rest(bw, "#{style}, #{act}")
+      end
+    end
+    bw.window.close
+  end
+  puts "a tab pinned or unpinned: every tab slides from where it was, in all styles"
+end
+def check_overflow : Nil
+  bw = open(40, 7)
+  s = strip(bw)
+  vp = s.viewport
+  expect(s.max_scroll > 0, "40 tabs fit")
+  expect(s.fades == {false, true}, "40 tabs at the start: fades #{s.fades}")
+  p = s.palette
+  clear = Theme.faded(p.frame, 0_f32)
+  c = ColourCanvas.new
+  s.draw(c)
+  expect(c.ramps.size == 1, "at the start #{c.ramps.size} ends are drawn")
+  r = c.ramps[0]
+  # The fade ends where the arrow begins, which stands on the row's own colour.
+  expect(r[0] == Rect.new(vp.x + vp.w - FADE_W, vp.y, FADE_W - ARROW_W, vp.h), "the right fade is at #{show(r[0])}")
+  expect(r[1] == clear && r[2] == p.frame, "the right fade goes from #{r[1]} to #{r[2]}")
+  expect(c.fills.includes?({Rect.new(vp.x + vp.w - ARROW_W, vp.y, ARROW_W, vp.h), p.frame}), "tabs show under the arrow")
+  tips = c.strokes.select { |l| l[0] == vp.x + vp.w - 2 || l[2] == vp.x + vp.w - 2 }
+  expect(tips.size == 2 && tips.all? { |l| l[0] <= vp.x + vp.w - 2 && l[2] <= vp.x + vp.w - 2 }, "the right end has no arrow: #{tips}")
+
+  # A wheel notch down over the tabs: 96 to the right over 120 ms.
+  first = id_at(bw, 0)
+  x0 = drawn(bw, first).x
+  x, y = centre(final(bw, id_at(bw, 3)))
+  bw.window.inject Wheel.new(x, y, -1_f32)
+  expect(s.scroll == WHEEL_STEP, "a notch down scrolled to #{s.scroll}")
+  expect(final(bw, first).x == x0 - WHEEL_STEP, "the tabs are not placed at the new scroll: #{show(final(bw, first))}")
+  half = false
+  Fake.run(bw, WHEEL_MS.to_f64) do |t|
+    dx = x0 - drawn(bw, first).x
+    if at?(t, 60.0)
+      half = true
+      expect(dx > 0 && dx < WHEEL_STEP, "60 ms into the wheel the tabs moved #{dx}")
+    end
+  end
+  expect(half && drawn(bw, first).x == x0 - WHEEL_STEP, "after 120 ms the tabs are at #{drawn(bw, first).x}, want #{x0 - WHEEL_STEP}")
+  idle(bw, "wheel")
+  expect(s.fades == {true, true}, "in the middle: fades #{s.fades}")
+  c = ColourCanvas.new
+  s.draw(c)
+  expect(c.ramps.size == 2, "in the middle #{c.ramps.size} ends are drawn")
+  l = c.ramps[0]
+  expect(l[0] == Rect.new(vp.x + ARROW_W, vp.y, FADE_W - ARROW_W, vp.h) && l[1] == p.frame && l[2] == clear, "the left fade is #{show(l[0])} from #{l[1]} to #{l[2]}")
+  expect(c.strokes.count { |t| t[0] == vp.x + 2 || t[2] == vp.x + 2 } == 2, "the left end has no arrow")
+  bw.window.inject Wheel.new(x, y, 0_f32, 1_f32)
+  expect(s.scroll == 2 * WHEEL_STEP, "a notch right scrolled to #{s.scroll}")
+  idle(bw, "sideways wheel")
+  puts "overflow: fades #{s.fades}, a notch scrolls #{WHEEL_STEP} over #{WHEEL_MS} ms, either way"
+
+  # A click on the right fade: a page less two fades, nothing switched.
+  active = bw.active_tab
+  before = s.scroll
+  click(bw, vp.x + vp.w - FADE_W / 2, vp.y + vp.h - 10)
+  expect(bw.active_tab == active, "a click on the fade switched to tab #{bw.active_tab.id}")
+  expect(s.scroll - before == vp.w - 2 * FADE_W, "the page is #{s.scroll - before}, want #{vp.w - 2 * FADE_W}")
+  idle(bw, "page")
+  click(bw, vp.x + FADE_W / 2, vp.y + vp.h - 10)
+  expect(bw.active_tab == active && s.scroll == before, "a click on the left fade: scroll #{s.scroll}, want #{before}")
+  idle(bw, "page back")
+  puts "fades: a click scrolls #{vp.w - 2 * FADE_W} and switches nothing"
+
+  # Activated by command, the last tab comes fully into view.
+  last = id_at(bw, 39)
+  bw.activate(last)
+  bw.window.step
+  idle(bw, "activate the last tab")
+  f = final(bw, last)
+  expect(f.x >= vp.x && f.x + f.w <= vp.x + vp.w, "the activated tab is at #{show(f)}, the viewport #{show(vp)}")
+  at_rest(bw, "activate the last tab")
+
+  # The new-tab button stays at the right end, and its tab comes into view.
+  plus = s.new_tab.bounds
+  expect(plus.x >= vp.x + vp.w && plus.x + plus.w <= s.bounds.x + s.bounds.w, "the new-tab button is at #{show(plus)}")
+  bx, by = centre(plus)
+  click(bw, bx, by)
+  expect(bw.tabs.size == 41, "the new-tab button made #{bw.tabs.size - 40} tabs")
+  bw.window.step
+  idle(bw, "new tab at the end")
+  f = final(bw, bw.active_tab.id)
+  expect(f.x >= vp.x && f.x + f.w <= vp.x + vp.w, "the new tab is at #{show(f)}")
+  # Scrolled away from the active tab, a new width brings it back into view.
+  bw.window.inject Wheel.new(vp.x + 100, vp.y + 30, 50_f32)
+  idle(bw, "scroll to the start")
+  expect(s.scroll == 0, "fifty notches up left the scroll at #{s.scroll}")
+  bw.window.inject Resize.new(WIDE - 100, HIGH)
+  bw.window.step
+  vp = s.viewport
+  f = final(bw, bw.active_tab.id)
+  expect(f.x >= vp.x && f.x + f.w <= vp.x + vp.w, "after a resize the active tab is at #{show(f)}, the viewport #{show(vp)}")
+  at_rest(bw, "resize")
+  expect(!s.moving?, "a resize moves the tabs")
+  idle(bw, "resize")
+  puts "overflow: an activated tab and a new one come into view, also after a resize; the new-tab button stays reachable"
+  bw.window.close
+end
+
+def check_grow : Nil
+  bw = open(4, 0)
+  s = strip(bw)
+  start = Fake.now
+  t = bw.new_tab(active: false, at: 1)
+  neighbour = id_at(bw, 2)
+  from = drawn(bw, neighbour).x
+  bw.window.step
+  f = final(bw, t.id)
+  nf = final(bw, neighbour)
+  expect(drawn(bw, t.id).w == 0, "0 ms: the new tab is #{drawn(bw, t.id).w} wide")
+  expect(nf.x > from, "the neighbour goes from #{from} to #{nf.x}")
+  half = false
+  Fake.run(bw, GROW_MS.to_f64) do |ms|
+    w = drawn(bw, t.id).w
+    nx = drawn(bw, neighbour).x
+    if at?(ms, 90.0)
+      half = true
+      want = f.w * Ease::Out.at(0.5_f32)
+      expect(w > 0 && w < f.w && near(w, want, 0.5_f32), "90 ms: the new tab is #{w} wide, want #{want}")
+      expect(nx > from && nx < nf.x, "90 ms: the neighbour is at #{nx}, between #{from} and #{nf.x}")
+    end
+  end
+  expect(half && drawn(bw, t.id).w == f.w && drawn(bw, neighbour).x == nf.x, "180 ms: the new tab is #{drawn(bw, t.id).w} wide, the neighbour at #{drawn(bw, neighbour).x}")
+  idle(bw, "grow")
+  puts "grow: 0, #{(f.w * Ease::Out.at(0.5_f32)).round(1)} and #{f.w} wide at 0, 90 and 180 ms, the neighbour slides"
+
+  # A click on where a new tab is going, 10 ms in, activates it.
+  t = bw.new_tab(active: false, at: 1)
+  bw.window.step
+  Fake.run(bw, 10.0) { |ms| nil }
+  f = final(bw, t.id)
+  expect(drawn(bw, t.id).w < f.w, "10 ms: the new tab is already #{drawn(bw, t.id).w} wide")
+  click(bw, f.x + 30, f.y + f.h / 2)
+  expect(bw.active_tab == t, "a click on the new tab's place activated tab #{bw.active_tab.id}")
+  idle(bw, "click while growing")
+  puts "grow: a click 10 ms in lands on the new tab"
+  bw.window.close
+end
+
+def check_hold : Nil
+  # Wide tabs: closing an inactive one brings the next close button under the pointer.
+  bw = open(4, 0)
+  s = strip(bw)
+  widths = bw.tabs.tabs.map { |t| final(bw, t.id).w }
+  one = s.tab_for(id_at(bw, 1))
+  fail("no second tab") unless one
+  x, y = centre(one.close_button.bounds)
+  next_id = id_at(bw, 2)
+  click(bw, x, y)
+  expect(bw.tabs.size == 3 && s.frozen?, "after a close: #{bw.tabs.size} tabs, held #{s.frozen?}")
+  bw.window.step
+  nxt = s.tab_for(next_id)
+  fail("the next tab is gone") unless nxt
+  expect(bw.window.ui.hit_at(x, y) == nxt.close_button, "the next close button is not under #{x}, #{y}: #{show(nxt.close_button.bounds)}")
+  held = bw.tabs.tabs.map { |t| final(bw, t.id).w }
+  expect(held == [widths[0], widths[2], widths[3]], "the widths changed to #{held} from #{widths}")
+  # Over the strip the widths keep holding.
+  bw.window.inject MouseMove.new(final(bw, id_at(bw, 0)).x + 20, y)
+  Fake.run(bw, 50.0) { |t| nil }
+  expect(s.frozen? && bw.tabs.tabs.map { |t| final(bw, t.id).w } == held, "a move over the strip let go of the widths")
+  idle(bw, "hold")
+  # Out of the strip they ease to their new widths.
+  bw.window.inject MouseMove.new(300_f32, HIGH - 50)
+  bw.window.step
+  expect(!s.frozen?, "a move out of the strip kept the widths")
+  wide = strip_widths(3, 0, s.viewport.w)
+  got = bw.tabs.tabs.map { |t| final(bw, t.id).w }
+  expect(got == wide, "out of the strip the widths are #{got}, want #{wide}")
+  expect(s.moving? && drawn(bw, next_id).w != final(bw, next_id).w, "the widths do not ease")
+  idle(bw, "release")
+  at_rest(bw, "release")
+  puts "hold: an inactive tab's close leaves the next close button under the pointer until it leaves"
+  bw.window.close
+
+  # Narrow tabs: only the active one has a close button; closing it twice at one point.
+  bw = open(20, 5)
+  s = strip(bw)
+  x, y = centre(s.tab.close_button.bounds)
+  fifth = id_at(bw, 5)
+  sixth = id_at(bw, 6)
+  click(bw, x, y)
+  expect(bw.tabs.find(fifth).nil? && bw.active_tab.id == sixth, "the first click closed #{bw.tabs.find(fifth).nil?}, active #{bw.active_tab.id}")
+  bw.window.step
+  Fake.run(bw, 10.0) { |t| nil }
+  six = s.tab_for(sixth)
+  fail("tab 6 is gone") unless six
+  expect(bw.window.ui.hit_at(x, y) == six.close_button, "tab 6's close button is not under #{x}, #{y}: #{show(six.close_button.bounds)}")
+  seventh = id_at(bw, 6)
+  click(bw, x, y)
+  expect(bw.tabs.find(sixth).nil? && bw.tabs.size == 18, "the second click did not close tab 6")
+  expect(bw.active_tab.id == seventh, "after two closes tab #{bw.active_tab.id} is active, want #{seventh}")
+  idle(bw, "two closes")
+  puts "hold: two clicks at one point close tabs 5 and 6"
+  bw.window.close
+end
+
+# Lets go of held widths: the pointer leaves the strip, then every motion ends.
+def leave(bw : BrowserWindow, what : String) : Nil
+  bw.window.inject MouseMove.new(300_f32, HIGH - 50)
+  bw.window.step
+  expect(!strip(bw).frozen?, "#{what}: a move out of the strip kept the widths")
+  idle(bw, what)
+end
+
+# Every tab but the one at skip has kept its place, where it is going and where it is drawn.
+def kept_places(bw : BrowserWindow, ids : Array(Int32), places : Array(Rect), skip : Int32, what : String) : Nil
+  ids.each_with_index do |id, i|
+    next if i == skip || bw.tabs.find(id).nil?
+    expect(final(bw, id) == places[i] && drawn(bw, id) == places[i], "#{what}: tab #{i} went from #{show(places[i])} to #{show(final(bw, id))}, drawn at #{show(drawn(bw, id))}")
+  end
+end
+
+def check_held_end : Nil
+  # 9 tabs, the last active: two clicks at one point on its close button close it and
+  # then the new last tab, which grows to the held end; no click opens a tab.
+  bw = open(9, 8)
+  s = strip(bw)
+  ids = bw.tabs.tabs.map { |t| t.id }
+  x, y = centre(s.tab.close_button.bounds)
+  click(bw, x, y)
+  expect(bw.tabs.size == 8 && bw.tabs.find(ids[8]).nil?, "the first click left #{bw.tabs.size} tabs")
+  bw.window.step
+  Fake.run(bw, 10.0) { |t| nil }
+  eighth = strip_tab(bw, ids[7])
+  expect(bw.window.ui.hit_at(x, y) == eighth.close_button, "the new last tab's close button is not under #{x}, #{y}: #{show(eighth.close_button.bounds)}")
+  click(bw, x, y)
+  expect(bw.tabs.tabs.all? { |t| ids.includes?(t.id) }, "a click opened a tab")
+  expect(bw.tabs.size == 7 && bw.tabs.find(ids[7]).nil?, "the second click left #{bw.tabs.size} tabs")
+  bw.window.step
+  expect(!s.new_tab.bounds.contains?(x, y), "the new-tab button came under the pointer: #{show(s.new_tab.bounds)}")
+  leave(bw, "the last tab twice")
+  puts "held end: two clicks on the last tab's close button close it and the new last tab"
+  bw.window.close
+
+  # Overflowing and scrolled to the end: closing the last tab or a middle click on one
+  # before it moves no tab under the pointer but the one meant to come there.
+  bw = open(40, 39)
+  s = strip(bw)
+  expect(s.scroll > 0 && s.scroll == s.max_scroll, "40 tabs, the last active: scroll #{s.scroll} of #{s.max_scroll}")
+  ids = bw.tabs.tabs.map { |t| t.id }
+  places = ids.map { |id| final(bw, id) }
+  scroll = s.scroll
+  x, y = centre(s.tab.close_button.bounds)
+  click(bw, x, y)
+  bw.window.step
+  Fake.run(bw, 50.0) { |t| nil }
+  expect(s.scroll == scroll, "closing the last tab scrolled from #{scroll} to #{s.scroll}")
+  kept_places(bw, ids, places, 38, "closing the last tab")
+  t = strip_tab(bw, ids[38])
+  expect(bw.window.ui.hit_at(x, y) == t.close_button, "the new last tab's close button is not under #{x}, #{y}: #{show(t.close_button.bounds)}")
+  leave(bw, "closing the last tab")
+  bw.window.close
+
+  bw = open(40, 39)
+  s = strip(bw)
+  ids = bw.tabs.tabs.map { |t| t.id }
+  places = ids.map { |id| final(bw, id) }
+  scroll = s.scroll
+  x = places[36].x + 10
+  y = places[36].y + places[36].h / 2
+  click(bw, x, y, MouseButton::Middle)
+  expect(bw.tabs.find(ids[36]).nil?, "the middle click did not close tab 36")
+  bw.window.step
+  Fake.run(bw, 50.0) { |t| nil }
+  expect(s.scroll == scroll, "a middle click scrolled from #{scroll} to #{s.scroll}")
+  kept_places(bw, ids[0, 36], places, -1, "a middle click")
+  expect(bw.window.ui.hit_at(x, y) == strip_tab(bw, ids[37]), "the next tab is not under #{x}, #{y}")
+  leave(bw, "a middle click")
+  puts "held end: overflowing at the end, a close moves only the next tab under the pointer"
+  bw.window.close
+
+  # Compact: closing the last tab leaves the toolbar in the title row where it is while
+  # the widths hold.
+  bw = open(3, 2, 1400_f32, true)
+  s = strip(bw)
+  bar = bw.toolbar.bounds
+  x, y = centre(s.tab.close_button.bounds)
+  click(bw, x, y)
+  expect(bw.tabs.size == 2, "compact: the click left #{bw.tabs.size} tabs")
+  bw.window.step
+  Fake.run(bw, 50.0) { |t| nil }
+  expect(s.frozen? && bw.toolbar.bounds == bar, "compact: the toolbar moved from #{show(bar)} to #{show(bw.toolbar.bounds)}")
+  expect(bw.window.ui.hit_at(x, y) == s, "compact: #{bw.window.ui.hit_at(x, y)} came under the pointer")
+  leave(bw, "compact")
+  expect(bw.toolbar.bounds.x < bar.x, "compact: the toolbar stayed at #{show(bw.toolbar.bounds)} after the widths let go")
+  puts "held end: in the compact layout the toolbar stays while the widths hold"
+  bw.window.close
+end
+
+# Compact: the strip's width follows its tabs, and a new tab still grows in.
+def check_compact_grow : Nil
+  bw = open(2, 1, 1400_f32, true)
+  s = strip(bw)
+  w = s.bounds.w
+  t = bw.new_tab
+  bw.window.step
+  expect(s.goal_w > w, "compact: the strip is to stay #{w} wide with a third tab")
+  f = final(bw, t.id)
+  expect(drawn(bw, t.id).w == 0, "compact 0 ms: the new tab is #{drawn(bw, t.id).w} wide")
+  half = false
+  Fake.run(bw, GROW_MS.to_f64) do |ms|
+    if at?(ms, 90.0)
+      half = true
+      dw = drawn(bw, t.id).w
+      expect(dw > 0 && dw < f.w, "compact 90 ms: the new tab is #{dw} wide, going to #{f.w}")
+    end
+  end
+  expect(half && drawn(bw, t.id).w == f.w, "compact 180 ms: the new tab is #{drawn(bw, t.id).w} wide")
+  expect(s.bounds.w == s.goal_w, "compact: the strip is #{s.bounds.w} wide with a third tab, and was #{w}")
+  idle(bw, "compact grow")
+  puts "compact: a new tab grows in"
+  bw.window.close
+end
+
+def check_middle : Nil
+  bw = open(6, 0)
+  third = id_at(bw, 3)
+  x, y = centre(final(bw, third))
+  click(bw, x - 30, y, MouseButton::Middle)
+  expect(bw.tabs.find(third).nil? && bw.tabs.size == 5, "a middle click did not close the tab")
+  idle(bw, "middle click")
+  second = id_at(bw, 2)
+  x, y = centre(final(bw, second))
+  bw.window.inject MouseDown.new(x - 30, y, MouseButton::Middle)
+  bw.window.inject MouseUp.new(x, HIGH - 50, MouseButton::Middle)
+  expect(!bw.tabs.find(second).nil? && bw.tabs.size == 5, "a middle press released elsewhere closed the tab")
+  idle(bw, "middle press")
+  puts "middle click: closes, released elsewhere does not"
+  bw.window.close
+end
+
+def calls_of(t : StripTab) : Array(String)
+  c = RecordCanvas.new
+  t.draw(c)
+  c.calls
+end
+
+# A window with the strip in style.
+def open_as(style : TabStyle, count : Int32, active : Int32) : BrowserWindow
+  bw = open(count, active)
+  strip(bw).tab_style = style
+  bw.window.step
+  bw
+end
+
+def check_narrow(style : TabStyle) : Nil
+  soft = style.soft?
+  # 7 tabs: the inactive ones are about 70, with a title and no close button.
+  bw = open_as(style, 7, 0)
+  s = strip(bw)
+  s.draw(RecordCanvas.new)
+  t = s.tabs[3]
+  f = final(bw, t.id)
+  expect(f.w >= TITLE_MIN_W && f.w < CLOSE_MIN_W, "7 tabs: an inactive tab is #{f.w} wide")
+  calls = calls_of(t)
+  expect(calls.none? { |c| c.starts_with?("shape ") }, "a #{f.w} wide tab draws a close button: #{calls}")
+  expect(calls.any? { |c| c.starts_with?("text ") }, "a #{f.w} wide tab has no title: #{calls}")
+  hit = bw.window.ui.hit_at(f.x + f.w - (soft ? 14 : 10) - 8, f.y + f.h / 2)
+  expect(hit == t, "where a close button would be, #{hit} is hit")
+  a = calls_of(s.tab)
+  expect(a.count { |c| c.starts_with?("shape ") } == (soft ? 3 : 2) && a.any? { |c| c.starts_with?(soft ? "bold " : "text ") }, "the active tab lacks a part: #{a}")
+  bw.window.close
+
+  bw = open_as(style, 20, 0)
+  s = strip(bw)
+  s.draw(RecordCanvas.new)
+  t = s.tabs[3]
+  f = final(bw, t.id)
+  expect(f.w < TITLE_MIN_W, "20 tabs: an inactive tab is #{f.w} wide")
+  calls = calls_of(t)
+  expect(calls.none? { |c| c.starts_with?("text ") || c.starts_with?("shape ") }, "a #{f.w} wide tab draws a title or close button: #{calls}")
+  a = calls_of(s.tab)
+  expect(a.count { |c| c.starts_with?("shape ") } == (soft ? 3 : 2) && a.any? { |c| c.starts_with?(soft ? "bold " : "text ") }, "the narrow strip's active tab lacks a part: #{a}")
+  puts "narrow (#{style}): no close button under #{CLOSE_MIN_W}, no title under #{TITLE_MIN_W}, the active tab keeps both"
+  bw.window.close
+end
+
+# The lines between tabs: one unit wide, inset 9, in the line colour.
+def lines(s : TabStrip, c : ColourCanvas) : Array(Rect)
+  y = s.bounds.y + s.bounds.h - 34
+  c.fills.select { |f| f[0].w == 1 && f[0].y == y + 9 && f[0].h == 34 - 18 && f[1] == s.palette.line }.map { |f| f[0] }
+end
+
+def check_separators : Nil
+  level = Motion.level
+  bw = open_as(TabStyle::Soft, 5, 2)
+  s = strip(bw)
+  c = ColourCanvas.new
+  s.draw(c)
+  xs = lines(s, c).map { |r| r.x }
+  want = [final(bw, id_at(bw, 1)).x, final(bw, id_at(bw, 4)).x]
+  expect(xs == want, "lines at #{xs}, want #{want} (none beside the active tab)")
+  # Hovered, the last tab has no line beside it.
+  Motion.level = MotionLevel::Off
+  x, y = centre(final(bw, id_at(bw, 4)))
+  bw.window.inject MouseMove.new(x - 30, y)
+  bw.window.step
+  c = ColourCanvas.new
+  s.draw(c)
+  xs = lines(s, c).map { |r| r.x }
+  expect(xs == [want[0]], "with the last tab hovered lines are at #{xs}")
+  Motion.level = level
+  puts "lines: one unit, inset 9, none beside the active or a hovered tab"
+  bw.window.close
+end
+
+def check_levels : Nil
+  level = Motion.level
+  bw = open(4, 0)
+  s = strip(bw)
+  Motion.level = MotionLevel::Reduced
+  t = bw.new_tab(active: false)
+  bw.window.step
+  st = strip_tab(bw, t.id)
+  expect(st.alpha == 0, "Reduced 0 ms: the new tab shows #{st.alpha}")
+  mid = false
+  Fake.run(bw, 100.0) do |ms|
+    at_rest(bw, "Reduced #{ms} ms")
+    if at?(ms, 50.0)
+      mid = true
+      expect(st.alpha > 0 && st.alpha < 1, "Reduced 50 ms: the new tab shows #{st.alpha}")
+    end
+  end
+  expect(mid && st.alpha == 1, "Reduced 100 ms: the new tab shows #{st.alpha}")
+  idle(bw, "Reduced")
+  Motion.level = MotionLevel::Off
+  t = bw.new_tab(active: false)
+  bw.window.step
+  st = strip_tab(bw, t.id)
+  at_rest(bw, "Off")
+  expect(st.alpha == 1 && !s.moving? && !bw.window.animating?, "Off: the new tab shows #{st.alpha}, moving #{s.moving?}")
+  bw.close_tab(id_at(bw, 1))
+  bw.window.step
+  at_rest(bw, "Off close")
+  expect(s.drawn_rect(id_at(bw, 0)) == s.final_rect(id_at(bw, 0)) && !s.moving?, "Off: a close moves")
+  Motion.level = level
+  puts "levels: Reduced fades a new tab in within 100 ms in place, Off is at once"
+  bw.window.close
+end
+
+def ring(s : TabStrip, c : ColourCanvas) : Rect?
+  found = c.outlines.select { |o| o[1] == s.palette.theme.focus_ring }
+  found.empty? ? nil : found[0][0]
+end
+
+def ring_id(s : TabStrip) : Int32
+  t = s.focused_tab
+  t ? t.id : 0
+end
+
+def check_keys : Nil
+  bw = open(6, 2)
+  s = strip(bw)
+  t = bw.tabs.tabs[0]
+  t.title = "Inbox (3)"
+  t.muted = MutedReason::User
+  spoken = strip_tab(bw, t.id).spoken_name
+  expect(spoken == "Inbox (3), muted", "the strip tab's spoken name is #{spoken.inspect}")
+  bw.window.ui.focus(nil)
+  # The goodnet button is the first stop, the strip the next.
+  bw.window.inject KeyDown.new(Key::Tab, Mods.new)
+  expect(bw.window.ui.focused == bw.title_bar.app_button, "Tab reached #{bw.window.ui.focused}, not the goodnet button")
+  bw.window.inject KeyDown.new(Key::Tab, Mods.new)
+  expect(bw.window.ui.focused == s, "Tab reached #{bw.window.ui.focused}, not the strip")
+  expect(s.focused_tab == s.tab, "the focus ring is not on the active tab")
+  active = bw.active_tab
+  bw.window.inject KeyDown.new(Key::Right, Mods.new)
+  third = s.tab_for(id_at(bw, 3))
+  expect(s.focused_tab == third && bw.active_tab == active, "Right: ring on #{ring_id(s)}, active #{bw.active_tab.id}")
+  bw.window.step
+  c = ColourCanvas.new
+  s.draw(c)
+  r = ring(s, c)
+  d = drawn(bw, id_at(bw, 3))
+  fail("no focus ring drawn") unless r
+  expect(r.x >= d.x && r.x + r.w <= d.x + d.w, "the ring is at #{show(r)}, the tab at #{show(d)}")
+  bw.window.inject KeyDown.new(Key::Left, Mods.new)
+  bw.window.inject KeyDown.new(Key::Left, Mods.new)
+  first = s.tab_for(id_at(bw, 1))
+  expect(s.focused_tab == first && bw.active_tab == active, "Left twice: ring on #{ring_id(s)}, active #{bw.active_tab.id}")
+  bw.window.inject KeyDown.new(Key::Enter, Mods.new)
+  expect(bw.active_tab.id == id_at(bw, 1), "Enter switched to #{bw.active_tab.id}")
+  expect(bw.window.ui.focused.nil? && bw.active_tab.focus == TabFocus::Page, "Enter left the focus on #{bw.window.ui.focused}, the tab's on #{bw.active_tab.focus}")
+  idle(bw, "keys")
+  puts "keys: Tab reaches the active tab, arrows move the ring, Enter switches to the page"
+  bw.window.close
+end
+
+def ramps_of(t : StripTab) : Array(Tuple(Rect, Color, Color))
+  c = ColourCanvas.new
+  t.draw(c)
+  c.titles
+end
+
+def check_title_fade(style : TabStyle) : Nil
+  level = Motion.level
+  bw = open_as(style, 4, 0)
+  s = strip(bw)
+  p = s.palette
+  long = "x" * 80
+  bw.tabs.tabs[0].title = long
+  bw.tabs.tabs[1].title = "Hi"
+  bw.tabs.tabs[2].title = long
+  bw.tabs.tabs[3].title = long
+  bw.window.step
+  expect(p.hover.a == 255, "the hover colour is not opaque, the test's want is wrong")
+  # The title room ends 14 + 16 + 4 in from the tab's right edge, with the Soft's close
+  # button; in the Float look 2 (half the gap) + 8 + 20 + 9.
+  end_in = style.soft? ? 34_f32 : 39_f32
+  {0, 2}.each do |i|
+    t = strip_tab(bw, id_at(bw, i))
+    d = drawn(bw, id_at(bw, i))
+    r = ramps_of(t)
+    expect(r.size == 1, "tab #{i}: #{r.size} fades for a long title")
+    ground = i == 0 ? p.surface : p.frame
+    expect(r[0][0].w == 24 && r[0][0].x + r[0][0].w == d.x + d.w - end_in, "tab #{i}: the fade is at #{show(r[0][0])}, the tab at #{show(d)}")
+    expect(r[0][1] == Theme.faded(ground, 0_f32) && r[0][2] == ground, "tab #{i}: the fade runs #{r[0][1]} to #{r[0][2]}")
+  end
+  expect(ramps_of(strip_tab(bw, id_at(bw, 1))).empty?, "a short title fades")
+  Motion.level = MotionLevel::Off
+  x, y = centre(final(bw, id_at(bw, 3)))
+  bw.window.inject MouseMove.new(x - 30, y)
+  bw.window.step
+  r = ramps_of(strip_tab(bw, id_at(bw, 3)))
+  expect(r.size == 1 && r[0][2] == p.hover && r[0][1] == Theme.faded(p.hover, 0_f32), "hovered: the fade runs #{r.map { |f| {f[1], f[2]} }}")
+  Motion.level = level
+  puts "title fade (#{style}): 24 wide at the title's end, in the tab's colour, none when it fits"
+  bw.window.close
+end
+
+def check_contrast : Nil
+  bw = open_as(TabStyle::Soft, 40, 8)
+  s = strip(bw)
+  hc = contrast_palette(Theme.high_contrast, true)
+  bw.title_bar.palette = hc
+  bw.window.inject Wheel.new(s.viewport.x + 100, s.viewport.y + 30, -2_f32)
+  bw.window.ui.focus(nil)
+  # The goodnet button first, then the strip.
+  2.times { bw.window.inject KeyDown.new(Key::Tab, Mods.new) }
+  idle(bw, "contrast")
+  c = ColourCanvas.new
+  s.draw(c)
+  clear = Theme.faded(hc.frame, 0_f32)
+  expect(c.ramps.size == 2 && c.ramps[0][1] == hc.frame && c.ramps[0][2] == clear && c.ramps[1][2] == hc.frame, "High Contrast fades: #{c.ramps.map { |r| {r[1], r[2]} }}")
+  expect(!lines(s, c).empty?, "High Contrast: no lines in the line colour")
+  expect(!ring(s, c).nil?, "High Contrast: no focus ring in the palette's colour")
+  puts "high contrast: fades, lines and the focus ring in its colours"
+  bw.window.close
+end
+
+# One row of pixels through the tabs, as a window d pixels to a unit shows it: a clip is rounded outward to whole
+# pixels, a fill covers the pixels whose middle is in it, a title is a solid bar. letters, ramps: whether the titles
+# and the fades at their ends are drawn.
+class Row < RecordCanvas
+  getter rounds : Array(Tuple(Rect, Color)) = [] of Tuple(Rect, Color)
+  getter shapes : Array(Tuple(Rect, Color)) = [] of Tuple(Rect, Color)
+  @spans : Array(Tuple(Int32, Int32))
+  @red : Array(Float32)
+  @green : Array(Float32)
+  @blue : Array(Float32)
+
+  def initialize(@y : Float32, wide : Float32, @d : Float32, ground : Color, @letters : Bool, @ramps : Bool)
+    n = (wide * @d).ceil.to_i
+    @spans = [{0, n}]
+    @red = Array.new(n, ground.r.to_f32)
+    @green = Array.new(n, ground.g.to_f32)
+    @blue = Array.new(n, ground.b.to_f32)
+  end
+
+  # How far pixel i is from pixel j of another row, in the channel where they differ most.
+  def off(i : Int32, o : Row, j : Int32) : Float32
+    a = (@red[i] - o.@red[j]).abs
+    b = (@green[i] - o.@green[j]).abs
+    c = (@blue[i] - o.@blue[j]).abs
+    a = b if b > a
+    a > c ? a : c
+  end
+
+  def off(i : Int32, to : Color) : Float32
+    a = (@red[i] - to.r.to_f32).abs
+    b = (@green[i] - to.g.to_f32).abs
+    c = (@blue[i] - to.b.to_f32).abs
+    a = b if b > a
+    a > c ? a : c
+  end
+
+  def size : Int32
+    @red.size
+  end
+
+  # The pixel at x units.
+  def at(x : Float32) : Int32
+    (x * @d).floor.to_i
+  end
+
+  # The last pixel a clip that ends at x units shows.
+  def last_at(x : Float32) : Int32
+    (x * @d).ceil.to_i - 1
+  end
+
+  def blend(i : Int32, c : Color, k : Float32) : Nil
+    a = c.a.to_f32 / 255_f32 * k
+    @red[i] += (c.r.to_f32 - @red[i]) * a
+    @green[i] += (c.g.to_f32 - @green[i]) * a
+    @blue[i] += (c.b.to_f32 - @blue[i]) * a
+  end
+
+  def paint(r : Rect, &colour : Int32 -> Color) : Nil
+    return unless @y >= r.y && @y < r.y + r.h
+    i = (r.x * @d - 0.5_f32).ceil.to_i
+    stop = ((r.x + r.w) * @d - 0.5_f32).ceil.to_i
+    span = @spans.last
+    i = span[0] if i < span[0]
+    stop = span[1] if stop > span[1]
+    while i < stop
+      blend(i, colour.call(i), 1_f32)
+      i += 1
+    end
+  end
+
+  pub def push_clip(r : Rect) : Nil
+    super
+    c = @clips.last
+    on = @y >= c.y.floor && @y < (c.y + c.h).ceil
+    was = @spans.last
+    a = (c.x * @d).floor.to_i
+    b = ((c.x + c.w) * @d).ceil.to_i
+    a = was[0] if a < was[0]
+    b = was[1] if b > was[1]
+    @spans << (on ? {a, b} : {0, 0})
+  end
+
+  pub def pop_clip : Nil
+    super
+    @spans.pop
+  end
+
+  pub def fill_rect(r : Rect, c : Color) : Nil
+    paint(r) { |i| c }
+  end
+
+  pub def fill_round_rect(r : Rect, radius : Float32, c : Color) : Nil
+    @rounds << {r, c}
+    paint(r) { |i| c }
+  end
+
+  pub def fill_shape(s : Shape, c : Color) : Nil
+    @shapes << {s.bounds, c}
+    # Soft's active tab is a path; the strokes of a close button are not painted.
+    paint(s.bounds) { |i| c } if s.bounds.w > 40
+  end
+
+  pub def fill_gradient_rect(r : Rect, from : Color, to : Color) : Nil
+    return unless @ramps
+    paint(r) { |i| Theme.mix(from, to, (((i.to_f32 + 0.5_f32) / @d - r.x) / r.w).clamp(0_f32, 1_f32)) }
+  end
+
+  pub def text(x : Float32, y : Float32, s : String, c : Color, bold : Bool) : Nil
+    return unless @letters
+    paint(Rect.new((x * @d).round / @d, y, measure(s, bold).w, 16_f32)) { |i| c }
+  end
+end
+
+# The strip as it is drawn now, along the middle of its tabs.
+def row(bw : BrowserWindow, letters : Bool = true, ramps : Bool = true) : Row
+  s = strip(bw)
+  b = drawn(bw, bw.active_tab.id)
+  c = Row.new(b.y + b.h / 2 + 0.3_f32, WIDE, bw.window.density, s.palette.frame, letters, ramps)
+  s.draw(c)
+  c
+end
+
+def tile_now(bw : BrowserWindow, what : String) : Rect
+  r = strip(bw).tile_rect
+  fail("#{what}: there is no tile") unless r
+  r
+end
+
+def gap_of(style : TabStyle) : Float32
+  style.pill? ? 6_f32 : 4_f32
+end
+
+# Hands the block the frame a change gives at 0 ms, then those of the ms after it.
+def film(bw : BrowserWindow, ms : Float64, &at : Float64 -> Nil) : Nil
+  bw.window.step
+  at.call(0.0)
+  Fake.run(bw, ms) { |t| at.call(t); nil }
+end
+
+# A tab that opens as the active one: its tile is where the tab is drawn, on every frame.
+def check_opened_tile(style : TabStyle) : Nil
+  bw = open_as(style, 3, 0)
+  s = strip(bw)
+  t = bw.new_tab
+  grew = 0
+  film(bw, 240.0) do |ms|
+    d = drawn(bw, t.id)
+    next if d.w <= gap_of(style)
+    want = tile_in(d, gap_of(style))
+    got = tile_now(bw, "#{style}, opened #{ms} ms")
+    expect(near(got.x, want.x) && near(got.w, want.w), "#{style}, opened #{ms} ms: the tile is at #{show(got)}, the new tab at #{show(want)}")
+    grew += 1 if d.w < final(bw, t.id).w
+  end
+  expect(grew > 5, "#{style}: the new tab grew in #{grew} frames")
+  idle(bw, "#{style}, opened")
+  # Between tabs that are there the tile glides.
+  bw.activate(id_at(bw, 1))
+  bw.window.step
+  expect(s.gliding?, "#{style}: the tile does not glide to a tab that was there")
+  puts "opened (#{style}): the tile grows with the new tab"
+  bw.window.close
+end
+
+# With titles that do not fit, on the frame drawn now: the fades alone leave no trace on what is under them, and at
+# its end a title is gone.
+def look_at_ends(bw : BrowserWindow, what : String) : Nil
+  bare = row(bw, false, false)
+  faded = row(bw, false)
+  bare.size.times { |i| expect(faded.off(i, bare, i) <= 2, "#{what}: a title's fade shows as a box at pixel #{i}, #{faded.off(i, bare, i)} off its ground") }
+  full = row(bw)
+  s = strip(bw)
+  top = drawn(bw, bw.active_tab.id)
+  s.tabs.each do |t|
+    d = drawn(bw, t.id)
+    x = t.title_right(d)
+    next if !t.shows_title? || x < d.x + 40 || (!t.active && x > top.x && x < top.x + top.w)
+    i = full.last_at(x)
+    expect(full.off(i, faded, i) <= 16, "#{what}: the title of tab #{t.id} ends at #{x} with its last pixel #{full.off(i, faded, i)} off the ground")
+  end
+end
+
+def check_title_ends(style : TabStyle) : Nil
+  long = "x" * 80
+  ["another chosen", "one before chosen", "opened", "active closed", "pinned", "chosen from the pinned", "unpinned"].each do |act|
+    # With two tabs a new one is wide: its title is cut while what is in it still fades in.
+    bw = open_as(style, act == "opened" ? 2 : 4, act == "one before chosen" ? 3 : 1)
+    if act == "chosen from the pinned" || act == "unpinned"
+      bw.toggle_pin(bw.tabs.tabs[1])
+      bw.window.step
+    end
+    bw.tabs.tabs.each { |t| t.title = long }
+    bw.window.step
+    idle(bw, "#{style}, before #{act}")
+    look_at_ends(bw, "#{style}, before #{act}")
+    case act
+    when "another chosen", "chosen from the pinned" then bw.activate(id_at(bw, 3))
+    when "one before chosen"                        then bw.activate(id_at(bw, 0))
+    when "opened"                                   then bw.new_tab.title = long
+    when "active closed"                            then bw.close_tab(id_at(bw, 1))
+    else                                                 bw.toggle_pin(bw.active_tab)
+    end
+    film(bw, 240.0) { |ms| look_at_ends(bw, "#{style}, #{act} #{ms} ms"); nil }
+    idle(bw, "#{style}, #{act}")
+    bw.window.close
+  end
+  puts "title ends (#{style}): every frame fades them to nothing, on the ground that is there"
+end
+
+# The active tab's close button shows as far as the gliding tile has reached it.
+def check_close_reached(style : TabStyle) : Nil
+  bw = open_as(style, 4, 0)
+  s = strip(bw)
+  id = id_at(bw, 2)
+  bw.activate(id)
+  out_of_it = part = whole = 0
+  film(bw, 240.0) do |ms|
+    b = strip_tab(bw, id).close_button.bounds
+    r = tile_now(bw, "#{style} #{ms} ms")
+    share = ((r.x + r.w - b.x) / b.w).clamp(0_f32, 1_f32)
+    seen = row(bw).shapes.select { |x| x[0].x >= b.x && x[0].x < b.x + b.w }
+    alpha = seen.empty? ? 0_f32 : seen[0][1].a.to_f32 / s.palette.muted.a.to_f32
+    expect(near(alpha, share, 0.02_f32), "#{style} #{ms} ms: #{alpha} of the close button shows, the tile is over #{share} of it")
+    expect(share > 0 || seen.empty?, "#{style} #{ms} ms: the close button is drawn outside the tile")
+    out_of_it += 1 if share == 0
+    part += 1 if share > 0 && share < 1
+    whole += 1 if share == 1
+  end
+  expect(out_of_it > 0 && part > 0 && whole > 0, "#{style}: the tile was off the close button in #{out_of_it} frames, on a part in #{part}, on all of it in #{whole}")
+  bw.window.close
+
+  # A click on a tab that the pointer is on: its close button showed already, and stays on every frame.
+  bw = open_as(style, 4, 0)
+  id = id_at(bw, 2)
+  at = centre(final(bw, id))
+  bw.window.inject MouseMove.new(at[0], at[1])
+  Fake.run(bw, 400.0) { |_t| nil }
+  click(bw, at[0], at[1])
+  expect(bw.active_tab.id == id, "#{style}: the click did not choose the tab")
+  frames = 0
+  film(bw, 240.0) do |ms|
+    b = strip_tab(bw, id).close_button.bounds
+    seen = row(bw).shapes.select { |x| x[0].x >= b.x && x[0].x < b.x + b.w }
+    alpha = seen.empty? ? 0_f32 : seen[0][1].a.to_f32 / strip(bw).palette.muted.a.to_f32
+    expect(near(alpha, 1_f32, 0.02_f32), "#{style} #{ms} ms after a click: only #{alpha} of the close button under the pointer shows")
+    frames += 1
+  end
+  expect(frames > 5, "#{style}: only #{frames} frames after the click were looked at")
+  puts "close button (#{style}): it shows as far as the tile has reached it, and stays under the pointer"
+  bw.window.close
+end
+
+# The tile that leaves a pinned tab for another one is whole from its left edge on, over the pinned cells too.
+def check_tile_from_pinned(style : TabStyle) : Nil
+  bw = open_as(style, 4, 0)
+  s = strip(bw)
+  p = s.palette
+  bw.toggle_pin(bw.tabs.tabs[0])
+  bw.window.step
+  idle(bw, "#{style}, pinned")
+  pin = strip_tab(bw, id_at(bw, 0))
+  from = tile_now(bw, "#{style}, pinned")
+  bw.activate(id_at(bw, 2))
+  on_pins = 0
+  film(bw, 240.0) do |ms|
+    next unless s.gliding?
+    # Quiet's tile fades where it was; the others glide.
+    r = style.quiet? ? from : tile_now(bw, "#{style} #{ms} ms")
+    want = style.pill? ? pill_active(p) : p.surface
+    if style.quiet?
+      left = 1_f32 - s.tile_fade
+      # The tile's darker copy, under it, fades with it.
+      want = Theme.mix(Theme.mix(p.frame, Color.new(0_u8, 0_u8, 0_u8), left * (p.dark ? 90 : 40) / 255_f32), p.surface, left)
+    end
+    c = row(bw, false)
+    {2_f32, 5_f32, 8_f32}.each do |dx|
+      x = r.x + dx
+      icon = pin.icon_rect
+      next if x >= icon.x - 1 && x <= icon.x + icon.w + 1
+      expect(c.off(c.at(x), want) <= 2, "#{style} #{ms} ms: the tile at #{show(r)} is cut: #{dx} from its left edge it is #{c.off(c.at(x), want)} off its colour")
+    end
+    on_pins += 1 if r.x < s.viewport.x
+  end
+  expect(on_pins > 0, "#{style}: the tile never was on the pinned cells")
+  idle(bw, "#{style}, chosen from the pinned")
+  bw.window.close
+
+  # Scrolled: nothing of a tab chosen from behind the pinned one, nor the tile that leaves a tab there, shows over it.
+  bw = open_as(style, 20, 0)
+  s = strip(bw)
+  bw.toggle_pin(bw.tabs.tabs[0])
+  bw.activate(id_at(bw, 19))
+  bw.window.step
+  idle(bw, "#{style}, 20 tabs")
+  [30_f32, 120_f32].each do |behind|
+    # The tab that is brought behind the pinned one, and the one chosen.
+    moved = behind == 30 ? 8 : bw.tabs.index_of(bw.active_tab.id)
+    chosen = behind == 30 ? 8 : 15
+    x = final(bw, id_at(bw, moved)).x
+    bw.window.inject Wheel.new(s.viewport.x + 200, s.viewport.y + 20, (s.viewport.x - behind - x) / WHEEL_STEP)
+    idle(bw, "#{style}, scrolled")
+    x = final(bw, id_at(bw, moved)).x
+    expect(near(x, s.viewport.x - behind, 1_f32), "#{style}: the tab is at #{x}, not #{behind} behind #{s.viewport.x}")
+    rest = row(bw)
+    d = drawn(bw, id_at(bw, 0))
+    bw.activate(id_at(bw, chosen))
+    film(bw, 240.0) do |ms|
+      now = row(bw)
+      (now.at(d.x)...now.at(d.x + d.w)).each { |i| expect(now.off(i, rest, i) == 0, "#{style} #{ms} ms, from #{behind} behind: pixel #{i} of the pinned tab is #{now.off(i, rest, i)} off") }
+    end
+    idle(bw, "#{style}, chosen while scrolled")
+  end
+  puts "from the pinned (#{style}): the tile is whole, and no scrolling tab shows over the pinned ones"
+  bw.window.close
+end
+
+# Quiet's fill of the active tab while it moves: strongest on the way, fading to nothing by the last frame, and whole
+# while the tab is over another one.
+def check_quiet_fill : Nil
+  ["first closed", "opened", "moved"].each do |act|
+    bw = open_as(TabStyle::Quiet, 4, 2)
+    s = strip(bw)
+    held = quiet_held(s.palette)
+    case act
+    when "first closed" then bw.close_tab(id_at(bw, 0))
+    when "opened"       then bw.new_tab
+    else                     bw.tabs.move(bw.active_tab.id, 0)
+    end
+    shares = [] of Float32
+    film(bw, 240.0) do |ms|
+      id = bw.active_tab.id
+      r = tile_in(drawn(bw, id))
+      fills = row(bw).rounds.select { |x| near(x[0].x, r.x) && near(x[0].w, r.w) && x[1].r == held.r && x[1].g == held.g && x[1].b == held.b }
+      share = fills.empty? ? 0_f32 : fills[0][1].a.to_f32 / 255_f32
+      shares << share
+      over = bw.tabs.tabs.any? do |t|
+        o = tile_in(drawn(bw, t.id))
+        t.id != id && o.w > 0 && r.w > 0 && o.x < r.x + r.w - 0.01_f32 && r.x < o.x + o.w - 0.01_f32
+      end
+      expect(!over || share > 0.99_f32, "Quiet, #{act} #{ms} ms: the tab is over another one and its fill shows #{share}")
+    end
+    top = shares.index(shares.max) || 0
+    expect(shares[top] == 1, "Quiet, #{act}: the moving tab's fill never is whole: #{shares}")
+    expect(shares.last == 0, "Quiet, #{act}: the fill stays at rest")
+    seen = shares.select { |x| x > 0 }
+    expect(seen.last < 0.3_f32, "Quiet, #{act}: the fill goes from #{seen.last} to nothing at once: #{shares}")
+    idle(bw, "Quiet, #{act}")
+    bw.window.close
+  end
+  puts "Quiet's fill: whole on the way and over other tabs, faded out by the end"
+end
+
+def median(xs : Array(Float64)) : Float64
+  s = xs.sorted
+  n = s.size
+  n.odd? ? s[n // 2] : (s[n // 2 - 1] + s[n // 2]) / 2.0
+end
+
+def check_speed : Nil
+  bw = open(100, 50)
+  s = strip(bw)
+  times = [] of Float64
+  20.times do
+    x, y = centre(s.tab.close_button.bounds)
+    count = bw.tabs.size
+    rc = RecordCanvas.new
+    t0 = Time.monotonic
+    click(bw, x, y)
+    bw.frame.place(bw.frame.bounds, rc)
+    bw.title_bar.draw(rc)
+    times << (Time.monotonic - t0).total_milliseconds
+    expect(bw.tabs.size == count - 1, "a close click left #{bw.tabs.size} of #{count} tabs")
+    Fake.run(bw, 200.0) { |t| nil }
+  end
+  m = median(times)
+  expect(m < 40.0, "a close, layout and drawing take #{m.round(2)} ms (median), over ten times the 4 ms budget")
+  idle(bw, "speed")
+  puts "speed: a close click, layout and drawing of 100 tabs take #{m.round(2)} ms (median of 20)"
+  bw.window.close
+end
+
+def main : Int32
+  before = Motion.level
+  Motion.level = MotionLevel::Full
+  Fake.start
+  check_pin_moves
+  check_overflow
+  check_grow
+  check_hold
+  check_held_end
+  check_compact_grow
+  check_middle
+  check_narrow(TabStyle::Float)
+  check_narrow(TabStyle::Soft)
+  check_separators
+  check_levels
+  check_keys
+  check_title_fade(TabStyle::Float)
+  check_title_fade(TabStyle::Soft)
+  check_contrast
+  [TabStyle::Float, TabStyle::Pill].each do |style|
+    check_opened_tile(style)
+    check_close_reached(style)
+  end
+  [TabStyle::Float, TabStyle::Pill, TabStyle::Quiet].each { |style| check_tile_from_pinned(style) }
+  check_quiet_fill
+  [TabStyle::Float, TabStyle::Pill, TabStyle::Quiet, TabStyle::Soft].each { |style| check_title_ends(style) }
+  check_speed
+  Motion.level = before
+  Clock.fake = nil
+  Clock.fake_period = nil
+  puts "strip_motion ok"
+  0
+end
+
+exit main

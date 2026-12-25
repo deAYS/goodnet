@@ -1,0 +1,393 @@
+# Who an agent connection really is. The relay says which program started it, but that is
+# only its word: goodnet reads the connecting process from the pipe (its id comes from
+# Windows), takes that process's parent through a process snapshot, reads the parent's
+# path from Windows and asks Windows whether the file is signed (WinVerifyTrust, with no
+# network use: no revocation lookups and cached data only), and shows what it read. The
+# parent counts only if it started before the relay did: a parent that has gone, whose id
+# another program may have taken since, is not believed, and the relay's own path is shown.
+
+@[Unsafe("process snapshots, process images and a signature check on a file (kernel32, wintrust, crypt32)")]
+module src/agent/program
+
+import std/env::{ENV}
+import std/int
+import std/process::{Process}
+
+@[Link("kernel32")]
+@[Link("wintrust")]
+@[Link("crypt32")]
+lib LibProgram
+  fun CreateToolhelp32Snapshot(flags : UInt32, pid : UInt32) : Void*
+  fun Process32FirstW(snapshot : Void*, entry : Void*) : Int32
+  fun Process32NextW(snapshot : Void*, entry : Void*) : Int32
+  fun OpenProcess(access : UInt32, inherit : Int32, pid : UInt32) : Void*
+  fun CloseHandle(handle : Void*) : Int32
+  fun QueryFullProcessImageNameW(process : Void*, flags : Int32, name : UInt16*, size : Int32*) : Int32
+  fun WinVerifyTrust(window : Void*, action : Void*, data : Void*) : Int32
+  fun WTHelperProvDataFromStateData(state : Void*) : Void*
+  fun WTHelperGetProvSignerFromChain(data : Void*, signer : UInt32, counter : Int32, counter_index : UInt32) : Void*
+  fun WTHelperGetProvCertFromChain(signer : Void*, cert : UInt32) : Void*
+  fun CertGetNameStringW(cert : Void*, kind : UInt32, flags : UInt32, extra : Void*, name : UInt16*, size : UInt32) : UInt32
+  fun CertGetCertificateContextProperty(cert : Void*, property : UInt32, data : Void*, size : UInt32*) : Int32
+  fun GetProcessTimes(process : Void*, created : UInt64*, exited : UInt64*, kernel : UInt64*, user : UInt64*) : Int32
+end
+
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000_u32
+TH32CS_SNAPPROCESS = 2_u32
+ENTRY_BYTES = 568
+WTD_UI_NONE = 2_u32
+WTD_CHOICE_FILE = 1_u32
+WTD_STATEACTION_VERIFY = 1_u32
+WTD_STATEACTION_CLOSE = 2_u32
+# No revocation lookup, and only what is cached: nothing here may use the network.
+WTD_REVOCATION_CHECK_NONE = 0x10_u32
+WTD_CACHE_ONLY_URL_RETRIEVAL = 0x1000_u32
+CERT_NAME_SIMPLE_DISPLAY_TYPE = 4_u32
+CERT_HASH_PROP_ID = 3_u32
+CERT_SHA256_HASH_PROP_ID = 107_u32
+pub NOT_SIGNED = "not signed"
+pub INTERPRETER_TEXT = "This program runs other programs, so goodnet asks each time."
+pub CLOSED_TEXT = "The program that started it has closed."
+# Programs that run whatever they are told to: allowing one would allow everything.
+INTERPRETERS = ["node.exe", "python.exe", "pythonw.exe", "cmd.exe", "powershell.exe", "pwsh.exe",
+                "wscript.exe", "cscript.exe", "bun.exe", "deno.exe",
+                "npx", "npx.cmd", "npx.exe", "npx.ps1", "uvx", "uvx.cmd", "uvx.exe", "uvx.ps1"]
+NAME_CHARS = 256
+
+# A program as the consent card shows it. The thumbprint is the hash of the signer's
+# certificate, empty when the file is not signed. closed: the program that started the
+# relay is gone, and this is the relay's own file.
+pub class Program
+  getter path : String
+  getter publisher : String
+  getter thumbprint : String
+  getter closed : Bool
+
+  def initialize(@path : String, @publisher : String, @thumbprint : String = "", @closed : Bool = false)
+  end
+
+  # The file's name, without its folder.
+  pub def file_name : String
+    file_name_of(@path)
+  end
+
+  # What "always allow" is keyed by: the path and the signer's certificate.
+  pub def key : String
+    "#{@path.downcase}|#{@thumbprint}"
+  end
+
+  pub def signed? : Bool
+    @publisher != NOT_SIGNED && !@thumbprint.empty?
+  end
+
+  # A program that runs other programs (a shell, a script host, a runtime).
+  pub def interpreter? : Bool
+    interpreter_name?(file_name)
+  end
+
+  # Whether the card may offer "Always allow this program": only a signed program that
+  # is still the one that started the relay, outside the folders any program run by the
+  # user can write to, and not an interpreter.
+  pub def always_offered? : Bool
+    !@closed && signed? && !interpreter? && !user_writable?(@path)
+  end
+end
+
+pub def interpreter_name?(name : String) : Bool
+  INTERPRETERS.includes?(name.downcase)
+end
+
+# A path in one comparable form: lower case, backslashes, no extended-path prefix and no
+# closing slash.
+def flat(path : String) : String
+  s = String.build do |b|
+    path.each_char { |c| b << (c == '/' ? '\\' : c) }
+  end.downcase
+  prefix = "\\\\?\\"
+  s = s[4, s.bytesize - 4] if s.starts_with?(prefix)
+  while s.bytesize > 3 && s.ends_with?("\\")
+    s = s[0, s.bytesize - 1]
+  end
+  s
+end
+
+def inside?(path : String, root : String) : Bool
+  r = flat(root)
+  return false if r.empty?
+  path == r || path.starts_with?(r + "\\")
+end
+
+# Whether a program may have been put there by anything the user runs: the temporary
+# folders, Downloads, the roaming profile and the rest of the user's profile, but not
+# Program Files or %LOCALAPPDATA%\Programs. A profile that is not known counts as
+# writable. The folders default to the environment's; tests give their own.
+pub def user_writable?(path : String, profile : String = ENV["USERPROFILE"]? || "", local : String = ENV["LOCALAPPDATA"]? || "",
+                       roaming : String = ENV["APPDATA"]? || "", temp : String = ENV["TEMP"]? || "",
+                       program_files : Array(String) = [ENV["ProgramFiles"]? || "", ENV["ProgramFiles(x86)"]? || "", ENV["ProgramW6432"]? || ""]) : Bool
+  return true if profile.empty?
+  p = flat(path)
+  program_files.each { |d| return false if inside?(p, d) }
+  return false if !local.empty? && inside?(p, local + "\\Programs")
+  return true if inside?(p, temp) || inside?(p, ENV["TMP"]? || "")
+  return true if !local.empty? && inside?(p, local + "\\Temp")
+  return true if inside?(p, profile + "\\Downloads")
+  return true if inside?(p, roaming)
+  inside?(p, profile)
+end
+
+# The last part of a Windows path.
+pub def file_name_of(path : String) : String
+  start = 0
+  path.bytesize.times { |i| start = i + 1 if path.byte_at(i) == 92_u8 }
+  path[start, path.bytesize - start]
+end
+
+def zero(p : UInt8*, n : Int32) : Nil
+  i = 0
+  while i < n
+    p[i] = 0_u8
+    i += 1
+  end
+end
+
+# UTF-16 text of n units, with surrogate pairs joined.
+def text_of(p : UInt16*, n : Int32) : String
+  String.build do |b|
+    i = 0
+    while i < n
+      u = p[i].to_i
+      if u >= 0xD800 && u < 0xDC00 && i + 1 < n && p[i + 1].to_i >= 0xDC00 && p[i + 1].to_i < 0xE000
+        b << (0x10000 + ((u - 0xD800) << 10) + (p[i + 1].to_i - 0xDC00)).chr
+        i += 2
+      elsif u >= 0xD800 && u < 0xE000
+        b << 0xFFFD.chr
+        i += 1
+      else
+        b << u.chr
+        i += 1
+      end
+    end
+  end
+end
+
+# The path of the program a process runs; "" when Windows does not say.
+pub def image_path(pid : UInt32) : String
+  return "" if pid == 0_u32
+  h = LibProgram.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+  return "" if h.address == 0
+  buf = Pointer(UInt16).malloc(2048_u64)
+  size = 2048
+  path = ""
+  if LibProgram.QueryFullProcessImageNameW(h, 0, buf, pointerof(size)) != 0
+    path = text_of(buf, size)
+  end
+  LibProgram.CloseHandle(h)
+  path
+end
+
+# The id of the process that started this one; 0 when it is not in the snapshot.
+pub def parent_pid(pid : UInt32) : UInt32
+  return 0_u32 if pid == 0_u32
+  snap = LibProgram.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0_u32)
+  return 0_u32 if snap.address == 0xFFFFFFFFFFFFFFFF_u64
+  entry = Pointer(UInt8).malloc(ENTRY_BYTES.to_u64)
+  zero(entry, ENTRY_BYTES)
+  entry.as(UInt32*).value = ENTRY_BYTES.to_u32
+  ppid = 0_u32
+  more = LibProgram.Process32FirstW(snap, entry.as(Void*)) != 0
+  while more
+    if (entry + 8).as(UInt32*).value == pid
+      ppid = (entry + 32).as(UInt32*).value
+      break
+    end
+    more = LibProgram.Process32NextW(snap, entry.as(Void*)) != 0
+  end
+  LibProgram.CloseHandle(snap)
+  ppid
+end
+
+# The hash of a certificate as lower-case hex: SHA-256 when Windows has it, else SHA-1;
+# "" when it has neither.
+def thumbprint_of(cert : Void*) : String
+  [CERT_SHA256_HASH_PROP_ID, CERT_HASH_PROP_ID].each do |prop|
+    need = 0_u32
+    next if LibProgram.CertGetCertificateContextProperty(cert, prop, Pointer(Void).new(0_u64), pointerof(need)) == 0
+    next if need == 0_u32 || need > 64_u32
+    buf = Pointer(UInt8).malloc(need.to_u64)
+    next if LibProgram.CertGetCertificateContextProperty(cert, prop, buf.as(Void*), pointerof(need)) == 0
+    return String.build do |b|
+      k = 0
+      while k < need.to_i32
+        b << buf[k].to_s(16).rjust(2, '0')
+        k += 1
+      end
+    end
+  end
+  ""
+end
+
+# The display name of the certificate that signed the file, or NOT_SIGNED when the file
+# has no signature Windows trusts. Nothing is fetched from the network.
+pub def publisher_of(path : String) : String
+  signer_of(path)[0]
+end
+
+# The signer of the file: the display name of its certificate and the certificate's
+# thumbprint, or NOT_SIGNED and "".
+pub def signer_of(path : String) : Tuple(String, String)
+  none = {NOT_SIGNED, ""}
+  return none if path.empty?
+  wpath = Pointer(UInt16).malloc((path.size + 1).to_u64)
+  i = 0
+  path.each_char do |c|
+    return none if c.ord > 0xFFFF
+    wpath[i] = c.ord.to_u16
+    i += 1
+  end
+  wpath[i] = 0_u16
+  # WINTRUST_FILE_INFO: size, path, no handle, no subject guid.
+  info = Pointer(UInt8).malloc(32_u64)
+  zero(info, 32)
+  info.as(UInt32*).value = 32_u32
+  (info + 8).as(Void**).value = wpath.as(Void*)
+  # WINTRUST_DATA.
+  data = Pointer(UInt8).malloc(88_u64)
+  zero(data, 88)
+  data.as(UInt32*).value = 88_u32
+  (data + 24).as(UInt32*).value = WTD_UI_NONE
+  (data + 32).as(UInt32*).value = WTD_CHOICE_FILE
+  (data + 40).as(Void**).value = info.as(Void*)
+  (data + 48).as(UInt32*).value = WTD_STATEACTION_VERIFY
+  (data + 72).as(UInt32*).value = WTD_REVOCATION_CHECK_NONE | WTD_CACHE_ONLY_URL_RETRIEVAL
+  # WINTRUST_ACTION_GENERIC_VERIFY_V2: 00AAC56B-CD44-11d0-8CC2-00C04FC295EE.
+  action = Pointer(UInt8).malloc(16_u64)
+  bytes = [0x6B, 0xC5, 0xAA, 0x00, 0x44, 0xCD, 0xD0, 0x11, 0x8C, 0xC2, 0x00, 0xC0, 0x4F, 0xC2, 0x95, 0xEE]
+  bytes.each_with_index { |b, k| action[k] = b.to_u8 }
+  invalid_window = Pointer(Void).new(0xFFFFFFFFFFFFFFFF_u64)
+  result = LibProgram.WinVerifyTrust(invalid_window, action.as(Void*), data.as(Void*))
+  name = NOT_SIGNED
+  thumb = ""
+  if result == 0
+    state = (data + 56).as(Void**).value
+    prov = LibProgram.WTHelperProvDataFromStateData(state)
+    if prov.address != 0
+      signer = LibProgram.WTHelperGetProvSignerFromChain(prov, 0_u32, 0, 0_u32)
+      if signer.address != 0
+        link = LibProgram.WTHelperGetProvCertFromChain(signer, 0_u32)
+        if link.address != 0
+          cert = (link.as(UInt8*) + 8).as(Void**).value
+          if cert.address != 0
+            buf = Pointer(UInt16).malloc(NAME_CHARS.to_u64)
+            n = LibProgram.CertGetNameStringW(cert, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0_u32, Pointer(Void).new(0_u64), buf, NAME_CHARS.to_u32)
+            # The count includes the end mark.
+            if n > 1_u32
+              name = clean(text_of(buf, n.to_i32 - 1))
+              thumb = thumbprint_of(cert) unless name.empty?
+            end
+          end
+        end
+      end
+    end
+  end
+  (data + 48).as(UInt32*).value = WTD_STATEACTION_CLOSE
+  LibProgram.WinVerifyTrust(invalid_window, action.as(Void*), data.as(Void*))
+  return none if name.empty? || name == NOT_SIGNED || thumb.empty?
+  {name, thumb}
+end
+
+# The first n characters of a text (a slice counts bytes, and could cut one in two).
+pub def first_chars(s : String, n : Int32) : String
+  return s if s.size <= n
+  String.build do |b|
+    i = 0
+    s.each_char do |c|
+      break if i >= n
+      b << c
+      i += 1
+    end
+  end
+end
+
+# Whether a character shows nothing or reorders the text round it (bidirectional controls, zero-width
+# characters, line separators): the set native/wvshim drops from file names.
+def format_char?(o : Int32) : Bool
+  o == 0x00AD || o == 0x061C || o == 0x180E || (o >= 0x200B && o <= 0x200F) || (o >= 0x2028 && o <= 0x202E) ||
+    (o >= 0x2060 && o <= 0x206F) || o == 0xFEFF
+end
+
+# Text from outside, as one plain line: control characters become spaces, and characters that show
+# nothing or turn the text about are dropped.
+pub def clean(s : String, most : Int32 = 80) : String
+  out = String.build do |b|
+    n = 0
+    s.each_char do |c|
+      break if n >= most
+      next if format_char?(c.ord)
+      b << (c.ord < 32 || c.ord == 127 ? ' ' : c)
+      n += 1
+    end
+  end
+  out.strip
+end
+
+# Whether the connecting program is goodnet's own relay: the same file as this program,
+# and in a build for the tests, in their mode, any goodnet.exe (they run the server in another program).
+def relay?(path : String) : Bool
+  me = Process.executable
+  return true if me && me.downcase == path.downcase
+  {% if flag?(:goodnet_test) %}
+    ENV["KILIM_QUIET"]? == "1" && file_name_of(path).downcase == "goodnet.exe"
+  {% else %}
+    false
+  {% end %}
+end
+
+# When a process started, as the 100 ns count Windows keeps (FILETIME); 0 when it cannot
+# be read or the process has ended.
+pub def start_time(pid : UInt32) : UInt64
+  return 0_u64 if pid == 0_u32
+  h = LibProgram.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+  return 0_u64 if h.address == 0
+  created = 0_u64
+  exited = 0_u64
+  kernel = 0_u64
+  user = 0_u64
+  ok = LibProgram.GetProcessTimes(h, pointerof(created), pointerof(exited), pointerof(kernel), pointerof(user))
+  LibProgram.CloseHandle(h)
+  return 0_u64 if ok == 0 || exited != 0_u64
+  created
+end
+
+# What goodnet asks Windows about processes and files; tests replace the pieces.
+pub class ProcessView
+  property image : Proc(UInt32, String) = ->(pid : UInt32) { image_path(pid) }
+  property parent : Proc(UInt32, UInt32) = ->(pid : UInt32) { parent_pid(pid) }
+  property started : Proc(UInt32, UInt64) = ->(pid : UInt32) { start_time(pid) }
+  property signer : Proc(String, Tuple(String, String)) = ->(path : String) { signer_of(path) }
+end
+
+# The program that is asking, read by goodnet itself from the connection's process id: for
+# goodnet's relay the program that started it, for anything else the connecting program.
+# The parent must have started before the relay; if it did not, or is gone, the program is
+# the relay's own file, marked closed. Nil when Windows will not say.
+# A program already running as this user can still pose as another (start the relay as a
+# child of a process it picked, or hand it a parent of its choice): reading the parent
+# from Windows does not stop that, and it is out of scope, because such a program can
+# already do whatever the user can.
+pub def program_of(client_pid : UInt32, view : ProcessView = ProcessView.new) : Program?
+  path = view.image.call(client_pid)
+  return nil if path.empty?
+  if relay?(path)
+    ppid = view.parent.call(client_pid)
+    mine = view.started.call(client_pid)
+    theirs = ppid == 0_u32 ? 0_u64 : view.started.call(ppid)
+    ppath = theirs == 0_u64 ? "" : view.image.call(ppid)
+    if ppath.empty? || mine == 0_u64 || theirs >= mine
+      name, thumb = view.signer.call(path)
+      return Program.new(path, name, thumb, true)
+    end
+    path = ppath
+  end
+  name, thumb = view.signer.call(path)
+  Program.new(path, name, thumb)
+end

@@ -1,0 +1,151 @@
+# How often a page redraws what its scripts move (the setting appearance.page_frames), seen in what the pages count
+# themselves. The engine gets a clock of its own (240 a second), so the display of this PC does not matter.
+# - "auto" halves from about 200 Hz, never below, and not when the display's rate is unknown.
+# - With "full" a page draws well over 120 times a second, with "half" about half as often; a page that is
+#   scrolled by the engine is told of its scrolling in both.
+# - The app that starts while the browser of the one before it still runs, and with other arguments, shows its page
+#   once that one has ended.
+# Prints `page frames ok` and exits 0, or the reason and 1.
+
+module tests/app/page_frames_test
+
+import std/dir::{Dir}
+import std/env::{ENV}
+import std/file::{File}
+import std/process::{Process, ChildProcess}
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/app/native::{tick_ms}
+import src/frame/palette::{ThemeChoice}
+import src/web/engine_arguments::{engine_arguments}
+import src/web/shim::{stage_create}
+import src/web/web_view::{WebEnv, WebView}
+import tests/support/session_rig::{temp_folder, remove_folder}
+import tests/support/store_rig::{settle, wait}
+
+PAGE = "<!doctype html><title>raf</title><script>let n = 0; (function f() { n++; requestAnimationFrame(f) })()</script>"
+CLOCK = " --fake-vsync-rate=240"
+# Set for a process that is one run of the app: its folder.
+RUN = "GOODNET_FRAMES_RUN"
+# The folder its engine works in: another one for each set of arguments, but where the test wants them in one.
+DATA = "GOODNET_FRAMES_DATA"
+GIVEN = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"
+
+def fail(why : String) : NoReturn
+  # A run of the app has no output of its own: what went wrong in it goes to the test.
+  if one = ENV[RUN]?
+    File.write(File.join(one, "rate"), why)
+  end
+  puts "page frames FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def pump(bw : BrowserWindow, what : String, ms : Int32 = 30000, &cond : -> Bool) : Nil
+  start = tick_ms
+  until cond.call
+    fail("still waiting for #{what} after #{ms} ms") if tick_ms - start > ms
+    bw.window.step
+    sleep(5)
+  end
+end
+
+# A browser on the folder with arguments of its own and one view, as the goodnet before this one leaves it for a moment.
+def browser_before(folder : String) : Tuple(WebEnv, WebView)
+  parent = stage_create(200, 200)
+  fail("no window for the browser before") unless parent
+  WebEnv.arguments = "--disable-features=SomethingElse"
+  envs = [] of WebEnv
+  WebEnv.create(folder, true) { |e, _err| envs << e if e; nil }
+  expect(wait(30000) { !envs.empty? }, "no browser before")
+  views = [] of WebView
+  WebView.create(envs[0], parent) { |v| views << v if v; nil }
+  expect(wait(30000) { !views.empty? }, "no view in the browser before")
+  {envs[0], views[0]}
+end
+
+# One run of the app, in a process of its own: how many frames its page draws in a second goes into the file rate.
+def run_app(dir : String) : Nil
+  HeldKeys.fake = [] of Int32
+  ENV[GIVEN] = (ENV[GIVEN]? || "") + CLOCK
+  WebView.map_host("gn.test", File.join(dir, "pages"))
+  BrowserWindow.on_failure { |text| fail("#{text} (#{WebView.last_failure}, #{WebEnv.last_failure})"); nil }
+  app = GoodnetApp.new(ENV[DATA]? || "", ThemeChoice::Dark, -> { true }, settings_path: File.join(dir, "settings.json"))
+  bw = app.open("https://gn.test/raf.html")
+  t = bw.active_tab
+  pump(bw, "the page") { !t.page.nil? && !t.loading && t.last_nav_ok == true && !t.committed.empty? }
+  start = tick_ms
+  pump(bw, "a moment") { tick_ms - start > 500 }
+  a = asked(bw)
+  start = tick_ms
+  pump(bw, "a second") { tick_ms - start > 1500 }
+  b = asked(bw)
+  File.write(File.join(dir, "rate"), ((b[0] - a[0]) / (b[1] - a[1]) * 1000.0).round(1).to_s)
+  bw.window.after(10000) { fail("the window did not close"); nil }
+  bw.close_tab(t.id)
+  app.run
+  nil
+end
+
+# held: the browser of a goodnet before this one runs on the same folder for the first 2 s.
+def rate(dir : String, pace : String, held : Bool = false) : Float64
+  File.write(File.join(dir, "settings.json"), "{\"appearance.page_frames\":\"#{pace}\"}")
+  File.write(File.join(dir, "rate"), "")
+  data = File.join(dir, held ? "held" : pace)
+  before = held ? browser_before(data) : nil
+  child = Process.spawn(Process.executable || "", [] of String, env: {RUN => dir, DATA => data} of String => String)
+  fail("the app did not start: #{child.inspect}") unless child.is_a?(ChildProcess)
+  if before
+    settle(2000)
+    text = File.read?(File.join(dir, "rate"))
+    expect(text.is_a?(String) && text.empty?, "the app had an answer while the browser before still ran: #{text}")
+    before[1].close
+    before[0].release
+  end
+  expect(wait(40000) { child.ended? }, "the app with #{pace} did not end")
+  text = File.read?(File.join(dir, "rate"))
+  hz = text.is_a?(String) ? text.to_f? : nil
+  fail("a run of the app with #{pace}: #{text}") unless hz
+  hz
+end
+# The page's count and its own time in milliseconds.
+def asked(bw : BrowserWindow) : Tuple(Float64, Float64)
+  p = bw.active_tab.page
+  fail("the tab has no page") unless p
+  got = [] of String
+  p.run_script("n + ' ' + performance.now()") { |r| got << r.gsub("\"", ""); nil }
+  pump(bw, "the page's count") { got.size > 0 }
+  parts = got[0].split(" ")
+  {parts[0].to_f? || 0.0, parts[1].to_f? || 0.0}
+end
+
+def main : Int32
+  if one = ENV[RUN]?
+    run_app(one)
+    return 0
+  end
+  half = engine_arguments("half", nil)
+  expect(half.includes?("ThrottleMainFrameTo60Hz"), "half is #{half}")
+  expect(engine_arguments("full", 3.125).empty? && engine_arguments("auto", nil).empty?, "full or an unknown display is throttled")
+  [3.125, 4.17, 5.02].each { |ms| expect(engine_arguments("auto", ms) == half, "auto leaves a display with #{ms} ms a frame alone") }
+  [6.06, 6.94, 8.33, 16.67].each { |ms| expect(engine_arguments("auto", ms).empty?, "auto throttles a display with #{ms} ms a frame") }
+
+  dir = temp_folder("page-frames")
+  Dir.mkdir_p(File.join(dir, "pages"))
+  File.write(File.join(dir, "pages", "raf.html"), PAGE)
+  full = rate(dir, "full")
+  slow = rate(dir, "half")
+  again = rate(dir, "full", held: true)
+  puts "frames a second: full #{full.round(1)}, half #{slow.round(1)}, full again #{again.round(1)}"
+  expect(full > 125 && again > 125, "a page drew #{full} and #{again} frames a second with the setting at full")
+  expect(slow > full * 0.35 && slow < full * 0.65, "half drew #{slow} frames a second, full #{full}")
+  remove_folder(dir)
+  puts "page frames ok"
+  0
+end
+
+exit main

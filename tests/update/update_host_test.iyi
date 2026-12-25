@@ -1,0 +1,201 @@
+# The updater's host on the scripted transport (no socket): the latest release is read, its signed manifest and
+# installer download into a folder, and the folder is ready once they check; a tampered installer is deleted and
+# reported; a ready update is found again at start without a request; a release build with the placeholder key makes no
+# request at all; and a release that is not newer is up to date. Prints `update_host ok` and exits 0, or the reason and 1.
+
+module tests/update/update_host_test
+
+import std/dir::{Dir}
+import std/digest::{SHA256}
+import std/file::{File}
+import std/random::{Random}
+import std/base64::{Base64}
+import src/app/update_host::{UpdateHost, LATEST_URL, MANIFEST_FILE, SIGNATURE_FILE}
+import src/extensions/files::{ExtFiles}
+import src/update/bytes::{bytes_of, hex_of}
+import src/update/policy::{check_due?}
+import src/update/verify::{Refusal, refusal_line}
+import tests/support/fetch_seams::{reset_fetch, answer_body, answer_redirect, answer_status, answer_rate_limited, answer_certificate, fetch_urls}
+import tests/support/store_rig::{expect, wait}
+import tests/support/update_seams::{test_seed, test_keys, sign, PLACEHOLDER_KEY_ID}
+
+PAYLOAD = "goodnet installer bytes for the update host test"
+STORAGE = "https://objects.githubusercontent.com/release/"
+RELEASE = "https://github.com/deAYS/goodnet/releases/download/"
+INSTALLER = "goodnet-setup-0.1.1.exe"
+NOW = 1_760_000_000_000_i64
+
+# The release's JSON: a published release under tag, with the manifest, its signature and the installer.
+def latest_json(tag : String) : String
+  base = RELEASE + tag + "/"
+  "{\"tag_name\":\"#{tag}\",\"draft\":false,\"prerelease\":false,\"assets\":[" +
+    "{\"name\":\"#{MANIFEST_FILE}\",\"browser_download_url\":\"#{base}#{MANIFEST_FILE}\"}," +
+    "{\"name\":\"#{SIGNATURE_FILE}\",\"browser_download_url\":\"#{base}#{SIGNATURE_FILE}\"}," +
+    "{\"name\":\"#{INSTALLER}\",\"browser_download_url\":\"#{base}#{INSTALLER}\"}]}"
+end
+
+def manifest_text : String
+  sha = hex_of(SHA256.hash_bytes(PAYLOAD))
+  "{\"version\":\"0.1.1\",\"file\":\"#{INSTALLER}\",\"size\":#{PAYLOAD.bytesize},\"sha256\":\"#{sha}\",\"min_from\":\"0.1.0\",\"key_id\":#{PLACEHOLDER_KEY_ID}}"
+end
+
+# Queues the answers of a full check: the release, then the manifest, its signature and the installer, each with its
+# one redirect to GitHub's storage. installer is the body served for the installer.
+def queue_release(installer : String, tag : String) : Nil
+  reset_fetch
+  text = manifest_text
+  answer_body(latest_json(tag))
+  answer_redirect(STORAGE + MANIFEST_FILE)
+  answer_body(text)
+  answer_redirect(STORAGE + SIGNATURE_FILE)
+  answer_body(Base64.encode(String.new(sign(test_seed, bytes_of(text)))))
+  answer_redirect(STORAGE + INSTALLER)
+  answer_body(installer)
+end
+
+def new_host(root : String, release_build : Bool) : UpdateHost
+  UpdateHost.new(root, "0.1.0", test_keys, release_build, ->(ms : Int32, f : Proc(Nil)) { nil }, -> { NOW })
+end
+
+# Runs the scan, or a check, until the host is idle.
+def settled(host : UpdateHost) : Nil
+  expect(wait(15000) { !host.settle }, "the update host did not finish: #{host.state_line}")
+end
+
+def folder_of(root : String) : String
+  root + "\\0.1.1"
+end
+
+# The About line after one check of the queued answers, which must leave no update ready.
+def failed_check(root : String) : String
+  host = new_host(root, false)
+  host.start
+  settled(host)
+  host.check_now
+  settled(host)
+  expect(!host.ready?, "a failed check made an update ready")
+  host.state_line
+end
+
+def main : Int32
+  base = File.join(Dir.tempdir, "goodnet-test-update-host-#{Random.rand(1_000_000_000)}")
+  Dir.mkdir_p(base)
+
+  # A release with a good installer is ready, its installer is on disk, and it took the four requests in order.
+  good = base + "\\good"
+  queue_release(PAYLOAD, "v0.1.1")
+  host = new_host(good, false)
+  host.start
+  settled(host)
+  expect(host.check_now, "a check did not start")
+  settled(host)
+  expect(host.ready?, "the good release is not ready: #{host.state_line}")
+  expect(host.ready_version == "0.1.1", "the ready version is #{host.ready_version}")
+  expect(fetch_urls.size == 7 && fetch_urls[0] == LATEST_URL, "the requests were #{fetch_urls.size}: #{fetch_urls}")
+  expect(File.file?(folder_of(good) + "\\" + INSTALLER), "the installer is not in the update folder")
+  expect(!host.last_check_text.empty?, "the last check has no time")
+  expect(!host.check_now, "a second check started while one is ready")
+
+  # Found again at start, with no request: the scan checks the folder.
+  reset_fetch
+  again = new_host(good, false)
+  again.start
+  settled(again)
+  expect(again.ready?, "the ready update was not found at start")
+  expect(fetch_urls.size == 0, "the scan made a request")
+
+  # A tampered installer (one byte changed) is deleted and reported in one line.
+  tampered = base + "\\tampered"
+  bad = PAYLOAD.bytesize > 0 ? PAYLOAD[0, 1] + "X" + PAYLOAD[2, PAYLOAD.bytesize - 2] : PAYLOAD
+  queue_release(bad, "v0.1.1")
+  broken = new_host(tampered, false)
+  broken.start
+  settled(broken)
+  broken.check_now
+  settled(broken)
+  expect(!broken.ready?, "a tampered installer is ready")
+  expect(broken.state_line == refusal_line(Refusal::WrongHash), "the tampered line is #{broken.state_line}")
+  expect(!Dir.exists?(folder_of(tampered)), "the tampered download was not deleted")
+  expect(!broken.last_check_text.empty?, "the failed check has no time")
+
+  # A release that is not newer than goodnet is up to date, with no download.
+  reset_fetch
+  answer_body(latest_json("v0.1.0"))
+  same = base + "\\same"
+  still = new_host(same, false)
+  still.start
+  settled(still)
+  still.check_now
+  settled(still)
+  expect(!still.ready? && still.state_line == "goodnet is up to date.", "an equal release is not up to date: #{still.state_line}")
+  expect(fetch_urls.size == 1, "an equal release downloaded #{fetch_urls.size} files")
+
+  # What About says when the latest release is not there: GitHub's 404 and an empty list are no release yet, a rate
+  # limit and a failed request each say their own line, and none of them makes an update ready.
+  reset_fetch
+  answer_status(404)
+  line = failed_check(base + "\\none")
+  expect(line == "No goodnet release is published yet.", "a 404 says #{line}")
+  reset_fetch
+  answer_body("[]")
+  line = failed_check(base + "\\empty")
+  expect(line == "No goodnet release is published yet.", "an empty list says #{line}")
+  reset_fetch
+  answer_rate_limited
+  line = failed_check(base + "\\limited")
+  expect(line == "GitHub asked goodnet to wait; it will try again later.", "a rate limit says #{line}")
+  reset_fetch
+  answer_certificate
+  line = failed_check(base + "\\network")
+  expect(line == "goodnet could not reach GitHub to check for an update.", "a failed request says #{line}")
+
+  # A release build that trusts the placeholder key makes no request and checks nothing.
+  reset_fetch
+  queue_release(PAYLOAD, "v0.1.1")
+  off = base + "\\off"
+  release = new_host(off, true)
+  release.start
+  expect(release.disabled, "a release build with the placeholder did not turn updates off")
+  expect(!release.check_now, "a release build with the placeholder checked")
+  expect(fetch_urls.size == 0, "a release build with the placeholder made #{fetch_urls.size} requests")
+  expect(release.state_line == "Updates are off in this build.", "the release line is #{release.state_line}")
+
+  # An old signed release offered under a newer number: the tag is not signed, so it is not believed, and
+  # neither is a folder that was renamed.
+  queue_release(PAYLOAD, "v0.9.0")
+  line = failed_check(base + "\\renamed")
+  expect(line == "The release and its signed manifest name different versions, so it was not used.", "a 0.1.1 manifest under the tag v0.9.0 says #{line}")
+  expect(!Dir.exists?(base + "\\renamed\\0.9.0"), "a release that lied about its version stayed on disk")
+  expect(ExtFiles.move(folder_of(good), good + "\\0.9.0"), "the ready folder could not be renamed")
+  reset_fetch
+  moved = new_host(good, false)
+  moved.start
+  settled(moved)
+  expect(!moved.ready? && !Dir.exists?(good + "\\0.9.0"), "a 0.1.1 update in a folder called 0.9.0 is ready as #{moved.ready_version}")
+
+  # A file where the update folder should be: goodnet starts, and the check says it in one line.
+  File.write(base + "\\taken", "a file")
+  queue_release(PAYLOAD, "v0.1.1")
+  line = failed_check(base + "\\taken")
+  expect(line == "The update folder could not be made, so nothing was downloaded.", "a file in the folder's place says #{line}")
+
+  # A check noted while the PC's clock was years ahead does not stop the checks until then.
+  expect(check_due?(NOW + 200_000_000_000_i64, NOW), "a last check in the future stops the checks")
+  expect(!check_due?(NOW - 1000_i64, NOW) && check_due?(NOW - 86_400_000_i64, NOW), "a check is due once a day")
+  ahead = base + "\\ahead"
+  Dir.mkdir_p(ahead)
+  ["9223372036854775807", "-5", "soon", ""].each do |stamp|
+    File.write(ahead + "\\last_check.txt", stamp)
+    late = new_host(ahead, false)
+    late.start
+    settled(late)
+    late.last_check_text
+  end
+
+  reset_fetch
+  ExtFiles.remove_tree(base)
+  puts "update_host ok"
+  0
+end
+
+exit main

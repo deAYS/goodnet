@@ -1,0 +1,236 @@
+# Agent access as the app sees it: a switch, off until the user turns it on. While it is
+# on, goodnet serves the per-user pipe and keeps what it knows of each connection (the
+# program that started the relay). While it is off there is no pipe and nothing waits.
+
+module src/agent/access
+
+import std/process::{Process}
+import github.com/tuntii/kilim/kilim/app::{App}
+import src/agent/pipe::{PipeServer, pipe_name, pipe_sddl, my_sid}
+
+# The label of the menu row.
+pub ACCESS_LABEL = "Let AI agents use goodnet"
+# The prefix of the relay's first line.
+HELLO = "goodnet-hello 1 "
+
+# What goodnet knows of a connection: the process at the other end, and the program that
+# started the relay as the relay says it (path empty when it did not say).
+pub class Peer
+  getter conn : Int32
+  getter pid : UInt32
+  getter parent_pid : UInt32
+  getter parent_path : String
+
+  def initialize(@conn : Int32, @pid : UInt32, @parent_pid : UInt32 = 0_u32, @parent_path : String = "")
+  end
+
+  def with_parent(pid : UInt32, path : String) : Peer
+    Peer.new(@conn, @pid, pid, path)
+  end
+end
+
+# A string as JSON text.
+pub def json_string(s : String) : String
+  quote = 34.chr
+  slash = 92.chr
+  String.build do |b|
+    b << quote
+    s.each_char do |c|
+      o = c.ord
+      if o == 34 || o == 92
+        b << slash << c
+      elsif o == 10
+        b << slash << "n"
+      elsif o == 13
+        b << slash << "r"
+      elsif o == 9
+        b << slash << "t"
+      elsif o < 32
+        b << slash << "u" << o.to_s(16).rjust(4, '0')
+      else
+        b << c
+      end
+    end
+    b << quote
+  end
+end
+
+pub class AgentAccess
+  # Why the switch could not be turned on, until the next try.
+  getter failure : String?
+  getter peers : Hash(Int32, Peer) = {} of Int32 => Peer
+  # What runs for each line a connection sends after its first; nothing answers them yet.
+  property on_message : Proc(Int32, String, Nil)? = nil
+  property on_peer : Proc(Peer, Nil)? = nil
+  property on_gone : Proc(Int32, Nil)? = nil
+  # A client connected (its peer is known), and one sent a line over the size cap.
+  property on_connect : Proc(Int32, Nil)? = nil
+  property on_oversize : Proc(Int32, Nil)? = nil
+  # The switch was turned off, and every connection has ended.
+  property on_off : Proc(Nil)? = nil
+  # How a handle joins the app's loop and leaves it; tests replace them. watch is false
+  # when the loop cannot take another handle.
+  property watcher : Proc(UInt64, Proc(Nil), Bool) = ->(h : UInt64, f : Proc(Nil)) { App.watch(h) { f.call; nil } }
+  property unwatcher : Proc(UInt64, Nil) = ->(h : UInt64) { App.unwatch(h); nil }
+  # The Windows session of a client's process, when a test says other than Windows does.
+  property session_of : Proc(UInt32, Int32)? = nil
+  @server : PipeServer?
+  @watched : Array(UInt64) = [] of UInt64
+
+  # The pipe's name is looked up when the switch is turned on, unless one is given.
+  def initialize(@given_name : String? = nil)
+    @server = nil
+    @failure = nil
+  end
+
+  pub def name : String
+    @given_name || pipe_name
+  end
+
+  pub def on? : Bool
+    !@server.nil?
+  end
+
+  pub def server : PipeServer?
+    @server
+  end
+
+  # Turns the switch on: makes the pipe and has the app's loop wait on it. False, with
+  # `failure`, when the pipe could not be made or the loop could not wait on it; nothing
+  # is left behind then.
+  pub def enable : Bool
+    return true if on?
+    sid = my_sid
+    if sid.empty?
+      @failure = "Windows did not say who you are."
+      return false
+    end
+    s = PipeServer.open(name, pipe_sddl(sid), ->(conn : Int32, line : String) { line_from(conn, line); nil })
+    if s.nil?
+      @failure = "goodnet couldn't open its agent pipe, so agent access stays off."
+      return false
+    end
+    s.on_connect { |conn| connected(conn); nil }
+    s.on_drop { |conn| gone(conn); nil }
+    s.on_oversize { |conn| oversize(conn); nil }
+    if f = @session_of
+      s.session_of = f
+    end
+    watched = [] of UInt64
+    s.handles.each do |h|
+      if @watcher.call(h, -> { s.service; nil })
+        watched << h
+      else
+        watched.each { |w| @unwatcher.call(w) }
+        s.close
+        @failure = "goodnet couldn't start listening on its agent pipe, so agent access stays off."
+        return false
+      end
+    end
+    @watched = watched
+    @failure = nil
+    @server = s
+    true
+  end
+
+  # Turns the switch off: the pipe is closed and every connection ends.
+  pub def disable : Nil
+    s = @server
+    return if s.nil?
+    @server = nil
+    @watched.each { |h| @unwatcher.call(h) }
+    @watched = [] of UInt64
+    s.close
+    ids = @peers.keys
+    @peers.clear
+    if f = @on_gone
+      ids.each { |c| f.call(c) }
+    end
+    if f = @on_off
+      f.call
+    end
+  end
+
+  pub def toggle : Bool
+    on? ? (disable; false) : enable
+  end
+
+  # Queues a line for a connection; false when it is gone.
+  pub def send(conn : Int32, line : String) : Bool
+    s = @server
+    s ? s.write_line(conn, line) : false
+  end
+
+  pub def end_connection(conn : Int32) : Nil
+    if s = @server
+      s.drop(conn)
+    end
+  end
+
+  def connected(conn : Int32) : Nil
+    pid = 0_u32
+    if s = @server
+      pid = s.client_pid(conn)
+    end
+    @peers[conn] = Peer.new(conn, pid)
+    if f = @on_connect
+      f.call(conn)
+    end
+  end
+
+  def oversize(conn : Int32) : Nil
+    if f = @on_oversize
+      f.call(conn)
+    end
+  end
+
+  def gone(conn : Int32) : Nil
+    @peers.delete(conn)
+    if f = @on_gone
+      f.call(conn)
+    end
+  end
+
+  # The first line of a connection tells who started the relay; the rest are messages.
+  def line_from(conn : Int32, line : String) : Nil
+    peer = @peers[conn]?
+    if peer && peer.parent_pid == 0_u32 && peer.parent_path.empty? && line.starts_with?(HELLO)
+      rest = line[HELLO.bytesize, line.bytesize - HELLO.bytesize]
+      space = rest.index(' ')
+      pid = 0_u32
+      path = ""
+      if space
+        # The client's word: a number that is no process id counts as none.
+        said = rest[0, space].to_i? || 0
+        pid = said > 0 ? said.to_u32 : 0_u32
+        path = rest[space + 1, rest.bytesize - space - 1]
+      end
+      updated = peer.with_parent(pid, path)
+      @peers[conn] = updated
+      if f = @on_peer
+        f.call(updated)
+      end
+      return
+    end
+    if f = @on_message
+      f.call(conn, line)
+    end
+  end
+
+  # What the card's buttons copy, with goodnet's own path: 0 is the JSON for Claude
+  # Desktop's config, 1 the command for Claude Code, 2 the same JSON for other apps.
+  pub def settings(kind : Int32) : String
+    exe = Process.executable || "goodnet.exe"
+    kind == 1 ? code_command(exe) : desktop_json(exe)
+  end
+end
+
+# The JSON that goes in claude_desktop_config.json, for a program at exe.
+pub def desktop_json(exe : String) : String
+  "{\"mcpServers\": {\"goodnet\": {\"command\": #{json_string(exe)}, \"args\": [\"--mcp\"]}}}"
+end
+
+# The command that adds goodnet to Claude Code, for a program at exe.
+pub def code_command(exe : String) : String
+  "claude mcp add goodnet -- \"#{exe}\" --mcp"
+end

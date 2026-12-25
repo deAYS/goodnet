@@ -1,0 +1,575 @@
+# The address box stays true to the active tab's page: text typed and left there gives
+# way to the address on reload; a focused box the user has not edited follows the page
+# to a new address; a focused edit stays through an address change and an unfocused one
+# does not, even when the address is the same; leaving the box without an edit shows the
+# address; F5 and the back button drop an edit at once. A focused box whose text was all
+# selected keeps it all selected when it follows the page. A typed or start URL stands
+# only until its navigation commits a page: a redirect shows the committed address
+# before the navigation ends, and a navigation that becomes a download, is cancelled or
+# fails goes back to the committed address. data: pages report no address, so the
+# page's address reports are made by calling the tab's handlers or sending its events,
+# with the real navigation replaced.
+# On pages from a server on 127.0.0.1: F5, Back and Stop while a typed address loads show the
+# address of the page on the screen at once, and a 204 does once it came; in a tab that has shown
+# nothing yet F5 opens the typed address again, which stays. A user name in an address is not
+# shown, typed or from a page, and the address typed with one is still the one opened.
+# Prints `address_box ok` and exits 0, or the reason and 1.
+
+@[Unsafe("sends window messages to the test window")]
+module tests/app/address_box_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/process::{Process}
+import std/random::{Random}
+import github.com/tuntii/kilim/kilim/event::*
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import github.com/tuntii/kilim/kilim/widget::{Widget}
+import github.com/tuntii/kilim/kilim/win32::{WM_CLOSE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/frame/toolbar::{AddressBox}
+import src/app/commands::{HISTORY_URL, SETTINGS_URL}
+import src/frame/palette::{ThemeChoice}
+import src/tabs/tab::{TabFocus}
+import src/web/shim::{WV_EVENT_SOURCE, WV_EVENT_NAV_START, WV_EVENT_COMMIT, WV_EVENT_NAV_DONE}
+import src/web/web_view::{WebView}
+import tests/support/download_server::{DownloadServer, pct}
+
+ONE_URL = "data:text/html,<title>one</title>"
+TWO_URL = "data:text/html,<title>two</title>"
+B_URL = "https://example.com/b"
+C_URL = "https://example.com/c"
+D_URL = "https://example.com/d"
+A_URL = "https://example.com/a"
+BOSPORUS_URL = "https://vi.wikipedia.org/wiki/Bosporus"
+
+WM_KEYDOWN_T = 0x0100_u32
+WM_SETFOCUS_T = 0x0007_u32
+WM_CHAR_T = 0x0102_u32
+VK_F5_T = 0x74
+
+def fail(why : String) : NoReturn
+  puts "address_box FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def now_ms : Int64
+  LibWin.GetTickCount64.unsafe_to_i64
+end
+
+# Steps the loop until cond holds, up to 30 s.
+def pump(bw : BrowserWindow, what : String, &cond : -> Bool) : Nil
+  start = now_ms
+  until cond.call
+    fail("still waiting for #{what} after 30 s") if now_ms - start > 30000
+    bw.window.step
+    sleep(10)
+  end
+end
+
+# Steps the loop for ms, so late page events arrive.
+def settle(bw : BrowserWindow, ms : Int32) : Nil
+  start = now_ms
+  while now_ms - start < ms
+    bw.window.step
+    sleep(10)
+  end
+end
+
+# The leftmost x in the box at which the caret index is `index`.
+def x_for(box : AddressBox, index : Int32) : Float32
+  b = box.bounds
+  x = b.x
+  while x < b.x + b.w
+    return x if box.index_at(x) == index
+    x += 0.5_f32
+  end
+  fail("no point in the box puts the caret at #{index}")
+end
+
+def press(bw : BrowserWindow, x : Float32, y : Float32, clicks : Int32) : Nil
+  bw.window.inject MouseDown.new(x, y, MouseButton::Left, clicks)
+  bw.window.inject MouseUp.new(x, y, MouseButton::Left)
+end
+
+# A first click selects the whole address, a click on the focused box places the caret,
+# a double click selects a word, a triple click all, and a press that drags selects from
+# where it began even from unfocused.
+def check_first_click(bw : BrowserWindow) : Nil
+  box = bw.address_box
+  bw.window.ui.focus(nil)
+  text = bw.address_text
+  expect(!box.focused && text.size > 12, "the first click test needs an unfocused box with an address (#{text.inspect})")
+  y = box.bounds.y + box.bounds.h / 2
+  press(bw, box.bounds.x + box.bounds.w / 2, y, 1)
+  expect(box.focused && box.selected_text == text, "a first click left #{box.selected_text.inspect} selected")
+  press(bw, x_for(box, 10), y, 1)
+  expect(box.selected_text.empty? && box.caret == 10, "a click on the focused box left #{box.selected_text.inspect}, caret #{box.caret}")
+  bw.window.ui.focus(nil)
+  press(bw, x_for(box, 10), y, 2)
+  expect(box.focused && box.selected_text == "example", "a double click selected #{box.selected_text.inspect}")
+  bw.window.ui.focus(nil)
+  press(bw, x_for(box, 10), y, 3)
+  expect(box.selected_text == text, "a triple click selected #{box.selected_text.inspect}")
+  bw.window.ui.focus(nil)
+  bw.window.inject MouseDown.new(x_for(box, 8), y, MouseButton::Left)
+  bw.window.inject MouseMove.new(x_for(box, 11), y)
+  bw.window.inject MouseUp.new(x_for(box, 11), y, MouseButton::Left)
+  expect(box.focused && box.selected_text == "exa", "a press that dragged from unfocused selected #{box.selected_text.inspect}")
+  bw.window.ui.focus(nil)
+  puts "a first click selects the address; a focused click places the caret; double, triple and drag select"
+end
+
+def real_lparam(x : Float32, y : Float32, d : Float32) : Int64
+  (((x * d).round.to_i) & 0xFFFF).to_i64 | ((((y * d).round.to_i) & 0xFFFF).to_i64 << 16)
+end
+
+# A click the way Windows delivers it to the window, through its window procedure: the press,
+# the keyboard focus the window takes for it (WM_SETFOCUS), an optional WM_MOUSEMOVE to `move_to`
+# on the same y, and the release.
+def real_click(bw : BrowserWindow, x : Float32, y : Float32, move_to : Float32? = nil) : Nil
+  d = bw.window.density
+  LibWin.SendMessageW(bw.window.handle, WM_LBUTTONDOWN, 1_u64, real_lparam(x, y, d))
+  LibWin.SendMessageW(bw.window.handle, WM_SETFOCUS_T, 0_u64, 0_i64)
+  up_x = x
+  if mx = move_to
+    LibWin.SendMessageW(bw.window.handle, WM_MOUSEMOVE, 0_u64, real_lparam(mx, y, d))
+    up_x = mx
+  end
+  LibWin.SendMessageW(bw.window.handle, WM_LBUTTONUP, 0_u64, real_lparam(up_x, y, d))
+end
+
+# Commits BOSPORUS_URL on the active page (as a navigation does), unfocuses the box and returns
+# it, unfocused and showing its display form.
+def show_committed(bw : BrowserWindow) : AddressBox
+  page = bw.page
+  fail("no page") unless page
+  id = page.started + 1
+  page.event(WV_EVENT_NAV_START, id, "")
+  page.event(WV_EVENT_COMMIT, id, BOSPORUS_URL)
+  page.event(WV_EVENT_NAV_DONE, done(id), BOSPORUS_URL)
+  bw.window.ui.focus(nil)
+  bw.page_focus(true)
+  settle(bw, 200)
+  box = bw.address_box
+  expect(!box.focused && box.text == BOSPORUS_URL, "the box shows #{box.text.inspect} unfocused")
+  expect(!box.marked.nil?, "the unfocused box does not show the display form")
+  box
+end
+
+# A first click sent as real messages, on an address shown in its display form: the whole
+# address is selected unless the pointer moved, and typing replaces it.
+def check_real_first_click(bw : BrowserWindow) : Nil
+  box = show_committed(bw)
+  b = box.bounds
+  x = b.x + b.w / 2
+  y = b.y + b.h / 2
+  real_click(bw, x, y)
+  expect(box.focused && box.selected_text == BOSPORUS_URL, "a real first click left #{box.selected_text.inspect} selected (caret #{box.caret})")
+  puts "a real first click selects the whole address"
+
+  box = show_committed(bw)
+  real_click(bw, x, y, x)
+  expect(box.focused && box.selected_text == BOSPORUS_URL, "a first click with a move to the same point left #{box.selected_text.inspect} selected")
+  box = show_committed(bw)
+  real_click(bw, x, y, x + 1)
+  expect(box.focused && box.selected_text == BOSPORUS_URL, "a first click with a 1 px move left #{box.selected_text.inspect} selected")
+  puts "a first click with a move short of a drag still selects the whole address"
+
+  box = show_committed(bw)
+  real_click(bw, x_for(box, 4), y, x_for(box, 12))
+  sel = box.selected_text
+  expect(box.focused && !sel.empty? && sel.size < BOSPORUS_URL.size, "a real drag from unfocused selected #{sel.inspect}")
+  puts "a real drag from unfocused selects a range"
+
+  box = show_committed(bw)
+  real_click(bw, x, y)
+  LibWin.SendMessageW(bw.window.handle, WM_CHAR_T, 'a'.ord.to_u64, 0_i64)
+  expect(box.text == "a", "typing after a real first click left #{box.text.inspect}")
+  bw.window.ui.focus(nil)
+  puts "typing replaces the selected address"
+end
+
+def click(bw : BrowserWindow, w : Widget) : Nil
+  b = w.bounds
+  x = b.x + b.w / 2
+  y = b.y + b.h / 2
+  bw.window.inject MouseDown.new(x, y, MouseButton::Left)
+  bw.window.inject MouseUp.new(x, y, MouseButton::Left)
+end
+
+# The box focused with its text selected, as Ctrl+L leaves it: not an edit.
+def focus_box(bw : BrowserWindow) : Nil
+  bw.window.ui.focus(bw.address_box)
+  bw.address_box.select_all
+  expect(bw.address_box.focused, "the address box could not be focused")
+end
+
+def type_text(bw : BrowserWindow, text : String) : Nil
+  focus_box(bw)
+  bw.window.inject TextInput.new(text)
+  expect(bw.address_text == text, "the box shows #{bw.address_text.inspect} after typing #{text.inspect}")
+end
+
+# F5 sent to the frame. No input is sent.
+def page_started(bw : BrowserWindow) : Int32
+  pg = bw.page
+  fail("no page") unless pg
+  pg.started
+end
+
+def press_f5(bw : BrowserWindow) : Nil
+  LibWin.SendMessageW(bw.window.handle, WM_KEYDOWN_T, VK_F5_T.to_u64, 1_i64)
+end
+
+# NAV_DONE's value for a navigation id.
+def done(id : Int32, ok : Bool = true) : Int32
+  (ok ? 1 : 0) | (id << 1)
+end
+
+# Waits for a navigation that started after `began` (the page's started id before the
+# action) to end; a load that finished before the action is not the one waited for.
+def wait_loaded(bw : BrowserWindow, what : String, began : Int32) : Nil
+  tab = bw.active_tab
+  pump(bw, what) do
+    pg = bw.page
+    !pg.nil? && pg.started > began && !pg.loading? && !tab.loading && bw.last_nav_ok == true
+  end
+  settle(bw, 300)
+end
+
+# The real navigations are replaced; the page's events come as the shim sends them.
+# A goodnet:// page typed and committed opens that page in a tab, as the menu's History row does.
+def check_goodnet_page(bw : BrowserWindow) : Nil
+  bw.submit("GOODNET://History/")
+  pump(bw, "the history page") { bw.active_tab.url.starts_with?(HISTORY_URL) }
+  puts "a typed goodnet://history: the history page opens"
+  # Typed in a blank new tab, the page takes that tab's place.
+  bw.new_tab
+  count = bw.tabs.size
+  bw.submit("goodnet://settings")
+  pump(bw, "the settings page") { bw.active_tab.url.starts_with?(SETTINGS_URL) }
+  fail("the blank tab stayed: #{bw.tabs.size} tabs, not #{count}") unless bw.tabs.size == count
+  puts "a typed goodnet://settings in a blank tab: the page takes its place"
+end
+
+def check_commit(app : GoodnetApp, bw : BrowserWindow) : Nil
+  navigated = [] of String
+  WebView.navigator = ->(_v : WebView, url : String) { navigated << url; nil }
+  tab = bw.active_tab
+  page = bw.page
+  fail("no page") unless page
+  id = page.started + 1
+  bw.submit(C_URL)
+  expect(navigated == [C_URL], "the submit navigated to #{navigated}")
+  page.event(WV_EVENT_NAV_START, id, "")
+  page.event(WV_EVENT_COMMIT, id, C_URL)
+  page.event(WV_EVENT_NAV_DONE, done(id), C_URL)
+  expect(tab.url == C_URL && bw.address_text == C_URL, "the box shows #{bw.address_text.inspect} on the committed page")
+
+  id += 1
+  bw.submit(A_URL)
+  page.event(WV_EVENT_NAV_START, id, "")
+  page.event(WV_EVENT_SOURCE, 0, B_URL)
+  expect(bw.address_text == A_URL, "the box shows #{bw.address_text.inspect} before the commit, want the typed URL")
+  page.event(WV_EVENT_COMMIT, id, B_URL)
+  expect(tab.url == B_URL && bw.address_text == B_URL && tab.typed_url.nil?, "at the commit of a redirect the box shows #{bw.address_text.inspect}")
+  page.event(WV_EVENT_NAV_DONE, done(id), B_URL)
+  expect(bw.address_text == B_URL, "the box shows #{bw.address_text.inspect} after the redirect ended")
+  puts "typed A, committed B: the box shows B at the commit"
+
+  # The shim ends a navigation that became a download with success and the page's URL;
+  # a data: page reports none.
+  ["", B_URL].each do |reported|
+    id += 1
+    bw.submit(D_URL)
+    page.event(WV_EVENT_NAV_START, id, "")
+    expect(bw.address_text == D_URL, "the box shows #{bw.address_text.inspect} while the typed URL loads")
+    page.event(WV_EVENT_NAV_DONE, done(id), reported)
+    expect(tab.url == B_URL && bw.address_text == B_URL, "a download reporting #{reported.inspect} left #{bw.address_text.inspect} in the box")
+  end
+  id += 1
+  bw.submit(D_URL)
+  page.event(WV_EVENT_NAV_START, id, "")
+  page.event(WV_EVENT_NAV_DONE, done(id, false), B_URL)
+  expect(tab.url == B_URL && bw.address_text == B_URL, "a failed typed navigation left #{bw.address_text.inspect} in the box")
+  puts "a typed URL that downloads or fails: the committed address"
+
+  # A commit without a URL (a data: page) empties the box, typed URL or not.
+  id += 1
+  page.event(WV_EVENT_NAV_START, id, "")
+  page.event(WV_EVENT_COMMIT, id, "")
+  expect(tab.url.empty? && tab.committed.empty? && bw.address_text.empty?, "a commit without a URL left #{bw.address_text.inspect} in the box")
+  id += 1
+  page.event(WV_EVENT_NAV_START, id, "")
+  page.event(WV_EVENT_COMMIT, id, B_URL)
+  page.event(WV_EVENT_NAV_DONE, done(id), B_URL)
+  puts "a commit without a URL: the box is empty"
+
+  # A typed navigation that never commits or completes (a 204) is dropped when a later
+  # navigation starts, and a source seen before a commit is not the committed address.
+  id += 1
+  bw.submit(D_URL)
+  page.event(WV_EVENT_NAV_START, id, "")
+  page.event(WV_EVENT_SOURCE, 0, C_URL)
+  expect(tab.committed == B_URL && bw.address_text == D_URL, "a source before the commit changed the committed address to #{tab.committed}")
+  id += 1
+  page.event(WV_EVENT_NAV_START, id, "")
+  expect(tab.typed_url.nil? && bw.address_text == B_URL, "a later navigation left #{bw.address_text.inspect} in the box")
+  page.event(WV_EVENT_NAV_DONE, done(id), B_URL)
+  puts "a typed navigation that never ends: the committed address"
+
+  # A navigation that started before the submit ends: the typed URL stays.
+  id += 1
+  page.event(WV_EVENT_NAV_START, id, "")
+  bw.submit(D_URL)
+  page.event(WV_EVENT_NAV_DONE, done(id, false), B_URL)
+  expect(bw.address_text == D_URL && tab.typed_url == D_URL, "an earlier navigation's end left #{bw.address_text.inspect} in the box")
+  id += 1
+  page.event(WV_EVENT_NAV_START, id, "")
+  page.event(WV_EVENT_COMMIT, id, D_URL)
+  page.event(WV_EVENT_NAV_DONE, done(id), D_URL)
+  expect(tab.url == D_URL && bw.address_text == D_URL, "the box shows #{bw.address_text.inspect} after the typed page")
+  puts "an earlier navigation's end: the typed URL stays"
+
+  # Start URLs: one redirected, one that becomes a download with nothing committed.
+  redirected = app.open(A_URL)
+  pump(redirected, "the redirected window's page") { !redirected.page.nil? }
+  p2 = redirected.page
+  fail("no page") unless p2
+  expect(navigated.last == A_URL, "the start URL was not opened (#{navigated})")
+  id = p2.started + 1
+  p2.event(WV_EVENT_NAV_START, id, "")
+  expect(redirected.address_text == A_URL, "the start URL's box shows #{redirected.address_text.inspect}")
+  p2.event(WV_EVENT_COMMIT, id, B_URL)
+  expect(redirected.active_tab.url == B_URL && redirected.address_text == B_URL, "at the commit of the start URL's redirect the box shows #{redirected.address_text.inspect}")
+  p2.event(WV_EVENT_NAV_DONE, done(id), B_URL)
+  downloaded = app.open(D_URL)
+  pump(downloaded, "the downloading window's page") { !downloaded.page.nil? }
+  p3 = downloaded.page
+  fail("no page") unless p3
+  id = p3.started + 1
+  p3.event(WV_EVENT_NAV_START, id, "")
+  p3.event(WV_EVENT_NAV_DONE, done(id), "")
+  expect(downloaded.active_tab.url.empty? && downloaded.address_text.empty?, "a start URL that downloads left #{downloaded.address_text.inspect} in the box")
+  puts "start URLs: redirected at the commit, a download with nothing committed leaves the box empty"
+  WebView.navigator = nil
+  LibWin.PostMessageW(redirected.window.handle, WM_CLOSE, 0_u64, 0_i64)
+  LibWin.PostMessageW(downloaded.window.handle, WM_CLOSE, 0_u64, 0_i64)
+end
+
+def titled(srv : DownloadServer, title : String) : String
+  srv.url("/html?b=" + pct("<!doctype html><title>#{title}</title>"))
+end
+
+def shown(bw : BrowserWindow, url : String, title : String) : Nil
+  tab = bw.active_tab
+  bw.submit(url)
+  pump(bw, "the page #{title}") { tab.title == title && !tab.loading }
+  settle(bw, 200)
+end
+
+# A typed address whose page does not come yet.
+def typed_slow(bw : BrowserWindow, url : String) : Nil
+  began = page_started(bw)
+  bw.submit(url)
+  pump(bw, "the slow address to start") { page_started(bw) > began && bw.active_tab.loading }
+  expect(bw.address_text == url, "the box shows #{bw.address_text.inspect} while #{url} loads")
+end
+
+def check_page_on_screen(bw : BrowserWindow, srv : DownloadServer) : Nil
+  tab = bw.active_tab
+  one = titled(srv, "base one")
+  two = titled(srv, "base two")
+  slow = srv.url("/late?ms=2500")
+  shown(bw, one, "base one")
+  shown(bw, two, "base two")
+  typed_slow(bw, slow)
+  press_f5(bw)
+  expect(bw.address_text == two && tab.url == two, "F5 left #{bw.address_text.inspect} over the page")
+  pump(bw, "the reload") { !tab.loading }
+  settle(bw, 3000)
+  expect(tab.title == "base two" && bw.address_text == two, "after F5 the tab shows #{tab.title.inspect} at #{bw.address_text.inspect}")
+
+  typed_slow(bw, slow)
+  bw.stop_page
+  expect(bw.address_text == two && tab.url == two, "Stop left #{bw.address_text.inspect} over the page")
+  settle(bw, 3000)
+  expect(tab.title == "base two" && bw.address_text == two, "after Stop the tab shows #{tab.title.inspect} at #{bw.address_text.inspect}")
+
+  bw.submit(srv.url("/nothing"))
+  pump(bw, "the end of a 204") { srv.hits.includes?("/nothing") && !tab.loading }
+  settle(bw, 300)
+  expect(tab.title == "base two" && bw.address_text == two, "a 204 left #{bw.address_text.inspect} over the page")
+
+  typed_slow(bw, slow)
+  click(bw, bw.back_button)
+  expect(bw.address_text == two && tab.url == two, "Back left #{bw.address_text.inspect} over the page")
+  pump(bw, "the page before") { tab.title == "base one" && !tab.loading }
+  expect(bw.address_text == one, "after Back the box shows #{bw.address_text.inspect}")
+  puts "F5, Stop, Back and a 204 with a typed address on its way: the address of the page on the screen"
+
+  # Nothing is on the screen of a new tab: its typed address stays, and F5 opens it again.
+  bw.new_tab
+  fresh = bw.active_tab
+  bw.submit(slow)
+  pump(bw, "the slow address in a new tab") { fresh.loading && fresh.typed_id != 0 }
+  asked = srv.hits.count { |h| h == "/late" }
+  press_f5(bw)
+  expect(bw.address_text == slow, "F5 in a new tab left #{bw.address_text.inspect}")
+  pump(bw, "the slow page") { fresh.title == "late" && !fresh.loading }
+  expect(bw.address_text == slow && fresh.committed == slow, "the new tab's box shows #{bw.address_text.inspect}")
+  expect(srv.hits.count { |h| h == "/late" } == asked + 1, "F5 did not open the address again")
+  puts "F5 in a tab that has shown nothing: the typed address, opened again"
+end
+
+def check_user_name(bw : BrowserWindow, srv : DownloadServer) : Nil
+  tab = bw.active_tab
+  clean = srv.url("/auth")
+  bw.submit("http://ann:secret@127.0.0.1:#{srv.port}/auth")
+  expect(bw.address_text == clean, "a typed user name shows: #{bw.address_text.inspect}")
+  pump(bw, "the page of the user") { tab.title == "in" && !tab.loading }
+  expect(bw.address_text == clean, "the user name shows on the page: #{bw.address_text.inspect}")
+  bw.window.ui.focus(bw.address_box)
+  bw.address_box.select_all
+  expect(bw.address_box.selected_text == clean, "what a copy takes is #{bw.address_box.selected_text.inspect}")
+  bw.window.inject KeyDown.new(Key::Enter, Mods.new)
+  pump(bw, "the page of the user again") { srv.hits.count { |h| h == "/auth" } >= 2 && tab.title == "in" && !tab.loading }
+  # An address with a user name that is still the tab's own opens with it.
+  opened = [] of String
+  WebView.navigator = ->(_v : WebView, url : String) { opened << url; nil }
+  whole = "https://ann:secret@example.com/x"
+  bw.submit(whole)
+  expect(bw.address_text == "https://example.com/x", "the box shows #{bw.address_text.inspect}")
+  bw.submit(bw.address_text)
+  expect(opened == [whole, whole], "Enter in the unedited box opened #{opened}")
+  type_text(bw, "https://example.com/y")
+  bw.submit(bw.address_text)
+  expect(opened.last == "https://example.com/y", "a typed address opened #{opened.last}")
+  WebView.navigator = nil
+
+  lure = "http://www.bank.example-long-text@127.0.0.1:#{srv.port}/html?b=" + pct("<!doctype html><title>lure</title>")
+  shown(bw, titled(srv, "base three"), "base three")
+  pg = bw.page
+  fail("no page") unless pg
+  pg.run_script("location.href = '#{lure}'") { |_r| nil }
+  pump(bw, "the page behind the user name") { tab.title == "lure" && !tab.loading }
+  expect(bw.address_text.starts_with?("http://127.0.0.1:") && !bw.address_text.includes?("bank"), "a link's user name shows: #{bw.address_text.inspect}")
+  expect(!bw.site_state.nil?, "the address has no lock")
+  puts "a user name in an address is not shown, and the address typed with one is the one opened"
+end
+
+def main : Int32
+  # The key messages sent see no modifier held, whatever the user holds meanwhile.
+  HeldKeys.fake = [] of Int32
+  dir = File.join(Dir.tempdir, "goodnet-test-#{Random.rand(1_000_000_000)}")
+  app = GoodnetApp.new(dir, ThemeChoice::Light, -> { false })
+  bw = app.open(ONE_URL)
+  tab = bw.active_tab
+  pump(bw, "the first page") { bw.page_title == "one" && bw.last_nav_ok == true && !tab.loading }
+  settle(bw, 300)
+  expect(bw.address_text == ONE_URL, "the box shows #{bw.address_text.inspect} at the start")
+
+  type_text(bw, "half typed")
+  expect(tab.focus == TabFocus::Address, "the tab's focus is #{tab.focus} with the box focused")
+  bw.page_focus(true)
+  expect(!bw.address_box.focused && bw.address_text == "half typed", "the page's focus took the typed text (#{bw.address_text.inspect})")
+  expect(tab.focus == TabFocus::Page, "the tab's focus is #{tab.focus} with the page focused")
+  bw.window.step
+  began = page_started(bw)
+  click(bw, bw.toolbar.reload)
+  expect(bw.address_text == ONE_URL, "the reload button left #{bw.address_text.inspect} in the box")
+  wait_loaded(bw, "the reload", began)
+  expect(bw.address_text == ONE_URL, "the box shows #{bw.address_text.inspect} after the data page reloaded")
+  puts "typed, page focused, reload: the box shows the address"
+
+  type_text(bw, "f5 typed")
+  began = page_started(bw)
+  press_f5(bw)
+  expect(bw.address_text == tab.url, "F5 left #{bw.address_text.inspect} in the box")
+  wait_loaded(bw, "the F5 reload", began)
+  puts "F5 with an edit: the address at once"
+
+  focus_box(bw)
+  bw.pages.source_changed(tab, B_URL)
+  expect(bw.address_box.focused && bw.address_text == B_URL, "a focused box without an edit shows #{bw.address_text.inspect} after a source change")
+  expect(bw.address_box.selected_text == B_URL, "the box followed the page with #{bw.address_box.selected_text.inspect} selected")
+  bw.pages.nav_done(tab, true, C_URL)
+  expect(bw.address_box.focused && bw.address_text == C_URL, "a focused box without an edit shows #{bw.address_text.inspect} after a navigation")
+  puts "focused without an edit: the box follows the page"
+
+  type_text(bw, "draft")
+  bw.pages.source_changed(tab, D_URL)
+  expect(bw.address_box.focused && bw.address_text == "draft", "a focused edit became #{bw.address_text.inspect} on an address change")
+  bw.window.ui.focus(nil)
+  expect(bw.address_text == "draft", "leaving the box dropped the edit (#{bw.address_text.inspect})")
+  bw.pages.nav_done(tab, true, C_URL)
+  expect(bw.address_text == C_URL, "an unfocused edit stayed (#{bw.address_text.inspect}) on an address change")
+  type_text(bw, "again")
+  bw.window.ui.focus(nil)
+  bw.pages.nav_done(tab, true, C_URL)
+  expect(bw.address_text == C_URL, "an unfocused edit stayed (#{bw.address_text.inspect}) when the page reported the same address")
+  puts "an edit: kept while focused, dropped once unfocused, also for the same address"
+
+  focus_box(bw)
+  bw.address_box.text = "not typed"
+  bw.window.ui.focus(nil)
+  expect(bw.address_text == C_URL, "leaving the box without an edit left #{bw.address_text.inspect}")
+  puts "left without an edit: the address"
+
+  # A long address: the box without the keys shows its start, with them it keeps the caret in view.
+  long = "https://en.wikipedia.org/wiki/" + "List_of_typographic_features_in_the_history_of_printing_" * 12
+  bw.pages.nav_done(tab, true, long)
+  expect(!bw.address_box.focused && bw.address_text == long && bw.address_box.scroll_x == 0_f32, "an unfocused long address is scrolled by #{bw.address_box.scroll_x}")
+  focus_box(bw)
+  expect(bw.address_box.selected_text == long && bw.address_box.scroll_x > 0_f32, "a focused long address is not scrolled to its caret: #{bw.address_box.scroll_x}")
+  type_text(bw, long + "/typed")
+  expect(bw.address_box.scroll_x > 0_f32, "typing at the end of a long text does not scroll")
+  bw.window.ui.focus(nil)
+  expect(bw.address_box.scroll_x == 0_f32, "the box kept its scroll #{bw.address_box.scroll_x} after it lost the keys")
+  bw.pages.nav_done(tab, true, C_URL)
+  puts "a long address: the start when unfocused, the caret in view when focused"
+
+  check_first_click(bw)
+  bw.submit(TWO_URL)
+  pump(bw, "the second page") { bw.page_title == "two" && bw.back_button.enabled && !tab.loading }
+  settle(bw, 300)
+  type_text(bw, "back typed")
+  click(bw, bw.back_button)
+  expect(bw.address_text == tab.url && bw.address_text != "back typed", "the back button left #{bw.address_text.inspect} in the box")
+  pump(bw, "the first page again") { bw.page_title == "one" && !tab.loading }
+  puts "back with an edit: the address at once"
+
+  srv = DownloadServer.new
+  group do |g|
+    srv.start(g)
+    check_page_on_screen(bw, srv)
+    check_user_name(bw, srv)
+    srv.stop
+  end
+  bw.submit(TWO_URL)
+  pump(bw, "the second page again") { bw.page_title == "two" && !bw.active_tab.loading }
+
+  check_real_first_click(bw)
+  check_commit(app, bw)
+  check_goodnet_page(bw)
+
+  LibWin.PostMessageW(bw.window.handle, WM_CLOSE, 0_u64, 0_i64)
+  app.run
+  tries = 0
+  while Dir.exists?(dir) && tries < 40
+    Process.run("cmd.exe", ["/c", "rd", "/s", "/q", dir])
+    sleep(250) if Dir.exists?(dir)
+    tries += 1
+  end
+  puts "temp folder left behind: #{dir}" if Dir.exists?(dir)
+  puts "address_box ok"
+  0
+end
+
+exit main

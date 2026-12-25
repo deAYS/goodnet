@@ -1,0 +1,149 @@
+# What bringing back 150 tabs in 3 windows costs, with a real engine and pages served from a
+# temporary folder as https://gn.test/ (no network, no real input). Printed: the time to
+# read and decode the file, the restore call, and the time until the first window is shown
+# with its shown tab's page ready, against the 400 ms of a warm start; the views made; the
+# memory of this test's own browser processes against a start with one empty window.
+# Asserted only generous limits: the restore call under 4000 ms, decoding under
+# 160 ms, one view per restored window. Prints `session perf ok` and exits 0, or the reason
+# and 1.
+
+module tests/app/session_perf_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/process::{Process}
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import github.com/tuntii/kilim/kilim/win_window::{WinApp}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/app/native::{tick_ms}
+import src/app/placement::{Place}
+import src/frame/palette::{ThemeChoice}
+import src/session/session_file::{SessionFile}
+import src/session/session_model::{SessionData, SavedWindow, SavedTab, SavedEntry, SavedClosed, encode, decode}
+import src/web/web_view::{WebView}
+import tests/support/private_rig::{Rig}
+import tests/support/session_rig::{temp_folder}
+
+HOST = "https://gn.test/"
+CALL_CEILING_MS = 4000
+DECODE_CEILING_MS = 160
+BUDGET_MS = 400
+
+def expect(ok : Bool, what : String) : Nil
+  Rig.expect(ok, what)
+end
+
+def pump(what : String, ms : Int32 = 60000, &cond : -> Bool) : Nil
+  start = tick_ms
+  until cond.call
+    Rig.fail("still waiting for #{what} after #{ms // 1000} s") if tick_ms - start > ms
+    WinApp.step
+    sleep(5)
+  end
+end
+
+# The test's own msedgewebview2 processes (their command line names its data folder) and
+# their private bytes, through powershell; nil when it cannot be read.
+def memory(marker : String, file : String) : Int64?
+  File.delete(file) if File.exists?(file)
+  script = "$m = '#{marker}'; $b = 0; " \
+           "foreach ($p in (Get-CimInstance Win32_Process -Filter \"Name='msedgewebview2.exe'\")) { " \
+           "if ($p.CommandLine -like \"*--user-data-dir=*$m*\") { $q = Get-Process -Id $p.ProcessId -ErrorAction SilentlyContinue; " \
+           "if ($q) { $b += $q.PrivateMemorySize64 } } }; " \
+           "Set-Content -Path '#{file}' -Value \"$b\""
+  Process.run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script])
+  return nil unless File.exists?(file)
+  File.read(file).strip.to_i64?
+end
+
+def mb(b : Int64) : String
+  "#{(b / 1048576).to_i} MB"
+end
+
+# The window's shown tab has its page and has loaded it.
+def shown?(w : BrowserWindow) : Bool
+  t = w.active_tab
+  !t.page.nil? && !t.loading && t.last_nav_ok == true
+end
+
+def window_of(w : Int32) : SavedWindow
+  tabs = (0...50).map do |t|
+    url = "#{HOST}p.html?w=#{w}&t=#{t}"
+    SavedTab.new(url, "W#{w} T#{t}", false, [SavedEntry.new(url, "W#{w} T#{t}")], 0)
+  end
+  SavedWindow.new(Place.new(40 + 30 * w, 40 + 30 * w, 900, 600, false), "D1@96", tabs, 7 * (w + 1))
+end
+
+def main : Int32
+  Rig.name = "session perf"
+  HeldKeys.fake = [] of Int32
+  dir = temp_folder("session-perf")
+  pages = File.join(dir, "pages")
+  Dir.mkdir_p(pages)
+  File.write(File.join(pages, "p.html"), "<!doctype html><title>page</title>")
+  WebView.map_host("gn.test", pages)
+  path = File.join(dir, "keep", "session.json")
+  Dir.mkdir_p(File.dirname(path))
+  marker = "goodnet-test-" + dir.split("goodnet-test-").last.split('/').first.split('\\').first
+  mem_file = File.join(dir, "memory.txt")
+  app = GoodnetApp.new(File.join(dir, "data"), ThemeChoice::Light, -> { false }, agent_root: File.join(dir, "agents"), private_root: File.join(dir, "temp"), state_path: File.join(dir, "state.json"), session_path: path)
+  app.notice = ->(_text : String) { nil }
+
+  # A start with one empty window, for the memory to compare with.
+  empty = app.open(HOST + "p.html")
+  pump("the first page") { !empty.active_tab.loading && !empty.active_tab.committed.empty? }
+  mem_start = memory(marker, mem_file)
+
+  data = SessionData.new([window_of(0), window_of(1), window_of(2)], 0, [] of SavedClosed, 0_i64, false)
+  text = encode(data)
+  File.write(path, text)
+  t0 = tick_ms
+  loaded = SessionFile.new(path).read
+  t1 = tick_ms
+  decoded = decode(text)
+  decode_ms = tick_ms - t1
+  read_ms = t1 - t0
+  expect(!loaded.data.nil? && !decoded.data.nil?, "the file does not read back")
+  expect(decode_ms <= DECODE_CEILING_MS, "decoding took #{decode_ms} ms")
+
+  before = app.live.map { |w| w.id }
+  start = tick_ms
+  count = 0
+  if d = decoded.data
+    count = app.restore_session(d, true)
+  end
+  call_ms = tick_ms - start
+  expect(count == 150, "#{count} tabs came back")
+  expect(call_ms <= CALL_CEILING_MS, "the restore call took #{call_ms} ms")
+  restored = app.live.reject { |w| before.includes?(w.id) }
+  expect(restored.size == 3, "#{restored.size} windows came back")
+  first = restored[0]
+  pump("the first window's page") { first.window.visible? && shown?(first) }
+  ready_ms = tick_ms - start
+  pump("every shown page") { restored.all? { |w| shown?(w) } }
+  all_ms = tick_ms - start
+  restored.each_with_index do |w, k|
+    expect(w.pages.view_count == 1, "window #{k} has #{w.pages.view_count} views")
+  end
+  total_views = restored.sum { |w| w.pages.view_count }
+  mem_end = memory(marker, mem_file)
+
+  puts "restore of 150 tabs in 3 windows: read #{read_ms} ms, decode #{decode_ms} ms (#{text.bytesize} bytes), call #{call_ms} ms, first window ready #{ready_ms} ms, all shown pages #{all_ms} ms; warm start budget #{BUDGET_MS} ms (ceiling asserted: #{CALL_CEILING_MS} ms)"
+  puts "views made: #{total_views} for 150 tabs"
+  if mem_start && mem_end
+    puts "browser memory (private): #{mb(mem_start)} with one empty window, #{mb(mem_end)} after the restore"
+  else
+    puts "browser memory could not be read"
+  end
+
+  app.live.each { |w| w.close_empty }
+  pump("every window to close") { app.live.empty? }
+  app.run
+  HeldKeys.fake = nil
+  Rig.remove(dir)
+  puts "session perf ok"
+  0
+end
+
+exit main

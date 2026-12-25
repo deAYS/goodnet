@@ -1,0 +1,101 @@
+# Adding a verified package from its permission card (src/app/extensions_host add_held and cancel_held),
+# on the scripted download (no socket) and a normal profile with the extension flag on. Cancel throws the
+# package away and the extensions folder is as it was, with nothing loaded. Add writes the package through
+# the store, loads it, and says "<name> added". A newer package of an ID already added is refused with
+# "<name> is already added." and nothing is replaced. Prints `install add ok` and exits 0, or the reason
+# and 1.
+
+module tests/extensions/install_add_test
+
+import std/dir::{Dir}
+import src/app/native::{tick_ms}
+import src/app/extensions_host::{ExtensionsHost}
+import src/extensions/index::{ExtRecord}
+import src/extensions/install_note::{InstallNote}
+import src/extensions/manifest::{ManifestInfo}
+import src/web/extension_shim::{CrxPackage}
+import tests/support/extension_rig::{developer_id, package_for, make_env, listing, record_of, StepQueue}
+import tests/support/session_rig::{temp_folder, remove_folder}
+import tests/support/store_rig::{expect, wait}
+import tests/support/fetch_seams::{reset_fetch, answer_redirect, answer_body}
+
+HOST = "https://clients2.googleusercontent.com/crx/blobs/tok/pkg.crx"
+
+# The folders and files under the extensions root, one line: what is in the root, packages and staging.
+def tree_of(root : String) : String
+  parts = [] of String
+  ["", "packages", "staging"].each do |sub|
+    dir = sub.empty? ? root : root + "\\" + sub
+    listed = Dir.exists?(dir) ? Dir.children(dir).sorted.join(",") : "-"
+    parts << sub + ":" + listed
+  end
+  parts.join("|")
+end
+
+# Downloads the package of version for the ID, and waits for the permission card to be asked for it.
+def fetch_and_ask(host : ExtensionsHost, queue : StepQueue, id : String, version : String, asked : Array(ManifestInfo)) : Nil
+  reset_fetch
+  answer_redirect(HOST)
+  answer_body(package_for(0, "Alpha", version))
+  ask = ->(pkg : CrxPackage, info : ManifestInfo) { asked << info; nil }
+  line = host.install(id, ->(n : InstallNote) { nil }, ask)
+  expect(line.nil?, "the install did not start: #{line}")
+  expect(wait(60000) { queue.run_due; !asked.empty? }, "no permission card for #{version}")
+  nil
+end
+
+def main : Int32
+  dir = temp_folder("ext-add")
+  root = dir + "\\extensions"
+  env = make_env(dir + "\\profile", true)
+  queue = StepQueue.new
+  host = ExtensionsHost.new(env, root, ->(ms : Int32, f : Proc(Nil)) { queue.later(ms, f); nil }, -> { tick_ms })
+  host.start
+  expect(wait(60000) { queue.run_due; host.finished? }, "the start did not finish")
+  id = developer_id(0)
+  before = tree_of(root)
+
+  # Cancel: the package is thrown away, the folders are as they were, and nothing is loaded.
+  asked = [] of ManifestInfo
+  fetch_and_ask(host, queue, id, "1.0.0", asked)
+  expect(asked[0].name == "Alpha" && asked[0].version == "1.0.0", "the card is for #{asked[0].name} #{asked[0].version}")
+  host.cancel_held
+  expect(tree_of(root) == before, "a cancelled install left files: #{tree_of(root)}")
+  expect(record_of(root, id).nil?, "a cancelled install was added")
+  expect(host.loaded.empty?, "a cancelled install was loaded")
+  puts "a cancelled install left nothing"
+
+  # Add: the package is written, loaded, and the line says it is added.
+  asked = [] of ManifestInfo
+  fetch_and_ask(host, queue, id, "1.0.0", asked)
+  added = [] of String
+  flags = [] of Bool
+  host.add_held(->(line : String, ok : Bool) { added << line; flags << ok; nil })
+  expect(wait(60000) { queue.run_due; !added.empty? }, "the add did not finish")
+  expect(flags[0] && added[0] == "Alpha added", "the add said #{added[0]}")
+  expect(host.loaded == [id], "the add did not load: #{host.loaded}")
+  rec = record_of(root, id)
+  expect(rec.is_a?(ExtRecord) && rec.as(ExtRecord).version == "1.0.0" && !rec.as(ExtRecord).pinned, "the added record is #{rec}")
+  expect(listing(env, queue).map { |e| e.id }.includes?(id), "the engine does not list the added extension")
+  puts "Add installed and loaded the extension"
+
+  # A newer package of an ID already added is refused, and the installed version stays.
+  asked = [] of ManifestInfo
+  fetch_and_ask(host, queue, id, "2.0.0", asked)
+  again = [] of String
+  again_flags = [] of Bool
+  host.add_held(->(line : String, ok : Bool) { again << line; again_flags << ok; nil })
+  expect(wait(60000) { queue.run_due; !again.empty? }, "the second add did not finish")
+  expect(!again_flags[0] && again[0] == "Alpha is already added.", "the second add said #{again[0]}")
+  kept = record_of(root, id)
+  expect(kept.is_a?(ExtRecord) && kept.as(ExtRecord).version == "1.0.0", "the installed version changed")
+  expect(!Dir.exists?(root + "\\" + id + "\\2.0.0"), "the newer version was unpacked")
+  puts "a second add of the ID is refused"
+
+  env.release
+  remove_folder(dir)
+  puts "install add ok"
+  0
+end
+
+exit main

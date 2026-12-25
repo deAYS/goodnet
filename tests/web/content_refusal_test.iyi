@@ -1,0 +1,220 @@
+# The goodnet:// scheme against web pages (content_pages.h, wvshim): a web page's image, script,
+# stylesheet, fetch and iframe reach no goodnet page; ten ways from a web page to a goodnet
+# address (a link, location.assign, a GET and a POST form, window.open, a target=_blank link, a meta
+# refresh, an iframe, and a link to goodnet:settings and to goodnet:/settings) leave the view on its
+# web page; a server's 302 to goodnet://settings is refused; the host's allowance opens
+# goodnet://settings once and no other time; a goodnet page's own navigation to another goodnet page
+# is allowed; an iframe to goodnet made while an allowance is pending gets no page; and a web page a
+# goodnet page navigated away to cannot fetch goodnet://. Runs on the shim's message loop, in a kilim
+# window that is never shown, with the engine's data in a temp folder and a local test server (no
+# network). Prints `content refusal ok` and exits 0, or the reason and 1.
+
+module tests/web/content_refusal_test
+
+import std/file::{File}
+import github.com/tuntii/kilim
+import src/web/shim::{hwnd_of}
+import src/web/web_view::{WebEnv, WebView}
+import tests/support/content_seams::{allow_internal, answered}
+import tests/support/download_server::{DownloadServer}
+import tests/support/store_rig::{wait, settle}
+import tests/support/session_rig::{temp_folder, remove_folder}
+
+GOODNET = "goodnet://settings"
+
+# A page that, two seconds after it shows, adds an iframe to goodnet://settings and reports it.
+FRAMED = page("armed", "<script>setTimeout(function(){var f=document.createElement('iframe');f.src='goodnet://settings';document.body.appendChild(f);document.title='framed'},2000)</script>")
+
+# A web page whose markup loads goodnet://settings as a script and reports when that request is over.
+ASKER = page("ask", "<script src='goodnet://settings' onload=\"document.title='asked'\" onerror=\"document.title='asked'\"></script>")
+
+# The page a web address shows: its title and its markup. The markup holds no '#' or '%'.
+def page(title : String, markup : String) : String
+  "data:text/html,<title>#{title}</title>#{markup}"
+end
+
+# The probes of a web page: each reaches for a goodnet page and reports "probed" when done.
+PROBE = page("probe", "<img src='goodnet://settings'><link rel=stylesheet href='goodnet://settings'><script src='goodnet://settings'></script><iframe src='goodnet://settings'></iframe><script>fetch('goodnet://settings').catch(function(){});setTimeout(function(){document.title='probed'},1500)</script>")
+
+# Each route is a web page whose script goes to goodnet://settings in one way.
+ROUTES = [
+  page("link", "<a id='a' href='goodnet://settings'>x</a><script>document.getElementById('a').click()</script>"),
+  page("assign", "<script>location.assign('goodnet://settings')</script>"),
+  page("get", "<form id='f' action='goodnet://settings'><input name='q'></form><script>document.getElementById('f').submit()</script>"),
+  page("post", "<form id='f' method='post' action='goodnet://settings'></form><script>document.getElementById('f').submit()</script>"),
+  page("open", "<script>window.open('goodnet://settings')</script>"),
+  page("blank", "<a id='a' target='_blank' href='goodnet://settings'>x</a><script>document.getElementById('a').click()</script>"),
+  page("refresh", "<meta http-equiv='refresh' content='0;url=goodnet://settings'>"),
+  page("frame", "<iframe src='goodnet://settings'></iframe>"),
+  page("colon", "<a id='a' href='goodnet:settings'>x</a><script>document.getElementById('a').click()</script>"),
+  page("colon-slash", "<a id='a' href='goodnet:/settings'>x</a><script>document.getElementById('a').click()</script>")
+]
+
+def fail(why : String) : NoReturn
+  puts "content refusal FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def make_env(dir : String) : WebEnv
+  got = [] of WebEnv
+  failed = [] of String
+  WebEnv.create(dir, extensions: false) do |env, err|
+    if env
+      got << env
+    else
+      failed << (err || "no environment")
+    end
+    nil
+  end
+  expect(wait(60000) { !got.empty? || !failed.empty? }, "no environment in #{dir}")
+  expect(failed.empty?, "environment in #{dir}: #{failed}")
+  got[0]
+end
+
+# Records what the view showed: the sources it changed to, the addresses its navigations ended
+# at, and the titles it took.
+class Record
+  getter sources : Array(String) = [] of String
+  getter ends : Array(String) = [] of String
+  getter titles : Array(String) = [] of String
+
+  def watch(v : WebView) : Nil
+    v.on_source { |s| @sources << s; nil }
+    v.on_nav_done { |ok, u, id, status| @ends << u; nil }
+    v.on_title { |t| @titles << t; nil }
+  end
+
+  def reached_goodnet? : Bool
+    @sources.any? { |s| s.starts_with?("goodnet") } || @ends.any? { |u| u.starts_with?("goodnet") }
+  end
+end
+
+def new_view(win : Kilim::Window::Window, env : WebEnv, rec : Record) : WebView
+  views = [] of WebView
+  WebView.create(env, hwnd_of(win)) do |v|
+    views << v if v
+    nil
+  end
+  expect(wait(20000) { !views.empty? }, "no view")
+  rec.watch(views[0])
+  views[0]
+end
+
+
+def main : Int32
+  win = Kilim.window("content_refusal_test", 300, 200, Kilim.column)
+  dir = temp_folder("content-refusal")
+  env = make_env(File.join(dir, "normal"))
+
+  # A web page's own requests to goodnet://: an image, a stylesheet, a script, a fetch and an iframe.
+  rec = Record.new
+  v = new_view(win, env, rec)
+  v.navigate(PROBE)
+  expect(wait(20000) { rec.titles.includes?("probed") }, "the probe page did not finish: #{rec.titles}")
+  expect(answered(v, 0) == 0, "a web page's request to goodnet was served #{answered(v, 0)} times")
+  refused = answered(v, 1)
+  expect(refused >= 4, "only #{refused} requests to goodnet were refused; the image, stylesheet, script and fetch are four")
+  expect(!rec.reached_goodnet?, "the probe page reached goodnet")
+  puts "a web page's requests to goodnet: #{refused} answered 404, none served"
+
+  # Eight routes from a web page: each leaves the view on its page.
+  ROUTES.each_with_index do |route, i|
+    r = Record.new
+    rv = new_view(win, env, r)
+    rv.navigate(route)
+    settle(1500)
+    expect(!r.reached_goodnet?, "route #{i} reached goodnet: sources #{r.sources} ends #{r.ends}")
+    expect(answered(rv, 0) == 0, "route #{i} was served a goodnet page")
+    rv.close
+  end
+  puts "#{ROUTES.size} routes from a web page leave the view on its page"
+
+  # A server's redirect to goodnet://settings.
+  srv = DownloadServer.new
+  rr = Record.new
+  rv = new_view(win, env, rr)
+  group do |g|
+    srv.start(g)
+    rv.navigate(srv.url("/redirect-goodnet"))
+    settle(2000)
+    expect(!rr.reached_goodnet?, "a redirect to goodnet was followed: sources #{rr.sources} ends #{rr.ends}")
+    expect(answered(rv, 0) == 0, "a redirect was served a goodnet page")
+    srv.stop
+  end
+  rv.close
+  puts "a server's redirect to goodnet is refused"
+
+  # The host's allowance: the address box's navigation opens the page; the same address asked for
+  # from a web page afterwards, without an allowance, is refused.
+  ab = Record.new
+  av = new_view(win, env, ab)
+  av.navigate(page("one", ""))
+  expect(wait(20000) { ab.titles.includes?("one") }, "the first web page did not show")
+  expect(allow_internal(av, GOODNET) == 0, "the allowance was refused")
+  av.navigate(GOODNET)
+  expect(wait(20000) { ab.titles.includes?("Settings") }, "the allowed navigation did not show the settings page: #{ab.titles}")
+  expect(answered(av, 0) >= 1, "the allowed navigation was not served")
+  av.navigate(page("two", ""))
+  expect(wait(20000) { ab.titles.includes?("two") }, "the second web page did not show")
+  av.navigate(GOODNET)
+  settle(1500)
+  expect(ab.titles.last == "two", "a goodnet navigation without an allowance changed the view: #{ab.titles}")
+  puts "the address box's navigation is allowed once; the same address from a web page is refused"
+
+  # A goodnet page's own navigation to another goodnet page is allowed with no allowance: the page
+  # it leaves is the goodnet page the host opened.
+  gr = Record.new
+  gv = new_view(win, env, gr)
+  expect(allow_internal(gv, GOODNET) == 0, "the goodnet page's allowance was refused")
+  gv.navigate(GOODNET)
+  expect(wait(20000) { gr.titles.includes?("Settings") }, "the allowed goodnet page did not show: #{gr.titles}")
+  gv.navigate("goodnet://history")
+  expect(wait(20000) { gr.titles.includes?("History") }, "a goodnet page's navigation to another goodnet page did not show: #{gr.titles}")
+  expect(answered(gv, 0) >= 2, "the second goodnet page was not served")
+  puts "a goodnet page's navigation to another goodnet page is allowed"
+
+  # An iframe to goodnet made while an allowance is pending: the allowance names a top-level
+  # navigation, so the iframe's document gets no page.
+  fr = Record.new
+  fv = new_view(win, env, fr)
+  fv.navigate(FRAMED)
+  expect(wait(20000) { fr.titles.includes?("armed") }, "the framing page did not show: #{fr.titles}")
+  expect(allow_internal(fv, GOODNET) == 0, "the allowance was refused while the frame was pending")
+  expect(wait(20000) { fr.titles.includes?("framed") }, "the framing page did not add its iframe: #{fr.titles}")
+  settle(1500)
+  expect(answered(fv, 0) == 0, "an iframe made while an allowance was pending was served #{answered(fv, 0)} times")
+  puts "an iframe to goodnet made while an allowance is pending gets no page"
+
+  # A web page that a goodnet page navigated away to cannot fetch goodnet://.
+  tr = Record.new
+  tv = new_view(win, env, tr)
+  expect(allow_internal(tv, GOODNET) == 0, "the allowance was refused for the fetch check")
+  tv.navigate(GOODNET)
+  expect(wait(20000) { tr.titles.includes?("Settings") }, "the goodnet page did not show for the fetch check: #{tr.titles}")
+  # The page's own style sheets and script are requested after its title shows: the count is taken
+  # once its navigation has completed, so none of its requests lands in the web page's count.
+  expect(wait(20000) { tr.ends.any? { |u| u.starts_with?("goodnet") } }, "the goodnet page did not finish loading for the fetch check: #{tr.ends}")
+  served = answered(tv, 0)
+  refused = answered(tv, 1)
+  tv.navigate(ASKER)
+  expect(wait(20000) { tr.titles.includes?("asked") }, "the web page's request did not finish: #{tr.titles}")
+  expect(answered(tv, 0) == served, "a web page navigated to from a goodnet page was served goodnet")
+  expect(answered(tv, 1) > refused, "the web page's request did not reach the scheme")
+  puts "a web page a goodnet page navigated away to cannot load goodnet"
+
+  tv.close
+  fv.close
+  gv.close
+  av.close
+  v.close
+  env.release
+  remove_folder(dir)
+  puts "content refusal ok"
+  0
+end
+
+exit main

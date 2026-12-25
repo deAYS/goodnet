@@ -1,0 +1,765 @@
+# A page's dialogs wait for their tab. Pages are served from a temporary folder as
+# https://gn.test/ (no network); clicks are DevTools mouse events at (10, 10) on a button
+# covering the page, sent again until the page reports them.
+# - The active tab's confirm shows the card ("gn.test says", OK and Cancel); Enter makes
+#   the page's title "true". A dialog from a frame of another host names that host.
+# - A prompt's box has the focus with the page's default text; typed characters (a pair
+#   beyond the BMP too) and Backspace edit it and Enter answers with it.
+# - A background tab's alert (from a timer) shows no card; its tab has the attention dot,
+#   drawn at its icon. Activating the tab shows the card and clears the dot. A dialog
+#   shown and then left behind by a switch stays pending with the dot, and is the card
+#   again when its tab comes back; the toolbar and the other tabs work meanwhile.
+# - A page that alerts in a loop: switching away works, the browser answers, and
+#   close_tab closes it with the dialog answered no and the view closed. After the third
+#   dialog within 10 s the card offers "Stop this page from asking": the page's later
+#   dialogs are cancelled and the next navigation ends that.
+# - A tab with a held confirm, or an alert loop, navigates: the dialog is answered no
+#   and the browser survives (another view still answers a script two seconds later).
+# - A page with a beforeunload handler: closing its tab takes it out of the strip at once
+#   and brings it back in front at its index with the Leave card; Stay keeps it whole,
+#   Leave closes it. A page without one closes at once. Closing the window cancels it
+#   until Leave.
+# - A navigation held open for over 6 s (a loopback port that never answers) with an
+#   alert from the old page after 6 s: the alert is cancelled at once, never held, and the
+#   browser lives through the commit that follows. A download the old page starts meanwhile
+#   changes nothing: its alerts are still cancelled and the box keeps the typed address.
+# - A dialog that is held all the same when the new document commits goes with its card, and
+#   the browser lives.
+# - Closing a window asks every tab without blanking any: a plain first tab keeps its
+#   page (a script variable) and its title when the second tab's Leave card is answered
+#   Stay.
+# - A tab closed while its page is asked (the window closing, a Leave card up) only leaves
+#   the strip: Leave then closes the window, Stay keeps the window and the tab back, and
+#   the window can be closed again. A background tab holding an alert does not cost the
+#   wait: the window closes well within the 5 s limit.
+# - A stopped ask (the page never answered) leaves a later about:blank navigation alone.
+# - A frame holding an alert that its page navigates to about:blank, or removes: the dialog
+#   goes, the browser lives.
+# - Focus: with the card up, the page taking the focus, or a press in the page area, gives
+#   the Win32 focus back to the window; answering the card puts it on the page.
+# - Stay on a leave dialog raised by a typed navigation drops the typed address.
+# Prints `dialogs ok` and exits 0, or the reason and 1.
+
+@[Unsafe("posts WM_CLOSE to the test windows")]
+module tests/app/dialogs_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/process::{Process}
+import std/random::{Random}
+import std/socket::{IyiSocket}
+import github.com/tuntii/kilim/kilim/canvas::{Color}
+import github.com/tuntii/kilim/kilim/geom::{Rect}
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import github.com/tuntii/kilim/kilim/testing::{RecordCanvas}
+import github.com/tuntii/kilim/kilim/theme::{Theme}
+import github.com/tuntii/kilim/kilim/win32::{WM_CLOSE}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/app/native::{tick_ms}
+import src/frame/dialog_card::{DialogCard, OK_TEXT, STOP_TEXT, LEAVE_TEXT}
+import src/frame/palette::{ThemeChoice}
+import src/tabs/page_dialogs::{DialogKind, ASK_BEFORE_CLOSE}
+import src/tabs/tab::{Tab}
+import src/web/web_view::{WebView}
+import tests/support/page_click::{PageClick}
+import tests/support/view_seams::{test_end_nav}
+
+HOST = "https://gn.test/"
+CONFIRM = HOST + "confirm.html"
+PROMPT = HOST + "prompt.html"
+LATER = HOST + "later.html"
+LOOP = HOST + "loop.html"
+SPAM = HOST + "spam.html"
+FRAME = HOST + "frame.html"
+UNLOAD = HOST + "unload.html"
+PLAIN = HOST + "plain.html"
+OTHER = HOST + "other.html"
+SLOW = HOST + "slow.html"
+VK_RETURN = 0x0D
+VK_ESCAPE = 0x1B
+VK_BACK = 0x08
+WM_CHAR = 0x0102_u32
+WM_PARENTNOTIFY = 0x0210_u32
+WM_LBUTTONDOWN = 0x0201_u32
+
+# Quiet windows are never activated, and goodnet takes the focus only for the active
+# window: the focus test makes its window the thread's active one (not the foreground).
+@[Link("user32")]
+lib LibActive
+  fun SetActiveWindow(hwnd : Void*) : Void*
+  fun SetFocus(hwnd : Void*) : Void*
+end
+
+COVER = "<style>html,body{margin:0;height:100%}button{position:fixed;left:0;top:0;width:100%;height:100%;display:block}</style>"
+
+PAGES = [
+  {"confirm.html", "<!doctype html><title>wait</title>" + COVER + "<button onclick=\"if (window.once) return; window.once = 1; document.title = String(confirm('Sure?'))\">ask</button>"},
+  {"prompt.html", "<!doctype html><title>wait</title>" + COVER + "<button onclick=\"if (window.once) return; window.once = 1; document.title = 'got ' + prompt('Name?', 'Ann')\">ask</button>"},
+  {"later.html", "<!doctype html><title>later</title><script>addEventListener('load', () => setTimeout(() => { alert('hi'); document.title = 'done' }, 300))</script>"},
+  {"loop.html", "<!doctype html><title>loop</title><script>let n = 0; function f() { alert('again ' + n++); setTimeout(f, 0) } addEventListener('load', () => setTimeout(f, 100))</script>"},
+  {"spam.html", "<!doctype html><title>spam</title><script>let n = 0; function f() { if (n++ < 8) { alert('n' + n); setTimeout(f, 0) } else document.title = 'end ' + n } addEventListener('load', () => setTimeout(f, 100))</script>"},
+  {"frame.html", "<!doctype html><title>frame</title><iframe id=f src='https://frame.test/inner.html'></iframe>"},
+  {"inner.html", "<!doctype html><script>addEventListener('load', () => setTimeout(() => alert('from the frame'), 100))</script>"},
+  {"unload.html", "<!doctype html><title>unload</title>" + COVER + "<button onclick=\"document.title = 'unload clicked'\">x</button><script>addEventListener('beforeunload', e => { e.preventDefault(); e.returnValue = '' })</script>"},
+  {"plain.html", "<!doctype html><title>plain</title>" + COVER + "<button onclick=\"document.title = 'plain clicked'\">x</button>"},
+  {"other.html", "<!doctype html><title>other</title>"},
+  {"slow.html", "<!doctype html><title>slow</title><body><script>function get() { let l = document.createElement('a'); l.href = URL.createObjectURL(new Blob(['x'])); l.download = 'x.bin'; document.body.append(l); l.click() } addEventListener('load', () => { setTimeout(get, 2500); setTimeout(() => { alert('late'); document.title = 'late done' }, 6000) })</script>"},
+  {"soon.html", "<!doctype html><title>soon</title><script>addEventListener('load', () => setTimeout(() => alert('held'), 1500))</script>"},
+  {"holding.html", "<!doctype html><title>holding</title><script>addEventListener('beforeunload', e => { e.preventDefault(); e.returnValue = '' }); addEventListener('load', () => setTimeout(() => alert('hold'), 300))</script>"},
+  {"keep.html", "<!doctype html><title>keep</title><script>window.keep = 42</script>"},
+]
+
+def fail(why : String) : NoReturn
+  puts "dialogs FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+# Steps the loop until cond holds, up to 30 s.
+def pump(bw : BrowserWindow, what : String, &cond : -> Bool) : Nil
+  start = tick_ms
+  until cond.call
+    fail("still waiting for #{what} after 30 s") if tick_ms - start > 30000
+    bw.window.step
+    sleep(10)
+  end
+end
+
+def settle(bw : BrowserWindow, ms : Int32) : Nil
+  start = tick_ms
+  while tick_ms - start < ms
+    bw.window.step
+    sleep(10)
+  end
+end
+
+def page_of(t : Tab) : WebView
+  p = t.page
+  fail("tab #{t.id} has no page") unless p
+  p
+end
+
+def loaded(bw : BrowserWindow, t : Tab, title : String) : Nil
+  pump(bw, "tab #{t.id} titled #{title}") { t.title == title && !t.loading && t.last_nav_ok == true }
+end
+
+# Clicks the tab's page until the page saw the click, then waits for its reaction. The
+# pages ignore a second click.
+def click_until(bw : BrowserWindow, t : Tab, what : String, &cond : -> Bool) : Nil
+  PageClick.click_until(bw, t, "left", what) { cond.call }
+  pump(bw, what) { cond.call }
+end
+
+# The page answers a script within 5 s: the browser and the page live.
+def answers(bw : BrowserWindow, t : Tab, what : String) : Nil
+  got = [] of String
+  page_of(t).run_script("6 * 7") { |r| got << r; nil }
+  start = tick_ms
+  until got.size > 0
+    fail("#{what}: the page did not answer a script in 5 s") if tick_ms - start > 5000
+    bw.window.step
+    sleep(10)
+  end
+  expect(got[0] == "42", "#{what}: the script gave #{got[0].inspect}")
+end
+
+def key(bw : BrowserWindow, vk : Int32) : Nil
+  expect(bw.key_down(vk, false) == 0_i64, "key #{vk} was not taken")
+end
+
+def typed(bw : BrowserWindow, unit : Int32) : Nil
+  expect(bw.message(WM_CHAR, unit.to_u64, 0_i64) == 0_i64, "character #{unit} was not taken")
+end
+
+def card_of(bw : BrowserWindow) : DialogCard
+  c = bw.dialog_card
+  fail("no dialog card is shown") unless c
+  c
+end
+
+def waits_for_card(bw : BrowserWindow, what : String) : DialogCard
+  pump(bw, what) { !bw.dialog_card.nil? }
+  card_of(bw)
+end
+
+# A tab on the url, active, loaded under its title.
+def tab_on(bw : BrowserWindow, url : String, title : String) : Tab
+  t = bw.new_tab(url)
+  loaded(bw, t, title)
+  t
+end
+
+def close_all_but(bw : BrowserWindow, keep : Tab) : Nil
+  bw.tabs.tabs.dup.each { |t| bw.close_tab(t.id) unless t == keep }
+  pump(bw, "the other tabs to close") { bw.tabs.size == 1 }
+end
+
+# Counts the dots drawn on a strip tab: rounded fills 7 units across in the accent.
+class DotCanvas < RecordCanvas
+  getter dots : Int32 = 0
+
+  pub def fill_round_rect(r : Rect, radius : Float32, c : Color) : Nil
+    super
+    a = Theme.current.accent
+    @dots += 1 if r.w == 7 && c.r == a.r && c.g == a.g && c.b == a.b
+  end
+end
+
+def dots_on(bw : BrowserWindow, t : Tab) : Int32
+  st = bw.title_bar.tabs.tab_for(t.id)
+  fail("no strip tab") unless st
+  c = DotCanvas.new
+  st.draw(c)
+  c.dots
+end
+
+# The active tab's confirm shows the card; Enter answers it yes.
+def active_confirm(bw : BrowserWindow, a : Tab) : Nil
+  bw.activate(a.id)
+  bw.submit(CONFIRM)
+  loaded(bw, a, "wait")
+  click_until(bw, a, "the confirm") { a.dialogs.size == 1 }
+  card = waits_for_card(bw, "the confirm's card")
+  d = card.dialog
+  expect(d.kind == DialogKind::Confirm && d.message == "Sure?", "the dialog is #{d.kind} #{d.message.inspect}")
+  expect(card.heading == "gn.test says", "the heading is #{card.heading.inspect}")
+  expect(card.main.label == OK_TEXT && !card.second.nil?, "the confirm's buttons")
+  expect(bw.dialog_card == card && !a.attention, "the active tab shows the dot")
+  expect(a.title == "wait", "the page went on with the dialog open: #{a.title}")
+  key(bw, VK_RETURN)
+  pump(bw, "the confirm's answer") { a.title == "true" }
+  expect(a.dialogs.empty? && d.answered? && d.accepted, "the dialog is still pending")
+  pump(bw, "the card to go") { bw.dialog_card.nil? }
+  puts "the active tab's confirm shows the card, and Enter makes the page's title true"
+end
+
+# The card is up: the page taking the focus, or a press in the page area, gives the Win32
+# focus back to the window; answering the card puts it on the page.
+def card_focus(bw : BrowserWindow, a : Tab) : Nil
+  bw.activate(a.id)
+  bw.submit(CONFIRM)
+  loaded(bw, a, "wait")
+  click_until(bw, a, "the confirm") { a.dialogs.size == 1 }
+  waits_for_card(bw, "the card to test the focus")
+  main = bw.window.handle
+  before = LibActive.SetActiveWindow(main)
+  expect(LibWin.GetActiveWindow.address == main.address, "the window cannot be made the thread's active one")
+  # The page lets go first, so taking the focus is an event.
+  LibActive.SetFocus(main)
+  settle(bw, 300)
+  expect(LibWin.GetFocus.address == main.address, "the window does not hold the focus")
+  p = page_of(a)
+  p.move_focus
+  expect(LibWin.GetFocus.address != main.address, "the page did not take the focus")
+  # WebView2 raises no GotFocus event for a window nobody sees: the page's event is made here.
+  bw.page_focus(true)
+  pump(bw, "the focus to come back from the page") { LibWin.GetFocus.address == main.address }
+  expect(!bw.dialog_card.nil?, "the card went away")
+  p.move_focus
+  expect(LibWin.GetFocus.address != main.address, "the page did not take the focus again")
+  bw.message(WM_PARENTNOTIFY, WM_LBUTTONDOWN.to_u64, 0_i64)
+  expect(LibWin.GetFocus.address == main.address, "a press in the page area left the focus on the page")
+  key(bw, VK_RETURN)
+  pump(bw, "the card to go") { bw.dialog_card.nil? && a.dialogs.empty? }
+  pump(bw, "the page to have the focus") { f = LibWin.GetFocus; f.address != 0 && f.address != main.address }
+  LibActive.SetActiveWindow(before)
+  puts "under a card the page cannot keep the focus; answered, the page gets it"
+end
+
+# A navigation held open past the old cap, and the old page's alert in the meantime.
+def held_navigation(app : GoodnetApp, bw : BrowserWindow, a : Tab) : Nil
+  b = bw.new_tab(OTHER)
+  loaded(bw, b, "other")
+  bw.activate(a.id)
+  bw.submit(SLOW)
+  loaded(bw, a, "slow")
+  # Connects, is never answered: the navigation stays open.
+  server = IyiSocket.listen("127.0.0.1", 0)
+  held = "http://127.0.0.1:#{server.local_port}/"
+  bw.submit(held)
+  pump(bw, "the held navigation to start") { a.loading }
+  pump(bw, "the old page's download") { app.downloads.rows.size > 0 }
+  settle(bw, 7500)
+  expect(a.typed_url == held && bw.address_text == held, "the old page's download ended the typed navigation: the box shows #{bw.address_text}")
+  expect(a.title == "late done", "the old page's alert was not answered: #{a.title.inspect}")
+  expect(a.dialogs.empty? && bw.dialog_card.nil? && a.loading, "the alert was held: #{a.dialogs.size}")
+  answers(bw, b, "another view during the held navigation")
+  # The navigation ends (the connection is dropped) and its page commits.
+  server.close
+  pump(bw, "the held navigation to end") { !a.loading }
+  settle(bw, 1000)
+  answers(bw, b, "another view after the held navigation committed")
+  answers(bw, a, "the tab after the held navigation committed")
+  puts "a navigation held for 7 s: the old page's alert is cancelled, never held, and the browser lives"
+  bw.close_tab(b.id)
+  pump(bw, "the other tab to close") { bw.tabs.find(b.id).nil? }
+end
+
+# A dialog held while a navigation is open, which the shim never lets happen (the hook takes the
+# navigation out of its sight), and still held when the new document commits.
+def held_at_commit(bw : BrowserWindow, a : Tab) : Nil
+  b = bw.new_tab(OTHER)
+  loaded(bw, b, "other")
+  bw.activate(a.id)
+  bw.submit(HOST + "soon.html")
+  loaded(bw, a, "soon")
+  server = IyiSocket.listen("127.0.0.1", 0)
+  bw.submit("http://127.0.0.1:#{server.local_port}/")
+  pump(bw, "the navigation to start") { a.loading }
+  expect(test_end_nav(page_of(a)), "no navigation was open")
+  waits_for_card(bw, "the held dialog's card")
+  server.close
+  pump(bw, "the new document") { !a.loading }
+  pump(bw, "the card to go") { bw.dialog_card.nil? && a.dialogs.empty? }
+  settle(bw, 2000)
+  answers(bw, b, "another view after the commit under a dialog")
+  answers(bw, a, "the tab after the commit under a dialog")
+  bw.submit(CONFIRM)
+  loaded(bw, a, "wait")
+  click_until(bw, a, "the next page's confirm") { a.dialogs.size == 1 }
+  waits_for_card(bw, "the next page's card")
+  key(bw, VK_ESCAPE)
+  pump(bw, "the confirm's answer") { a.title == "false" }
+  # Its view closes with the dialog still unanswered in the engine.
+  x = bw.new_tab(OTHER)
+  loaded(bw, x, "other")
+  bw.close_tab(b.id)
+  pump(bw, "the other tab to close") { bw.tabs.find(b.id).nil? }
+  bw.close_tab(x.id)
+  pump(bw, "the third tab to close") { bw.tabs.size == 1 }
+  puts "a dialog held when the next document commits goes with its card, and the browser lives"
+end
+
+# A leave dialog from a typed navigation, answered Stay: the typed address goes.
+def typed_stay(bw : BrowserWindow, a : Tab) : Nil
+  bw.submit(UNLOAD)
+  loaded(bw, a, "unload")
+  click_until(bw, a, "the click") { a.title == "unload clicked" }
+  bw.submit(OTHER + "?typed")
+  pump(bw, "the Leave card of the typed navigation") { !bw.dialog_card.nil? }
+  expect(card_of(bw).dialog.kind == DialogKind::Leave && !a.leaving, "the card is not a Leave card of a navigation")
+  key(bw, VK_ESCAPE)
+  pump(bw, "the card to go") { bw.dialog_card.nil? && a.dialogs.empty? }
+  expect(a.typed_url.nil? && a.url == UNLOAD && bw.address_text == UNLOAD, "the address is #{bw.address_text.inspect}, typed #{a.typed_url.inspect}")
+  expect(a.title == "unload clicked", "the page changed: #{a.title.inspect}")
+  puts "Stay on a typed navigation's leave dialog drops the typed address"
+  # Leave this time, so the tab can close without asking.
+  bw.submit(OTHER)
+  waits_for_card(bw, "the Leave card again")
+  card_of(bw).main.choose
+  loaded(bw, a, "other")
+end
+
+# A dialog from a frame of another host names that host.
+def framed(bw : BrowserWindow, a : Tab) : Nil
+  bw.submit(FRAME)
+  pump(bw, "the frame's alert") { a.dialogs.size == 1 }
+  card = waits_for_card(bw, "the frame's card")
+  expect(a.dialogs[0].origin == "https://frame.test/inner.html", "the origin is #{a.dialogs[0].origin.inspect}")
+  expect(card.heading == "frame.test says", "the heading is #{card.heading.inspect}")
+  expect(card.dialog.message == "from the frame", "the message is #{card.dialog.message.inspect}")
+  key(bw, VK_RETURN)
+  pump(bw, "the card to go") { bw.dialog_card.nil? && a.dialogs.empty? }
+  puts "a dialog from a frame names the frame's host"
+end
+
+# The prompt's box has the focus and the default text; typing and Backspace edit it.
+def prompting(bw : BrowserWindow, a : Tab) : Nil
+  bw.submit(PROMPT)
+  loaded(bw, a, "wait")
+  click_until(bw, a, "the prompt") { a.dialogs.size == 1 }
+  card = waits_for_card(bw, "the prompt's card")
+  b = card.box
+  fail("the prompt has no box") unless b
+  expect(card.dialog.kind == DialogKind::Prompt && b.text == "Ann" && b.focused, "the box holds #{b.text.inspect}, focused #{b.focused}")
+  3.times { key(bw, VK_BACK) }
+  expect(b.text == "", "Backspace left #{b.text.inspect}")
+  typed(bw, 'B'.ord)
+  typed(bw, 'o'.ord)
+  typed(bw, 'b'.ord)
+  typed(bw, 0xD83D)
+  typed(bw, 0xDE00)
+  expect(b.text == "Bob😀", "the box holds #{b.text.inspect}")
+  key(bw, VK_RETURN)
+  pump(bw, "the prompt's answer") { a.title == "got Bob😀" }
+  puts "a prompt: the box has the focus and the default text; typing, Backspace and Enter work"
+end
+
+# A background tab's alert waits with the dot; its tab comes back with the card.
+
+def background(bw : BrowserWindow, a : Tab) : Nil
+  b = bw.new_tab(OTHER)
+  loaded(bw, b, "other")
+  bw.activate(a.id)
+  bw.submit(LATER)
+  loaded(bw, a, "later")
+  bw.activate(b.id)
+  pump(bw, "the background alert") { a.dialogs.size == 1 }
+  expect(bw.dialog_card.nil?, "a background tab's alert showed a card")
+  expect(a.attention && !b.attention, "the dot: #{a.attention} #{b.attention}")
+  expect(dots_on(bw, a) == 1 && dots_on(bw, b) == 0, "the dot is drawn #{dots_on(bw, a)} times on the alert's tab, #{dots_on(bw, b)} on the other")
+  expect(a.title == "later", "the page went on: #{a.title}")
+  answers(bw, b, "the front tab")
+  bw.activate(a.id)
+  card = card_of(bw)
+  expect(card.dialog == a.dialogs[0] && !a.attention && dots_on(bw, a) == 0, "activating: attention #{a.attention}, dots #{dots_on(bw, a)}")
+  expect(card.dialog.kind == DialogKind::Alert && card.second.nil?, "an alert has OK alone")
+  key(bw, VK_RETURN)
+  pump(bw, "the alert's answer") { a.title == "done" && a.dialogs.empty? }
+  puts "a background tab's alert waits with the dot; its tab brings the card"
+  bw.close_tab(b.id)
+  pump(bw, "the other tab to close") { bw.tabs.find(b.id).nil? }
+end
+
+# A shown dialog left by a switch stays pending, with the dot; back, it is the card again.
+def switching(bw : BrowserWindow, a : Tab) : Nil
+  b = bw.new_tab(OTHER)
+  loaded(bw, b, "other")
+  bw.activate(a.id)
+  bw.submit(CONFIRM)
+  loaded(bw, a, "wait")
+  click_until(bw, a, "the confirm") { a.dialogs.size == 1 }
+  card = waits_for_card(bw, "the card")
+  d = card.dialog
+  bw.activate(b.id)
+  expect(bw.dialog_card.nil? && a.dialogs.size == 1 && !d.answered?, "switching away dropped the dialog")
+  expect(a.attention && dots_on(bw, a) == 1, "the left tab has no dot")
+  # The toolbar and the other tabs work: the box takes a URL for the front tab.
+  bw.submit(CONFIRM + "?b")
+  pump(bw, "the other tab's navigation") { b.title == "wait" && !b.loading }
+  expect(a.dialogs.size == 1 && !d.answered?, "the front tab's navigation touched the other's dialog")
+  answers(bw, b, "the front tab")
+  bw.activate(a.id)
+  expect(card_of(bw).dialog == d && !a.attention, "back, the card is not the same dialog")
+  key(bw, VK_ESCAPE)
+  pump(bw, "the confirm's answer") { a.title == "false" }
+  expect(d.answered? && !d.accepted && bw.dialog_card.nil?, "Escape did not cancel")
+  puts "a dialog shown and left behind stays pending with the dot, and shows again when its tab returns"
+  bw.close_tab(b.id)
+  pump(bw, "the other tab to close") { bw.tabs.find(b.id).nil? }
+end
+
+# A page alerting in a loop: switch away, the browser answers, close the tab.
+def alert_loop(bw : BrowserWindow, a : Tab) : Nil
+  x = bw.new_tab(LOOP)
+  pump(bw, "the looping alert") { x.dialogs.size == 1 }
+  d = x.dialogs[0]
+  bw.activate(a.id)
+  expect(bw.dialog_card.nil? && x.attention, "switching away from the loop failed")
+  answers(bw, a, "another tab beside the loop")
+  p = page_of(x)
+  bw.close_tab(x.id)
+  expect(bw.tabs.find(x.id).nil? && bw.active_tab == a, "the looping tab is still in the strip")
+  pump(bw, "the loop's view to close") { p.closed? }
+  expect(d.answered? && !d.accepted && x.dialogs.empty?, "the loop's dialog is not answered no")
+  answers(bw, a, "the browser after closing the loop")
+  puts "an alert loop: switching away works, close_tab answers it no and closes the view"
+end
+
+# Three dialogs within ten seconds: the card offers a stop, which cancels the rest.
+def spamming(bw : BrowserWindow, a : Tab) : Nil
+  bw.submit(SPAM)
+  seen = 0
+  while seen < 2
+    pump(bw, "dialog #{seen + 1} of the spam") { a.dialogs.size == 1 }
+    c = card_of(bw)
+    expect(c.stop.nil? && !c.dialog.spam, "dialog #{seen + 1} offers a stop")
+    key(bw, VK_RETURN)
+    pump(bw, "the card to go") { a.dialogs.empty? }
+    seen += 1
+  end
+  pump(bw, "the third dialog") { a.dialogs.size == 1 }
+  c = card_of(bw)
+  s = c.stop
+  fail("the third dialog offers no stop") unless s
+  expect(s.label == STOP_TEXT && c.dialog.spam, "the stop button says #{s.label.inspect}")
+  s.choose
+  pump(bw, "the page to finish") { a.title == "end 9" }
+  expect(a.dialogs.empty? && a.dialogs_stopped && bw.dialog_card.nil?, "dialogs came after the stop")
+  bw.submit(OTHER)
+  loaded(bw, a, "other")
+  expect(!a.dialogs_stopped, "the next navigation did not end the stop")
+  puts "after three dialogs the card offers a stop, which cancels the rest until the page navigates"
+end
+
+# The held dialog's page navigates; the dialog is answered no and the browser lives.
+def navigating(bw : BrowserWindow, a : Tab) : Nil
+  b = bw.new_tab(OTHER)
+  loaded(bw, b, "other")
+  bw.activate(a.id)
+  bw.submit(CONFIRM)
+  loaded(bw, a, "wait")
+  click_until(bw, a, "the held confirm") { a.dialogs.size == 1 }
+  d = a.dialogs[0]
+  bw.submit(OTHER + "?moved")
+  pump(bw, "the navigation") { a.title == "other" && !a.loading && a.committed == OTHER + "?moved" }
+  expect(d.answered? && !d.accepted && a.dialogs.empty? && bw.dialog_card.nil?, "the held confirm survived the navigation")
+  settle(bw, 2000)
+  answers(bw, b, "another view after the held confirm's navigation")
+  answers(bw, a, "the navigated tab")
+
+  # The same from a tab in the background, whose page loops.
+  bw.submit(LOOP)
+  pump(bw, "the loop's alert") { a.dialogs.size == 1 }
+  e = a.dialogs[0]
+  bw.activate(b.id)
+  bw.pages.open(a, OTHER + "?away")
+  pump(bw, "the loop's page to leave") { a.committed == OTHER + "?away" && !a.loading }
+  expect(e.answered? && !e.accepted && a.dialogs.empty?, "the loop's dialog survived the navigation")
+  settle(bw, 2000)
+  answers(bw, b, "another view after the loop's navigation")
+  answers(bw, a, "the tab that left the loop")
+  puts "a held dialog's page navigates: it is answered no and the browser lives on"
+  bw.close_tab(b.id)
+  pump(bw, "the other tab to close") { bw.tabs.find(b.id).nil? }
+end
+
+# A tab's page asked before closing: a handler brings the tab back with the Leave card.
+def leaving(bw : BrowserWindow, a : Tab) : Nil
+  expect(ASK_BEFORE_CLOSE, "closing does not ask first")
+  # A page without a handler: the tab leaves at once and its view closes.
+  p0 = tab_on(bw, PLAIN, "plain")
+  click_until(bw, p0, "the plain page's click") { p0.title == "plain clicked" }
+  view = page_of(p0)
+  bw.close_tab(p0.id)
+  expect(bw.tabs.find(p0.id).nil?, "the closed tab is in the strip")
+  pump(bw, "the plain page's view to close") { view.closed? }
+  expect(bw.dialog_card.nil?, "a page without a handler asked")
+
+  u = tab_on(bw, UNLOAD, "unload")
+  click_until(bw, u, "the click") { u.title == "unload clicked" }
+  at = bw.tabs.index_of(u.id)
+  bw.activate(a.id)
+  p = page_of(u)
+  kept = bw.closed_count
+  bw.close_tab(u.id)
+  expect(bw.closed_count == kept, "a tab being asked was recorded as closed")
+  expect(bw.tabs.find(u.id).nil? && !p.closed?, "the closing tab is in the strip, or its view closed early")
+  pump(bw, "the closing tab to come back") { !bw.tabs.find(u.id).nil? && bw.active_tab == u }
+  expect(bw.tabs.index_of(u.id) == at, "the tab came back at #{bw.tabs.index_of(u.id)}, not #{at}")
+  card = waits_for_card(bw, "the Leave card")
+  expect(card.dialog.kind == DialogKind::Leave && card.heading == "Leave this page?", "the card is #{card.heading.inspect}")
+  expect(card.main.label == LEAVE_TEXT && card.message == "Changes you made may not be saved.", "the card's buttons or text")
+  expect(p.visible? && !u.attention, "the returned tab is not shown")
+
+  # Stay keeps the tab and its page whole.
+  key(bw, VK_ESCAPE)
+  pump(bw, "the card to go") { bw.dialog_card.nil? && u.dialogs.empty? }
+  settle(bw, 300)
+  expect(!bw.tabs.find(u.id).nil? && !p.closed? && u.title == "unload clicked", "Stay did not keep the tab: #{u.title.inspect}")
+  answers(bw, u, "the page that stayed")
+  expect(bw.closed_count == kept, "Stay recorded a closed tab: #{bw.closed_count}, was #{kept}")
+
+  # Leave closes it.
+  bw.close_tab(u.id)
+  pump(bw, "the Leave card again") { !bw.dialog_card.nil? && bw.active_tab == u }
+  expect(!bw.tabs.find(u.id).nil?, "the tab is not back")
+  card_of(bw).main.choose
+  pump(bw, "the tab to close") { bw.tabs.find(u.id).nil? && p.closed? }
+  expect(bw.active_tab == a && bw.dialog_card.nil?, "after Leave the tab in front is #{bw.active_tab.id}")
+  expect(bw.closed_count == kept + 1, "Leave recorded #{bw.closed_count - kept} closed tabs, want 1")
+  puts "closing asks the page: a handler brings the tab back with the Leave card; Stay keeps it, Leave closes it"
+end
+
+# Closing the window asks every tab and stays open until the page lets go.
+def closing_window(app : GoodnetApp, first : BrowserWindow) : Nil
+  w = app.open(UNLOAD)
+  t = w.active_tab
+  loaded(w, t, "unload")
+  click_until(w, t, "the click") { t.title == "unload clicked" }
+  LibWin.SendMessageW(w.window.handle, WM_CLOSE, 0_u64, 0_i64)
+  expect(!w.window.closed?, "the window closed without asking")
+  card = waits_for_card(w, "the Leave card of the window")
+  expect(card.dialog.kind == DialogKind::Leave, "the card is #{card.dialog.kind}")
+  w.key_down(VK_ESCAPE, false)
+  pump(w, "the card to go") { w.dialog_card.nil? }
+  settle(w, 500)
+  expect(!w.window.closed? && !page_of(t).closed?, "Stay closed the window")
+  LibWin.SendMessageW(w.window.handle, WM_CLOSE, 0_u64, 0_i64)
+  waits_for_card(w, "the Leave card again")
+  card_of(w).main.choose
+  pump(first, "the window to close") { w.window.closed? }
+  puts "closing the window cancels it until Leave"
+end
+
+# Closing a window asks every tab and never blanks one: the first tab is plain, the
+# second has a handler, Stay leaves both whole.
+def window_stay(app : GoodnetApp, first : BrowserWindow) : Nil
+  w = app.open(HOST + "keep.html")
+  t1 = w.active_tab
+  loaded(w, t1, "keep")
+  t2 = w.new_tab(UNLOAD)
+  loaded(w, t2, "unload")
+  click_until(w, t2, "the click") { t2.title == "unload clicked" }
+  LibWin.SendMessageW(w.window.handle, WM_CLOSE, 0_u64, 0_i64)
+  card = waits_for_card(w, "the Leave card of the second tab")
+  expect(card.dialog.kind == DialogKind::Leave && w.active_tab == t2, "the card is on tab #{w.active_tab.id}")
+  w.key_down(VK_ESCAPE, false)
+  pump(w, "the card to go") { w.dialog_card.nil? }
+  settle(w, 500)
+  expect(!w.window.closed?, "Stay closed the window")
+  expect(!t1.let_go && !t2.let_go, "a cancelled close left let_go set")
+  expect(t1.title == "keep" && t1.committed == HOST + "keep.html", "the first tab became #{t1.title.inspect} #{t1.committed.inspect}")
+  got = [] of String
+  page_of(t1).run_script("String(window.keep)") { |r| got << r; nil }
+  pump(w, "the first tab's script") { got.size > 0 }
+  expect(got[0] == "42" || got[0] == "\"42\"", "the first tab's page lost its variable: #{got[0].inspect}")
+  LibWin.SendMessageW(w.window.handle, WM_CLOSE, 0_u64, 0_i64)
+  waits_for_card(w, "the Leave card again")
+  card_of(w).main.choose
+  pump(first, "the window to close") { w.window.closed? }
+  puts "closing the window and choosing Stay leaves a plain tab with its page"
+end
+
+# A tab closed while the window's close is asking its page: the Leave card stays answerable,
+# and the answer decides the window. stay: the visitor chooses Stay, else Leave.
+def double_ask(app : GoodnetApp, first : BrowserWindow, stay : Bool) : Nil
+  w = app.open(HOST + "keep.html")
+  t1 = w.active_tab
+  loaded(w, t1, "keep")
+  t2 = w.new_tab(UNLOAD)
+  loaded(w, t2, "unload")
+  click_until(w, t2, "the click") { t2.title == "unload clicked" }
+  LibWin.SendMessageW(w.window.handle, WM_CLOSE, 0_u64, 0_i64)
+  card = waits_for_card(w, "the Leave card of the window")
+  d = card.dialog
+  expect(d.kind == DialogKind::Leave && w.active_tab == t2, "the card is on tab #{w.active_tab.id}")
+  p = page_of(t2)
+  w.close_tab(t2.id)
+  expect(w.tabs.find(t2.id).nil? && !w.window.closed? && !p.closed?, "closing the asked tab did not only leave the strip")
+  card = waits_for_card(w, "the Leave card after the tab left the strip")
+  expect(card.dialog == d, "the card is another dialog")
+  if stay
+    stay_button = card.second
+    fail("the Leave card has no Stay button") unless stay_button
+    stay_button.choose
+    pump(w, "the tab to come back") { !w.tabs.find(t2.id).nil? }
+    settle(w, 300)
+    expect(!w.window.closed? && !p.closed? && w.active_tab == t2, "Stay did not keep the window and the tab")
+    expect(!t1.let_go && !t2.let_go && !t2.leaving, "a cancelled close left let_go or leaving set")
+    answers(w, t2, "the page that stayed")
+    LibWin.SendMessageW(w.window.handle, WM_CLOSE, 0_u64, 0_i64)
+    again = waits_for_card(w, "the Leave card when the window is closed again")
+    again.main.choose
+    pump(first, "the window to close again") { w.window.closed? }
+    puts "a tab closed while asked: Stay keeps the tab and the window, which closes later"
+  else
+    card.main.choose
+    pump(first, "the window to close") { w.window.closed? }
+    puts "a tab closed while asked: Leave closes the window"
+  end
+end
+
+# A background tab holding an alert does not make the window wait out the ask.
+def window_alert_ask(app : GoodnetApp, first : BrowserWindow) : Nil
+  w = app.open(HOST + "keep.html")
+  t1 = w.active_tab
+  loaded(w, t1, "keep")
+  t2 = w.new_tab(HOST + "holding.html")
+  pump(w, "the alert") { t2.dialogs.size == 1 }
+  w.activate(t1.id)
+  started = tick_ms
+  LibWin.SendMessageW(w.window.handle, WM_CLOSE, 0_u64, 0_i64)
+  pump(first, "the window to close") { w.window.closed? }
+  took = tick_ms - started
+  expect(took < 4000, "the window took #{took} ms to close with a background alert")
+  puts "a window with a background alert closes in #{took} ms"
+end
+
+# A leave check the host stopped waiting for no more cancels a navigation to about:blank.
+def stopped_ask(bw : BrowserWindow) : Nil
+  x = bw.new_tab(HOST + "keep.html")
+  loaded(bw, x, "keep")
+  p = page_of(x)
+  before = p.started
+  p.ask_leave { |_left| nil }
+  p.stop_asking
+  pump(bw, "the navigation to about:blank") { p.started > before && !x.loading }
+  got = [] of String
+  p.run_script("String(window.keep)") { |r| got << r; nil }
+  pump(bw, "the script") { got.size > 0 }
+  expect(got[0] == "\"undefined\"", "the page kept its variable: #{got[0].inspect}")
+  puts "a stopped leave check leaves a later navigation to about:blank alone"
+  bw.close_tab(x.id)
+  pump(bw, "the tab to close") { bw.tabs.find(x.id).nil? }
+end
+
+# A frame's alert is held when its page navigates the frame to about:blank (which commits
+# at once) or removes it: neither completes it late. The dialog goes with the frame and
+# the browser lives.
+def frame_dialogs(bw : BrowserWindow, a : Tab) : Nil
+  b = bw.new_tab(OTHER)
+  loaded(bw, b, "other")
+  bw.activate(a.id)
+  ["document.getElementById('f').src = 'about:blank'; 'moved'", "document.getElementById('f').remove(); 'removed'"].each_with_index do |js, i|
+    bw.submit(FRAME + "?gone#{i}")
+    pump(bw, "the frame's alert") { a.dialogs.size == 1 && a.committed == FRAME + "?gone#{i}" }
+    got = [] of String
+    page_of(a).run_script(js) { |r| got << r; nil }
+    pump(bw, "the frame's dialog to go") { a.dialogs.empty? && bw.dialog_card.nil? }
+    settle(bw, 2000)
+    answers(bw, b, "another view after the frame's dialog went")
+    answers(bw, a, "the page whose frame's dialog went")
+  end
+  puts "a frame's held dialog goes when its frame is navigated or removed, and the browser lives"
+  bw.close_tab(b.id)
+  pump(bw, "the other tab to close") { bw.tabs.find(b.id).nil? }
+end
+
+def main : Int32
+  HeldKeys.fake = [] of Int32
+  dir = File.join(Dir.tempdir, "goodnet-test-#{Random.rand(1_000_000_000)}")
+  pages = File.join(dir, "pages")
+  Dir.mkdir_p(pages)
+  PAGES.each { |p| File.write(File.join(pages, p[0]), p[1]) }
+  WebView.map_host("gn.test", pages)
+  WebView.map_host("frame.test", pages)
+  dl = File.join(dir, "downloads")
+  Dir.mkdir_p(dl)
+  app = GoodnetApp.new(File.join(dir, "data"), ThemeChoice::Light, -> { false }, downloads_folder: dl)
+  bw = app.open(OTHER)
+  a = bw.active_tab
+  loaded(bw, a, "other")
+
+  active_confirm(bw, a)
+  card_focus(bw, a)
+  framed(bw, a)
+  frame_dialogs(bw, a)
+  stopped_ask(bw)
+  prompting(bw, a)
+  background(bw, a)
+  switching(bw, a)
+  alert_loop(bw, a)
+  spamming(bw, a)
+  navigating(bw, a)
+  held_navigation(app, bw, a)
+  held_at_commit(bw, a)
+  leaving(bw, a)
+  typed_stay(bw, a)
+  closing_window(app, bw)
+  window_stay(app, bw)
+  double_ask(app, bw, false)
+  double_ask(app, bw, true)
+  window_alert_ask(app, bw)
+
+  bw.window.after(20000) { fail("the window did not close"); nil }
+  bw.close_tab(a.id)
+  app.run
+
+  HeldKeys.fake = nil
+  tries = 0
+  while Dir.exists?(dir) && tries < 40
+    Process.run("cmd.exe", ["/c", "rd", "/s", "/q", dir])
+    sleep(250) if Dir.exists?(dir)
+    tries += 1
+  end
+  puts "temp folder left behind: #{dir}" if Dir.exists?(dir)
+  puts "dialogs ok"
+  0
+end
+
+exit main

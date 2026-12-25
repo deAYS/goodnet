@@ -1,0 +1,1096 @@
+# The command bar: a bar 640 px wide (less in a narrow window), centred over the page card with
+# its top 64 px below the card's top, a 48 px field, rows in groups (Tabs, Bookmarks, Commands,
+# History) of at most ten, and the key hints at the foot. It lists the tabs, bookmarks and
+# history of the address box's engine and the commands of the one table (src/app/commands);
+# every row ends with its kind in words. With nothing typed it shows this window's five most
+# recently used tabs and the commands run last. It is a kept popup that never takes the focus
+# or the mouse: the window hands it the keys and the typed text (BarKeys), and the page is not
+# dimmed. A command with an Undo note runs and leaves the note; one that cannot be undone
+# turns the list into its question, Cancel first, presses in the first 400 ms ignored and
+# Escape cancelling; text that matches no row opens or searches by the address box's rules. A
+# sum or a change of unit is answered in the first row (src/suggest/sums), and Enter copies it.
+
+module src/frame/command_bar
+
+import github.com/tuntii/kilim/kilim/canvas::{Canvas, Color, Image}
+import github.com/tuntii/kilim/kilim/event::{Event, KeyDown, Key, Mods, MouseMove, MouseDown, MouseUp}
+import github.com/tuntii/kilim/kilim/geom::{Rect, Size}
+import github.com/tuntii/kilim/kilim/popup::{Popup}
+import github.com/tuntii/kilim/kilim/textbox::{Textbox}
+import github.com/tuntii/kilim/kilim/theme::{PADDING}
+import github.com/tuntii/kilim/kilim/widget::{Widget, Context}
+import src/app/browser_window::{BrowserWindow, BarKeys}
+import src/app/commands::{BarMode, Guard, CommandInfo}
+import src/app/native::{tick_ms}
+import src/app/shortcuts::{Command}
+import src/frame/card_keys::{VK_TAB, VK_RETURN, VK_ESCAPE, VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN, edit_key}
+import src/frame/consent_card::{CLICK_DELAY_MS}
+import src/frame/dialog_card::{message_lines}
+import src/frame/icons::{Pen, AppGlyph, RowGlyph, GRID}
+import src/frame/palette::{Palette}
+import src/frame/suggest_popup::{SuggestPopup}
+import src/frame/text_fit::{fit_text, fit_runs, draw_runs}
+import src/nav/url_parts::{display_url}
+import src/session/url_filter::{without_secrets}
+import src/frame/ui_size::{UiSize}
+import src/frame/toolbar::{paste_text, paste_line_count, PASTE_ASK_LINES}
+import src/suggest/ranker::{Row, RowKind, fold}
+import src/suggest/suggester::{Suggester}
+import src/suggest/sums::{Answer, answer_of}
+import src/tabs/hush::{UNHUSH_LABEL}
+import src/app/guests::{Guests, GUESTS_LINE}
+
+pub BAR_W = 640_f32
+pub BAR_SIDE = 24_f32
+BAR_EDGE = 8_f32
+pub BAR_TOP = 64_f32
+pub FIELD_H = 48_f32
+pub BAR_ROWS = 10
+pub BAR_RISE = 6_f32
+pub BAR_OPEN_MS = 160_f32
+pub HEAD_H = 28_f32
+pub FOOT_H = 34_f32
+ROWS_TOP = 4_f32
+ROWS_BOTTOM = 6_f32
+PAD = 6_f32
+ROW_RADIUS = 7_f32
+ROW_BLEED = 2_f32
+ICON = 16_f32
+ICON_X = 11_f32
+TEXT_GAP = 11_f32
+END_PAD = 10_f32
+KEYS_GAP = 10_f32
+HEAD_X = 11_f32
+FIELD_PAD = 16_f32
+FIELD_ICON = 17_f32
+FIELD_GAP = 12_f32
+KEYCAP_H = 20_f32
+ASK_MARGIN = 12_f32
+ASK_PAD_X = 16_f32
+ASK_PAD_Y = 14_f32
+ASK_ICON_GAP = 14_f32
+BUTTON_H = 30_f32
+BUTTON_PAD = 16_f32
+BUTTON_GAP = 8_f32
+FOOT_GAP = 18_f32
+TABS_MAX = 3
+BOOKMARKS_MAX = 3
+COMMANDS_MAX = 4
+RECENT_TABS = 5
+RECENT_COMMANDS = 5
+TEXT_MAX_BYTES = 8192
+pub FIELD_HINT = "Search tabs, bookmarks, history and commands"
+pub HISTORY_HINT = "Search history"
+pub NO_MATCH = "Enter opens or searches for what you typed"
+pub NO_RECENT = "Type to find a tab, a bookmark, a page you visited or a command"
+pub NO_HISTORY = "No history to show"
+pub COMMAND_WORD = "Command"
+pub ANSWER_WORD = "Answer"
+
+pub enum Section
+  Top
+  Tabs
+  Bookmarks
+  Commands
+  History
+end
+
+# One row of the list: a row of the address box's engine, a command, or the answer to a sum.
+pub class BarRow
+  getter section : Section
+  getter row : Row?
+  getter info : CommandInfo?
+  getter answer : Answer?
+
+  def initialize(@section : Section, @row : Row? = nil, @info : CommandInfo? = nil, @answer : Answer? = nil)
+  end
+
+  pub def command : Command?
+    i = @info
+    i ? i.command : nil
+  end
+end
+
+pub def heading_of(g : Section) : String
+  case g
+  when Section::Tabs      then "Tabs"
+  when Section::Bookmarks then "Bookmarks"
+  when Section::Commands  then "Commands"
+  when Section::History   then "History"
+  else                       ""
+  end
+end
+
+# The icon a command has; nil for one that has none (its text still lines up).
+pub def glyph_of(c : Command) : AppGlyph?
+  case c
+  when Command::NewTab         then AppGlyph::NewTab
+  when Command::NewWindow      then AppGlyph::NewWindow
+  when Command::NewPrivateWindow then AppGlyph::NewPrivateWindow
+  when Command::ReopenTab      then AppGlyph::Reopen
+  when Command::Reload, Command::HardReload then AppGlyph::Reload
+  when Command::DuplicateTab   then AppGlyph::Duplicate
+  when Command::PinTab         then AppGlyph::Pin
+  when Command::ShowTwo        then AppGlyph::Beside
+  when Command::SplitPair      then AppGlyph::Split
+  when Command::PeekLink       then AppGlyph::Peek
+  when Command::KeepPeek       then AppGlyph::Keep
+  when Command::MuteTab, Command::MuteOthers then AppGlyph::Mute
+  when Command::TabVolume then AppGlyph::Volume
+  when Command::Guests    then AppGlyph::Guests
+  when Command::UnloadTab, Command::UnloadOthers, Command::KeepLoaded then AppGlyph::Unload
+  when Command::Bookmark, Command::DeleteBookmark then AppGlyph::Bookmarks
+  when Command::History, Command::SearchHistory then AppGlyph::History
+  when Command::Rewind         then AppGlyph::Rewind
+  when Command::ClearData      then AppGlyph::Clear
+  when Command::BookmarksPage  then AppGlyph::Bookmarks
+  when Command::Downloads      then AppGlyph::Downloads
+  when Command::CloseTab       then AppGlyph::CloseTab
+  when Command::CloseOtherTabs then AppGlyph::CloseOthers
+  when Command::CloseOpened    then AppGlyph::CloseOpened
+  when Command::CloseWindow    then AppGlyph::CloseWindow
+  when Command::Quit           then AppGlyph::Quit
+  when Command::ImportBookmarks, Command::ImportData then AppGlyph::Import
+  when Command::CommandBar     then AppGlyph::Prompt
+  when Command::ZoomIn         then AppGlyph::ZoomIn
+  when Command::ZoomOut        then AppGlyph::ZoomOut
+  when Command::ZoomReset      then AppGlyph::ZoomReset
+  when Command::Print          then AppGlyph::Print
+  when Command::FullScreen     then AppGlyph::FullScreen
+  when Command::CopyAddress    then AppGlyph::Share
+  when Command::ShowCode       then AppGlyph::Code
+  when Command::HidePart, Command::HiddenParts then AppGlyph::Unseen
+  when Command::TellNews, Command::ShowNews then AppGlyph::News
+  when Command::SearchEngine, Command::FindOnPage, Command::FindInTabs then AppGlyph::Search
+  when Command::KeysCard, Command::Practice then AppGlyph::Keyboard
+  when Command::Settings       then AppGlyph::Settings
+  when Command::ThemeSystem, Command::ThemeLight, Command::ThemeDark,
+       Command::LayoutStandard, Command::LayoutCompact, Command::LayoutVertical, Command::ToggleSidebar,
+       Command::MotionSystem, Command::MotionFull, Command::MotionReduced, Command::MotionOff
+    AppGlyph::Settings
+  else nil
+  end
+end
+
+# How well the typed text names a command: 0 the name starts with it, 1 a word of the name
+# does, 2 one of the other words it answers to does; -1 when none does.
+pub def command_match(info : CommandInfo, typed : String) : Int32
+  t = fold(typed.strip)
+  return -1 if t.empty?
+  name = fold(info.name)
+  return 0 if name.starts_with?(t)
+  return 1 if word_start?(name, t)
+  info.words.each do |w|
+    return 2 if word_start?(fold(w), t)
+  end
+  -1
+end
+
+def word_start?(s : String, t : String) : Bool
+  at = s.byte_index(t, 0)
+  while at
+    return true if at == 0 || !alnum_byte?(s.byte_at(at - 1))
+    at = s.byte_index(t, at + 1)
+  end
+  false
+end
+
+def alnum_byte?(b : UInt8) : Bool
+  (b >= 48_u8 && b <= 57_u8) || (b >= 97_u8 && b <= 122_u8) || b >= 128_u8
+end
+
+# The text field: no box of its own, the bar draws the field.
+pub class BarField < Textbox
+  @palette : -> Palette
+  @hint : String
+  property max_bytes : Int32 = 0
+
+  def initialize(@palette : -> Palette, @hint : String, on_change : (String -> Nil)? = nil)
+    super(@hint, "", on_change, nil)
+  end
+
+  pub def hint=(s : String) : Nil
+    @hint = s
+    invalidate
+  end
+
+  pub def preferred(c : Canvas) : Size
+    Size.new(0_f32, FIELD_H - 1_f32)
+  end
+
+  pub def handle(e : Event, ui : Context) : Bool
+    taken = super
+    clamp
+    taken
+  end
+
+  def clamp : Nil
+    t = @edit.text
+    return if @max_bytes <= 0 || t.bytesize <= @max_bytes
+    bytes = 0
+    cut = String.build do |b|
+      t.each_char do |ch|
+        break if bytes + ch.bytesize > @max_bytes
+        b << ch
+        bytes += ch.bytesize
+      end
+    end
+    self.text = cut
+    self.caret = cut.size
+  end
+
+  pub def draw(c : Canvas) : Nil
+    t = @palette.call.theme
+    ty = bounds.y + ((bounds.h - c.line_height) / 2).round
+    c.push_clip(bounds)
+    sr : Rect? = nil
+    if sel = @edit.selection
+      x0 = text_x
+      xa = x0 + c.measure(@edit.prefix(sel[0])).w
+      xb = x0 + c.measure(@edit.prefix(sel[1])).w
+      sr = Rect.new(xa, ty, xb - xa, c.line_height)
+      c.fill_rect(sr, t.selection)
+    end
+    if @edit.size == 0
+      c.text(text_x, ty, @hint, t.muted)
+    else
+      c.text(text_x, ty, @edit.text, t.fg)
+      if (r = sr) && t.selection_text_differs?
+        c.push_clip(r)
+        c.text(text_x, ty, @edit.text, t.selection_text)
+        c.pop_clip
+      end
+    end
+    if focused && caret_visible
+      if r = caret_rect
+        c.line(r.x, r.y, r.x, r.y + r.h, t.fg)
+      end
+    end
+    c.pop_clip
+  end
+end
+
+pub class CommandBar < Widget
+  # The bar opened last, for tests.
+  @@shown : CommandBar? = nil
+  @@clock : Proc(Int64) = -> { tick_ms }
+
+  getter mode : BarMode
+  getter rows : Array(BarRow) = [] of BarRow
+  getter popup : Popup?
+  # The question that has the list's place, and which of its two buttons is lit (0 Cancel).
+  getter asking : BarRow? = nil
+  getter ask_choice : Int32 = 0
+  getter width : Float32
+  getter draws : Int32 = 0
+  getter sets : Int32 = 0
+  @window : BrowserWindow
+  @palette : -> Palette
+  @field : BarField
+  @suggester : Suggester? = nil
+  @painter : SuggestPopup? = nil
+  @engine_rows : Array(Row) = [] of Row
+  @recent_rows : Array(Row) = [] of Row
+  @highlight : Int32 = 0
+  @moved : Bool = false
+  @hover : Int32 = -1
+  @down_on : Int32 = -1
+  @tops : Array(Float32) = [] of Float32
+  @heads : Array(Tuple(Float32, String)) = [] of Tuple(Float32, String)
+  @rows_h : Float32 = 0_f32
+  @ask_opened : Int64 = 0_i64
+  @ask_h : Float32 = 0_f32
+  @ask_lines : Array(String) = [] of String
+  @ask_buttons : Array(Rect) = [] of Rect
+  @canvas : Canvas? = nil
+  @line_h : Float32 = 16_f32
+  @closed : Bool = false
+
+  # The time in milliseconds the question's guard measures by; tests replace it.
+  pub def self.clock=(f : Proc(Int64)) : Nil
+    @@clock = f
+  end
+
+  pub def self.shown : CommandBar?
+    @@shown
+  end
+
+  # Opens the bar over the window's page card. It takes neither the focus nor the mouse.
+  pub def self.open(window : BrowserWindow, mode : BarMode = BarMode::All) : CommandBar
+    area = window.page_area
+    whole = window.frame.bounds.w
+    w = BAR_W
+    w = whole - 2 * BAR_SIDE if w > whole - 2 * BAR_SIDE
+    w = 200_f32 if w < 200_f32
+    bar = CommandBar.new(window, mode, w)
+    x = (area.x + (area.w - w) / 2).round
+    anchor = Rect.new(x, area.y + BAR_TOP, w, 0_f32)
+    p = Popup.open(window.window, bar, anchor, keep: true, theme: window.popup_theme, slide: -BAR_RISE, open_ms: BAR_OPEN_MS)
+    p.pointer_highlights = false
+    bar.popup = p
+    @@shown = bar
+    keys = BarKeys.new(
+      p,
+      -> { p.open? && Popup.current(window.window) == p },
+      ->(vk : Int32, shift : Bool, ctrl : Bool, alt : Bool, repeat : Bool) { bar.key(vk, shift, ctrl, alt, repeat) },
+      ->(s : String) { bar.text(s) },
+      -> { bar.close },
+      -> { bar.ime_caret })
+    window.bar_keys = keys
+    p.on_closed do
+      @@shown = nil if @@shown == bar
+      bar.closed
+      window.bar_closed(keys)
+      nil
+    end
+    window.guard_popup(p)
+    window.window.ime_caret = -> { bar.ime_caret }
+    bar.focus_field
+    bar.refresh
+    bar
+  end
+
+  def initialize(@window : BrowserWindow, @mode : BarMode, @width : Float32)
+    @popup = nil
+    @palette = -> { @window.title_bar.palette }
+    @field = BarField.new(@palette, @mode == BarMode::History ? HISTORY_HINT : FIELD_HINT, ->(s : String) { edited })
+    @field.max_bytes = TEXT_MAX_BYTES
+    @field.on_paste = ->(raw : String) { paste_text(raw) if paste_line_count(raw) < PASTE_ASK_LINES }
+    @field.parent = self
+    s = nil
+    if f = @window.bar_suggester
+      s = f.call
+      s.on_rows { |rows| engine_answered(rows); nil }
+    end
+    @suggester = s
+  end
+
+  # Draws the rows of the address box's engine as its popup does.
+  def painter : SuggestPopup
+    made = @painter
+    return made if made
+    made = SuggestPopup.new(@width - 2, @palette, @window.private?, ->(r : Row) { icon_of(r) })
+    @painter = made
+    made
+  end
+
+  pub def popup=(p : Popup) : Nil
+    @popup = p
+  end
+
+  def icon_of(r : Row) : Image?
+    s = @suggester
+    s ? s.favicon_for(r) : nil
+  end
+
+  pub def text_value : String
+    @field.text
+  end
+
+  # The bar has closed.
+  def closed : Nil
+    @closed = true
+    if s = @suggester
+      s.detach
+    end
+  end
+
+  pub def open? : Bool
+    p = @popup
+    !p.nil? && p.open?
+  end
+
+  pub def close : Nil
+    if p = @popup
+      p.close("command bar closed") if p.open?
+    end
+  end
+
+  # ---- rows ----
+
+  def edited : Nil
+    return if @closed
+    refresh
+  end
+
+  # The rows for the text now: at once from memory, those of history when the store answers.
+  pub def refresh : Nil
+    @sets += 1
+    text = @field.text
+    painter.typed = text
+    s = @suggester
+    @moved = false
+    if @mode == BarMode::History
+      if s
+        s.recent(text) { |rows| @recent_rows = rows; rebuild; nil }
+      else
+        @recent_rows = [] of Row
+      end
+      rebuild
+      return
+    end
+    @engine_rows = s ? s.update(text) : [] of Row
+    rebuild
+  end
+
+  def engine_answered(rows : Array(Row)) : Nil
+    return if @closed || @asking
+    @engine_rows = rows
+    rebuild
+  end
+
+  # The rows the groups show, in their order and caps.
+  def rebuild : Nil
+    keep : BarRow? = @moved ? current : nil
+    list = [] of BarRow
+    text = @field.text.strip
+    if @mode == BarMode::History
+      @recent_rows.each { |r| list << BarRow.new(Section::History, r) if list.size < BAR_ROWS }
+    elsif text.empty?
+      recent_tabs.each { |r| list << BarRow.new(Section::Tabs, r) }
+      recent_commands.each { |i| list << BarRow.new(Section::Commands, nil, i) }
+    else
+      list = typed_rows(text)
+    end
+    @rows = list
+    @hover = -1
+    @highlight = 0
+    if k = keep
+      at = list.index { |b| same?(b, k) }
+      @highlight = at if at
+      @moved = !at.nil?
+    end
+    plan
+    # Invalidated first: the popup measures the bar again from the cache's end.
+    invalidate
+    if p = @popup
+      p.refit if p.open? && !@asking
+    end
+  end
+
+  def same?(a : BarRow, b : BarRow) : Bool
+    return false unless a.section == b.section
+    ra = a.row
+    rb = b.row
+    if ra && rb
+      return ra.kind == rb.kind && ra.url == rb.url && ra.title == rb.title
+    end
+    aa = a.answer
+    ab = b.answer
+    return aa.line == ab.line if aa && ab
+    ia = a.info
+    ib = b.info
+    !ia.nil? && !ib.nil? && ia.command == ib.command
+  end
+
+  # This window's most recently used tabs but the one in front.
+  def recent_tabs : Array(Row)
+    return [] of Row if Guests.on?
+    shown = @window.active_tab
+    tabs = @window.tabs.tabs.select { |t| t != shown && !t.agent_tab? && !t.url.empty? && t.url != "about:blank" }
+    tabs = tabs.sorted { |a, b| b.last_used <=> a.last_used }
+    found = [] of Row
+    tabs.each do |t|
+      break if found.size >= RECENT_TABS
+      title = t.title.empty? ? display_url(without_secrets(t.url)) : t.title
+      found << Row.new(RowKind::SwitchTab, title, t.url, nil, 0, 0.0, [] of Tuple(Int32, Int32), t.id)
+    end
+    found
+  end
+
+  # The commands run last that this window still offers.
+  def recent_commands : Array(CommandInfo)
+    f = @window.recent_commands
+    return [] of CommandInfo unless f
+    offered = bar_commands
+    found = [] of CommandInfo
+    f.call.each do |c|
+      break if found.size >= RECENT_COMMANDS
+      if i = offered.find { |e| e.command == c }
+        found << i
+      end
+    end
+    found
+  end
+
+  def bar_commands : Array(CommandInfo)
+    @window.command_list.reject { |e| e.command == Command::CommandBar }
+  end
+
+  def typed_rows(text : String) : Array(BarRow)
+    top = [] of BarRow
+    if a = answer_of(text)
+      top << BarRow.new(Section::Top, nil, nil, a)
+    end
+    tabs = [] of BarRow
+    marks = [] of BarRow
+    hist = [] of BarRow
+    @engine_rows.each_with_index do |r, i|
+      case r.kind
+      when RowKind::Search
+        next
+      when RowKind::GoTo, RowKind::Refused then top << BarRow.new(Section::Top, r)
+      when RowKind::SwitchTab    then tabs << BarRow.new(Section::Tabs, r)
+      when RowKind::Bookmark, RowKind::SearchShortcut then marks << BarRow.new(Section::Bookmarks, r)
+      else                            hist << BarRow.new(Section::History, r)
+      end
+    end
+    scored = [] of Tuple(Int32, Int32, CommandInfo)
+    bar_commands.each_with_index do |e, i|
+      m = command_match(e, text)
+      scored << {m, i, e} if m >= 0
+    end
+    scored = scored.sorted { |a, b| a[0] != b[0] ? a[0] <=> b[0] : a[1] <=> b[1] }
+    list = [] of BarRow
+    top.each { |b| list << b if list.size < 1 }
+    tabs.each { |b| list << b if list.size < BAR_ROWS && tabs_count(list) < TABS_MAX }
+    marks.each { |b| list << b if list.size < BAR_ROWS && section_count(list, Section::Bookmarks) < BOOKMARKS_MAX }
+    scored.each { |t| list << BarRow.new(Section::Commands, nil, t[2]) if list.size < BAR_ROWS && section_count(list, Section::Commands) < COMMANDS_MAX }
+    hist.each { |b| list << b if list.size < BAR_ROWS }
+    order_of(list)
+  end
+
+  def tabs_count(list : Array(BarRow)) : Int32
+    section_count(list, Section::Tabs)
+  end
+
+  def section_count(list : Array(BarRow), g : Section) : Int32
+    list.count { |b| b.section == g }
+  end
+
+  # The rows in the groups' order, each section in the order it came.
+  def order_of(list : Array(BarRow)) : Array(BarRow)
+    out = [] of BarRow
+    [Section::Top, Section::Tabs, Section::Bookmarks, Section::Commands, Section::History].each do |g|
+      list.each { |b| out << b if b.section == g }
+    end
+    out
+  end
+
+  # Where each row and heading goes, from the top of the rows' area.
+  def plan : Nil
+    @tops = [] of Float32
+    @heads = [] of Tuple(Float32, String)
+    y = ROWS_TOP
+    last : Section? = nil
+    @rows.each do |b|
+      if b.section != Section::Top && last != b.section
+        @heads << {y, heading_of(b.section)}
+        y += HEAD_H
+      end
+      last = b.section
+      @tops << y
+      y += UiSize.list_row_h()
+    end
+    y += UiSize.list_row_h() if @rows.empty?
+    @rows_h = y + ROWS_BOTTOM
+  end
+
+  # The headings, in order.
+  pub def headings : Array(String)
+    @heads.map { |h| h[1] }
+  end
+
+  pub def row_count : Int32
+    @rows.size
+  end
+
+  pub def highlighted : Int32
+    @highlight
+  end
+
+  pub def moved? : Bool
+    @moved
+  end
+
+  pub def current : BarRow?
+    @highlight < @rows.size ? @rows[@highlight] : nil
+  end
+
+  pub def move(down : Bool) : Nil
+    n = @rows.size
+    return if n == 0
+    @highlight = down ? (@highlight + 1) % n : (@highlight + n - 1) % n
+    @moved = true
+    @hover = -1
+    invalidate
+  end
+
+  pub def highlight=(i : Int32) : Nil
+    return if i < 0 || i >= @rows.size
+    @highlight = i
+    @moved = true
+    @hover = -1
+    invalidate
+  end
+
+  # The row's rect, in the bar's coordinates.
+  pub def row_rect(i : Int32) : Rect
+    b = bounds
+    Rect.new(b.x + PAD, b.y + FIELD_H + @tops[i], b.w - 2 * PAD, UiSize.list_row_h())
+  end
+
+  # ---- Enter ----
+
+  # Enter (or Alt+Enter, for a new tab) on the highlighted row; with no row, on the text.
+  pub def enter(alt : Bool = false) : Nil
+    return if @closed
+    row = current
+    if row.nil?
+      text = @field.text.strip
+      return if text.empty? || @mode == BarMode::History
+      close
+      @window.open_typed(text, true)
+      return
+    end
+    run(row, alt)
+  end
+
+  def run(b : BarRow, alt : Bool) : Nil
+    if i = b.info
+      run_command(b, i)
+    elsif a = b.answer
+      close
+      @window.copy_answer(a.value)
+    elsif r = b.row
+      typed = @field.text.strip
+      if b.section == Section::Top && !alt
+        close
+        @window.open_typed(typed, true)
+      elsif r.kind != RowKind::Refused
+        close
+        @window.open_row(r, alt)
+      end
+    end
+  end
+
+  def run_command(b : BarRow, i : CommandInfo) : Nil
+    c = i.command
+    if @window.guard_of(c) == Guard::Ask
+      ask(b)
+      return
+    end
+    close
+    @window.run_command(c)
+  end
+
+  # ---- the question ----
+
+  def ask(b : BarRow) : Nil
+    @asking = b
+    @ask_choice = 0
+    @ask_opened = @@clock.call
+    shape_ask
+    invalidate
+    if p = @popup
+      p.refit if p.open?
+    end
+  end
+
+  # The question's buttons, Cancel first, in the bar's own coordinates; none without a question.
+  pub def button_rects : Array(Rect)
+    @ask_buttons
+  end
+
+  pub def question : Tuple(String, Array(String), String)?
+    b = @asking
+    return nil unless b
+    c = b.command
+    return nil unless c
+    @window.command_question(c)
+  end
+
+  # Whether a press on the question's buttons counts yet.
+  pub def ready? : Bool
+    @@clock.call - @ask_opened >= CLICK_DELAY_MS
+  end
+
+  pub def cancel_ask : Nil
+    return unless @asking
+    @asking = nil
+    @ask_choice = 0
+    invalidate
+    if p = @popup
+      p.refit if p.open?
+    end
+  end
+
+  # The button chosen: Cancel goes back to the list, the other runs the command.
+  pub def choose(i : Int32) : Nil
+    return unless ready?
+    b = @asking
+    return unless b
+    if i == 0
+      cancel_ask
+      return
+    end
+    c = b.command
+    return if c.nil?
+    close
+    @window.run_command(c, true)
+  end
+
+  def shape_ask : Nil
+    c = @canvas
+    return unless c
+    q = question
+    return if q.nil?
+    @ask_lines = [] of String
+    q[1].each { |l| message_lines(c, l, @width - 2 - 2 * ASK_MARGIN - 2 * ASK_PAD_X - ICON - ASK_ICON_GAP, 4).each { |m| @ask_lines << m } }
+    @line_h = c.line_height
+    @ask_h = 2 * ASK_PAD_Y + @line_h + 4_f32 + @ask_lines.size * (@line_h + 2_f32) + 12_f32 + BUTTON_H
+  end
+
+  # ---- keys and text ----
+
+  def focus_field : Nil
+    p = @popup
+    return unless p
+    p.window.ui.focus(@field)
+    @window.window.text_input_changed
+    invalidate
+  end
+
+  # A key the window hands the bar. True if the bar took it.
+  pub def key(vk : Int32, shift : Bool, ctrl : Bool, alt : Bool, repeat : Bool) : Bool
+    p = @popup
+    return false unless p && p.open?
+    # Ctrl+Tab goes to the next tab from here too.
+    return false if vk == VK_TAB && ctrl
+    return ask_key(vk, shift, repeat) if @asking
+    case vk
+    when VK_ESCAPE
+      close unless repeat
+      return true
+    when VK_RETURN
+      enter(alt) unless repeat
+      return true
+    when VK_DOWN
+      move(true)
+      return true
+    when VK_UP
+      move(false)
+      return true
+    when VK_TAB
+      move(!shift)
+      return true
+    end
+    return false if alt
+    code = edit_key(vk, shift, ctrl)
+    return false unless code
+    p.window.inject(KeyDown.new(code, Mods.new(shift: shift, primary: ctrl, word: ctrl), repeat))
+    true
+  end
+
+  def ask_key(vk : Int32, shift : Bool, repeat : Bool) : Bool
+    case vk
+    when VK_ESCAPE
+      cancel_ask unless repeat
+    when VK_RETURN
+      choose(@ask_choice) unless repeat
+    when VK_TAB
+      @ask_choice = 1 - @ask_choice
+      invalidate
+    when VK_LEFT, VK_UP
+      @ask_choice = 0
+      invalidate
+    when VK_RIGHT, VK_DOWN
+      @ask_choice = 1
+      invalidate
+    else
+      return false
+    end
+    true
+  end
+
+  # Typed text for the field; the question takes none.
+  pub def text(s : String) : Bool
+    p = @popup
+    return false unless p
+    return true if @asking
+    p.text(s)
+  end
+
+  pub def ime_caret : Rect?
+    p = @popup
+    return nil unless p && p.open? && !@asking
+    r = @field.caret_rect
+    return nil unless r
+    o = p.origin
+    Rect.new(r.x + o[0] + 1, r.y + o[1] + 1, r.w, r.h)
+  end
+
+  # ---- pointer ----
+
+  pub def handle(e : Event, ui : Context) : Bool
+    case e
+    when MouseMove
+      pointer_over(e.x, e.y)
+      true
+    when MouseDown
+      return false unless e.button.left?
+      if @asking
+        @down_on = button_at(e.x, e.y)
+        return @down_on >= 0
+      end
+      @down_on = row_at(e.x, e.y)
+      @down_on >= 0
+    when MouseUp
+      return false unless e.button.left?
+      was = @down_on
+      @down_on = -1
+      if @asking
+        i = button_at(e.x, e.y)
+        choose(i) if i >= 0 && i == was
+        return true
+      end
+      i = row_at(e.x, e.y)
+      if i >= 0 && i == was
+        self.highlight = i
+        enter(false)
+      end
+      true
+    else
+      false
+    end
+  end
+
+  pub def pointer_over(x : Float32, y : Float32) : Nil
+    return if @asking
+    i = row_at(x, y)
+    if i != @hover
+      @hover = i
+      invalidate
+    end
+  end
+
+  pub def hovered=(on : Bool) : Nil
+    super(on)
+    if !on && @hover >= 0
+      @hover = -1
+      invalidate
+    end
+  end
+
+  def row_at(x : Float32, y : Float32) : Int32
+    @rows.size.times do |i|
+      return i if row_rect(i).contains?(x, y)
+    end
+    -1
+  end
+
+  def button_at(x : Float32, y : Float32) : Int32
+    @ask_buttons.each_with_index do |r, i|
+      return i if r.contains?(x, y)
+    end
+    -1
+  end
+
+  # ---- layout and drawing ----
+
+  pub def children : Array(Widget)
+    @asking ? [] of Widget : [@field.as(Widget)]
+  end
+
+  pub def preferred(c : Canvas) : Size
+    @canvas = c
+    @line_h = c.line_height
+    shape_ask if @asking
+    body = @asking ? ASK_MARGIN + @ask_h + ASK_MARGIN + ROWS_TOP : @rows_h
+    h = FIELD_H + body + FOOT_H
+    # Never below the window: a short window cuts the bar at its bottom edge.
+    room = window_room
+    h = room if room > FIELD_H + FOOT_H && h > room
+    Size.new(@width - 2, h)
+  end
+
+  # How much of the window lies under the bar's top.
+  def window_room : Float32
+    whole = @window.frame.bounds
+    top = @window.page_area.y + BAR_TOP
+    whole.y + whole.h - top - BAR_EDGE
+  end
+
+  pub def layout(r : Rect, c : Canvas) : Nil
+    super
+    @canvas = c
+    left = r.x + FIELD_PAD + FIELD_ICON + FIELD_GAP - PADDING
+    cap = keycap_w(c)
+    @field.place(Rect.new(left, r.y, r.x + r.w - FIELD_PAD - cap - FIELD_GAP - left, FIELD_H - 1_f32), c)
+    if @asking
+      place_ask(c)
+    end
+  end
+
+  def keycap_w(c : Canvas) : Float32
+    c.measure("Esc").w + 14_f32
+  end
+
+  def ask_top(b : Rect) : Float32
+    b.y + FIELD_H + ROWS_TOP + ASK_MARGIN
+  end
+
+  def place_ask(c : Canvas) : Nil
+    b = bounds
+    q = question
+    return if q.nil?
+    labels = ["Cancel", q[2]]
+    y = ask_top(b) + @ask_h - ASK_PAD_Y - BUTTON_H
+    x = b.x + ASK_MARGIN + ASK_PAD_X + ICON + ASK_ICON_GAP
+    @ask_buttons = labels.map do |l|
+      w = c.measure(l, true).w + 2 * BUTTON_PAD
+      r = Rect.new(x, y, w, BUTTON_H)
+      x += w + BUTTON_GAP
+      r
+    end
+  end
+
+  pub def draw(c : Canvas) : Nil
+    @draws += 1
+    p = @palette.call
+    b = bounds
+    c.fill_rect(b, p.menu)
+    Pen.new(b.x + FIELD_PAD, b.y + ((FIELD_H - FIELD_ICON) / 2).round, FIELD_ICON / GRID).draw_row(c, RowGlyph::Search, p.muted)
+    @field.draw(c) unless @asking
+    draw_keycap(c, p, b)
+    c.fill_rect(Rect.new(b.x, b.y + FIELD_H - 1_f32, b.w, 1_f32), p.line)
+    if @asking
+      draw_ask(c, p, b)
+    else
+      draw_rows(c, p, b)
+    end
+    draw_foot(c, p, b)
+  end
+
+  def draw_keycap(c : Canvas, p : Palette, b : Rect) : Nil
+    w = keycap_w(c)
+    r = Rect.new(b.x + b.w - FIELD_PAD + 4_f32 - w, b.y + ((FIELD_H - KEYCAP_H) / 2).round, w, KEYCAP_H)
+    c.stroke_round_rect(r, 5_f32, p.line)
+    c.text(r.x + 7_f32, r.y + ((KEYCAP_H - c.line_height) / 2).round, "Esc", p.muted)
+  end
+
+  def draw_rows(c : Canvas, p : Palette, b : Rect) : Nil
+    if @rows.empty?
+      note = empty_note
+      c.text(b.x + PAD + ICON_X, b.y + FIELD_H + ROWS_TOP + ((UiSize.list_row_h() - c.line_height) / 2).round, fit_text(c, note, b.w - 2 * (PAD + ICON_X)), p.muted)
+      return
+    end
+    @heads.each do |h|
+      y = b.y + FIELD_H + h[0]
+      c.text(b.x + PAD + HEAD_X, y + HEAD_H - 5_f32 - c.line_height, h[1], p.muted, true)
+    end
+    lit = @hover >= 0 ? @hover : @highlight
+    @rows.each_with_index do |br, i|
+      rect = row_rect(i)
+      if inf = br.info
+        draw_command(c, p, inf, rect, i == lit)
+      elsif a = br.answer
+        draw_answer(c, p, a, rect, i == lit)
+      elsif r = br.row
+        painter.paint_row(c, p, r, rect, i == lit)
+      end
+    end
+  end
+
+  def empty_note : String
+    return GUESTS_LINE if @mode == BarMode::History && Guests.on?
+    return NO_HISTORY if @mode == BarMode::History
+    @field.text.strip.empty? ? NO_RECENT : NO_MATCH
+  end
+
+  def draw_command(c : Canvas, p : Palette, i : CommandInfo, rect : Rect, lit : Bool) : Nil
+    if lit
+      c.fill_round_rect(Rect.new(rect.x - ROW_BLEED, rect.y, rect.w + 2 * ROW_BLEED, rect.h), ROW_RADIUS, p.menu_selection)
+      p = p.chosen
+    end
+    if g = (i.name == UNHUSH_LABEL ? AppGlyph::Unmute : glyph_of(i.command))
+      Pen.new(rect.x + ICON_X, rect.y + ((rect.h - ICON) / 2).round, ICON / GRID).draw_app(c, g, p.text)
+    end
+    ty = rect.y + ((rect.h - c.line_height) / 2).round
+    right = rect.x + rect.w - END_PAD
+    kind_w = c.measure(COMMAND_WORD).w
+    c.text(right - kind_w, ty, COMMAND_WORD, p.muted)
+    edge = right - kind_w
+    unless i.key.empty?
+      kw = c.measure(i.key).w
+      c.text(edge - KEYS_GAP - kw, ty, i.key, p.muted)
+      edge -= KEYS_GAP + kw
+    end
+    left = rect.x + ICON_X + ICON + TEXT_GAP
+    room = edge - KEYS_GAP - left
+    return if room <= 0
+    ranges = typed_in(i.name)
+    draw_runs(c, left, ty, fit_runs(c, i.name, ranges, room), ranges, p.text, p.text)
+  end
+
+  # A sum's row: the sum, then what it comes to in bold, which is never cut.
+  def draw_answer(c : Canvas, p : Palette, a : Answer, rect : Rect, lit : Bool) : Nil
+    if lit
+      c.fill_round_rect(Rect.new(rect.x - ROW_BLEED, rect.y, rect.w + 2 * ROW_BLEED, rect.h), ROW_RADIUS, p.menu_selection)
+      p = p.chosen
+    end
+    ty = rect.y + ((rect.h - c.line_height) / 2).round
+    c.text(rect.x + ICON_X + ((ICON - c.measure("=", true).w) / 2).round, ty, "=", p.text, true)
+    right = rect.x + rect.w - END_PAD - c.measure(ANSWER_WORD).w
+    c.text(right, ty, ANSWER_WORD, p.muted)
+    left = rect.x + ICON_X + ICON + TEXT_GAP
+    head = fit_text(c, a.asked, right - KEYS_GAP - left - c.measure(" = ").w - c.measure(a.result, true).w) + " = "
+    c.text(left, ty, head, p.text)
+    c.text(left + c.measure(head).w, ty, a.result, p.text, true)
+  end
+
+  # The start of the name when it is the typed text (its start and length in characters), which is drawn in bold.
+  def typed_in(name : String) : Array(Tuple(Int32, Int32))
+    typed = fold(@field.text.strip)
+    typed.empty? || !fold(name).starts_with?(typed) ? [] of Tuple(Int32, Int32) : [{0, typed.size}]
+  end
+
+  def draw_ask(c : Canvas, p : Palette, b : Rect) : Nil
+    q = question
+    return if q.nil?
+    panel = Rect.new(b.x + ASK_MARGIN, ask_top(b), b.w - 2 * ASK_MARGIN, @ask_h)
+    c.fill_round_rect(panel, ROW_RADIUS, p.menu_selection)
+    cmd = @asking.as(BarRow).command
+    glyph = (cmd ? glyph_of(cmd) : nil) || AppGlyph::Quit
+    on = p.chosen
+    Pen.new(panel.x + ASK_PAD_X, panel.y + ASK_PAD_Y + 2_f32, ICON / GRID).draw_app(c, glyph, on.text)
+    x = panel.x + ASK_PAD_X + ICON + ASK_ICON_GAP
+    y = panel.y + ASK_PAD_Y
+    c.text(x, y, q[0], on.text, true)
+    y += c.line_height + 4_f32
+    @ask_lines.each do |l|
+      c.text(x, y, l, on.muted)
+      y += c.line_height + 2_f32
+    end
+    labels = ["Cancel", q[2]]
+    @ask_buttons.each_with_index do |r, i|
+      c.fill_round_rect(r, 8_f32, p.frame)
+      c.stroke_round_rect(r, 8_f32, p.line)
+      if i == @ask_choice
+        ring = on.theme.focus_ring
+        c.stroke_round_rect(Rect.new(r.x - 3_f32, r.y - 3_f32, r.w + 6_f32, r.h + 6_f32), 10_f32, Color.new(ring.r, ring.g, ring.b, 217_u8))
+      end
+      c.text(r.x + BUTTON_PAD, r.y + ((r.h - c.line_height) / 2).round, labels[i], p.text, true)
+    end
+  end
+
+  # Whether Enter copies: the highlighted row is an answer.
+  def answer_first? : Bool
+    b = current
+    !b.nil? && !b.answer.nil?
+  end
+
+  def draw_foot(c : Canvas, p : Palette, b : Rect) : Nil
+    y = b.y + b.h - FOOT_H
+    c.fill_rect(Rect.new(b.x, y, b.w, 1_f32), p.line)
+    hints = @asking ? [{"Tab", "move"}, {"Enter", "choose"}, {"Esc", "cancel"}] : (answer_first? ? [{"↑ ↓", "move"}, {"Enter", "copy"}, {"Esc", "close"}] : [{"↑ ↓", "move"}, {"Enter", "open"}, {"Alt+Enter", "new tab"}, {"Esc", "close"}])
+    x = b.x + FIELD_PAD
+    ty = y + ((FOOT_H - c.line_height) / 2).round
+    hints.each do |h|
+      c.text(x, ty, h[0], p.text, true)
+      x += c.measure(h[0], true).w + 4_f32
+      c.text(x, ty, h[1], p.muted)
+      x += c.measure(h[1]).w + FOOT_GAP
+    end
+  end
+end

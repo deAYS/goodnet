@@ -1,0 +1,183 @@
+# A download's file to the Recycle Bin and back, and to the clipboard, with files of the test's own folder; no page is
+# used and nothing is shown. The user's own bin is left alone: the app's part has a bin that is only noted, and the
+# shell's part only what never gets there (a file that is gone, one another program holds, one on a path that has no
+# bin), which are told apart and not deleted. The way into the real bin and back (the file with its Mark of the Web, no
+# file put over another, nothing left there) runs only with GN_REAL_BIN=1. Where there is no bin a card asks, Keep keeps
+# the file and Delete deletes it. Copy file puts the path there as Explorer does, marked in a private window, and never a
+# file with no Mark of the Web. One that was to be opened when done is, once. The user's clipboard is not touched (WinClipboard.sink). The data of a drag names the file.
+# Prints `recycle ok` and exits 0, or the reason and 1.
+
+@[Unsafe("reads the data of a drag through a test hook of wvshim")]
+module tests/app/recycle_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import github.com/tuntii/kilim/kilim/win32::{wide, from_wide}
+import github.com/tuntii/kilim/kilim/win_window::{WinClipboard, HDROP_NAME, PRIVATE_CLIP_FORMATS}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/downloads/download_actions::{BinResult}
+import src/downloads/download_list::{Download, DlState}
+import src/downloads/download_text::{sub_text, IN_BIN}
+import src/frame/choice_card::{ChoiceCard}
+import src/web/files_shim::{recycle_file, unrecycle_file}
+import tests/support/download_rig::{shim_row, make_file, FLAG_PRIVATE, FLAG_MARK_FAILED}
+import tests/support/file_lock::{lock_file}
+import tests/support/private_rig::{Rig}
+import tests/support/record_rig::{Folders, make_app}
+
+@[Link("wvshim")]
+lib LibDragSeam
+  fun wv_test_drag_data(path : UInt16*, out : UInt16*, capacity : Int32) : Int32
+end
+
+START = 1_760_000_000_000_i64
+
+def expect(ok : Bool, what : String) : Nil
+  Rig.expect(ok, what)
+end
+
+# A row, once the list has read the log.
+def row(app : GoodnetApp, bw : BrowserWindow, handle : Int32, path : String, flags : Int32 = 0) : Download
+  app.downloads.apply(handle, shim_row(DlState::Complete, START + handle, 1_i64, 1_i64, path, "https://gn.test/#{handle}", flags))
+  Rig.pump(bw, "row #{handle}", 10000) { !app.downloads.rows.empty? && app.downloads.rows.last.path == path }
+  app.downloads.rows.last
+end
+
+# The bin's own two files of an item: the file, and the note of where it came from.
+def in_bin(place : String) : Tuple(Bool, Bool)
+  at = place.rindex("\\").as(Int32)
+  note = place[0, at] + "\\$I" + place[at + 3, place.bytesize - at - 3]
+  {File.exists?(place), File.exists?(note)}
+end
+
+# To the user's own Recycle Bin and back: only when it was asked for (GN_REAL_BIN=1), never in a run of the suite, which
+# leaves that bin alone.
+def round_trip(dir : String) : Nil
+  path = make_file(dir, "goodnet test ünï.txt")
+  File.write(path + ":Zone.Identifier", "[ZoneTransfer]\r\nZoneId=3\r\n")
+  result, place = recycle_file(path)
+  expect(result == BinResult::Done && !File.exists?(path), "the file is still there: #{result}")
+  expect(place.includes?("\$Recycle.Bin\\") && place.includes?("\$R") && in_bin(place) == {true, true}, "it is not in the bin: #{place}, #{place.empty? ? "" : in_bin(place)}")
+  expect(File.read?(place + ":Zone.Identifier").to_s.includes?("ZoneId=3"), "the file lost its mark on the way")
+  # Another file has its name meanwhile: that one stays.
+  File.write(path, "another")
+  expect(unrecycle_file(place, path) == BinResult::Failed && File.read?(path) == "another" && in_bin(place) == {true, true}, "Undo went over another file")
+  File.delete(path)
+  expect(unrecycle_file(place, path) == BinResult::Done && File.read?(path) == "x", "the file did not come back")
+  expect(in_bin(place) == {false, false}, "something of it is left in the bin: #{in_bin(place)}")
+  expect(unrecycle_file(place, path) == BinResult::Gone, "a second Undo")
+  File.delete(path)
+  puts "a file goes to the Recycle Bin and comes back whole, and leaves nothing there"
+end
+
+def shell(dir : String) : Nil
+  path = make_file(dir, "held.txt")
+  expect(unrecycle_file(path, path + ".x") == BinResult::Failed && File.exists?(path), "a file that is not in the bin was moved")
+  expect(recycle_file(File.join(dir, "gone.txt"))[0] == BinResult::Gone, "a file that is not there")
+  expect(recycle_file(dir)[0] == BinResult::Gone && Dir.exists?(dir), "a folder was taken for a file")
+  held = lock_file(path)
+  # Without the lock the file would go to the bin.
+  expect(held.held?, "the test could not hold its file")
+  got = recycle_file(path)
+  held.release
+  expect(got[0] == BinResult::Failed && File.exists?(path), "a file another program holds: #{got[0]}")
+  # A path of its own kind stands for a network one, which has no drive letter and no bin.
+  expect(recycle_file("\\\\?\\" + path)[0] == BinResult::NoBin && File.exists?(path), "a path with no bin")
+  buf = Array(UInt16).new(1024, 0_u16)
+  n = LibDragSeam.wv_test_drag_data(wide(path).to_unsafe, buf.to_unsafe, buf.size)
+  expect(n > 0 && from_wide(buf.to_unsafe) == path, "the drag's data names #{from_wide(buf.to_unsafe)} (#{n})")
+  File.delete(path)
+  puts "a file that is gone, held or has no bin is told apart, and stays"
+end
+
+def main : Int32
+  Rig.name = "recycle"
+  f = Folders.new("recycle")
+  dir = f.root
+  round_trip(dir) if ENV["GN_REAL_BIN"]? == "1"
+  shell(dir)
+
+  copies = [] of Array(Tuple(String, Array(UInt16)))
+  WinClipboard.sink = ->(items : Array(Tuple(String, Array(UInt16)))) { copies << items; nil }
+  app = make_app(f)
+  bw = app.open
+  Rig.pump(bw, "the first tab's view") { !bw.active_tab.page.nil? }
+  # The bin of this part is a list: what is deleted for good is a file of the test's folder.
+  asked = [] of String
+  answer = BinResult::Done
+  app.recycler = ->(path : String) {
+    asked << path
+    File.delete(path) if answer == BinResult::Done
+    {answer, answer == BinResult::Done ? "C:\\$Recycle.Bin\\x\\$R1.txt" : ""}
+  }
+  app.unrecycler = ->(place : String, path : String) { File.write(path, "back"); BinResult::Done }
+  one = make_file(dir, "one.txt")
+  d = row(app, bw, 1, one)
+  expect(app.recycle_download(d.id) && asked == [one] && d.in_bin? && sub_text(d, START, true).starts_with?(IN_BIN), "the row after it went to the bin says #{sub_text(d, START, true)}")
+  expect(app.unrecycle_download(d.id) && !d.in_bin? && File.exists?(one) && !sub_text(d, START, true).includes?(IN_BIN), "the row after Undo says #{sub_text(d, START, true)}")
+
+  # No bin there: the card asks, and only Delete deletes.
+  answer = BinResult::NoBin
+  [{1, true}, {0, false}].each do |c|
+    expect(app.recycle_download(d.id), "nothing asked where there is no bin")
+    Rig.pump(bw, "the question", 5000) { !ChoiceCard.shown.nil? }
+    expect(File.exists?(one), "the file went before the answer")
+    card = ChoiceCard.shown.as(ChoiceCard)
+    Rig.pump(bw, "the card to take presses", 5000) { card.ready? }
+    card.choose_index(c[0])
+    Rig.settle(bw, 100)
+    expect(File.exists?(one) == c[1], "after #{card.buttons[c[0]].label} the file is there: #{File.exists?(one)}")
+  end
+  expect(!d.in_bin? && !d.exists, "a file deleted for good can be undone")
+  answer = BinResult::Failed
+  two = make_file(dir, "two.txt")
+  e = row(app, bw, 2, two)
+  expect(!app.recycle_download(e.id) && File.exists?(two) && ChoiceCard.shown.nil?, "a file that could not be moved")
+  puts "where there is no bin goodnet asks, and only Delete deletes"
+
+  # Opened when it is done, once; never one that was cancelled.
+  opened = [] of String
+  app.file_opener = ->(path : String, anyway : Bool) { opened << File.basename(path); true }
+  going = ->(handle : Int32, state : DlState, name : String) {
+    app.downloads.apply(handle, shim_row(state, START + handle, 1_i64, 1_i64, File.join(dir, name), "https://gn.test/#{handle}"))
+    app.downloads.rows.last
+  }
+  make_file(dir, "asked.txt")
+  asked_for = going.call(20, DlState::InProgress, "asked.txt")
+  asked_for.open_when_done = true
+  off = going.call(21, DlState::InProgress, "off.txt")
+  off.open_when_done = true
+  going.call(22, DlState::InProgress, "quiet.txt")
+  going.call(21, DlState::Cancelled, "off.txt")
+  going.call(20, DlState::Complete, "asked.txt")
+  going.call(22, DlState::Complete, make_file(dir, "quiet.txt").split("\\").last)
+  Rig.pump(bw, "the file to be opened", 5000) { !opened.empty? }
+  Rig.settle(bw, 200)
+  expect(opened == ["asked.txt"] && !asked_for.open_when_done, "opened when done: #{opened}")
+  tabs = bw.tabs.tabs.size
+  expect(app.open_download_page("https://gn.test/page", false) && bw.tabs.tabs.size == tabs + 1 && bw.active_tab.url == "https://gn.test/page", "Open its page: #{bw.tabs.tabs.size} tabs of #{tabs}, at #{bw.active_tab.url}")
+  puts "a file is opened when it is done if that was asked, and its page opens in a new tab"
+
+  # The file on the clipboard.
+  expect(app.copy_download(e.id, false) && copies.size == 1 && copies[0].size == 1, "Copy file put #{copies.size} things there")
+  name, units = copies[0][0]
+  expect(name == HDROP_NAME && units[0] == 20_u16 && units[8] == 1_u16 && from_wide(units.to_unsafe + 10) == two && units[units.size - 1] == 0_u16 && units[units.size - 2] == 0_u16, "the clipboard has #{name} with #{from_wide(units.to_unsafe + 10)}")
+  bad = row(app, bw, 3, make_file(dir, "nomark.txt"), FLAG_MARK_FAILED)
+  expect(!app.copy_download(bad.id, false) && copies.size == 1, "a file with no mark was copied")
+  pw = app.open_private.as(typeof(bw))
+  Rig.pump(pw, "the private window") { !pw.active_tab.page.nil? }
+  hidden = row(app, bw, 4, make_file(dir, "hidden.txt"), FLAG_PRIVATE)
+  expect(app.copy_download(hidden.id, true) && copies.last.map { |x| x[0] } == PRIVATE_CLIP_FORMATS + [HDROP_NAME], "a private window's file was copied as #{copies.last.map { |x| x[0] }}")
+  puts "Copy file puts the file there as Explorer does"
+  WinClipboard.sink = nil
+  pw.close_window
+  Rig.pump(bw, "the private window to close") { pw.window.closed? }
+  app.quit
+  Rig.pump(bw, "the window to close") { bw.window.closed? }
+  Rig.remove(f.root)
+  puts "recycle ok"
+  0
+end
+
+exit main

@@ -1,0 +1,349 @@
+# "Find in all tabs": asks the pages of the open tabs for a text, a few at a time, and keeps what they
+# answer. An unloaded tab has no page to ask: it is found by its title or address, else listed as not
+# searched, like one whose page does not answer in time, has stopped, or is a PDF. Only when the user
+# asks for it (look_asleep) are the unloaded ones loaded, a few at a time, asked once their pages have
+# loaded, and unloaded again unless they have the text. goodnet's own pages, a new tab and an agent's
+# tab are left out. A page's words are data here: cleaned, cut and only ever drawn.
+
+module src/tabs/find_tabs
+
+import std/json::{JSON, Any}
+import src/agent/program::{clean}
+import src/store/store_native::{search_form}
+import src/tabs/find_script::{FIND_COUNT, FIND_PDF}
+import src/tabs/tab::{Tab, Woken}
+
+# How many pages are asked at the same time, and how long one is waited for before the next one is asked in its place,
+# in milliseconds. An answer that comes later still counts.
+pub ASK_AT_ONCE = 4
+pub ANSWER_MS = 1500
+# The typed text is looked for once no key came for this long.
+pub TYPE_MS = 200
+# How many unloaded tabs are loaded for a look at the same time, how often one is looked at, how long its page may take
+# to load before it is asked as it is, and how often a page that has loaded is asked: what a page writes itself comes
+# after its load.
+pub WAKE_AT_ONCE = 3
+pub LOOK_MS = 250
+pub WAKE_MS = 15000
+pub LOOK_ASKS = 5
+LOOK_AGAIN_MS = 500
+LINE_MOST = 300
+
+# Why a tab was not searched.
+pub enum Unsearched
+  Asleep
+  Pdf
+  Stopped
+  NoAnswer
+  # The page is too long for the time a search has, and what was read of it has not got the text.
+  Part
+end
+
+pub def words_for(why : Unsearched) : String
+  case why
+  when Unsearched::Asleep  then "Unloaded"
+  when Unsearched::Pdf     then "PDF"
+  when Unsearched::Stopped then "Page stopped"
+  when Unsearched::Part    then "Read in part"
+  else                          "No answer"
+  end
+end
+
+# What there is of a tab to search.
+pub enum Reach
+  Page
+  Asleep
+  Stopped
+  Nothing
+end
+
+pub def reach_of(t : Tab) : Reach
+  return Reach::Nothing if t.agent_tab? || t.internal? || t.new_page
+  return Reach::Stopped if t.crashed
+  if p = t.page
+    return p.closed? || t.committed.empty? || t.committed == "about:blank" ? Reach::Nothing : Reach::Page
+  end
+  t.url.empty? || t.url == "about:blank" ? Reach::Nothing : Reach::Asleep
+end
+
+# A tab the text is in, with the line round its first place there; or, with `why`, one that was not searched. by_name:
+# its title or address has the text, whatever its page may have.
+pub class FoundTab
+  getter tab : Tab
+  getter line : String
+  getter count : Int32
+  getter why : Unsearched?
+  # Where the line has the text (start and length in characters); -1 when that is not known.
+  getter at : Int32
+  getter size : Int32
+  getter by_name : Bool
+
+  def initialize(@tab : Tab, @line : String = "", @count : Int32 = 0, @why : Unsearched? = nil, @at : Int32 = -1, @size : Int32 = 0, @by_name : Bool = false)
+  end
+end
+
+# Whether the text is in the tab's title or, for one whose page cannot be asked, in its address.
+pub def named?(t : Tab, text : String, address : Bool) : Bool
+  want = search_form(text)
+  return false if want.empty?
+  search_form(t.title).includes?(want) || (address && search_form(t.committed.empty? ? t.url : t.committed).includes?(want))
+end
+
+
+# What a page answered: how many places, the line, where in it the text is (-1 when it does not say), and whether
+# the page was not read to its end; nil for an answer that is none.
+pub def read_answer(text : String) : Tuple(Int32, String, Int32, Int32, Bool)?
+  doc = JSON.parse?(text)
+  h = doc ? doc.as_h? : nil
+  return nil unless h
+  n = (v = h["count"]?) ? v.as_i64? : nil
+  line = (v = h["line"]?) ? v.as_s? : nil
+  return nil unless n && line
+  n = 0_i64 if n < 0
+  n = FIND_COUNT.to_i64 if n > FIND_COUNT
+  shown = clean(line, LINE_MOST)
+  at = small(h, "at")
+  size = small(h, "size")
+  at = -1 if at < 0 || size < 1 || at + size > shown.size || !line.starts_with?(shown)
+  {n.to_i32, shown, at, size, (v = h["cut"]?) ? v.as_bool? == true : false}
+end
+
+# A place in a line; -1 for anything else.
+def small(h : Hash(String, Any), name : String) : Int32
+  n = (v = h[name]?) ? v.as_i64? : nil
+  n && n >= 0 && n <= LINE_MOST ? n.to_i32 : -1
+end
+
+pub class FindTabs
+  # The tabs with the text, in the order their pages answered, so that no row moves under the user's hand; after them
+  # the sleeping ones that have it in their name.
+  getter found : Array(FoundTab) = [] of FoundTab
+  getter unsearched : Array(FoundTab) = [] of FoundTab
+  getter text : String = ""
+  # How many pages there are to ask, and how many have answered or been given up.
+  getter total : Int32 = 0
+  getter done : Int32 = 0
+  @tabs : Proc(Array(Tab))
+  @after : Proc(Int32, Proc(Nil), Nil)
+  @changed : Proc(Nil)
+  # Counts the searches: what belongs to an older one is dropped.
+  @run : Int32 = 0
+  @waiting : Array(Tab) = [] of Tab
+  @out : Array(Int32) = [] of Int32
+  # The sleeping tabs with the text in their name, until the pages have answered.
+  @named : Array(FoundTab) = [] of FoundTab
+  # The sleeping tabs still to be woken, those awake for a look, and how many there were and are done.
+  @asleep : Array(Tab) = [] of Tab
+  @awake : Array(Tab) = [] of Tab
+  getter look_total : Int32 = 0
+  getter look_done : Int32 = 0
+
+  # Tests put their own in the place of each.
+  property ask : Proc(Tab, String, Proc(String, Nil), Nil)
+  property reach : Proc(Tab, Reach) = ->(t : Tab) { reach_of(t) }
+  # Makes the page of a sleeping tab; tells how far it is; and ends the look at it (true: it has the text).
+  property wake : Proc(Tab, Nil) = ->(_t : Tab) { nil }
+  property woken : Proc(Tab, Woken) = ->(_t : Tab) { Woken::Gone }
+  property let_go : Proc(Tab, Bool, Nil) = ->(_t : Tab, _found : Bool) { nil }
+
+  # tabs: every open tab the window may name. ask: runs the search in a tab's page and gives its answer, "" for none.
+  # after: calls once, that many milliseconds later. changed: there is something new to show.
+  def initialize(@tabs : Proc(Array(Tab)), @ask : Proc(Tab, String, Proc(String, Nil), Nil), @after : Proc(Int32, Proc(Nil), Nil), @changed : Proc(Nil))
+  end
+
+  # Whether a text is long enough to look for: two characters, or one that is not a Latin letter or a digit.
+  pub def self.enough?(text : String) : Bool
+    t = text.strip
+    t.size > 1 || (t.size == 1 && t.bytesize > 2)
+  end
+
+  # Looks for the text, dropping the search before; for one that is too short there is nothing to show.
+  pub def start(text : String) : Nil
+    stop
+    @text = text.strip
+    @found = [] of FoundTab
+    @unsearched = [] of FoundTab
+    @total = 0
+    @done = 0
+    @look_total = 0
+    @look_done = 0
+    if FindTabs.enough?(text)
+      @tabs.call.each do |t|
+        case @reach.call(t)
+        when Reach::Page    then @waiting << t
+        when Reach::Asleep  then missed(t, Unsearched::Asleep)
+        when Reach::Stopped then missed(t, Unsearched::Stopped)
+        end
+      end
+    end
+    @total = @waiting.size
+    named_last if @total == 0
+    @changed.call
+    ask_next(@run)
+  end
+
+  # A tab with no page to ask: found by its name, else not searched.
+  def missed(t : Tab, why : Unsearched) : Nil
+    if named?(t, @text, true)
+      @named << FoundTab.new(t, why: why, by_name: true)
+    else
+      @unsearched << FoundTab.new(t, why: why)
+    end
+  end
+
+  def named_last : Nil
+    @found.concat(@named)
+    @named = [] of FoundTab
+  end
+
+  # Nothing more is asked, what is still to be answered is dropped, and the tabs awake for a look sleep again.
+  pub def stop : Nil
+    @run += 1
+    @waiting = [] of Tab
+    @out = [] of Int32
+    @named = [] of FoundTab
+    @asleep = [] of Tab
+    up = @awake
+    @awake = [] of Tab
+    up.each { |t| @let_go.call(t, false) }
+  end
+
+  # The sleeping tabs whose pages were not asked.
+  pub def sleepers : Array(Tab)
+    (@found + @unsearched).select { |f| f.why == Unsearched::Asleep }.map { |f| f.tab }
+  end
+
+  pub def looking? : Bool
+    @look_done < @look_total
+  end
+
+  # Wakes the sleeping tabs and asks their pages too.
+  pub def look_asleep : Nil
+    return if searching? || looking?
+    @asleep = sleepers
+    @look_total = @asleep.size
+    @look_done = 0
+    @changed.call
+    wake_next(@run)
+  end
+
+  def wake_next(run : Int32) : Nil
+    while run == @run && @awake.size < WAKE_AT_ONCE && (t = @asleep.shift?)
+      @awake << t
+      @wake.call(t) if @reach.call(t) == Reach::Asleep
+      watch(run, t, 0)
+    end
+  end
+
+  # Waits for the page of a tab that was woken.
+  def watch(run : Int32, t : Tab, waited : Int32) : Nil
+    @after.call(LOOK_MS, -> { watched(run, t, waited + LOOK_MS); nil })
+  end
+
+  def watched(run : Int32, t : Tab, waited : Int32) : Nil
+    return unless run == @run
+    how = @woken.call(t)
+    return looked(run, t, Unsearched::NoAnswer) if how == Woken::Gone
+    return watch(run, t, waited) if how == Woken::Loading && waited < WAKE_MS
+    look_at(run, t, LOOK_ASKS)
+  end
+
+  # Asks the page, and again a little later when it has not got the text.
+  def look_at(run : Int32, t : Tab, left : Int32) : Nil
+    waits = true
+    @after.call(ANSWER_MS, -> {
+      if waits && run == @run
+        waits = false
+        looked(run, t, Unsearched::NoAnswer)
+      end
+      nil
+    })
+    @ask.call(t, @text, ->(answer : String) {
+      if waits && run == @run
+        waits = false
+        r = read_answer(answer)
+        if answer == FIND_PDF
+          looked(run, t, Unsearched::Pdf)
+        elsif r && r[0] > 0
+          looked(run, t, nil, FoundTab.new(t, r[1], r[0], at: r[2], size: r[3]))
+        elsif left > 1
+          @after.call(LOOK_AGAIN_MS, -> { look_at(run, t, left - 1) if run == @run; nil })
+        else
+          looked(run, t, r ? (r[4] ? Unsearched::Part : nil) : Unsearched::NoAnswer)
+        end
+      end
+      nil
+    })
+  end
+
+  # The look at a tab that slept is over: it is found, not searched for another reason, or has not got the text. A row
+  # it has by its name stays where it is.
+  def looked(run : Int32, t : Tab, why : Unsearched?, hit : FoundTab? = nil) : Nil
+    @awake.delete(t)
+    @look_done += 1
+    @unsearched = @unsearched.reject { |f| f.tab == t }
+    at = @found.index { |f| f.tab == t }
+    if hit
+      at ? (@found[at] = hit) : (@found << hit)
+    elsif at
+      @found[at] = FoundTab.new(t, why: why, by_name: true)
+    elsif why
+      @unsearched << FoundTab.new(t, why: why)
+    end
+    @let_go.call(t, !hit.nil?)
+    @changed.call
+    wake_next(run)
+  end
+
+  pub def searching? : Bool
+    @done < @total
+  end
+
+  def ask_next(run : Int32) : Nil
+    while run == @run && @out.size < ASK_AT_ONCE && (t = @waiting.shift?)
+      ask(run, t)
+    end
+  end
+
+  def ask(run : Int32, t : Tab) : Nil
+    @out << t.id
+    @after.call(ANSWER_MS, -> { late(run, t); nil })
+    @ask.call(t, @text, ->(answer : String) { answered(run, t, answer); nil })
+  end
+
+  def late(run : Int32, t : Tab) : Nil
+    return unless run == @run && @out.includes?(t.id)
+    @unsearched << FoundTab.new(t, why: Unsearched::NoAnswer)
+    settled(run, t)
+  end
+
+  def answered(run : Int32, t : Tab, answer : String) : Nil
+    return unless run == @run
+    waited = @out.includes?(t.id)
+    # Given up before: the late answer puts it right. A second answer is none.
+    return unless waited || @unsearched.any? { |f| f.tab == t && f.why == Unsearched::NoAnswer }
+    @unsearched = @unsearched.reject { |f| f.tab == t } unless waited
+    if answer == FIND_PDF
+      @unsearched << FoundTab.new(t, why: Unsearched::Pdf)
+    elsif r = read_answer(answer)
+      if r[0] > 0
+        @found << FoundTab.new(t, r[1], r[0], at: r[2], size: r[3])
+      elsif named?(t, @text, false)
+        @found << FoundTab.new(t, by_name: true)
+      elsif r[4]
+        @unsearched << FoundTab.new(t, why: Unsearched::Part)
+      end
+    else
+      @unsearched << FoundTab.new(t, why: Unsearched::NoAnswer)
+    end
+    waited ? settled(run, t) : @changed.call
+  end
+
+  def settled(run : Int32, t : Tab) : Nil
+    @out.delete(t.id)
+    @done += 1
+    named_last if @done == @total
+    @changed.call
+    ask_next(run)
+  end
+end

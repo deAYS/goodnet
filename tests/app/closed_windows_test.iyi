@@ -1,0 +1,326 @@
+# Closed windows join the stack of closed tabs, with a real engine and pages served from a
+# temporary folder as https://gn.test/ (no network, no real input, no window brought forward):
+# - a normal window that closes while another stays is recorded with its tabs and place;
+#   Ctrl+Shift+T opens it again as a new window with the same addresses, titles, pinned
+#   tabs and places to go back to, the shown tab awake and the others asleep;
+# - the entry that closed last comes back first, a tab or a window;
+# - a window that ends goodnet, one a tab move emptied and a private one record nothing;
+# - the stack keeps 25 entries of both kinds and drops the oldest stamps;
+# - a tab comes back in the window it was closed in while that is open, else in the window
+#   the key was pressed in, at an index kept inside the strip;
+# - the list written to the session file and read back has the same entries, order and
+#   stamps, new stamps start above them, and the first key reopens the same entry;
+# - windows that close in an end that is then cancelled are on the list, the newest first, and
+#   in the file as closed; while the end is under way, and while no other normal window is
+#   open after it, the file holds them as open windows only; a second end works the same.
+# Prints `closed_windows ok` and exits 0, or the reason and 1.
+
+module tests/app/closed_windows_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import github.com/tuntii/kilim/kilim/win_window::{WinApp}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/app/native::{tick_ms}
+import src/app/placement::{Monitor, Place}
+import src/app/shortcuts::{Command}
+import src/frame/palette::{ThemeChoice}
+import src/session/session_file::{SessionFile}
+import src/session/session_model::{SessionData, SavedWindow, SavedTab, SavedEntry, SavedClosed, ClosedKind, encode, decode}
+import src/tabs/closed_tabs::{ClosedTab, CLOSED_CAP}
+import src/tabs/closed_windows::{ClosedWindow}
+import src/tabs/tab_history::{HistoryEntry}
+import src/web/web_view::{WebView}
+import tests/support/private_rig::{Rig}
+import tests/support/session_rig::{temp_folder}
+
+HOST = "https://gn.test/"
+
+def expect(ok : Bool, what : String) : Nil
+  Rig.expect(ok, what)
+end
+
+def pump(what : String, ms : Int32 = 30000, &cond : -> Bool) : Nil
+  start = tick_ms
+  until cond.call
+    Rig.fail("still waiting for #{what} after #{ms // 1000} s") if tick_ms - start > ms
+    WinApp.step
+    sleep(10)
+  end
+end
+
+def address(w : Int32, t : Int32) : String
+  "#{HOST}p.html?w=#{w}&t=#{t}"
+end
+
+def saved(w : Int32, t : Int32, pinned : Bool = false, places : Int32 = 1, at : Int32 = 0) : SavedTab
+  url = address(w, t)
+  title = "W#{w} T#{t}"
+  entries = (0...places).map { |i| SavedEntry.new(i == at ? url : "#{HOST}p.html?w=#{w}&t=#{t}&was=#{i}", "Was #{i}") }
+  SavedTab.new(url, title, pinned, entries, at)
+end
+
+def window_of(w : Int32, count : Int32, active : Int32, pinned : Array(Int32) = [] of Int32) : SavedWindow
+  tabs = (0...count).map { |t| saved(w, t, pinned.includes?(t), t == 1 ? 3 : 1, t == 1 ? 1 : 0) }
+  SavedWindow.new(Place.new(40, 40, 900, 600, false), "D1@96", tabs, active)
+end
+
+def ids(app : GoodnetApp) : Array(Int32)
+  app.live.map { |w| w.id }
+end
+
+def fresh(app : GoodnetApp, before : Array(Int32)) : Array(BrowserWindow)
+  app.live.reject { |w| before.includes?(w.id) }
+end
+
+def loaded(list : Array(BrowserWindow)) : Nil
+  pump("the shown tabs to load", 60000) { list.all? { |bw| !bw.active_tab.page.nil? && !bw.active_tab.loading && bw.active_tab.last_nav_ok == true } }
+end
+
+# Closes a window the way its close button does and waits until it is gone.
+def close_it(bw : BrowserWindow) : Nil
+  bw.close_window
+  pump("a window to close", 60000) { bw.window.closed? }
+  app_step
+end
+
+def app_step : Nil
+  3.times { WinApp.step }
+end
+
+def window_closed(n : Int32) : ClosedWindow
+  ClosedWindow.new(nil, nil, [saved(9, n)], 0)
+end
+
+def kinds(app : GoodnetApp) : Array(ClosedKind)
+  app.closed.entries.map { |e| e.kind }
+end
+
+def stamps(app : GoodnetApp) : Array(Int64)
+  app.closed.entries.map { |e| e.stamp }
+end
+
+# The address of the first tab of each closed window on the list, the newest first.
+def closed_addresses(app : GoodnetApp) : Array(String)
+  app.closed.entries.map { |e| (w = e.window) ? w.tabs[0].url : "" }
+end
+
+def open_addresses(d : SessionData) : Array(String)
+  d.windows.map { |w| w.tabs[0].url }
+end
+
+def check_cancelled_end(app : GoodnetApp, other : BrowserWindow, path : String) : Nil
+  while app.closed.size > 0
+    app.closed.take(app.closed.entries[0].stamp)
+  end
+  a = app.open(address(20, 0))
+  b = app.open(address(21, 0))
+  loaded([a, b])
+  app.begin_end
+  close_it(a)
+  close_it(b)
+  expect(app.closed.empty?, "a window is on the list while the end is under way")
+  d = SessionFile.new(path).read.data
+  expect(!d.nil?, "the end left no file")
+  if d
+    expect(open_addresses(d).includes?(address(20, 0)) && open_addresses(d).includes?(address(21, 0)) && d.closed.empty?, "the end's file has #{open_addresses(d)} open and #{d.closed.size} closed")
+  end
+  app.cancel_end
+  expect(closed_addresses(app) == [address(21, 0), address(20, 0)], "after the end was cancelled the list holds #{closed_addresses(app)}")
+  now = app.session.builder.call(true)
+  expect(now.closed.size == 2 && !open_addresses(now).includes?(address(20, 0)) && !open_addresses(now).includes?(address(21, 0)), "the file would have #{open_addresses(now)} open and #{now.closed.size} closed")
+
+  # Ctrl+Shift+T brings the newest back, and a second end does the same again.
+  before = ids(app)
+  other.command(Command::ReopenTab)
+  back = fresh(app, before)
+  expect(back.size == 1 && back[0].active_tab.url == address(21, 0), "Ctrl+Shift+T after the end was cancelled opened #{back.size} windows")
+  loaded(back)
+  app.begin_end
+  close_it(back[0])
+  expect(closed_addresses(app) == [address(20, 0)], "the second end put a window on the list")
+  app.cancel_end
+  expect(closed_addresses(app) == [address(21, 0), address(20, 0)], "after the second end the list holds #{closed_addresses(app)}")
+  puts "windows closed in a cancelled end are on the list, the newest first"
+
+  # Only a private window stays: the file keeps the closed ones as open until a normal one opens.
+  pv = app.open_private
+  Rig.fail("no private window") unless pv
+  normal = app.normal_windows
+  app.begin_end
+  normal.each do |w|
+    app.record_closed(w)
+    w.window.close
+  end
+  app_step
+  app.cancel_end
+  now = app.session.builder.call(true)
+  expect(app.normal_windows.empty? && app.closed.size == 2 && now.windows.size == normal.size, "with a private window left: #{app.closed.size} closed, #{now.windows.size} windows in the file")
+  fresh_one = app.open(address(22, 0))
+  loaded([fresh_one])
+  now = app.session.builder.call(true)
+  expect(app.closed.size == 2 + normal.size && open_addresses(now) == [address(22, 0)], "after a normal window opened: #{app.closed.size} closed, open #{open_addresses(now)}")
+  app.finish_private
+  puts "with only a private window left they stay open in the file until a normal window opens"
+end
+
+def main : Int32
+  Rig.name = "closed_windows"
+  HeldKeys.fake = [] of Int32
+  dir = temp_folder("closed-windows")
+  pages = File.join(dir, "pages")
+  Dir.mkdir_p(pages)
+  File.write(File.join(pages, "p.html"), "<!doctype html><title>page</title>")
+  WebView.map_host("gn.test", pages)
+  path = File.join(dir, "keep", "session.json")
+  Dir.mkdir_p(File.dirname(path))
+  app = GoodnetApp.new(File.join(dir, "data"), ThemeChoice::Light, -> { false }, agent_root: File.join(dir, "agents"), private_root: File.join(dir, "temp"), state_path: File.join(dir, "state.json"), session_path: path)
+  app.notice = ->(_text : String) { nil }
+  app.monitor_source = -> { [Monitor.new("D1", 96, 0, 0, 1920, 1040, true)] }
+  app.place_applier = ->(_bw : BrowserWindow, _p : Place) { nil }
+  app.place_reader = ->(_bw : BrowserWindow) { Place.new(30, 50, 880, 590, false) }
+
+  # A closed window comes back whole.
+  before = ids(app)
+  data = SessionData.new([window_of(0, 3, 1, [0]), window_of(1, 2, 0)], 0, [] of SavedClosed, 0_i64, false)
+  expect(app.restore_session(data, true) == 5, "the windows did not come back")
+  two = fresh(app, before)
+  loaded(two)
+  expect(two.size == 2 && app.closed.empty?, "#{two.size} windows, #{app.closed.size} closed")
+  gone = two[0]
+  gone_id = gone.id
+  close_it(gone)
+  expect(app.window_count == 1 && app.closed.size == 1 && kinds(app) == [ClosedKind::Window], "closing a window left #{app.closed.size} entries")
+  entry = app.closed.entries[0]
+  w = entry.window
+  expect(!w.nil? && w.tabs.size == 3 && w.active == 1 && w.place == Place.new(30, 50, 880, 590, false), "the window was not recorded with its tabs and place")
+  shown_title = w ? w.tabs[w.active].title : ""
+  expect(!shown_title.empty? && entry.label == "#{shown_title} and 2 more tabs", "the label is #{entry.label}")
+  stay = two[1]
+  b4 = ids(app)
+  stay.command(Command::ReopenTab)
+  back = fresh(app, b4)
+  expect(app.window_count == 2 && back.size == 1 && back[0].id != gone_id && app.closed.empty?, "Ctrl+Shift+T did not open the window again")
+  bw = back[0]
+  expect(bw.tabs.tabs.map { |t| t.url } == (0...3).map { |t| address(0, t) }, "the addresses are #{bw.tabs.tabs.map { |t| t.url }}")
+  names = bw.tabs.tabs.map { |t| t.title }
+  expect(names[0] == "W0 T0" && names[2] == "W0 T2", "the titles of the asleep tabs are #{names}")
+  expect(bw.tabs.tabs.map { |t| t.pinned } == [true, false, false], "the pinned flags are #{bw.tabs.tabs.map { |t| t.pinned }}")
+  expect(bw.active_tab == bw.tabs.tabs[1] && !bw.active_tab.asleep && bw.tabs.tabs[0].asleep && bw.tabs.tabs[2].asleep, "the shown tab is not the only one awake")
+  hist = bw.tabs.tabs[1].history
+  expect(hist.entries.size == 3 && hist.index == 1 && bw.tabs.tabs[1].can_back && bw.tabs.tabs[1].can_forward, "the places to go back to were not kept: #{hist.entries.size}, #{hist.index}")
+  loaded([bw])
+  puts "a closed window comes back with its tabs, places and history"
+
+  # The entry that closed last comes back first.
+  tab = stay.tabs.tabs[1]
+  tab_url = tab.committed
+  stay.close_tab(tab.id)
+  pump("the tab to be kept") { app.closed.size == 1 }
+  close_it(bw)
+  expect(kinds(app) == [ClosedKind::Window, ClosedKind::Tab], "the list holds #{kinds(app)}")
+  s = stamps(app)
+  expect(s[0] > s[1], "stamps do not rise: #{s}")
+  tabs_before = stay.tabs.size
+  b5 = ids(app)
+  stay.command(Command::ReopenTab)
+  win = fresh(app, b5)
+  expect(win.size == 1 && stay.tabs.size == tabs_before, "the window did not come back first")
+  stay.command(Command::ReopenTab)
+  expect(stay.tabs.size == tabs_before + 1 && stay.active_tab.url == tab_url, "the tab did not come back second")
+  puts "the entry that closed last comes back first"
+  loaded(win)
+
+  # Nothing is recorded for a window that is emptied, private, or ends goodnet.
+  size = app.closed.size
+  win[0].close_empty
+  pump("the emptied window to close", 60000) { win[0].window.closed? }
+  expect(app.closed.size == size, "a window a tab move emptied was recorded")
+  pv = app.open_private
+  Rig.fail("no private window") unless pv
+  expect(pv.closed_count == 0 && !pv.reopenable? && pv.closed.empty?, "a private window sees closed entries")
+  app.finish_private
+  expect(app.closed.size == size, "a private window was recorded")
+  puts "emptied and private windows record nothing"
+
+  # 30 closes of both kinds keep 25.
+  (0...30).each do |i|
+    if i % 2 == 0
+      app.closed.push(ClosedTab.new("#{HOST}p.html?n=#{i}", "n#{i}", 0, false))
+    else
+      app.closed.push_window(window_closed(i), app.session.next_stamp)
+    end
+  end
+  expect(app.closed.size == CLOSED_CAP, "#{app.closed.size} entries kept, want #{CLOSED_CAP}")
+  s = stamps(app)
+  expect(s == s.sorted.reversed, "the entries are not newest first")
+  expect(app.closed.entries.last.label != "n0", "the oldest was kept")
+  while app.closed.size > 0
+    e = app.closed.entries[0]
+    app.closed.take(e.stamp)
+  end
+
+  # A tab comes back where it was closed.
+  other = app.open
+  pump("the new window's page", 60000) { !other.active_tab.page.nil? && !other.active_tab.loading }
+  t = stay.tabs.tabs[0]
+  count = stay.tabs.size
+  stay.close_tab(t.id)
+  pump("the closed tab to be kept") { app.closed.size == 1 }
+  other.command(Command::ReopenTab)
+  expect(stay.tabs.size == count && other.tabs.size == 1, "the tab did not come back in the window it closed in")
+  pump("the tab to load again", 60000) { !stay.tabs.tabs[0].committed.empty? && !stay.tabs.tabs[0].loading }
+  t = stay.tabs.tabs[0]
+  stay.close_tab(t.id)
+  pump("the second closed tab to be kept") { app.closed.size == 1 }
+  stay.close_empty
+  pump("the window to close", 60000) { stay.window.closed? }
+  other.command(Command::ReopenTab)
+  expect(other.tabs.size == 2, "the tab did not come back in the window the key was pressed in: #{other.tabs.size}")
+  # The index is kept inside the strip.
+  app.closed.push(ClosedTab.new(address(7, 7), "far", 40, false))
+  other.command(Command::ReopenTab)
+  expect(other.tabs.size == 3 && other.tabs.tabs.last.url == address(7, 7), "a far index was not clamped")
+  puts "a tab comes back in its own window while open, else here, inside the strip"
+
+  # The list survives the file.
+  app.closed.push(ClosedTab.new(address(8, 1), "kept tab", 1, true, nil, [HistoryEntry.new(address(8, 0), "before"), HistoryEntry.new(address(8, 1), "kept tab")], 1))
+  app.closed.push_window(window_closed(1), app.session.next_stamp)
+  app.closed.push(ClosedTab.new(address(8, 2) + "#frag", "second", 0, false))
+  want = app.closed.entries.map { |e| {e.kind, e.stamp, e.label} }
+  text = encode(app.session.builder.call(true))
+  d = decode(text).data
+  expect(!d.nil?, "the file does not read back")
+  if d
+    while app.closed.size > 0
+      app.closed.take(app.closed.entries[0].stamp)
+    end
+    app.restore_session(d, false)
+    got = app.closed.entries.map { |e| {e.kind, e.stamp, e.label} }
+    expect(got == want, "the list after the file is #{got}, was #{want}")
+    top = want[0][1]
+    expect(app.session.next_stamp > top, "new stamps do not start above the old ones")
+    first = app.closed.entries[0].tab
+    expect(!first.nil? && first.url == address(8, 2), "a fragment was kept in the file")
+    kept = app.closed.entries[2].tab
+    expect(!kept.nil? && kept.history.size == 2 && kept.history_index == 1 && kept.pinned, "the places of a closed tab were not kept")
+  end
+  puts "the closed list survives the session file, with its stamps"
+
+  check_cancelled_end(app, other, path)
+
+  # The end of goodnet records nothing.
+  app.begin_end
+  size = app.closed.size
+  app.live.each { |w| close_it(w) }
+  expect(app.closed.size == size, "windows closed at the end were recorded")
+  app.run
+  HeldKeys.fake = nil
+  Rig.remove(dir)
+  puts "closed_windows ok"
+  0
+end
+
+exit main

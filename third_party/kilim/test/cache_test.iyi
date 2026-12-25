@@ -1,0 +1,169 @@
+# Draw culling and the preferred-size cache: off-clip children are not drawn,
+# unchanged subtrees are not measured again, and changes still reach layout.
+
+module test/cache_test
+
+import std/float
+import kilim/geom::{Rect, Size}
+import kilim/canvas::{Canvas, Font, SLANT}
+import kilim/widget::*
+import kilim/box::*
+import kilim/label::{Label}
+import kilim/scroll::{Scroll}
+import kilim/ui::{Ui}
+import kilim/text_area::{TextArea}
+import kilim/theme::*
+import kilim/testing::*
+
+# RecordCanvas that counts measure calls and can change its character width.
+class CountingCanvas < RecordCanvas
+  property char_w : Float32 = 8_f32
+  getter measures : Int32 = 0
+
+  pub def measure(s : String) : Size
+    @measures += 1
+    Size.new(s.size * @char_w, 16_f32)
+  end
+
+  # Recording a frame measures a text it has not drawn before, and asks for its ink (real
+  # canvases cache the measure). Taken back here: what is left is what layout measured.
+  pub def text_ink(s : String, font : Font) : Rect
+    @measures -= 1
+    Rect.new(0_f32, 0_f32, s.size * @char_w, 16_f32)
+  end
+end
+
+def texts(rc : RecordCanvas) : Array(String)
+  rc.calls.select { |c| c.starts_with?("text ") }
+end
+
+# A frame, and how many measurements its layout made.
+def layout_measures(rc : CountingCanvas, ui : Ui) : Int32
+  n = rc.measures
+  ui.frame
+  rc.measures - n
+end
+
+def main : Int32
+  rc = CountingCanvas.new
+  list = Box.new(Axis::Column)
+  100.times { |i| list.add(Label.new("row #{i}")) }
+  scroll = Scroll.new(list)
+  root = Box.new(Axis::Column, [scroll] of Widget)
+  ui = Ui.new(root, rc, MemoryClipboard.new)
+  ui.resize(200_f32, 100_f32)
+  ui.frame
+
+  # Culling: rows are 16 high, the viewport 100, so rows 0..6 meet the clip (6 touches it at y=96..112).
+  drawn = texts(rc)
+  expect drawn.size == 7, "only rows meeting the clip are drawn (#{drawn.size})"
+  expect drawn[0].ends_with?(",row 0") && drawn[6].ends_with?(",row 6"), "the visible rows"
+  expect rc.visible?(Rect.new(-500, 9000, 10, 10)), "no clip: everything visible"
+  rc.push_clip(Rect.new(0, 0, 50, 50))
+  expect !rc.visible?(Rect.new(60, 0, 10, 10)), "outside the clip"
+  expect rc.visible?(Rect.new(40, 40, 20, 20)), "partly inside the clip"
+  rc.pop_clip
+
+  # Cache: a frame of an unchanged tree measures nothing.
+  root.invalidate
+  expect_eq layout_measures(rc, ui), 0, "unchanged subtree is not measured again"
+
+  # Changing one label's text: only that label is measured again, and layout follows.
+  lbl = list.children[0].as(Label)
+  wide = list.children[1].as(Label)
+  expect_eq lbl.bounds.w, 194_f32, "row stretched across the list (200 - scrollbar)"
+  lbl.text = "a much longer row text"
+  expect_eq layout_measures(rc, ui), 1, "one label measured again"
+  expect_eq lbl.cached_preferred(rc).w, 22 * 8_f32, "preferred follows the text"
+  expect_eq list.cached_preferred(rc).w, 22 * 8_f32, "the parent's preferred follows too"
+  expect_eq wide.bounds.y, 16_f32, "next row unchanged"
+
+  # Removing and adding rows: the list's height follows.
+  h = list.bounds.h
+  list.remove(list.children[0])
+  ui.frame
+  expect_eq list.bounds.h, h - 16, "removing a row shrinks the list"
+  expect_eq list.children[0].bounds.y, 0_f32, "rows move up"
+  list.insert(0, Label.new("new first"))
+  list.add(Label.new("new last"))
+  rc.calls.clear
+  ui.frame
+  expect_eq list.bounds.h, h + 16, "adding rows grows the list"
+  expect texts(rc).any? { |t| t.ends_with?(",new first") }, "new row drawn"
+
+  # Sizing changes reach the parent's layout.
+  lbl2 = list.children[1].as(Label)
+  lbl2.sizing = Sizing.fixed(40)
+  ui.frame
+  expect_eq lbl2.bounds.h, 40_f32, "sizing change relayouts"
+
+  # Dropping caches: a new font width is picked up everywhere.
+  rc.char_w = 10_f32
+  root.invalidate
+  ui.frame
+  expect_eq list.cached_preferred(rc).w, 9 * 8_f32, "still cached before drop_caches (widest: new first)"
+  ui.drop_caches
+  expect ui.needs_frame?, "drop_caches requests a frame"
+  ui.frame
+  expect_eq list.cached_preferred(rc).w, 9 * 10_f32, "measured again after drop_caches"
+
+  # Dropping caches reaches the overlay and the modal, and rewraps a text area at the same width.
+  rc.char_w = 8_f32
+  ta = TextArea.new("", "aaaa bbbb cccc")
+  ui2 = Ui.new(Box.new(Axis::Column, [ta] of Widget), rc, MemoryClipboard.new)
+  ui2.resize(10 * 8 + 2 * PADDING, 300_f32)
+  pop = Box.new(Axis::Column, [Label.new("popup")] of Widget)
+  ui2.show_overlay(pop, Rect.new(0_f32, 0_f32, 10_f32, 10_f32))
+  ui2.frame
+  expect texts(rc).any? { |t| t.ends_with?(",cccc") }, "10 characters per line: the text wraps"
+  rc.char_w = 4_f32
+  ui2.drop_caches
+  rc.calls.clear
+  ui2.frame
+  expect_eq pop.cached_preferred(rc).w, 5 * 4_f32, "the overlay is measured again"
+  expect texts(rc).any? { |t| t.ends_with?(",aaaa bbbb cccc") }, "the text area rewraps at the same width"
+  dlg = Box.new(Axis::Column, [Label.new("dialog")] of Widget)
+  ui2.show_modal(dlg)
+  ui2.frame
+  rc.char_w = 8_f32
+  ui2.drop_caches
+  ui2.frame
+  expect_eq dlg.cached_preferred(rc).w, 6 * 8_f32, "the modal is measured again"
+
+  # And the area repainted for a text: it is as wide as the text now is.
+  rc.char_w = 8_f32
+  word = Label.new("abcdefghij")
+  ui3 = Ui.new(Box.new(Axis::Column, [word] of Widget), rc, MemoryClipboard.new)
+  ui3.resize(300_f32, 100_f32)
+  ui3.prepare
+  rc.char_w = 12_f32
+  ui3.drop_caches
+  ui3.prepare
+  word.text = "."
+  if r = ui3.prepare
+    expect r.x + r.w >= word.bounds.x + 120, "a wider text is repainted to its end (#{r.x + r.w})"
+  else
+    expect false, "the changed text is repainted"
+  end
+
+  # A text seen upright has another area in italic, which leans out of the first.
+  big = Label.new("tall")
+  big.font = Font.new(60_f32)
+  ui4 = Ui.new(Box.new(Axis::Column, [big] of Widget), rc, MemoryClipboard.new)
+  ui4.resize(300_f32, 200_f32)
+  ui4.prepare
+  big.font = Font.new(60_f32, italic: true)
+  ui4.prepare
+  right = big.bounds.x + rc.measure("tall", big.font).w + rc.line_height(big.font) * SLANT
+  big.text = "."
+  if r = ui4.prepare
+    expect r.x + r.w >= right, "italic is repainted to where it leans (#{r.x + r.w} of #{right})"
+  else
+    expect false, "the changed italic is repainted"
+  end
+
+  puts "cache ok"
+  0
+end
+
+exit main

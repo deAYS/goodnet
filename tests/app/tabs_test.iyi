@@ -1,0 +1,595 @@
+# Many tabs in one window. With tabs A (active) and B (new_tab), every switch leaves
+# exactly one page view visible, and the address box, the strip's active tab, the window
+# title and back and forward follow the active tab. Text typed into A's box comes back
+# after A -> B -> A, and is dropped when A's address changes or its page commits. A's
+# focus on the page and B's on the address box each come back. A tab added inactive has
+# no view until it is shown. While B is active a resize and a layout switch move only
+# B's view, and A takes B's place when it is shown. The strip's tabs, its new-tab button
+# and close buttons work. Closing the active middle tab of three shows its right
+# neighbour and closes its view; closing the last tab closes the window. Clicks sent to
+# the window's strip keep each tab's focus, and a tab shown before its view exists
+# takes Win32 focus from the hidden page. Changes to a tab in the background leave the
+# frame alone and show when it is shown. A tab closed before its view is ready leaves
+# no view, closing a loading tab shows the successor's loading state, and a theme
+# change reaches hidden pages. The switch between two live tabs is timed to the frame
+# presented and to the page reporting it is visible (medians of 10, no limit); a new
+# tab has its search box focused and its frame presented, measured and printed (median of 10); it asserts a 10x ceiling.
+# Prints `tabs ok` and exits 0, or the reason and 1.
+
+@[Unsafe("resizes the test window and reads its title through the Win32 API")]
+module tests/app/tabs_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/process::{Process}
+import std/random::{Random}
+import github.com/tuntii/kilim/kilim/clock::{Clock}
+import github.com/tuntii/kilim/kilim/event::*
+import github.com/tuntii/kilim/kilim/geom::{Rect}
+import github.com/tuntii/kilim/kilim/win32::*
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow, window_title}
+import src/frame/icons::{Glyph}
+import src/frame/layout::{LayoutMode}
+import src/frame/palette::{ThemeChoice}
+import src/nav/url_parts::{host_of}
+import src/tabs/tab::{Tab, TabFocus}
+import src/tabs/tab_events::{TabEvents, TabField}
+
+A_URL = "data:text/html,<title>a</title>"
+A2_URL = "data:text/html,<title>a2</title>"
+B_URL = "data:text/html,<title>b</title>"
+C_URL = "data:text/html,<title>c</title>"
+# Titles itself with its visibility whenever that changes.
+VIS_URL = "data:text/html,<script>document.addEventListener('visibilitychange',()=>{document.title=document.visibilityState})</script>"
+
+NEW_TAB_BUDGET_MS = 150.0
+
+@[Link("user32")]
+lib LibTabsTest
+  fun GetWindowTextW(hwnd : Void*, text : UInt16*, max : Int32) : Int32
+  fun GetWindow(hwnd : Void*, cmd : UInt32) : Void*
+end
+
+GW_HWNDNEXT = 2_u32
+GW_CHILD    = 5_u32
+
+def fail(why : String) : NoReturn
+  puts "tabs FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def now_ms : Int64
+  LibWin.GetTickCount64.unsafe_to_i64
+end
+
+# Steps the loop until cond holds, up to 30 s.
+def pump(bw : BrowserWindow, what : String, &cond : -> Bool) : Nil
+  start = now_ms
+  until cond.call
+    fail("still waiting for #{what} after 30 s") if now_ms - start > 30000
+    bw.window.step
+    sleep(10)
+  end
+end
+
+# Steps the loop for ms, so late page events arrive.
+def settle(bw : BrowserWindow, ms : Int32) : Nil
+  start = now_ms
+  while now_ms - start < ms
+    bw.window.step
+    sleep(10)
+  end
+end
+
+# Steps the loop until the window has presented every change.
+def presented(bw : BrowserWindow) : Nil
+  tries = 0
+  while bw.window.ui.needs_frame?
+    fail("the window still wants a frame after 1000 steps") if tries > 1000
+    bw.window.step
+    tries += 1
+  end
+end
+
+def system_title(bw : BrowserWindow) : String
+  buf = Pointer(UInt16).malloc(256)
+  n = LibTabsTest.GetWindowTextW(bw.window.handle, buf, 256)
+  from_wide(buf, n)
+end
+
+def median(xs : Array(Float64)) : Float64
+  s = xs.sorted
+  n = s.size
+  n.odd? ? s[n // 2] : (s[n // 2 - 1] + s[n // 2]) / 2.0
+end
+
+def ms(v : Float64) : String
+  "#{v.round(1)} ms"
+end
+
+# How many tabs have a live view that is shown.
+def shown_views(bw : BrowserWindow) : Int32
+  n = 0
+  bw.tabs.tabs.each do |t|
+    p = t.page
+    n += 1 if p && !p.closed? && p.visible?
+  end
+  n
+end
+
+def click(bw : BrowserWindow, r : Rect) : Nil
+  x = r.x + r.w / 2
+  y = r.y + r.h / 2
+  bw.window.inject MouseDown.new(x, y, MouseButton::Left)
+  bw.window.inject MouseUp.new(x, y, MouseButton::Left)
+end
+
+# A left click sent to the test's own window, at the middle of r.
+def send_click(bw : BrowserWindow, r : Rect) : Nil
+  d = bw.window.density
+  x = ((r.x + r.w / 2) * d).round.to_i64
+  y = ((r.y + r.h / 2) * d).round.to_i64
+  lp = (y << 16) | x
+  LibWin.SendMessageW(bw.window.handle, WM_LBUTTONDOWN, 1_u64, lp)
+  LibWin.SendMessageW(bw.window.handle, WM_LBUTTONUP, 0_u64, lp)
+end
+
+# The window's own child windows; each page view has one.
+def child_windows(bw : BrowserWindow) : Int32
+  n = 0
+  w = LibTabsTest.GetWindow(bw.window.handle, GW_CHILD)
+  while w.address != 0
+    n += 1
+    w = LibTabsTest.GetWindow(w, GW_HWNDNEXT)
+  end
+  n
+end
+
+def strip_bounds(bw : BrowserWindow, t : Tab) : Rect
+  st = bw.title_bar.tabs.tab_for(t.id)
+  fail("no strip tab for tab #{t.id}") unless st
+  st.bounds
+end
+
+# The box focused with its text selected: not an edit.
+def focus_box(bw : BrowserWindow) : Nil
+  bw.window.ui.focus(bw.address_box)
+  bw.address_box.select_all
+  expect(bw.address_box.focused, "the address box could not be focused")
+end
+
+def type_text(bw : BrowserWindow, text : String) : Nil
+  focus_box(bw)
+  bw.window.inject TextInput.new(text)
+  expect(bw.address_text == text, "the box shows #{bw.address_text.inspect} after typing #{text.inspect}")
+end
+
+# The frame shows the active tab t.
+def follows(bw : BrowserWindow, t : Tab, what : String) : Nil
+  expect(bw.active_tab == t, "#{what}: tab #{bw.active_tab.id} is active, want #{t.id}")
+  expect(bw.address_text == t.url, "#{what}: the box shows #{bw.address_text.inspect}, want #{t.url.inspect}")
+  strip = bw.title_bar.tabs
+  expect(strip.tab.id == t.id && strip.tab.active && strip.tab.label == t.title, "#{what}: the strip's active tab is #{strip.tab.id} #{strip.tab.label.inspect}")
+  expect(strip.tabs.count { |s| s.active } == 1, "#{what}: #{strip.tabs.count { |s| s.active }} strip tabs are active")
+  expect(system_title(bw) == window_title(t.title, false, host_of(t.committed)), "#{what}: the window is titled #{system_title(bw).inspect}")
+  expect(bw.back_button.enabled == t.can_back && bw.forward_button.enabled == t.can_forward,
+    "#{what}: back #{bw.back_button.enabled}, forward #{bw.forward_button.enabled}; the tab has #{t.can_back}, #{t.can_forward}")
+  expect(bw.toolbar.loading? == t.loading, "#{what}: the toolbar's loading is #{bw.toolbar.loading?}")
+  p = t.page
+  expect(!p.nil? && p.visible? && shown_views(bw) == 1, "#{what}: #{shown_views(bw)} views shown")
+end
+
+def loaded(bw : BrowserWindow, t : Tab, title : String) : Nil
+  pump(bw, "the page titled #{title}") { t.title == title && !t.loading && t.last_nav_ok == true }
+end
+
+def switching(bw : BrowserWindow, a : Tab, b : Tab) : Nil
+  20.times do |i|
+    t = i.even? ? b : a
+    bw.activate(t.id)
+    follows(bw, t, "switch #{i + 1}")
+    bw.window.step
+  end
+  expect(a.can_back && !b.can_back, "the tabs' histories are not different (#{a.can_back}, #{b.can_back})")
+  puts "20 switches: one view shown each time, the frame follows the active tab"
+end
+
+def drafts(bw : BrowserWindow, a : Tab, b : Tab) : Nil
+  bw.activate(a.id)
+  type_text(bw, "half typed")
+  bw.activate(b.id)
+  expect(bw.address_text == b.url && a.draft == "half typed", "leaving A: box #{bw.address_text.inspect}, A's draft #{a.draft.inspect}")
+  bw.activate(a.id)
+  expect(bw.address_text == "half typed" && a.draft.nil?, "back on A the box shows #{bw.address_text.inspect}")
+  # The address put back (as Escape does), then focused and selected: not an edit, so
+  # no draft.
+  bw.show_url(a)
+  focus_box(bw)
+  bw.activate(b.id)
+  expect(a.draft.nil?, "a box only focused left a draft #{a.draft.inspect}")
+  bw.activate(a.id)
+  expect(bw.address_text == a.url, "back on A the box shows #{bw.address_text.inspect}, want its address")
+  # A draft goes when the tab's address changes, or its page commits.
+  type_text(bw, "dropped")
+  bw.activate(b.id)
+  url = a.url
+  a.url = url + "#moved"
+  expect(a.draft.nil?, "A's address changed and its draft stayed")
+  a.url = url
+  bw.activate(a.id)
+  type_text(bw, "committed")
+  bw.activate(b.id)
+  page = a.page
+  fail("A has no page") unless page
+  bw.pages.commit(a, url, page.started)
+  expect(a.draft.nil? && a.url == url, "A's page committed and its draft stayed (#{a.draft.inspect})")
+  bw.activate(a.id)
+  expect(bw.address_text == url, "back on A the box shows #{bw.address_text.inspect}")
+  puts "drafts: typed text comes back, and goes with an address change or a commit"
+end
+
+def focus_comes_back(bw : BrowserWindow, a : Tab, b : Tab) : Nil
+  bw.activate(a.id)
+  bw.page_focus(true)
+  expect(a.focus == TabFocus::Page && !bw.address_box.focused, "A's page focus: #{a.focus}")
+  bw.activate(b.id)
+  focus_box(bw)
+  expect(b.focus == TabFocus::Address, "B's box focus: #{b.focus}")
+  2.times do
+    bw.activate(a.id)
+    expect(a.focus == TabFocus::Page && !bw.address_box.focused, "back on A: focus #{a.focus}, box focused #{bw.address_box.focused}")
+    bw.activate(b.id)
+    expect(b.focus == TabFocus::Address && bw.address_box.focused, "back on B: focus #{b.focus}, box focused #{bw.address_box.focused}")
+  end
+  # A late focus event from a page no longer shown changes nothing.
+  bw.page_focus(false, a)
+  bw.page_focus(true, a)
+  expect(a.focus == TabFocus::Page && b.focus == TabFocus::Address && bw.address_box.focused, "a late event from A's page moved the focus")
+  bw.window.ui.focus(nil)
+  puts "focus: the page for A and the address box for B come back"
+end
+
+def lazy(bw : BrowserWindow, a : Tab) : Tab
+  bw.activate(a.id)
+  c = bw.new_tab(C_URL, active: false)
+  expect(bw.active_tab == a && bw.tabs.index_of(c.id) == 2, "an inactive new tab became active or went to #{bw.tabs.index_of(c.id)}")
+  settle(bw, 200)
+  expect(c.page.nil? && c.creating.nil?, "an inactive new tab has a view")
+  expect(!bw.title_bar.tabs.tab_for(c.id).nil?, "the strip does not show the inactive new tab")
+  bw.activate(c.id)
+  expect(!c.page.nil? || !c.creating.nil?, "the shown tab has no view on the way")
+  loaded(bw, c, "c")
+  follows(bw, c, "the lazy tab")
+  puts "a tab added inactive has no view until it is shown"
+  c
+end
+
+def placing(bw : BrowserWindow, a : Tab, b : Tab) : Nil
+  bw.activate(b.id)
+  ra = a.placed
+  expect(!ra.nil? && ra == b.placed, "A at #{ra}, B at #{b.placed} before the resize")
+  d = bw.window.density
+  r = LibWin::RectI.new
+  LibWin.GetClientRect(bw.window.handle, pointerof(r))
+  LibWin.SetWindowPos(bw.window.handle, null, 0, 0, r.right - r.left - (60 * d).round.to_i, r.bottom - r.top - (40 * d).round.to_i, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)
+  pump(bw, "B placed after the resize") { b.placed != ra }
+  expect(a.placed == ra && bw.placed == b.placed, "the resize moved A to #{a.placed}")
+  rb = b.placed
+  bw.layout = LayoutMode::Compact
+  pump(bw, "B placed after the layout switch") { b.placed != rb }
+  expect(a.placed == ra, "the layout switch moved A to #{a.placed}")
+  bw.activate(a.id)
+  expect(a.placed == b.placed, "A shown at #{a.placed}, B was at #{b.placed}")
+  bw.layout = LayoutMode::Standard
+  presented(bw)
+  expect(a.placed != b.placed, "the hidden B moved with A")
+  puts "a resize and a layout switch move only the active view; the other follows when shown"
+end
+
+def strip_input(bw : BrowserWindow, a : Tab, b : Tab) : Nil
+  bw.activate(a.id)
+  presented(bw)
+  strip = bw.title_bar.tabs
+  sb = strip.tab_for(b.id)
+  fail("no strip tab for B") unless sb
+  click(bw, sb.bounds)
+  expect(bw.active_tab == b, "a click on B's strip tab left tab #{bw.active_tab.id} active")
+  count = bw.tabs.size
+  presented(bw)
+  click(bw, strip.new_tab.bounds)
+  expect(bw.tabs.size == count + 1, "the new-tab button added #{bw.tabs.size - count} tabs")
+  n = bw.active_tab
+  expect(n != b && bw.tabs.index_of(n.id) == count && bw.new_tab_page.search.focused && n.focus == TabFocus::PageBox,
+    "the new tab is not the last, active, with its search box focused")
+  pump(bw, "the new tab's frame") { n.new_page && n.page.nil? }
+  presented(bw)
+  sn = strip.tab_for(n.id)
+  fail("no strip tab for the new tab") unless sn
+  click(bw, sn.close_button.bounds)
+  expect(bw.tabs.size == count && bw.tabs.find(n.id).nil?, "the close button left #{bw.tabs.size} tabs")
+  page = n.page
+  expect(page.nil?, "the closed new tab has a view")
+  left = bw.tabs.tabs[count - 1]
+  expect(bw.active_tab == left, "closing the last tab showed tab #{bw.active_tab.id}, not its left neighbour #{left.id}")
+  puts "strip: a click shows a tab, + adds one, its close button closes it"
+end
+
+# A tab shown before its view exists: Win32 focus leaves the old page, now hidden.
+# Hiding the focused view already moves it to the window; activate makes sure of it.
+def keys_leave_hidden_page(bw : BrowserWindow, a : Tab) : Nil
+  bw.activate(a.id)
+  page = a.page
+  fail("A has no page") unless page
+  main = bw.window.handle
+  page.move_focus
+  pump(bw, "A's page holding the Win32 focus") { f = LibWin.GetFocus; f.address != 0 && f.address != main.address }
+  held = LibWin.GetFocus
+  d = bw.new_tab(C_URL, active: false)
+  bw.activate(d.id)
+  expect(d.page.nil?, "the new tab had a view at once")
+  f = LibWin.GetFocus
+  expect(f.address == main.address && f.address != held.address, "the hidden page's window still holds the focus")
+  loaded(bw, d, "c")
+  bw.close_tab(d.id)
+  puts "a tab without a view yet: Win32 focus leaves the hidden page"
+end
+
+# Clicks sent to the window: a tab click keeps the focus the tab left with.
+def strip_clicks(bw : BrowserWindow, a : Tab, b : Tab) : Nil
+  bw.activate(b.id)
+  settle(bw, 200)
+  send_click(bw, bw.address_box.bounds)
+  settle(bw, 200)
+  expect(bw.address_box.focused && b.focus == TabFocus::Address, "a click on the box left it unfocused")
+  send_click(bw, strip_bounds(bw, a))
+  expect(bw.active_tab == a && b.focus == TabFocus::Address, "a click on A: tab #{bw.active_tab.id} active, B's focus #{b.focus}")
+  presented(bw)
+  send_click(bw, strip_bounds(bw, b))
+  expect(bw.active_tab == b && bw.address_box.focused, "a click back on B: tab #{bw.active_tab.id} active, box focused #{bw.address_box.focused}")
+  bw.activate(a.id)
+  presented(bw)
+  send_click(bw, bw.title_bar.tabs.new_tab.bounds)
+  n = bw.active_tab
+  expect(n != a && n != b && bw.new_tab_page.search.focused, "+ did not show a new tab with its search box focused")
+  presented(bw)
+  send_click(bw, strip_bounds(bw, a))
+  expect(bw.active_tab == a && n.focus == TabFocus::PageBox, "a click on A: tab #{bw.active_tab.id} active, the new tab's focus #{n.focus}")
+  presented(bw)
+  send_click(bw, strip_bounds(bw, n))
+  expect(bw.active_tab == n && bw.new_tab_page.search.focused, "a click back on the new tab: search box focused #{bw.new_tab_page.search.focused}")
+  pump(bw, "the new tab's frame") { n.new_page && n.page.nil? }
+  bw.close_tab(n.id)
+  bw.window.ui.focus(nil)
+  puts "strip clicks: the address box comes back with its tab"
+end
+
+def pill_state(bw : BrowserWindow) : String
+  z = bw.toolbar.zoom_pill
+  "#{z.percent}% shown #{z.shown?} flash #{z.flash} alpha #{z.alpha} moving #{z.moving?}"
+end
+
+# Changes to B while A is active leave the frame showing A; shown, B brings them.
+def background_guards(bw : BrowserWindow, a : Tab, b : Tab) : Nil
+  bw.activate(a.id)
+  presented(bw)
+  pill = pill_state(bw)
+  glyph = bw.toolbar.reload.glyph
+  b.loading = true
+  b.title = "b busy"
+  b.set_history(true, true)
+  b.zoom_percent = 150
+  b.url = B_URL + "#moved"
+  presented(bw)
+  follows(bw, a, "B changed in the background")
+  expect(pill_state(bw) == pill && bw.toolbar.reload.glyph == glyph, "B's changes reached A's toolbar: pill #{pill_state(bw)}, glyph #{bw.toolbar.reload.glyph}")
+  bw.activate(b.id)
+  follows(bw, b, "B shown after its changes")
+  z = bw.toolbar.zoom_pill
+  expect(bw.toolbar.reload.glyph == Glyph::Stop && bw.toolbar.loading?, "B shown: the button shows #{bw.toolbar.reload.glyph}")
+  expect(z.percent == 150 && z.shown? && !z.flash && z.alpha == 1 && !z.moving?, "B shown: pill #{pill_state(bw)}")
+  presented(bw)
+  expect(z.alpha == 1 && !z.moving?, "B's pill moved: #{pill_state(bw)}")
+  bw.activate(a.id)
+  expect(!z.drawn? && bw.toolbar.reload.glyph == Glyph::Reload, "back on A: pill #{pill_state(bw)}, glyph #{bw.toolbar.reload.glyph}")
+  b.loading = false
+  b.title = "b"
+  b.set_history(false, false)
+  b.zoom_percent = 100
+  b.url = B_URL
+  puts "background: B's changes stay off the frame until B is shown"
+end
+
+# A tab closed at once, before its view is ready: the view is closed and its window goes.
+def close_before_ready(bw : BrowserWindow) : Nil
+  presented(bw)
+  settle(bw, 200)
+  before = child_windows(bw)
+  left = bw.tabs.tabs[bw.tabs.size - 1]
+  t = bw.new_tab(B_URL)
+  view = t.creating
+  fail("the new tab is not making a view") unless view
+  bw.close_tab(t.id)
+  expect(view.closed? && bw.active_tab == left && bw.tabs.find(t.id).nil?, "closing the new tab left it or its view")
+  settle(bw, 1000)
+  expect(t.page.nil? && view.handle.nil?, "the closed tab's view became ready")
+  pump(bw, "the closed view's window to go") { child_windows(bw) == before }
+  expect(shown_views(bw) == 1, "#{shown_views(bw)} views shown")
+  puts "a tab closed before its view is ready leaves no view"
+end
+
+# Closing the active tab while it loads: the toolbar takes the successor's state.
+def close_while_loading(bw : BrowserWindow) : Nil
+  [true, false].each do |closing_loads|
+    d = bw.new_tab(B_URL)
+    loaded(bw, d, "b")
+    successor = bw.tabs.tabs[bw.tabs.index_of(d.id) - 1]
+    d.loading = closing_loads
+    successor.loading = !closing_loads
+    expect(bw.toolbar.loading? == d.loading, "the toolbar's loading is #{bw.toolbar.loading?} on the closing tab")
+    bw.close_tab(d.id)
+    expect(bw.active_tab == successor && bw.toolbar.loading? == successor.loading,
+      "after closing the active tab the toolbar's loading is #{bw.toolbar.loading?}, the successor's #{successor.loading}")
+    want = successor.loading ? Glyph::Stop : Glyph::Reload
+    expect(bw.toolbar.reload.glyph == want, "after closing the active tab the button shows #{bw.toolbar.reload.glyph}")
+    successor.loading = false
+  end
+  puts "closing a loading tab: the toolbar follows the successor"
+end
+
+# A theme change while B is active reaches A's hidden page.
+def dress_hidden(app : GoodnetApp, bw : BrowserWindow, a : Tab, b : Tab) : Nil
+  bw.activate(b.id)
+  pa = a.page
+  pb = b.page
+  fail("A or B has no page") unless pa && pb
+  old = pa.background
+  [ThemeChoice::Dark, ThemeChoice::Light].each do |choice|
+    app.theme = choice
+    pump(bw, "the theme's fade") { !app.fading? }
+    want = bw.background
+    expect(pa.background == want && pb.background == want, "#{choice}: A's page has #{pa.background.to_s(16)}, B's #{pb.background.to_s(16)}, want #{want.to_s(16)}")
+    expect(choice == ThemeChoice::Light || want != old, "the dark theme kept the light page background")
+  end
+  puts "a theme change reaches the hidden page"
+end
+
+# A and B on a page that reports its visibility; each switch is timed to the frame
+# presented and to the shown page reporting "visible" (when its tab takes the title).
+def switch_speed(bw : BrowserWindow, a : Tab, b : Tab) : Tuple(Float64, Float64)
+  [a, b].each do |t|
+    bw.activate(t.id)
+    bw.submit(VIS_URL)
+    pump(bw, "the visibility page in tab #{t.id}") { t.committed == VIS_URL && !t.loading && t.last_nav_ok == true }
+  end
+  bw.activate(a.id)
+  pump(bw, "A visible and B hidden") { a.title == "visible" && b.title == "hidden" }
+  presented(bw)
+  settle(bw, 200)
+  frames = [] of Float64
+  shown = [] of Float64
+  watched = 0
+  seen_at = -1.0
+  listener = TabEvents.listen do |e|
+    if e.field == TabField::Title && e.tab_id == watched && seen_at < 0
+      seen_at = Clock.now_ms if (a.id == watched ? a : b).title == "visible"
+    end
+    nil
+  end
+  10.times do |i|
+    t = i.even? ? b : a
+    o = i.even? ? a : b
+    watched = t.id
+    seen_at = -1.0
+    start = Clock.now_ms
+    bw.activate(t.id)
+    frame = -1.0
+    until frame >= 0 && seen_at >= 0
+      fail("tab #{t.id} did not report visible within 10 s") if Clock.now_ms - start > 10000
+      bw.window.step
+      frame = Clock.now_ms - start if frame < 0 && !bw.window.ui.needs_frame?
+    end
+    frames << frame
+    shown << seen_at - start
+    pump(bw, "tab #{o.id} to report hidden") { o.title == "hidden" }
+    settle(bw, 100)
+  end
+  TabEvents.unlisten(listener)
+  ok = frames.size == 10 && shown.size == 10
+  frames.each_with_index { |f, i| ok = false unless f > 0 && shown[i] > 0 }
+  expect(ok, "the switch times make no sense: frames #{frames}, visible #{shown}")
+  mf = median(frames)
+  mv = median(shown)
+  puts "switch to a live tab, frame presented: median #{ms(mf)} (#{frames.map { |t| t.round(1) }.join(", ")})"
+  puts "switch to a live tab, page visible: median #{ms(mv)} (#{shown.map { |t| t.round(1) }.join(", ")})"
+  {mf, mv}
+end
+
+def new_tab_speed(bw : BrowserWindow) : Float64
+  times = [] of Float64
+  10.times do
+    presented(bw)
+    start = Clock.now_ms
+    t = bw.new_tab
+    presented(bw)
+    fail("the new tab's search box is not focused") unless bw.new_tab_page.search.focused
+    times << Clock.now_ms - start
+    expect(bw.address_text.empty? && bw.active_tab == t, "the new tab's box shows #{bw.address_text.inspect}")
+    pump(bw, "the new tab's frame") { t.new_page && t.page.nil? }
+    settle(bw, 100)
+    bw.close_tab(t.id)
+  end
+  m = median(times)
+  puts "new tab ready to type: median #{ms(m)} (#{times.map { |t| t.round(1) }.join(", ")})"
+  expect(m < NEW_TAB_BUDGET_MS * 10, "a new tab takes #{ms(m)} (median), over ten times #{NEW_TAB_BUDGET_MS} ms")
+  m
+end
+
+def closing(app : GoodnetApp, bw : BrowserWindow, a : Tab, b : Tab, c : Tab) : Nil
+  expect(bw.tabs.tabs.map(&.id) == [a.id, b.id, c.id], "the tabs are #{bw.tabs.tabs.map(&.id)}")
+  bw.activate(b.id)
+  bw.close_tab(b.id)
+  expect(bw.active_tab == c && bw.tabs.size == 2, "closing the middle tab showed tab #{bw.active_tab.id}")
+  page = b.page
+  fail("the closed middle tab has no view") unless page
+  # The page is asked first; its view closes once it lets go.
+  pump(bw, "the closed middle tab's view to close") { page.closed? }
+  follows(bw, c, "after closing the middle tab")
+  bw.close_tab(a.id)
+  expect(bw.active_tab == c && bw.tabs.size == 1, "closing an inactive tab changed the active one")
+  pa = a.page
+  fail("the closed inactive tab has no view") unless pa
+  pump(bw, "the closed inactive tab's view to close") { pa.closed? }
+  puts "close: the middle tab hands over to its right neighbour, its view closed"
+  bw.window.after(10000) { fail("closing the last tab did not close the window"); nil }
+  bw.close_tab(c.id)
+  app.run
+  expect(bw.window.closed?, "the window is open after its last tab closed")
+  puts "close: the last tab closes the window"
+end
+
+def main : Int32
+  dir = File.join(Dir.tempdir, "goodnet-test-#{Random.rand(1_000_000_000)}")
+  app = GoodnetApp.new(dir, ThemeChoice::Light, -> { false })
+  bw = app.open(A_URL)
+  a = bw.active_tab
+  loaded(bw, a, "a")
+  bw.submit(A2_URL)
+  pump(bw, "A's second page") { a.title == "a2" && !a.loading && a.can_back }
+  b = bw.new_tab(B_URL)
+  expect(bw.active_tab == b && bw.tabs.index_of(b.id) == 1, "the new tab is not active at the end")
+  loaded(bw, b, "b")
+  settle(bw, 300)
+
+  switching(bw, a, b)
+  drafts(bw, a, b)
+  focus_comes_back(bw, a, b)
+  c = lazy(bw, a)
+  keys_leave_hidden_page(bw, a)
+  placing(bw, a, b)
+  strip_input(bw, a, b)
+  strip_clicks(bw, a, b)
+  background_guards(bw, a, b)
+  close_before_ready(bw)
+  close_while_loading(bw)
+  dress_hidden(app, bw, a, b)
+  switch_speed(bw, a, b)
+  new_tab_speed(bw)
+  closing(app, bw, a, b, c)
+
+  tries = 0
+  while Dir.exists?(dir) && tries < 40
+    Process.run("cmd.exe", ["/c", "rd", "/s", "/q", dir])
+    sleep(250) if Dir.exists?(dir)
+    tries += 1
+  end
+  puts "temp folder left behind: #{dir}" if Dir.exists?(dir)
+  puts "tabs ok"
+  0
+end
+
+exit main

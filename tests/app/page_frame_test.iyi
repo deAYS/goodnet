@@ -1,0 +1,218 @@
+# The page card: the page sits in a child window of its own with rounded corners. On the
+# test's own off-screen window, captured with PrintWindow (PW_RENDERFULLCONTENT), the
+# pixels outside the corner circle are the frame colour, the middle is the page and the
+# card has a ring of its own outside it; after a resize the rounded region matches the
+# new size, in the same step. A tab switch keeps the corners, and a crashed tab's card
+# covers the page frame. With the toolbar in the site's colour (the default) the toolbar is
+# the card's upper end: the page's upper corners and the card's edge above the page have the
+# page's colour, in one piece with the toolbar, the page's own corners up there are square, and the lower ones show the frame.
+# Prints `page_frame ok` and exits 0, or the reason and 1.
+
+@[Unsafe("reads the test window's pixels through GDI and PrintWindow")]
+module tests/app/page_frame_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/json::{Any}
+import std/process::{Process}
+import std/random::{Random}
+import github.com/tuntii/kilim/kilim/win32::*
+import github.com/tuntii/kilim/kilim/canvas::{Color}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/frame/palette::{ThemeChoice}
+import src/frame/themes::{ThemeFamily, AccentChoice, palette_for}
+import src/frame/tab_strip::{TabStyle}
+
+RED_URL = "data:text/html,<title>red</title><body style='margin:0;background:%23d02020'></body>"
+RED = 0xd02020_u32
+# Another colour in the page's upper corners alone.
+CORNERS_URL = "data:text/html,<title>corners</title><style>i{position:fixed;top:0;width:12px;height:12px;background:%232040d0}</style><body style='margin:0;background:%23d02020'><i style='left:0'></i><i style='right:0'></i></body>"
+BLUE = 0x2040d0_u32
+
+@[Link("user32")]
+lib LibFrameShot
+  fun PrintWindow(hwnd : Void*, dc : Void*, flags : UInt32) : Int32
+end
+
+def fail(why : String) : NoReturn
+  puts "page_frame FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def now_ms : Int64
+  LibWin.GetTickCount64.unsafe_to_i64
+end
+
+def pump(bw : BrowserWindow, what : String, &cond : -> Bool) : Nil
+  start = now_ms
+  until cond.call
+    fail("still waiting for #{what} after 30 s") if now_ms - start > 30000
+    bw.window.step
+    sleep(10)
+  end
+end
+
+def hex(p : UInt32) : String
+  "#" + p.to_s(16).rjust(6, '0')
+end
+
+def rgb(c : Color) : UInt32
+  (c.r.to_u32 << 16) | (c.g.to_u32 << 8) | c.b.to_u32
+end
+
+class Shot
+  getter w : Int32
+  getter h : Int32
+
+  def initialize(@w : Int32, @h : Int32, @pixels : Array(UInt32))
+  end
+
+  def at(x : Int32, y : Int32) : UInt32
+    @pixels[y * @w + x]
+  end
+end
+
+# The window's client area as composed, child windows included.
+def capture(hwnd : Void*) : Shot
+  r = LibWin::RectI.new
+  LibWin.GetClientRect(hwnd, pointerof(r))
+  w = r.right - r.left
+  h = r.bottom - r.top
+  fail("the client area is empty") if w <= 0 || h <= 0
+  screen = LibWin.GetDC(null)
+  mem = LibWin.CreateCompatibleDC(screen)
+  LibWin.ReleaseDC(null, screen)
+  bmi = LibWin::BitmapInfoHeader.new
+  bmi.size = 40_u32
+  bmi.width = w
+  bmi.height = -h
+  bmi.planes = 1_u16
+  bmi.bit_count = 32_u16
+  bits = null
+  dib = LibWin.CreateDIBSection(mem, pointerof(bmi), 0_u32, pointerof(bits), null, 0_u32)
+  fail("CreateDIBSection") if dib.address == 0
+  old = LibWin.SelectObject(mem, dib)
+  fail("PrintWindow") if LibFrameShot.PrintWindow(hwnd, mem, 3_u32) == 0
+  src = bits.as(UInt32*)
+  pixels = Array(UInt32).new(w * h) { |i| src[i] & 0xFFFFFF_u32 }
+  LibWin.SelectObject(mem, old)
+  LibWin.DeleteObject(dib)
+  LibWin.DeleteDC(mem)
+  Shot.new(w, h, pixels)
+end
+
+# What the card should look like in the rect: x, y, w, h in client pixels, radius r. upper: what its upper corners show.
+def card_ok(bw : BrowserWindow, frame : UInt32, what : String, upper : UInt32 = frame) : String?
+  rect = bw.placed
+  return "#{what}: the page is not placed" unless rect
+  x, y, w, h = rect
+  r = bw.host.radius
+  s = capture(bw.window.handle)
+  return "#{what}: the card (#{rect}) is outside the capture (#{s.w}x#{s.h})" if x < 1 || y < 1 || x + w >= s.w || y + h >= s.h
+  mid = s.at(x + w // 2, y + h // 2)
+  return "#{what}: the middle is #{hex(mid)}, want #{hex(RED)}" unless mid == RED
+  corners = [{x, y, 1, 1}, {x + w - 1, y, -1, 1}, {x, y + h - 1, 1, -1}, {x + w - 1, y + h - 1, -1, -1}]
+  corners.each do |c|
+    px = s.at(c[0], c[1])
+    want = c[3] > 0 ? upper : frame
+    return "#{what}: the corner pixel at #{c[0]},#{c[1]} is #{hex(px)}, want #{hex(want)}" unless px == want
+    inside = s.at(c[0] + c[2] * (r + 2), c[1] + c[3] * (r + 2))
+    return "#{what}: #{r + 2} px inside the corner is #{hex(inside)}, want #{hex(RED)}" unless inside == RED
+  end
+  # Straight edges are not cut.
+  edge = s.at(x, y + h // 2)
+  return "#{what}: the left edge is #{hex(edge)}, want #{hex(RED)}" unless edge == RED
+  ring = s.at(x - 1, y + h // 2)
+  return "#{what}: no ring left of the card (#{hex(ring)})" if ring == frame || ring == RED
+  unless upper == frame
+    # From the toolbar's empty end into the page there is one colour, with no line between.
+    12.times do |i|
+      px = s.at(x + 3, y - 8 + i)
+      return "#{what}: #{8 - i} px above the page is #{hex(px)}, want #{hex(upper)}" unless px == upper
+    end
+  end
+  nil
+end
+
+# Steps the loop until the card looks right, up to 30 s; the last complaint is reported.
+def card_shows(bw : BrowserWindow, frame : UInt32, what : String, upper : UInt32 = frame) : Nil
+  start = now_ms
+  loop do
+    why = card_ok(bw, frame, what, upper)
+    return if why.nil?
+    fail(why) if now_ms - start > 30000
+    bw.window.step
+    sleep(20)
+  end
+end
+
+def main : Int32
+  dir = File.join(Dir.tempdir, "goodnet-test-#{Random.rand(1_000_000_000)}")
+  app = GoodnetApp.new(dir, ThemeChoice::Dark, -> { true })
+  # This test checks the Float look: the toolbar and the page card of Float.
+  app.set_tab_style(TabStyle::Float)
+  app.choose_setting("appearance.site_toolbar", Any.new(false))
+  bw = app.open
+  frame = rgb(palette_for(ThemeFamily::Graphite, true, AccentChoice::Goodnet).frame)
+  pump(bw, "the page") { !bw.page.nil? && !bw.placed.nil? }
+  page = bw.page
+  fail("no page") unless page
+  page.navigate(RED_URL)
+  card_shows(bw, frame, "first card")
+  puts "corners outside the radius are the frame colour, the middle is the page, the ring is outside"
+
+  # A smaller window: the region follows the size at once.
+  old = bw.placed
+  d = bw.window.density
+  r = LibWin::RectI.new
+  LibWin.GetClientRect(bw.window.handle, pointerof(r))
+  LibWin.SetWindowPos(bw.window.handle, null, 0, 0, r.right - r.left - (80 * d).round.to_i, r.bottom - r.top - (50 * d).round.to_i, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)
+  pump(bw, "the card after the resize") { bw.placed != old }
+  card_shows(bw, frame, "resized card")
+  puts "after a resize the region matches the new size"
+
+  # A tab switch keeps the corners.
+  first = bw.active_tab
+  bw.new_tab("data:text/html,<title>second</title>")
+  pump(bw, "the second tab's page") { !bw.page.nil? && bw.active_tab != first }
+  bw.activate(first.id)
+  card_shows(bw, frame, "card after a switch")
+  puts "switching tabs keeps the rounded page"
+
+  app.choose_setting("appearance.site_toolbar", Any.new(true))
+  card_shows(bw, frame, "card with the toolbar on it", RED)
+  page.navigate(CORNERS_URL)
+  corner = 0_u32
+  pump(bw, "the page's own pixels in its upper corners") do
+    at = bw.placed || {0, 0, 1, 1}
+    s = capture(bw.window.handle)
+    corner = s.at(at[0] + 6, at[1] + 6)
+    corner == BLUE
+  end
+  at = bw.placed || {0, 0, 1, 1}
+  s = capture(bw.window.handle)
+  expect(s.at(at[0], at[1]) == BLUE && s.at(at[0] + at[2] - 1, at[1]) == BLUE, "under the toolbar the page's upper corners are cut: #{hex(s.at(at[0], at[1]))} and #{hex(s.at(at[0] + at[2] - 1, at[1]))}, want #{hex(BLUE)}")
+  page.navigate(RED_URL)
+  app.choose_setting("appearance.site_toolbar", Any.new(false))
+  card_shows(bw, frame, "card without the toolbar again")
+  puts "with the toolbar in the page's colour the two are one card"
+
+  LibWin.PostMessageW(bw.window.handle, WM_CLOSE, 0_u64, 0_i64)
+  app.run
+  tries = 0
+  while Dir.exists?(dir) && tries < 40
+    Process.run("cmd.exe", ["/c", "rd", "/s", "/q", dir])
+    sleep(250) if Dir.exists?(dir)
+    tries += 1
+  end
+  puts "temp folder left behind: #{dir}" if Dir.exists?(dir)
+  puts "page_frame ok"
+  0
+end
+
+exit main

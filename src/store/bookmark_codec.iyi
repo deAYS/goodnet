@@ -1,0 +1,228 @@
+# What a bookmarks file holds as text: a header line (a name, a version and the SHA-256 of the
+# body) and a JSON body, written by hand as the session file is. Reading never raises: a
+# text that does not fit says what is wrong with it. What is read goes through
+# `Bookmarks#load`, which keeps only what the model can hold.
+
+module src/store/bookmark_codec
+
+import std/digest::{SHA256}
+import std/json::{JSON, Any}
+import src/session/session_model::{Problem, header_sum}
+import src/store/bookmarks::{Bookmarks, BookmarkNode, Deleted, MAX_NODES}
+
+pub BOOKMARKS_VERSION = 1
+pub BOOKMARKS_WORD = "goodnet-bookmarks"
+pub BOOKMARKS_MAX_BYTES = 33_554_432
+
+pub struct BookmarkDecoded
+  getter bookmarks : Bookmarks?
+  getter problem : Problem?
+
+  def initialize(@bookmarks : Bookmarks?, @problem : Problem?)
+  end
+end
+
+def quote(b : String::Builder, s : String) : Nil
+  b << '"'
+  s.each_char do |c|
+    if c == '"' || c == '\\'
+      b << '\\' << c
+    elsif c.ord < 32 || c.ord == 127
+      b << ' '
+    else
+      b << c
+    end
+  end
+  b << '"'
+  nil
+end
+
+def write_node(b : String::Builder, n : BookmarkNode) : Nil
+  b << "{\"id\":"
+  quote(b, n.id)
+  b << ",\"parent_id\":"
+  quote(b, n.parent_id)
+  b << ",\"index\":" << n.index << ",\"title\":"
+  quote(b, n.title)
+  if u = n.url
+    b << ",\"url\":"
+    quote(b, u)
+  end
+  b << ",\"date_added\":" << n.date_added << ",\"date_last_used\":" << n.date_last_used
+  unless n.tags.empty?
+    b << ",\"tags\":["
+    n.tags.each_with_index do |t, i|
+      b << ',' if i > 0
+      quote(b, t)
+    end
+    b << ']'
+  end
+  if a = n.alias
+    b << ",\"alias\":"
+    quote(b, a)
+  end
+  b << '}'
+  nil
+end
+
+def body_of(m : Bookmarks) : String
+  String.build do |b|
+    b << "{\"next\":" << m.next_id << ",\"last\":"
+    quote(b, m.last_folder)
+    b << ",\"recent\":["
+    m.recent_ids.each_with_index do |id, i|
+      b << ',' if i > 0
+      quote(b, id)
+    end
+    b << "],\"nodes\":["
+    m.all_nodes.each_with_index do |n, i|
+      b << ',' if i > 0
+      write_node(b, n)
+    end
+    b << "],\"deleted\":["
+    m.deleted.each_with_index do |d, i|
+      b << ',' if i > 0
+      b << "{\"deleted_at\":" << d.deleted_at << ",\"former_parent\":"
+      quote(b, d.former_parent)
+      b << ",\"node\":"
+      write_node(b, d.node)
+      b << ",\"children\":["
+      d.children.each_with_index do |c, k|
+        b << ',' if k > 0
+        write_node(b, c)
+      end
+      b << "]}"
+    end
+    b << "]}\n"
+  end
+end
+
+pub def encode(m : Bookmarks) : String
+  body = body_of(m)
+  "#{BOOKMARKS_WORD} #{BOOKMARKS_VERSION} #{SHA256.hexdigest(body)}\n#{body}"
+end
+
+# The checksum the header names; "" when there is none.
+pub def sum_of(text : String) : String
+  header_sum(text)
+end
+
+def hex_sum?(s : String) : Bool
+  return false unless s.bytesize == 64
+  s.each_char { |c| return false unless (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') }
+  true
+end
+
+def text_of(h : Hash(String, Any), key : String) : String?
+  v = h[key]?
+  return nil if v.nil?
+  v.as_s?
+end
+
+def number_of(h : Hash(String, Any), key : String) : Int64
+  v = h[key]?
+  return 0_i64 if v.nil?
+  n = v.as_i64?
+  n.nil? ? 0_i64 : n
+end
+
+# One node, nil when it is not an object or has no id and title of the right kind.
+def node_of(v : Any) : BookmarkNode?
+  h = v.as_h?
+  return nil if h.nil?
+  id = text_of(h, "id")
+  parent = text_of(h, "parent_id")
+  title = text_of(h, "title")
+  return nil if id.nil? || parent.nil? || title.nil?
+  url : String? = nil
+  if (uv = h["url"]?) && uv.kind != "null"
+    url = uv.as_s?
+    return nil if url.nil?
+  end
+  tags = [] of String
+  if tv = h["tags"]?
+    if list = tv.as_a?
+      list.each do |t|
+        break if tags.size >= 64
+        if s = t.as_s?
+          tags << s
+        end
+      end
+    end
+  end
+  alias_ : String? = nil
+  if av = h["alias"]?
+    alias_ = av.as_s?
+  end
+  at = number_of(h, "index")
+  at = 0_i64 if at < 0_i64 || at > 100_000_000_i64
+  BookmarkNode.new(id, parent, at.to_i32, title, url, number_of(h, "date_added"), number_of(h, "date_last_used"), tags, alias_)
+end
+
+def nodes_of(v : Any?) : Array(BookmarkNode)
+  found = [] of BookmarkNode
+  return found if v.nil?
+  list = v.as_a?
+  return found if list.nil?
+  list.each do |item|
+    break if found.size >= MAX_NODES
+    if n = node_of(item)
+      found << n
+    end
+  end
+  found
+end
+
+# The bookmarks a text holds, loaded into `into`, or what is wrong with it (then `into` is as it was).
+pub def decode(text : String, into : Bookmarks = Bookmarks.new) : BookmarkDecoded
+  return BookmarkDecoded.new(nil, Problem::TooBig) if text.bytesize > BOOKMARKS_MAX_BYTES
+  nl = text.index('\n')
+  return BookmarkDecoded.new(nil, Problem::NoHeader) if nl.nil?
+  head = text[0, nl]
+  return BookmarkDecoded.new(nil, Problem::NoHeader) unless head.starts_with?(BOOKMARKS_WORD + " ")
+  parts = head.split(' ')
+  return BookmarkDecoded.new(nil, Problem::NoHeader) unless parts.size == 3
+  version = parts[1].to_i?
+  return BookmarkDecoded.new(nil, Problem::NoHeader) if version.nil?
+  return BookmarkDecoded.new(nil, Problem::BadVersion) unless version == BOOKMARKS_VERSION
+  return BookmarkDecoded.new(nil, Problem::NoHeader) unless hex_sum?(parts[2])
+  body = text[nl + 1, text.bytesize - nl - 1]
+  return BookmarkDecoded.new(nil, Problem::BadSum) unless SHA256.hexdigest(body) == parts[2]
+  doc = JSON.parse?(body)
+  return BookmarkDecoded.new(nil, Problem::BadJson) if doc.nil?
+  root = doc.as_h?
+  return BookmarkDecoded.new(nil, Problem::Shape) if root.nil?
+  nv = root["nodes"]?
+  return BookmarkDecoded.new(nil, Problem::Shape) if nv.nil? || nv.as_a?.nil?
+  nodes = nodes_of(nv)
+  deleted = [] of Deleted
+  if (dv = root["deleted"]?) && (dl = dv.as_a?)
+    dl.each do |item|
+      break if deleted.size >= MAX_NODES
+      dh = item.as_h?
+      next if dh.nil?
+      nv2 = dh["node"]?
+      next if nv2.nil?
+      head_node = node_of(nv2)
+      next if head_node.nil?
+      deleted << Deleted.new(head_node, nodes_of(dh["children"]?), number_of(dh, "deleted_at"), text_of(dh, "former_parent") || "1")
+    end
+  end
+  recent = [] of String
+  if (rv = root["recent"]?) && (rl = rv.as_a?)
+    rl.each do |r|
+      break if recent.size >= 64
+      if s = r.as_s?
+        recent << s
+      end
+    end
+  end
+  m = into
+  m.load(nodes, deleted, number_of(root, "next"), text_of(root, "last") || "1", recent)
+  BookmarkDecoded.new(m, nil)
+end
+
+# Whether a text can be read; the session file's way of asking.
+pub def check(text : String) : Problem?
+  decode(text).problem
+end

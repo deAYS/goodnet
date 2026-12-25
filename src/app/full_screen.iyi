@@ -1,0 +1,242 @@
+# The window's full screen, and what comes back while it is on. F11 turns it on and off (`by_user`); a page that shows a
+# video, or itself, full screen has it too while it does. The two do not fight: a video that ends leaves a window the user
+# made full screen as it was, F11 or Escape during a page's full screen ends that page's, and a page that does not let go
+# no longer holds the window. The rows of the frame are gone then. Under the user's own full screen they come back when
+# the pointer rests at the top edge of the screen, and while something in them is in use (the address box, a menu or a
+# card under one of their buttons), and go again once the pointer has left them; over a page's full screen only what is
+# in use brings them back, as the top edge is the video's. A short notice says how to leave, and which site it is.
+# A popup window (src/app/popup_window) has only a page's full screen, and no rows over it.
+
+module src/app/full_screen
+
+import github.com/tuntii/kilim/kilim/animation::{Tween, Ease}
+import github.com/tuntii/kilim/kilim/window::{Window}
+import github.com/tuntii/kilim/kilim/win_window::{quiet_mode?}
+import src/app/native::{monitors, monitor_of, window_place, pointer_in, mouse_held?}
+import src/app/placement::{Monitor, Place, PlacementStore, fit}
+import src/frame/layout::{FullFrame}
+
+# How long the rows take to come and go, how often the pointer is looked at while the window is full screen, how many
+# looks in a row it rests at the edge before they come, and how many it is away before they go.
+pub PEEK_MS = 180_f32
+pub LOOK_MS = 80
+pub REST_LOOKS = 3
+pub AWAY_LOOKS = 5
+# How long the notice stays, in milliseconds.
+pub NOTICE_MS = 4000
+# The top edge, and how far below the rows the pointer still keeps them, in logical units.
+EDGE_H = 2_f32
+KEEP_H = 8_f32
+
+pub LEAVE_BY_USER = "Press F11 to leave full screen"
+
+pub def leave_page_text(host : String) : String
+  "#{host.empty? ? "This page" : host} is full screen. Press Esc to leave"
+end
+
+pub class FullScreen
+  # The user turned it on (F11, the menu).
+  getter by_user : Bool = false
+  # Where the pointer is in the window, in physical pixels of its client area, nil when it is not over it; tests replace it.
+  property pointer : Proc(Tuple(Int32, Int32)?)
+  # Told when the window went full screen or left it.
+  property on_change : Proc(Nil)? = nil
+  @page_on : Bool = false
+  @host : String = ""
+  @look : Int32 = -1
+  @notice_timer : Int32 = -1
+  @peek : Tween? = nil
+  @notice : Tween? = nil
+  @wanted : Bool = false
+  # The pointer has been away from the top edge since the window went full screen, and the looks counted.
+  @armed : Bool = false
+  @rested : Int32 = 0
+  @away : Int32 = 0
+  # The key of the monitor the window was on.
+  @from_monitor : String = ""
+
+  # in_use: whether something of the rows is in use now.
+  def initialize(@window : Window, @frame : FullFrame, @in_use : -> Bool)
+    w = @window
+    @pointer = -> { pointer_in(w) }
+  end
+
+  pub def on? : Bool
+    @window.full_screen?
+  end
+
+  # The rows are out, or on their way out.
+  pub def rows_out? : Bool
+    @wanted
+  end
+
+  pub def start : Nil
+    @by_user = true
+    settle
+  end
+
+  # The user's own ends; a page's ends with `page`.
+  pub def leave : Nil
+    @by_user = false
+    settle
+  end
+
+  # Whether the page shown has something full screen, and its host.
+  pub def page(on : Bool, host : String) : Nil
+    return if on == @page_on && host == @host
+    fresh = on && !@page_on
+    @page_on = on
+    @host = host
+    settle
+    return unless on?
+    if fresh
+      show_rows(false)
+      show_notice(leave_page_text(host))
+    elsif !on
+      hide_notice
+    end
+  end
+
+  # The window as it should be; called again when it comes back from the taskbar.
+  pub def settle : Nil
+    want = @by_user || @page_on
+    return if want == on? || @window.closed?
+    want ? enter : go_back
+  end
+
+  def enter : Nil
+    @from_monitor = monitor_of(@window).key
+    @frame.full = true
+    @frame.hold(true)
+    gone = @window.enter_full_screen
+    @frame.full = false unless gone
+    @frame.hold(false)
+    return unless gone
+    @armed = false
+    @rested = 0
+    @away = 0
+    @look = @window.every(LOOK_MS) { look; nil } if @look < 0
+    show_notice(LEAVE_BY_USER) if @by_user && !@page_on
+    tell
+  end
+
+  def go_back : Nil
+    @frame.full = false
+    @frame.hold(true)
+    back = @window.leave_full_screen(back_to)
+    @frame.full = true unless back
+    @frame.hold(false)
+    return unless back
+    quiet
+    tell
+  end
+
+  # The window is closing: no timer runs on.
+  pub def quiet : Nil
+    @window.cancel_timer(@look) if @look >= 0
+    @look = -1
+    @window.cancel_timer(@notice_timer) if @notice_timer >= 0
+    @notice_timer = -1
+    [@peek, @notice].each { |t| t.cancel if t }
+    @peek = nil
+    @notice = nil
+    @wanted = false
+    @frame.peek = 0_f32
+    @frame.notice(nil, 0_f32)
+  end
+
+  def tell : Nil
+    if f = @on_change
+      f.call
+    end
+  end
+
+  # Where the window goes when it cannot go where it was: its monitor is gone, has another scale, or stands elsewhere now.
+  def back_to : Tuple(Int32, Int32, Int32, Int32)?
+    from = @window.full_screen_from
+    # The windows of a test stay off every screen.
+    return nil if from.nil? || @window.maximized? || quiet_mode?
+    p = back_place(monitors, @from_monitor, Place.new(from[0], from[1], from[2] - from[0], from[3] - from[1]))
+    p ? {p.x, p.y, p.x + p.w, p.y + p.h} : nil
+  end
+
+  # One look at the pointer and at what is in use.
+  pub def look : Nil
+    return unless on?
+    # A page the pointer cannot reach the rows on still shows them for what is in use.
+    if @in_use.call
+      @away = 0
+      show_rows(true)
+      return
+    end
+    d = @window.density
+    p = @pointer.call
+    y = p ? p[1].to_f32 / d : -1_f32
+    at_edge = !p.nil? && y >= 0_f32 && y < EDGE_H
+    @armed = true unless at_edge
+    if @wanted
+      near = !p.nil? && !@page_on && y >= 0_f32 && @frame.near_rows?(p[0].to_f32 / d, y, KEEP_H)
+      @away = near ? 0 : @away + 1
+      show_rows(false) if @away >= AWAY_LOOKS
+      return
+    end
+    @rested = at_edge && @armed && !@page_on && !mouse_held? ? @rested + 1 : 0
+    show_rows(true) if @rested >= REST_LOOKS
+  end
+
+  def show_rows(on : Bool) : Nil
+    return if on == @wanted
+    @wanted = on
+    @rested = 0
+    @away = 0
+    hide_notice if on
+    if t = @peek
+      t.cancel
+    end
+    @peek = Tween.run(@window, @frame.peek, on ? 1_f32 : 0_f32, PEEK_MS, on ? Ease::Out : Ease::InOut, true) { |v| @frame.peek = v; nil }
+  end
+
+  # What a key did, in the notice's place for ms: the address box, which says it otherwise, is out of sight.
+  pub def say(text : String, ms : Int32) : Nil
+    show_notice(text, ms) if on? && !@wanted
+  end
+
+  def show_notice(text : String, ms : Int32 = NOTICE_MS) : Nil
+    @window.cancel_timer(@notice_timer) if @notice_timer >= 0
+    slide_notice(text, 1_f32)
+    @notice_timer = @window.after(ms) { @notice_timer = -1; hide_notice; nil }
+  end
+
+  def hide_notice : Nil
+    @window.cancel_timer(@notice_timer) if @notice_timer >= 0
+    @notice_timer = -1
+    text = @frame.notice_text
+    slide_notice(text, 0_f32) if text
+  end
+
+  def slide_notice(text : String, to : Float32) : Nil
+    if t = @notice
+      t.cancel
+    end
+    @notice = Tween.run(@window, @frame.notice_shown, to, PEEK_MS, Ease::Out, true) do |v|
+      @frame.notice(v > 0_f32 || to > 0_f32 ? text : nil, v)
+      nil
+    end
+  end
+end
+
+# How much of the window's title row has to be on a monitor for a place to count as reachable, in pixels.
+REACH = 96
+
+# Where a window goes back to that was at p on the monitor key: nil when it can go back to p itself, as its monitor is
+# there with the same scale and the title row is on a screen.
+pub def back_place(list : Array(Monitor), key : String, p : Place) : Place?
+  return nil if list.empty?
+  return PlacementStore.new("").adapt(list, key, p) if list.none? { |m| m.key == key }
+  seen = list.any? do |m|
+    left = p.x > m.work_x ? p.x : m.work_x
+    right = p.x + p.w < m.work_x + m.work_w ? p.x + p.w : m.work_x + m.work_w
+    right - left >= REACH && p.y >= m.work_y - REACH && p.y < m.work_y + m.work_h
+  end
+  seen ? nil : fit(p, list)
+end

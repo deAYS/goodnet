@@ -1,0 +1,75 @@
+# What goodnet writes when an internal error (an iyi panic) ends it: the time, the version, the
+# panic's message and the offsets of the frames it stopped in, appended to
+# %LOCALAPPDATA%\goodnet\crash.log. No address, title or other page content is written. An offset
+# is from the program's base address, which the program's PDB names. The file stays under 1 MB: a
+# write that would pass it moves the file to crash.log.1 first.
+
+@[Unsafe("captures the stack of a panic and calls GetModuleHandleW and RtlCaptureStackBackTrace")]
+module src/app/crash_log
+
+import std/dir::{Dir}
+import std/env::{ENV}
+import std/file::{File}
+import std/time::{Time}
+import src/app/native::{rotate_log}
+import src/app/version::{VERSION}
+
+LOG_CAP = 1048576_i64
+FRAMES_KEPT = 16
+MESSAGE_KEPT = 512
+
+@[Link("kernel32")]
+lib LibCrashLog
+  fun GetModuleHandleW(name : UInt16*) : Void*
+end
+
+pub class CrashLog
+  # Written by a deferred call of main. A panic runs the deferred calls before the program ends, on
+  # the stack it stopped on, so the frames are still there; a normal exit finds no panic and writes
+  # nothing.
+  pub def self.report : Nil
+    fiber = IyiScheduler.current
+    return nil unless fiber.panicked
+    local = ENV["LOCALAPPDATA"]?
+    return nil if local.nil? || local.empty?
+    folder = local + "\\goodnet"
+    Dir.mkdir_p(folder)
+    base = LibCrashLog.GetModuleHandleW(Pointer(UInt16).new(0_u64)).address
+    lines = [] of String
+    lines << "#{Time.utc.to_s("%F %T")} UTC goodnet #{VERSION} panic"
+    message = CrashLog.without_quotes(fiber.panic_message.split('\n').join(" "))
+    lines << "  #{message.bytesize > MESSAGE_KEPT ? message[0, MESSAGE_KEPT] : message}"
+    frames = Array(Void*).new(FRAMES_KEPT, Pointer(Void).new(0_u64))
+    count = LibC.RtlCaptureStackBackTrace(0, FRAMES_KEPT, frames.to_unsafe, Pointer(Int32).new(0_u64))
+    i = 0
+    while i < count
+      a = frames[i].address
+      lines << "  at +0x#{(a > base ? a - base : 0_u64).to_s(16)}"
+      i += 1
+    end
+    entry = lines.join("\n") + "\n"
+    path = folder + "\\crash.log"
+    rotate_log(path, LOG_CAP - entry.bytesize.to_i64)
+    handle = File.open?(path, "a")
+    return nil if handle.is_a?(Std::File::IOError)
+    file = handle.as(Std::File::FileIO)
+    file.write?(entry)
+    file.close?
+    nil
+  end
+
+  # A panic's message without what it quotes (a key that is not there, a text that is no number) and without a path
+  # it ends with: these may be an address, a title or the user's name.
+  def self.without_quotes(message : String) : String
+    first = message.byte_index("\"", 0)
+    if first
+      last = first
+      while at = message.byte_index("\"", last + 1)
+        last = at
+      end
+      message = message[0, first] + "\"...\"" + message[last + 1, message.bytesize - last - 1]
+    end
+    drive = message.byte_index(":\\", 0)
+    drive && drive > 0 ? message[0, drive - 1] + "..." : message
+  end
+end

@@ -1,0 +1,356 @@
+# The end of a Windows session, with real windows (off screen, pages served from a temporary
+# folder as https://gn.test/, no real input, no sign-out):
+# - WM_QUERYENDSESSION returns 1 and the session file is whole at once with running false and
+#   every tab, none of a private window's, and no question; a second one writes nothing;
+#   a write under way is waited for (the file decodes);
+# - WM_ENDSESSION true writes nothing more; false resumes and the next change writes
+#   running true; after true a closing window asks nothing, whatever runs;
+# - a window closed right after a change is in the file with its tabs, and a closed agent
+#   tab is in neither the closed list nor the file; ENDSESSION false undoes only the end
+#   that the query began, and after ENDSESSION true no page is asked about leaving and no
+#   window reopens;
+# - 150 tabs flush in under 1000 ms; windows closed one by one through Quit, and the last
+#   window closed by its own close, leave their tabs in the file with running false; a Stay
+#   after Quit was confirmed resumes the writing; closing one of two windows is not the end;
+# - goodnet asks Windows to restart it once, after the first window shows, with --restart
+#   and both flags, also when that window was brought back from the file; a refusal changes
+#   nothing; the call itself reads back.
+# Prints `session end ok` and exits 0, or the reason and 1.
+
+module tests/app/session_end_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/app/native::{tick_ms, register_restart, unregister_restart, restart_settings, RESTART_NO_CRASH, RESTART_NO_HANG}
+import src/app/placement::{Monitor, Place}
+import src/frame/choice_card::{ChoiceCard}
+import src/frame/palette::{ThemeChoice}
+import src/session/session_file::{SessionFile}
+import src/session/session_model::{SessionData, SavedWindow, SavedTab, SavedEntry, SavedClosed}
+import src/tabs/closed_windows::{ClosedWindow}
+import src/tabs/tab::{Tab, AgentTag, BUSY_DOWNLOAD}
+import src/web/web_view::{WebView}
+import tests/support/private_rig::{Rig, B_URL}
+import tests/support/session_rig::{temp_folder}
+
+WM_QUERYENDSESSION = 0x11_u32
+WM_ENDSESSION      = 0x16_u32
+
+def expect(ok : Bool, what : String) : Nil
+  Rig.expect(ok, what)
+end
+
+def make_app(dir : String, name : String, registrar : Proc(String, UInt32, Bool)? = nil) : GoodnetApp
+  app = GoodnetApp.new(File.join(dir, "data-#{name}"), ThemeChoice::Light, -> { false }, agent_root: File.join(dir, "agents"), private_root: File.join(dir, "temp"), state_path: File.join(dir, "state-#{name}.json"), session_path: File.join(dir, name, "session.json"))
+  app.notice = ->(_text : String) { nil }
+  app.monitor_source = -> { [Monitor.new("D1", 96, 0, 0, 1920, 1040, true)] }
+  app.place_applier = ->(_bw : BrowserWindow, _p : Place) { nil }
+  app.restart_registrar = registrar if registrar
+  Dir.mkdir_p(File.join(dir, name))
+  app
+end
+
+def path_of(dir : String, name : String) : String
+  File.join(dir, name, "session.json")
+end
+
+def read(dir : String, name : String) : SessionData
+  d = SessionFile.new(path_of(dir, name)).read.data
+  Rig.fail("#{name}: the session file does not decode") if d.nil?
+  d.as(SessionData)
+end
+
+# The file's data when it is there and decodes, else nil.
+def file_data(dir : String, name : String) : SessionData?
+  SessionFile.new(path_of(dir, name)).read.data
+end
+
+def file_tabs(dir : String, name : String) : Int32
+  d = file_data(dir, name)
+  d.nil? ? -1 : tab_count(d)
+end
+
+def file_closed(dir : String, name : String) : Int32
+  d = file_data(dir, name)
+  d.nil? ? -1 : d.closed.size
+end
+
+def tab_count(d : SessionData) : Int32
+  d.windows.sum { |w| w.tabs.size }
+end
+
+def ready(w : BrowserWindow) : Nil
+  Rig.pump(w, "the window's page") { !w.active_tab.page.nil? && !w.active_tab.loading }
+  Rig.settle(w, 100)
+end
+
+def no_card(what : String) : Nil
+  if c = ChoiceCard.shown
+    Rig.fail("#{what}: a question came up: #{c.heading} / #{c.paragraphs.join(" ")}")
+  end
+end
+
+def with_tabs(app : GoodnetApp, extra : Int32) : BrowserWindow
+  w = app.open(B_URL)
+  Rig.loaded(w, w.active_tab, "b")
+  extra.times { w.new_tab(B_URL, true) }
+  Rig.pump(w, "the tabs' addresses") { w.tabs.tabs.all? { |t| !t.committed.empty? && !t.loading } }
+  w
+end
+
+def saved(w : Int32, t : Int32) : SavedTab
+  url = "https://gn.test/p.html?w=#{w}&t=#{t}"
+  SavedTab.new(url, "W#{w} T#{t}", false, [SavedEntry.new(url, "W#{w} T#{t}")], 0)
+end
+
+def big(dir : String) : Nil
+  app = make_app(dir, "big")
+  windows = (0...3).map { |w| SavedWindow.new(Place.new(40, 40, 900, 600, false), "D1@96", (0...50).map { |t| saved(w, t) }, 0) }
+  count = app.restore_session(SessionData.new(windows, 0, [] of SavedClosed, 0_i64, false), true)
+  expect(count == 150, "restore brought back #{count} tabs")
+  w = app.live[0]
+  t0 = tick_ms
+  r = app.message(w, WM_QUERYENDSESSION, 0_u64, 0_i64)
+  ms = tick_ms - t0
+  expect(r == 1_i64, "the query answered #{r.inspect}")
+  puts "flush of 150 tabs: #{ms} ms (asserted under 1000)"
+  expect(ms < 1000, "the flush of 150 tabs took #{ms} ms")
+  d = read(dir, "big")
+  expect(!d.running && tab_count(d) == 150 && d.windows.size == 3, "the file has #{d.windows.size} windows, #{tab_count(d)} tabs, running #{d.running}")
+  app.message(w, WM_ENDSESSION, 1_u64, 0_i64)
+  app.live.each { |bw| bw.close_empty }
+  Rig.pump(w, "windows to close", 60000) { app.live.all? { |bw| bw.window.closed? } }
+end
+
+# A start that brings windows back asks for the restart once, as one that opens a window does.
+def restored_restart(dir : String) : Nil
+  calls = [] of Tuple(String, UInt32)
+  app = make_app(dir, "restored", ->(line : String, flags : UInt32) { calls << {line, flags}; true })
+  windows = (0...2).map { |w| SavedWindow.new(Place.new(40, 40, 900, 600, false), "D1@96", (0...2).map { |t| saved(w, t) }, 0) }
+  count = app.restore_session(SessionData.new(windows, 0, [] of SavedClosed, 0_i64, false), true)
+  unregister_restart
+  expect(count == 4, "restore brought back #{count} tabs")
+  expect(calls == [{"--restart", RESTART_NO_CRASH | RESTART_NO_HANG}], "restart calls of a start that restored: #{calls}")
+  puts "restart: registered once by a start that brought two windows back"
+  w = app.live[0]
+  app.live.each { |bw| bw.close_empty }
+  Rig.pump(w, "windows to close", 60000) { app.live.all? { |bw| bw.window.closed? } }
+end
+
+def ending(dir : String) : Nil
+  calls = [] of Tuple(String, UInt32)
+  app = make_app(dir, "end", ->(line : String, flags : UInt32) { calls << {line, flags}; false })
+  expect(calls.empty?, "restart was registered before any window")
+  a = with_tabs(app, 2)
+  expect(calls == [{"--restart", RESTART_NO_CRASH | RESTART_NO_HANG}], "restart calls: #{calls}")
+  b = with_tabs(app, 0)
+  expect(calls.size == 1, "a second window registered again")
+  puts "restart: registered once with --restart after the first window, a refusal changed nothing"
+  # The first private window shows its note a moment after it is placed; it is not what is
+  # under test here, and a slow machine would show it at the query.
+  app.notes.mark("private")
+  p = app.open_private(B_URL)
+  Rig.fail("no private window") if p.nil?
+  pw = p.as(BrowserWindow)
+  Rig.pump(a, "the private window", 60000) { pw.window.visible? && !pw.active_tab.page.nil? && pw.active_tab.title == "b" }
+  # A download in a normal and a private tab: nothing is asked.
+  a.active_tab.busy = BUSY_DOWNLOAD
+  pw.active_tab.busy = BUSY_DOWNLOAD
+  keeper = app.session
+
+  w0 = keeper.writes
+  r = app.message(pw, WM_QUERYENDSESSION, 0_u64, 0_i64)
+  expect(r == 1_i64, "the query answered #{r.inspect}")
+  expect(keeper.writes == w0 + 1 && keeper.frozen?, "the query wrote #{keeper.writes - w0} times")
+  d = read(dir, "end")
+  expect(!d.running && d.windows.size == 2 && tab_count(d) == 4, "the file has #{d.windows.size} windows, #{tab_count(d)} tabs, running #{d.running}")
+  no_card("the query")
+  r = app.message(b, WM_QUERYENDSESSION, 0_u64, 0_i64)
+  expect(r == 1_i64 && keeper.writes == w0 + 1, "a second query wrote again")
+  puts "query: answered 1, file whole at once with running false, 2 windows and 4 tabs, none of the private window's, no question"
+
+  # Windows did not end after all: the keeper writes again, with running true.
+  r = app.message(a, WM_ENDSESSION, 0_u64, 0_i64)
+  expect(r == 0_i64 && !keeper.frozen?, "the cancel left the keeper frozen")
+  keeper.changed
+  Rig.pump(a, "the file to say running", 15000) { read(dir, "end").running }
+  expect(keeper.writes == w0 + 2, "writes #{keeper.writes - w0} after the cancel")
+  puts "cancelled: the next change wrote running true"
+
+  # A write under way is waited for and the file stays whole: the write is slowed so that it
+  # is certainly in flight when the query comes.
+  app.session_file.stall_ms = 1500
+  keeper.changed
+  t0 = tick_ms
+  while !keeper.busy? && tick_ms - t0 < 6000
+    a.window.step
+    sleep(2)
+  end
+  app.session_file.stall_ms = 0
+  expect(keeper.busy?, "no write was under way when the query came")
+  r = app.message(a, WM_QUERYENDSESSION, 0_u64, 0_i64)
+  expect(r == 1_i64, "the second query answered #{r.inspect}")
+  expect(!keeper.busy?, "the query left a write under way")
+  puts "write under way when the query came: waited for"
+  d = read(dir, "end")
+  expect(!d.running && tab_count(d) == 4, "the file after the second query: running #{d.running}, #{tab_count(d)} tabs")
+  w1 = keeper.writes
+  r = app.message(a, WM_ENDSESSION, 1_u64, 0_i64)
+  expect(r == 0_i64 && keeper.writes == w1 && keeper.frozen?, "the end wrote again or answered #{r.inspect}")
+  puts "end: answered 0 and wrote nothing more"
+
+  # Nothing reopens once Windows ends the session.
+  gone = ClosedWindow.new(nil, nil, [saved(9, 9)], 0)
+  expect(app.reopen_window(gone).nil?, "a window reopened after the end")
+
+  # The windows then close at the system's request: no question and no page is asked whether
+  # it may be left, and the file stays.
+  a.close_window
+  pw.close_window
+  asked = false
+  Rig.pump(b, "the closing windows") do
+    asked = true if a.tabs.tabs.any? { |t| t.leaving } || pw.tabs.tabs.any? { |t| t.leaving }
+    a.window.closed? && pw.window.closed?
+  end
+  expect(!asked, "a page was asked whether it may be left after the end")
+  no_card("the closing windows")
+  b.close_window
+  Rig.pump(b, "the last window") { b.window.closed? }
+  no_card("the last window")
+  d = read(dir, "end")
+  expect(!d.running && tab_count(d) == 4, "the file after the windows closed: running #{d.running}, #{tab_count(d)} tabs")
+  expect(keeper.writes == w1, "a closing window wrote")
+  puts "closing after the end: no question, the file unchanged"
+  app.finish_private(30000)
+end
+
+# A window closed right after a change goes on the closed list and into the file, though the
+# keeper's timer was first given to that very window.
+def closed_window_saved(dir : String) : Nil
+  app = make_app(dir, "late")
+  a = with_tabs(app, 1)
+  b = with_tabs(app, 0)
+  keeper = app.session
+  Rig.pump(b, "the first write", 20000) { keeper.writes > 0 && !keeper.busy? && file_tabs(dir, "late") == 3 }
+  # Any timer the opening armed has run by now.
+  Rig.settle(b, 3500)
+  w0 = keeper.writes
+  a.close_window
+  Rig.pump(b, "the closed window in the file", 20000) { file_closed(dir, "late") == 1 }
+  d = read(dir, "late")
+  cw = d.closed[0].window
+  expect(d.running && d.windows.size == 1 && keeper.writes > w0, "the file after the close: running #{d.running}, #{d.windows.size} windows")
+  expect(!cw.nil? && cw.tabs.size == 2, "the closed entry is not a window with 2 tabs")
+  puts "closed window: in the file though its window held the timer"
+  b.close_window
+  Rig.pump(b, "the last window") { b.window.closed? }
+end
+
+# A closed agent tab is in neither the closed list nor the file.
+def agent_tab_closed(dir : String) : Nil
+  app = make_app(dir, "agent")
+  a = with_tabs(app, 1)
+  b = with_tabs(app, 0)
+  url = "https://gn.test/p.html?agent=1"
+  t = a.new_tab(url, true)
+  Rig.pump(a, "the agent tab's address") { !t.committed.empty? && !t.loading }
+  t.opened_by = AgentTag.new(1, "Agent")
+  n = app.closed.size
+  a.close_tab(t.id)
+  Rig.pump(a, "the agent tab to close") { !a.has_tab?(t) }
+  Rig.settle(a, 300)
+  expect(app.closed.size == n && app.closed.entries.none? { |e| (x = e.tab) ? x.url == url : false }, "a closed agent tab is on the closed list")
+  app.message(a, WM_QUERYENDSESSION, 0_u64, 0_i64)
+  expect(!File.read(path_of(dir, "agent")).includes?("agent=1"), "a closed agent tab reached the file")
+  app.message(a, WM_ENDSESSION, 1_u64, 0_i64)
+  puts "closed agent tab: not on the closed list, not in the file"
+  a.close_empty
+  b.close_empty
+  Rig.pump(b, "the windows to close", 30000) { a.window.closed? && b.window.closed? }
+end
+
+# ENDSESSION false undoes the end its own query began, not one a close began.
+def end_by_close(dir : String) : Nil
+  app = make_app(dir, "bycl")
+  w = with_tabs(app, 0)
+  keeper = app.session
+  w.close_window
+  Rig.pump(w, "the window to close") { w.window.closed? }
+  expect(keeper.frozen?, "closing the last window did not end the file")
+  app.message(w, WM_ENDSESSION, 0_u64, 0_i64)
+  expect(keeper.frozen?, "a cancelled end undid the end a close began")
+  puts "cancelled end: the end a close began stays"
+end
+
+def quitting(dir : String) : Nil
+  app = make_app(dir, "quit")
+  ws = (0...3).map { |_| with_tabs(app, 1) }
+  app.quit
+  Rig.pump(ws[0], "the windows to close", 30000) { ws.all? { |w| w.window.closed? } }
+  no_card("quit")
+  d = read(dir, "quit")
+  expect(!d.running && d.windows.size == 3 && tab_count(d) == 6, "after quit: #{d.windows.size} windows, #{tab_count(d)} tabs, running #{d.running}")
+  puts "quit: three windows closed one after another leave all three in the file, running false"
+
+  app = make_app(dir, "last")
+  w = with_tabs(app, 2)
+  w.close_window
+  Rig.pump(w, "the window to close") { w.window.closed? }
+  d = read(dir, "last")
+  expect(!d.running && d.windows.size == 1 && tab_count(d) == 3, "last window: #{d.windows.size} windows, #{tab_count(d)} tabs, running #{d.running}")
+  puts "last window: closing it keeps it in the file"
+
+  app = make_app(dir, "stay")
+  w = with_tabs(app, 0)
+  keeper = app.session
+  app.quit
+  expect(keeper.frozen?, "quit did not write")
+  w.window_asked(w.active_tab, false)
+  expect(!keeper.frozen?, "Stay left the keeper frozen")
+  Rig.pump(w, "the window to close") { w.window.closed? }
+  puts "stay: after a confirmed quit and a Stay the keeper writes again"
+
+  app = make_app(dir, "two")
+  a = with_tabs(app, 0)
+  b = with_tabs(app, 0)
+  a.close_window
+  Rig.pump(b, "one window to close") { a.window.closed? }
+  expect(!app.session.frozen?, "closing one of two windows ended the session file")
+  b.close_window
+  Rig.pump(b, "the last window") { b.window.closed? }
+  puts "two windows: closing one is not the end"
+end
+
+def main : Int32
+  Rig.name = "session end"
+  HeldKeys.fake = [] of Int32
+  dir = temp_folder("sessionend")
+  pages = File.join(dir, "pages")
+  Dir.mkdir_p(pages)
+  File.write(File.join(pages, "b.html"), "<!doctype html><title>b</title>")
+  File.write(File.join(pages, "p.html"), "<!doctype html><title>page</title>")
+  WebView.map_host("gn.test", pages)
+
+  expect(register_restart("--restart", 3_u32), "RegisterApplicationRestart refused")
+  got = restart_settings
+  expect(unregister_restart, "UnregisterApplicationRestart refused")
+  expect(got == {"--restart", 3_u32}, "restart settings read back #{got.inspect}")
+  puts "restart settings: #{got.inspect}"
+
+  big(dir)
+  restored_restart(dir)
+  ending(dir)
+  closed_window_saved(dir)
+  agent_tab_closed(dir)
+  end_by_close(dir)
+  quitting(dir)
+  HeldKeys.fake = nil
+  Rig.remove(dir)
+  puts "session end ok"
+  0
+end
+
+exit main

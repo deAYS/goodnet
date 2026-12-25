@@ -1,0 +1,531 @@
+# Moves the page of a window to another place as one body, its picture, corners and edge together (native/wvshim/page_move.cpp).
+# Windows moves it, on the display's own frames. The site gets its new size once, unseen under a picture of how it looked,
+# which fades once the page has drawn itself anew; the two go together, so what is in the page glides and does not jump. The parts of
+# the page that a wider or narrower one has elsewhere are guessed from the picture (page_parts.h) and go there: what stands at the
+# right edge stays there while the left edge moves, so the new layout is where the old one is when it is uncovered.
+# Asked again on the way it turns round from where it is, and the site is sized again only when the asking is over.
+# A video in the page plays on meanwhile and goes to its new size with the move. Some sites (YouTube) lay themselves out twice,
+# the second time a moment after the first, so with a video the old picture stays over the rest until the site has come to rest.
+# Where a video ended is kept for the next move between the same two places, so that it goes there straight away.
+
+module src/web/page_mover
+
+import github.com/tuntii/kilim/kilim/animation::{Motion}
+import github.com/tuntii/kilim/kilim/clock::{Clock}
+import github.com/tuntii/kilim/kilim/win_window::{WinWindow}
+import src/web/shim::{Hwnd, MoveHandle, hwnd_of, move_ready, move_begin, move_tint, move_go, move_pull, move_show, move_still, move_laid, move_land, move_free, move_video, move_video_hold, move_print_ms, move_video_seen, move_video_end}
+
+# x, y, w, h and the radius of the corners, in the window's client pixels.
+pub alias PagePlace = Tuple(Int32, Int32, Int32, Int32, Int32)
+
+# How long the old picture takes to fade, most of it in the first third.
+STILL_FADE_MS = 90
+# The old picture is there again this soon when a move turns round.
+STILL_BACK_MS = 40
+# A move that turned round gives the site its size once nobody has asked for this long.
+CALM_MS = 90
+# A page that does not say it has drawn is uncovered after this long.
+PATIENCE_MS = 600
+# With a video the site's second layout is waited for.
+VIDEO_PATIENCE_MS = 1000
+# A video that ends elsewhere than was thought goes there in this long.
+VIDEO_END_MS = 120
+# A picture that was taken ahead of a move is dropped after this long (page_move.cpp keeps it as long).
+READY_MS = 600
+# The page waits so much longer for a copy of its video than the picture of the page took, as the copy has to get on the screen too;
+# and never longer than that.
+COPY_MORE_MS =  8
+COPY_MOST_MS = 30
+# A page that does not answer gets its size after this long.
+LISTEN_MS = 60
+# How many ends of videos are kept.
+ENDS_KEPT = 8
+# The frame is on the screen again under the moved picture this long after it was shown: some frames, at 60 a second too.
+LAND_MS = 60
+# A frame the window draws is seen this many frames after the page's place of the same moment, which Windows works out itself: the
+# page sets off that much after the bars, so that both are seen to go together. No longer than WAIT_MOST ms.
+WINDOW_BEHIND = 3
+WAIT_MOST     = 34.0
+
+pub class PageMover
+  # The card's edge round the page, 0xRRGGBB and in the upper byte how many pixels wide, 0 for one: the window draws none while
+  # the page moves.
+  property ring : UInt32 = 0_u32
+  # The toolbar in one colour with the page (shim, move_begin): how the next move takes it along. Empty: the card has its own edge.
+  property cap : Array(Int32) = [] of Int32
+  # Told that the moved picture lies over the page's place (true), when the window must not draw the page's card, and that
+  # the window is to draw it again (false).
+  property on_cover : Proc(Bool, Nil)? = nil
+  # Gives the page its place and size at once.
+  property size : Proc(PagePlace, Nil) = ->(_r : PagePlace) { nil }
+  # Calls the block once the page has drawn itself at the size it has now, with where its video stands then: x, y, w, h in the
+  # page's pixels, nil for none. The next two ask for it now, and once it stands elsewhere than was said or is seen to stay.
+  property drawn : Proc(Proc(Array(Int32)?, Nil), Nil) = ->(_fn : Proc(Array(Int32)?, Nil)) { nil }
+  property video : Proc(Proc(Array(Int32)?, Nil), Nil) = ->(_fn : Proc(Array(Int32)?, Nil)) { nil }
+  property changed : Proc(Array(Int32), Int32, Proc(Float64, Nil), Proc(Array(Int32)?, Nil), Nil) = ->(_was : Array(Int32), _ms : Int32, _about : Proc(Float64, Nil), _fn : Proc(Array(Int32)?, Nil)) { nil }
+  # Calls the block when the page has got that size and is about to be drawn at it: a page with a video waits so many ms then, from the
+  # time the block is told (the page's Date.now()). The first block of `changed` is called likewise.
+  property coming : Proc(PagePlace, Int32, Proc(Float64, Nil), Nil) = ->(_r : PagePlace, _ms : Int32, _fn : Proc(Float64, Nil)) { nil }
+  # While held it takes in where to go and does not set off: two pages that move at once begin together (let_go).
+  @held : Bool = false
+  @waits : Int32? = nil
+
+  # How many moves there were, for tests.
+  getter count : Int32 = 0
+  @move : MoveHandle? = nil
+  @from : PagePlace = {0, 0, 0, 0, 0}
+  @to : PagePlace = {0, 0, 0, 0, 0}
+  @goal : PagePlace = {0, 0, 0, 0, 0}
+  # The size the site was given last.
+  @sized : PagePlace = {0, 0, 0, 0, 0}
+  # Rises with each start and turn: a timer or an answer of an earlier one is late.
+  @turn : Int32 = 0
+  # It is where it was going; the page has drawn itself anew, so the old picture fades.
+  @arrived : Bool = false
+  @clear : Bool = false
+  # The old picture is gone.
+  @faded : Bool = false
+  @landing : Bool = false
+  # Which size the shim takes the live page to be laid out for.
+  @laid : PagePlace = {0, 0, 0, 0, 0}
+  # What was made ready: from where to where, where the video stood then, whether the page has told that, and which asking it was.
+  @ready : Tuple(PagePlace, PagePlace)? = nil
+  @ready_video : Array(Int32)? = nil
+  @ready_told : Bool = false
+  @asked : Int32 = 0
+  # The video on the way: where it stands at both ends of it (nil at the far one while that is not known), and where the site's
+  # last layout has it, for when the way is over.
+  @video_near : Array(Int32)? = nil
+  @video_far : Array(Int32)? = nil
+  @video_is : Array(Int32)? = nil
+  # Where videos ended: the sizes of the page before and after, and the video in both.
+  @ends = [] of Tuple(Array(Int32), Array(Int32), Array(Int32))
+
+  def initialize(@window : WinWindow)
+  end
+
+  pub def moving? : Bool
+    !@move.nil?
+  end
+
+  pub def goal : PagePlace
+    @goal
+  end
+
+  # The page may be asked to go there in a moment: its picture is taken now, on another thread, and its video looked for.
+  pub def ready(frame : Hwnd, from : PagePlace, to : PagePlace) : Nil
+    return if Motion.level.off? || !@window.animatable? || moving? || from == to
+    return if from[2] <= 0 || from[3] <= 0 || to[2] <= 0 || to[3] <= 0
+    # Asked again as S follows Ctrl: what is known of the video holds until the page answers anew.
+    unless @ready == {from, to}
+      @ready_video = nil
+      @ready_told = false
+    end
+    @ready = {from, to}
+    @asked += 1
+    mine = @asked
+    move_ready(hwnd_of(@window), frame, places(from, to))
+    @video.call(->(v : Array(Int32)?) {
+      if mine == @asked && @ready
+        @ready_video = v
+        @ready_told = true
+      end
+      nil
+    })
+    @window.after(READY_MS) do
+      forget(frame) if mine == @asked
+      nil
+    end
+  end
+
+  # The page is not what it was when it was made ready.
+  pub def forget(frame : Hwnd) : Nil
+    return unless @ready
+    @ready = nil
+    @ready_video = nil
+    @asked += 1
+    move_ready(hwnd_of(@window), frame, [] of Int32)
+  end
+
+  def places(from : PagePlace, to : PagePlace) : Array(Int32)
+    [from[0], from[1], from[2], from[3], from[4], to[0], to[1], to[2], to[3], to[4]]
+  end
+
+  # Takes the page in `frame` from one place to another in ms; at Reduced it is there at once under a short fade. False, with
+  # nothing done, when it cannot be moved like this.
+  pub def go(frame : Hwnd, from : PagePlace, to : PagePlace, ms : Int32) : Bool
+    return false if Motion.level.off? || !@window.animatable?
+    ms = 0 unless Motion.level.full?
+    stop if @pulled
+    if m = @move
+      if !@landing && (to == @to || to == @from)
+        turn(m, to, ms)
+        return true
+      end
+      from = @goal
+      stop
+    end
+    return false if from == to || from[2] <= 0 || from[3] <= 0 || to[2] <= 0 || to[3] <= 0
+    # First: the window may be drawn anew while the picture is taken, and would draw the card where it is going.
+    cover(true)
+    was = @ready
+    fits = !was.nil? && was[0] == from && was[1][2] == to[2] && was[1][3] == to[3]
+    video = fits ? @ready_video : nil
+    none = fits && @ready_told && video.nil?
+    @ready = nil
+    @ready_video = nil
+    @asked += 1
+    m, _hr = move_begin(hwnd_of(@window), frame, places(from, to), @ring, @cap)
+    unless m
+      cover(false)
+      return false
+    end
+    @move = m
+    @count += 1
+    @from = from
+    @to = to
+    @goal = to
+    @landing = false
+    @turn += 1
+    @video_near = @video_far = @video_is = nil
+    @laid = to
+    @sized = from
+    carry(m, video) if video && ms > 0
+    lay_out(m, to, ms > 0 && !none)
+    # Last, as all of that takes a while: whoever moves with the page begins when this returns, and draws what it leaves.
+    set_off(m, ms)
+    true
+  end
+
+  # Gives the site its size, and uncovers the page when it is drawn at it. In the video's place in the page's window there is something
+  # else all at once then, and where it is now is known only a little later: a copy of the video stands there for that moment. So a page
+  # that may have one is told first to say when that comes, and gets the size when it has heard that: when it answers where its video is.
+  def lay_out(m : MoveHandle, r : PagePlace, video : Bool) : Nil
+    return give_size(m, r) unless video
+    @coming.call(r, copy_ms(m), about(m))
+    mine = @turn
+    @video.call(->(v : Array(Int32)?) {
+      if mine == @turn && @sized != r
+        carry(m, v) if v && @video_near.nil?
+        give_size(m, r)
+      end
+      nil
+    })
+    later(LISTEN_MS) { give_size(m, r) if @sized != r; nil }
+  end
+
+  def give_size(m : MoveHandle, r : PagePlace) : Nil
+    @sized = r
+    @size.call(r)
+    show_laid(m)
+    uncover_when_drawn
+  end
+
+  # The shim takes the live page to be laid out for the end of the way until it hears otherwise.
+  def show_laid(m : MoveHandle) : Nil
+    return if @laid == @sized
+    @laid = @sized
+    move_laid(m, @sized == @to)
+  end
+
+  # What the page calls when it is about to be drawn anew, also when the move has turned round meanwhile.
+  def about(m : MoveHandle) : Proc(Float64, Nil)
+    count = @count
+    ->(at : Float64) { move_video_hold(m, at + copy_ms(m)) if count == @count && @move && @video_near && !@landing; nil }
+  end
+
+  def copy_ms(m : MoveHandle) : Int32
+    (move_print_ms(m) + COPY_MORE_MS).clamp(COPY_MORE_MS, COPY_MOST_MS)
+  end
+
+  # The video at `v` goes along, to where it ended the last time or where the shim guesses.
+  def carry(m : MoveHandle, v : Array(Int32)) : Nil
+    far = known_end(v)
+    return unless move_video(m, v, far) >= 0
+    @video_near = v
+    @video_far = far
+  end
+
+  def known_end(v : Array(Int32)) : Array(Int32)?
+    s = [@from[2], @from[3], @to[2], @to[3]]
+    @ends.each { |e| return e[2] if e[0] == s && close?(e[1], v) }
+    nil
+  end
+
+  def close?(a : Array(Int32), b : Array(Int32)) : Bool
+    a.zip(b).all? { |pair| (pair[0] - pair[1]).abs <= 2 }
+  end
+
+  # Kept both ways: back it goes to where it was.
+  def keep_end(near : Array(Int32), far : Array(Int32)) : Nil
+    s = [@from[2], @from[3], @to[2], @to[3]]
+    back = [s[2], s[3], s[0], s[1]]
+    @ends = @ends.reject { |e| (e[0] == s && close?(e[1], near)) || (e[0] == back && close?(e[1], far)) }
+    @ends << {s, near, far}
+    @ends << {back, far, near}
+    while @ends.size > ENDS_KEPT
+      @ends.shift
+    end
+  end
+
+  # Where the video of the move ends, if that is known.
+  def video_end : Array(Int32)?
+    @goal == @from ? @video_near : @video_far
+  end
+
+  # The toolbar's colour changed.
+  pub def tint(rgb : UInt32) : Nil
+    if m = @move
+      move_tint(m, rgb)
+    end
+  end
+
+  # An edge of the page is pulled by the mouse: its picture stands where pull_to says from now on, and not the page's window,
+  # which the site would follow late. That window may be wider than what is seen of it, so there is always page up to the edge.
+  @pulled : Bool = false
+
+  pub def pulled? : Bool
+    @pulled
+  end
+
+  pub def pull(frame : Hwnd, at : PagePlace) : Bool
+    return false if !@window.animatable? || at[2] <= 0 || at[3] <= 0
+    stop
+    cover(true)
+    m, _hr = move_begin(hwnd_of(@window), frame, places(at, at), @ring, [] of Int32)
+    unless m
+      cover(false)
+      return false
+    end
+    @move = m
+    @pulled = true
+    @landing = false
+    @turn += 1
+    @video_near = @video_far = @video_is = nil
+    @from = @to = @goal = @laid = at
+    move_still(m, false, 0)
+    true
+  end
+
+  # wide: how wide the site is laid out. Seen with the next show.
+  pub def pull_to(r : PagePlace, wide : Int32) : Nil
+    m = @move
+    return if m.nil? || !@pulled
+    @goal = r
+    @sized = {0, 0, 0, 0, 0}
+    move_pull(m, [r[0], r[1], r[2], r[3], r[4]], wide)
+  end
+
+  # Both pages of a window are seen at their new places with one of them told.
+  pub def show : Nil
+    if (m = @move) && @pulled
+      move_show(m)
+    end
+  end
+
+  # The page's window is where the picture stands and has drawn itself there.
+  pub def pull_ends : Nil
+    m = @move
+    return if m.nil? || !@pulled
+    @pulled = false
+    @sized = @goal
+    @turn += 1
+    @arrived = @clear = @faded = true
+    land
+  end
+
+  # Ends the move at once: the page is where it was going.
+  pub def stop : Nil
+    m = @move
+    return unless m
+    @move = nil
+    @pulled = false
+    @waits = nil
+    @turn += 1
+    landing = @landing
+    @landing = false
+    unless @sized == @goal
+      @sized = @goal
+      @size.call(@goal)
+    end
+    move_free(m)
+    cover(false) unless landing
+  end
+
+  # The user wants something of the page, whose window is hidden while it moves: it is where it was going, and there, at once. The
+  # old picture still fades over it.
+  pub def hurry : Nil
+    m = @move
+    return if m.nil? || @landing || @sized != @goal
+    move_go(m, @goal == @to, 0, 0.0) unless @arrived
+    move_still(m, false, STILL_FADE_MS) unless @clear
+    @turn += 1
+    @arrived = @clear = @faded = true
+    move_land(m)
+    later(STILL_FADE_MS) { land; nil }
+  end
+
+  pub def hold : Nil
+    @held = true
+    @waits = nil
+  end
+
+  # Sets off with whoever is let go with the same time (move_clock).
+  pub def let_go(at : Float64) : Nil
+    @held = false
+    ms = @waits
+    m = @move
+    @waits = nil
+    set_off(m, ms, at) if m && ms
+  end
+
+  def cover(on : Bool) : Nil
+    if f = @on_cover
+      f.call(on)
+    end
+  end
+
+  # On its way to the goal, from where it is.
+  def set_off(m : MoveHandle, ms : Int32, at : Float64 = 0.0) : Nil
+    if @held
+      @waits = ms
+      return
+    end
+    wait = ms > 0 ? (Clock.period_ms * WINDOW_BEHIND).clamp(0.0, WAIT_MOST) : 0.0
+    move_go(m, @goal == @to, ms, wait, at)
+    @arrived = ms == 0
+    @clear = false
+    @faded = false
+    @video_is = nil
+    if ms > 0
+      later(ms + wait.ceil.to_i) do
+        @arrived = true
+        settled
+        land
+        nil
+      end
+    end
+  end
+
+  def turn(m : MoveHandle, to : PagePlace, ms : Int32) : Nil
+    return if to == @goal
+    @goal = to
+    @turn += 1
+    move_still(m, true, STILL_BACK_MS)
+    set_off(m, ms)
+    later(CALM_MS) do
+      if @sized == to
+        # It may have turned before the site was given a size at all.
+        show_laid(m)
+        uncover_when_drawn
+      else
+        lay_out(m, to, ms > 0 && !@video_near.nil?)
+      end
+      nil
+    end
+  end
+
+  # Runs the block after ms unless the move ended or turned round meanwhile.
+  def later(ms : Int32, &fn : -> Nil) : Nil
+    turn = @turn
+    @window.after(ms) do
+      fn.call if turn == @turn
+      nil
+    end
+  end
+
+  def uncover_when_drawn : Nil
+    turn = @turn
+    @drawn.call(->(v : Array(Int32)?) { drawn_at(v, turn); nil })
+    later(@video_near ? VIDEO_PATIENCE_MS : PATIENCE_MS) { uncover; nil }
+  end
+
+  # The page has drawn its new layout, with its video there.
+  def drawn_at(v : Array(Int32)?, turn : Int32) : Nil
+    return if @landing
+    seen(v)
+    return unless turn == @turn
+    return uncover unless @video_near
+    return video_gone unless v
+    ends = video_end
+    return rests_at(v) if ends && close?(ends, v)
+    # Nothing was known of its end: it goes to this one from where it is.
+    ends_at(v) unless ends
+    m = @move
+    return unless m
+    @changed.call(v, copy_ms(m), about(m), ->(now : Array(Int32)?) { seen(now); (now ? rests_at(now) : video_gone) if turn == @turn; nil })
+  end
+
+  # The page has no video any more, or is another page: what stands in its place is not carried on.
+  def video_gone : Nil
+    if m = @move
+      move_video_seen(m, [] of Int32)
+    end
+    @video_near = nil
+    uncover
+  end
+
+  def seen(v : Array(Int32)?) : Nil
+    m = @move
+    move_video_seen(m, v) if m && v && @video_near && !@landing
+  end
+
+  # The site has come to rest, with its video at v.
+  def rests_at(v : Array(Int32)) : Nil
+    @video_is = v
+    settled
+  end
+
+  # Both over, the way and the site's layouts: the video goes to where it belongs if it was thought to end elsewhere, and then the
+  # old picture goes.
+  def settled : Nil
+    m = @move
+    v = @video_is
+    return if m.nil? || v.nil? || !@arrived || @clear || @landing
+    @video_is = nil
+    near = @video_near
+    keep_end(near, v) if near && @goal == @to
+    ends = video_end
+    return uncover if ends && close?(ends, v)
+    ends_at(v)
+    later(VIDEO_END_MS) { uncover; nil }
+  end
+
+  def ends_at(v : Array(Int32)) : Nil
+    m = @move
+    return unless m
+    @video_far = v if @goal == @to
+    move_video_end(m, v, VIDEO_END_MS)
+  end
+
+  def uncover : Nil
+    m = @move
+    return if m.nil? || @clear || @landing
+    @clear = true
+    turn = @turn
+    move_still(m, false, STILL_FADE_MS)
+    @window.after(STILL_FADE_MS + 10) do
+      if turn == @turn
+        @faded = true
+        land
+      end
+      nil
+    end
+  end
+
+  # Both over, the way and the fade: the window shows the page itself again, and the picture goes once that is on the screen.
+  def land : Nil
+    m = @move
+    return if m.nil? || @landing || !@arrived || !@faded
+    @landing = true
+    @turn += 1
+    move_land(m)
+    cover(false)
+    later(LAND_MS) do
+      @move = nil
+      @landing = false
+      move_free(m)
+      nil
+    end
+  end
+end

@@ -1,0 +1,192 @@
+# `goodnet.exe --mcp`, started with redirected pipes as an MCP client starts it, against a
+# server in this process on a pipe of its own name (the relay never meets a real goodnet):
+# it opens no window; with no server it says so on its error stream and exits 3, with a
+# running goodnet that has no pipe it says where to turn agent access on; with no input
+# stream it exits 2; with a server its first line names the program that started it,
+# then lines go both ways whole (a megabyte too), and it ends with the client's input or
+# with the server's end.
+# Prints `relay ok` and exits 0, or the reason and 1.
+
+module tests/agent/relay_test
+
+import std/env::{ENV}
+import std/process::{Process, Redirect, ChildProcess, ProcessError}
+import std/random::{Random}
+import std/time::{Time}
+import src/agent/access::{AgentAccess, Peer}
+import src/agent/pipe::{pipe_name}
+import src/agent/relay::{mark_running, running_name, OFF_TEXT, NOT_RUNNING_TEXT, NO_CLIENT_TEXT}
+import github.com/tuntii/kilim/kilim/win_window::{WinApp}
+
+EXE = "build\\test\\goodnet.exe"
+
+def fail(why : String) : NoReturn
+  puts "relay FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+# The relay as a child, with what it wrote so far.
+class Client
+  getter lines : Array(String) = [] of String
+  getter errs : Array(String) = [] of String
+  getter child : ChildProcess
+
+  def initialize(name : String, @input : Redirect = Redirect::Pipe)
+    env = {"GOODNET_MCP_PIPE" => name, "GOODNET_MCP_NO_START" => "1"} of String => String
+    r = Process.spawn(EXE, ["--mcp"], input: @input, output: Redirect::Pipe, error: Redirect::Pipe, env: env)
+    fail("the relay did not start: #{r.message}") if r.is_a?(ProcessError)
+    @child = r
+  end
+
+  def send(line : String) : Nil
+    @child.stdin.write(line + "\n")
+  end
+
+  def close_input : Nil
+    @child.stdin.close
+  end
+
+  def read_out(g) : Nil
+    g.spawn do
+      while (l = @child.stdout.read_line)
+        break unless l.is_a?(String)
+        @lines << l
+      end
+      nil
+    end
+  end
+
+  def read_err(g) : Nil
+    g.spawn do
+      while (l = @child.stderr.read_line)
+        break unless l.is_a?(String)
+        @errs << l
+      end
+      nil
+    end
+  end
+end
+
+def wait_for(what : String, access : AgentAccess?, &cond : -> Bool) : Nil
+  t0 = Time.monotonic
+  until cond.call
+    fail("still waiting for #{what} after 15 s") if (Time.monotonic - t0).total_seconds > 15.0
+    WinApp.step if access
+    sleep(5)
+  end
+end
+
+def ended(c : Client) : Int32
+  wait_for("the relay to end", nil) { c.child.ended? }
+  s = c.child.wait
+  fail("the relay's wait was cancelled") if s.is_a?(Cancelled)
+  s.exit_code
+end
+
+def main : Int32
+  name = "goodnet-test-relay-#{Random.rand(1_000_000_000)}"
+  expect running_name(pipe_name("S-1-5-21-9", 4)).ends_with?("goodnet-mcp-S-1-5-21-9-4-up"), "the running mark's name has the user and the session"
+
+  # No server, goodnet not running.
+  group do |g|
+    c = Client.new(name)
+    c.read_out(g)
+    c.read_err(g)
+    code = ended(c)
+    wait_for("the error line", nil) { c.errs.size >= 1 }
+    expect code == 3, "no server: exit code #{code}, expected 3"
+    expect c.errs[0] == NOT_RUNNING_TEXT, "no server: the error line was #{c.errs[0].inspect}"
+    expect c.lines.empty?, "no server: nothing on the output"
+  end
+
+  # No standard input to serve (the null device): exit 2.
+  group do |g|
+    c = Client.new(name, Redirect::Null)
+    c.read_out(g)
+    c.read_err(g)
+    code = ended(c)
+    expect code == 2, "no input: exit code #{code}, expected 2"
+    wait_for("the error line", nil) { c.errs.size >= 1 }
+    expect c.errs[0] == NO_CLIENT_TEXT, "no input: the line was #{c.errs[0].inspect}"
+  end
+
+  # A goodnet that runs (it marked itself) with agent access off: where to turn it on.
+  ENV["GOODNET_MCP_PIPE"] = name
+  mark_running
+  group do |g|
+    c = Client.new(name)
+    c.read_err(g)
+    code = ended(c)
+    wait_for("the error line", nil) { c.errs.size >= 1 }
+    expect code == 3, "off: exit code #{code}, expected 3"
+    expect c.errs[0] == OFF_TEXT, "off: the line was #{c.errs[0].inspect}"
+  end
+
+  # With a server.
+  access = AgentAccess.new(name)
+  expect access.enable, "the switch turns on"
+  expect access.on?, "the server is up"
+  got = [] of Tuple(Int32, String)
+  peers = [] of Peer
+  access.on_message = ->(conn : Int32, line : String) { got << {conn, line}; access.send(conn, "re:" + line); nil }
+  access.on_peer = ->(p : Peer) { peers << p; nil }
+  group do |g|
+    c = Client.new(name)
+    c.read_out(g)
+    c.read_err(g)
+    wait_for("the hello line", access) { peers.size == 1 }
+    p = peers[0]
+    expect p.parent_pid == Process.pid.to_u32, "the relay names the program that started it (pid #{p.parent_pid}, expected #{Process.pid})"
+    me = Process.executable
+    expect !me.nil? && p.parent_path.downcase == me.downcase, "the parent's path is #{p.parent_path.inspect}, expected #{me.inspect}"
+    expect p.pid != 0_u32, "the connection's own process id is known"
+    expect got.empty?, "the hello line is not a message"
+
+    c.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}")
+    wait_for("the echo", access) { c.lines.size == 1 }
+    expect got.size == 1 && got[0][1] == "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}", "the server got the line whole"
+    expect c.lines[0] == "re:{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}", "the client got the reply whole"
+
+    big = "z" * 1_000_000
+    # A megabyte does not fit the pipes: it is written on a task of its own, so this one
+    # keeps serving.
+    g.spawn { c.send(big); nil }
+    wait_for("the megabyte echo", access) { c.lines.size == 2 }
+    expect c.lines[1] == "re:" + big, "a megabyte line came back whole"
+
+    # The client's input ends: the relay ends, and the connection with it.
+    c.close_input
+    code = ended(c)
+    expect code == 0, "after the input ended: exit code #{code}, expected 0"
+    wait_for("the drop", access) { access.peers.empty? }
+  end
+
+  # The server ends the connection: the relay ends too.
+  group do |g|
+    c = Client.new(name)
+    c.read_out(g)
+    wait_for("the connection", access) { access.peers.size == 1 && access.peers.values[0].parent_pid != 0_u32 }
+    access.end_connection(access.peers.keys[0])
+    code = ended(c)
+    expect code == 0, "after the server ended it: exit code #{code}, expected 0"
+  end
+
+  # Switching off closes the pipe: a relay then finds no server.
+  access.disable
+  expect !access.on?, "the switch turns off"
+  group do |g|
+    c = Client.new(name)
+    c.read_err(g)
+    code = ended(c)
+    wait_for("the error line", nil) { c.errs.size >= 1 }
+    expect code == 3 && c.errs[0] == OFF_TEXT, "off again: exit #{code}, line #{c.errs[0]?.inspect}"
+  end
+  puts "relay ok"
+  0
+end
+
+exit main

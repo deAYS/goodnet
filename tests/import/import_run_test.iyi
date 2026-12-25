@@ -1,0 +1,237 @@
+# The import host on fixture profiles in a temp folder, with a pump in place of the window's loop: a scan lists every
+# profile with its counts; a run writes the ticked visits and bookmarks and a second run adds no visits; unticking a
+# kind leaves it out; nothing ticked starts nothing; a cancel before the run keeps nothing, and a cancel after the
+# first profile keeps that profile only; a token from an earlier scan is refused. A profile of 100,000 visits runs
+# with each step of the loop timed: the longest step is printed and must stay under 160 ms. Prints `import run ok`
+# and exits 0, or the reason and 1.
+
+module tests/import/import_run_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/time::{Time}
+import github.com/tuntii/kilim/kilim/win_window::{WinApp}
+import src/app/import_host::{ImportHost}
+import src/import/import_plan::{ImportPlan}
+import src/store/bookmarks::{Bookmarks}
+import src/store/history_store::{HistoryStore, OpenResult}
+import tests/support/import_rig::{make_db, typed_history, chromium_rows, CHROMIUM_SCHEMA}
+import tests/support/store_rig::{open_in}
+import tests/support/session_rig::{temp_folder, remove_folder}
+
+PENDING = [] of Proc(Nil)
+STEP_MAX_MS = [0_i64]
+LOOP_LIMIT_MS = 120000_i64
+STEP_CEILING_MS = 160_i64
+
+def fail(why : String) : NoReturn
+  puts "import run FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def later_fn : Proc(Int32, Proc(Nil), Nil)
+  ->(ms : Int32, f : Proc(Nil)) { PENDING << f; nil }
+end
+
+# Runs the queued steps in order, timing each one, until done is true; false when the limit passes first.
+def pump(done : Proc(Bool)) : Bool
+  deadline = Time.utc.to_unix_ms + LOOP_LIMIT_MS
+  while !done.call
+    return false if Time.utc.to_unix_ms > deadline
+    WinApp.step
+    if PENDING.empty?
+      sleep(1)
+      next
+    end
+    step = PENDING.shift
+    began = Time.utc.to_unix_ms
+    step.call
+    took = Time.utc.to_unix_ms - began
+    STEP_MAX_MS[0] = took if took > STEP_MAX_MS[0]
+  end
+  true
+end
+
+BOOKMARKS_JSON = "{\"checksum\":\"x\",\"roots\":{\"bookmark_bar\":{\"children\":[{\"date_added\":\"1\",\"id\":\"2\",\"name\":\"One\",\"type\":\"url\",\"url\":\"https://one.test/\"},{\"date_added\":\"1\",\"id\":\"3\",\"name\":\"Two\",\"type\":\"url\",\"url\":\"https://two.test/\"}],\"date_added\":\"1\",\"id\":\"1\",\"name\":\"Bookmarks bar\",\"type\":\"folder\"},\"other\":{\"children\":[],\"date_added\":\"1\",\"id\":\"4\",\"name\":\"Other\",\"type\":\"folder\"},\"synced\":{\"children\":[],\"date_added\":\"1\",\"id\":\"5\",\"name\":\"Mobile\",\"type\":\"folder\"}},\"version\":1}"
+
+# A fixture local folder: Chrome's Default (history of 3 visits and 2 bookmarks), Profile 1 (history of 2 visits) and
+# Profile 2 (no History at all).
+def build_local(local : String, big : Int32) : Nil
+  user_data = File.join(local, "Google\\Chrome\\User Data")
+  urls = [["https://a.test/", "A"], ["https://b.test/", "B"]]
+  visits = [[1_i64, 1_i64, 13340000000000000_i64, 1_i64], [2_i64, 2_i64, 13340000000000001_i64, 0_i64], [3_i64, 1_i64, 13340000002000000_i64, 0_i64]]
+  make_db(File.join(File.join(user_data, "Default"), "History"), typed_history(urls, visits), false)
+  File.write(File.join(File.join(user_data, "Default"), "Bookmarks"), BOOKMARKS_JSON)
+  make_db(File.join(File.join(user_data, "Profile 1"), "History"), typed_history(urls, visits[0...2]), false)
+  Dir.mkdir_p(File.join(user_data, "Profile 2"))
+  if big > 0
+    parts = ["BEGIN; CREATE TABLE urls(id INTEGER PRIMARY KEY, url TEXT, title TEXT, visit_count INTEGER); CREATE TABLE visits(id INTEGER PRIMARY KEY, url INTEGER, visit_time INTEGER, transition INTEGER);"]
+    parts << "INSERT INTO urls(id, url, title, visit_count) VALUES(1, 'https://big.test/', 'Big', 1);"
+    i = 1
+    while i <= big
+      parts << "INSERT INTO visits(id, url, visit_time, transition) VALUES(#{i}, 1, #{13340000000000000_i64 + i}, 0);"
+      i += 1
+    end
+    parts << "COMMIT;"
+    make_db(File.join(File.join(user_data, "Profile 3"), "History"), parts.join(""), false)
+  end
+  nil
+end
+
+def host_for(root : String, local : String, store : HistoryStore, bookmarks : Bookmarks) : ImportHost
+  ImportHost.new(bookmarks, store, later_fn, local, "", File.join(root, "copies"), -> { Time.local })
+end
+
+# A scan, and the plan it made, through the pump.
+def scan_into(host : ImportHost) : ImportPlan
+  scanned = [false]
+  host.scan(-> { scanned[0] = true; nil })
+  expect(pump(-> { scanned[0] }), "the scan did not end")
+  plan = host.state.plan
+  expect(!plan.nil?, "the scan made no plan")
+  plan.as(ImportPlan)
+end
+
+def run_to_end(host : ImportHost) : Nil
+  expect(host.run, "the run did not start")
+  expect(pump(-> { !host.state.running }), "the run did not end")
+end
+
+def tokens_of(plan : ImportPlan) : Array(String)
+  plan.profiles.map { |p| p.token }
+end
+
+def main : Int32
+  root = temp_folder("import-run")
+  local = File.join(root, "local")
+  build_local(local, 0)
+
+  store_dir = File.join(root, "store")
+  store = HistoryStore.new(store_dir)
+  expect(open_in(store) != OpenResult::Locked, "the store did not open")
+  bookmarks = Bookmarks.new
+  host = host_for(root, local, store, bookmarks)
+
+  plan = scan_into(host)
+  expect(plan.profiles.size == 3, "the scan listed #{plan.profiles.size} profiles")
+  d = plan.profiles[0]
+  p1 = plan.profiles[1]
+  p2 = plan.profiles[2]
+  expect(d.label == "Chrome, Default" && d.visits == 3 && d.bookmarks == 2, "Default was #{d.label} #{d.visits} #{d.bookmarks}")
+  expect(p1.label == "Chrome, Profile 1" && p1.visits == 2 && p1.bookmarks == -1, "Profile 1 was #{p1.visits} #{p1.bookmarks}")
+  expect(p2.visits == -1 && p2.note == "No history.", "Profile 2 had a note #{p2.note}")
+  expect(plan.count_line == "5 visits, 2 bookmarks", "the count line was #{plan.count_line}")
+
+  # Untick the history of Profile 1, then run: the visits of Default and the bookmarks come in.
+  expect(host.tick(d.token, "history", true) && host.tick(p1.token, "history", false), "a tick was refused")
+  expect(!host.tick("s0p9", "history", true), "an unknown token was accepted")
+  host.tick(d.token, "history", true)
+  expect(plan.count_line == "3 visits, 2 bookmarks", "after the untick the count line was #{plan.count_line}")
+  run_to_end(host)
+  expect(store.stats.visits == 3, "the store holds #{store.stats.visits} visits after one profile")
+  expect(host.state.summary.starts_with?("Imported 2 bookmarks and 3 visits from Chrome, Default. Skipped 0."), "the summary was #{host.state.summary}")
+
+  # The second run adds no visits: each key is already in the log.
+  host.tick(p1.token, "history", true)
+  run_to_end(host)
+  expect(store.stats.visits == 5, "the store holds #{store.stats.visits} visits after the second run")
+  expect(host.state.summary.includes?("Skipped"), "the second summary was #{host.state.summary}")
+
+  # A history whose visits cannot be read, though their number can: the summary says so.
+  odd = File.join(root, "odd")
+  make_db(File.join([odd, "Google", "Chrome", "User Data", "Default", "History"]), CHROMIUM_SCHEMA + chromium_rows(2, 3), false)
+  other = host_for(root, odd, store, Bookmarks.new)
+  expect(scan_into(other).profiles[0].visits == 3, "the odd history was not counted")
+  run_to_end(other)
+  expect(other.state.summary.includes?("not all of the history could be read"), "the summary of an unreadable history was #{other.state.summary}")
+  expect(other.state.missed && !host.state.missed, "a run that left some of a history out is not marked so")
+
+  # Two windows look at the same time: the second is answered with what the scan found, not with nothing before its end.
+  both = host_for(root, local, store, Bookmarks.new)
+  told = [] of Int32
+  2.times { both.scan(-> { told << ((pl = both.state.plan) ? pl.profiles.size.to_i32 : -1); nil }) }
+  expect(pump(-> { !both.state.plan.nil? }), "the scan two windows asked for did not end")
+  expect(told == [3, 3], "the windows were told of #{told} profiles")
+
+  # A plan with nothing ticked starts nothing.
+  host.tick(d.token, "profile", false)
+  host.tick(p1.token, "profile", false)
+  expect(plan.nothing?, "nothing ticked was not seen")
+  expect(!host.run, "a run started with nothing ticked")
+  expect(!host.state.running, "the host is running with nothing ticked")
+
+  # A scan makes new tokens, and the tokens of the old one are refused.
+  old = tokens_of(plan)
+  plan2 = scan_into(host)
+  expect(!host.tick(old[0], "profile", true), "a token of an earlier scan was accepted")
+  expect(plan2.profiles[0].token != old[0], "a new scan repeated a token")
+  expect(host.tick(plan2.profiles[0].token, "profile", true), "a new token was refused")
+
+  # A cancel before the run starts nothing: nothing is kept.
+  fresh_root = File.join(root, "fresh")
+  fresh_store_dir = File.join(fresh_root, "store")
+  fresh = HistoryStore.new(fresh_store_dir)
+  expect(open_in(fresh) != OpenResult::Locked, "the second store did not open")
+  fresh_host = host_for(fresh_root, local, fresh, Bookmarks.new)
+  scan_into(fresh_host)
+  expect(fresh_host.run, "the run did not start")
+  expect(fresh_host.cancel, "the cancel was refused")
+  expect(pump(-> { !fresh_host.state.running }), "the cancelled run did not end")
+  expect(fresh.stats.visits == 0, "a cancelled run kept #{fresh.stats.visits} visits")
+  expect(fresh_host.state.summary.starts_with?("Import cancelled. Nothing was imported."), "the cancel summary was #{fresh_host.state.summary}")
+
+  # A cancel once the first profile is in keeps that profile and no other.
+  third_root = File.join(root, "third")
+  third = HistoryStore.new(File.join(third_root, "store"))
+  expect(open_in(third) != OpenResult::Locked, "the third store did not open")
+  third_host = host_for(third_root, local, third, Bookmarks.new)
+  third_plan = scan_into(third_host)
+  third_host.on_change = -> {
+    if third_host.state.line.starts_with?("Chrome, Profile 1: reading")
+      third_host.cancel
+    end
+    nil
+  }
+  expect(third_host.run, "the third run did not start")
+  expect(pump(-> { !third_host.state.running }), "the third run did not end")
+  expect(third.stats.visits == 3, "a cancel after Default kept #{third.stats.visits} visits, not 3")
+  expect(third_host.state.summary.starts_with?("Import cancelled. Imported 2 bookmarks and 3 visits from Chrome, Default."), "the partial summary was #{third_host.state.summary}")
+  third_host.on_change = nil
+  expect(third_plan.profiles.size == 3, "the third scan lost profiles")
+
+  # A profile of 100,000 visits: the longest step of the loop is printed and held under the ceiling.
+  big_root = File.join(root, "big")
+  big_local = File.join(big_root, "local")
+  build_local(big_local, 100000)
+  big = HistoryStore.new(File.join(big_root, "store"))
+  expect(open_in(big) != OpenResult::Locked, "the big store did not open")
+  big_host = host_for(big_root, big_local, big, Bookmarks.new)
+  big_plan = scan_into(big_host)
+  big_index = -1
+  big_plan.profiles.each_with_index { |p, i| big_index = i if p.visits == 100000 }
+  expect(big_index >= 0, "the big profile was not listed")
+  big_plan.profiles.each_with_index do |p, i|
+    big_host.tick(p.token, "profile", i == big_index)
+  end
+  STEP_MAX_MS[0] = 0_i64
+  began = Time.utc.to_unix_ms
+  run_to_end(big_host)
+  elapsed = Time.utc.to_unix_ms - began
+  puts "import run: 100,000 visits in #{elapsed} ms, longest step #{STEP_MAX_MS[0]} ms"
+  expect(big.stats.visits == 100000, "the big store holds #{big.stats.visits} visits")
+  expect(STEP_MAX_MS[0] <= STEP_CEILING_MS, "a step took #{STEP_MAX_MS[0]} ms")
+
+  store.close
+  fresh.close
+  third.close
+  big.close
+  remove_folder(root)
+  puts "import run ok"
+  0
+end
+
+exit main

@@ -1,0 +1,313 @@
+# A small http server for the download tests, on 127.0.0.1 and a port the system picks: no
+# network beyond this PC. Every connection is a task beside the test on the test's own thread, so
+# the test's message loop must sleep while it waits (the pump helpers do). One request per
+# connection, GET only, the answer ends with the connection.
+#
+#   /size/N?h=H        N bytes of "x" (at most MAX_SIZE) with a Content-Length; H,
+#                      percent-encoded, is the whole Content-Disposition value ("attachment"
+#                      when absent)
+#   /lie?say=S&n=N&h=H  N bytes with a Content-Length of S
+#   /drip?say=S&n=N    N chunks of 1000 bytes, 50 ms apart, with a Content-Length of S
+#   /ranged?n=N        N bytes as ranged.bin that can be asked for from any byte on (Range), or with
+#                      whole=1 only as a whole; while cut is not 0 each answer breaks off after cut
+#                      bytes
+#   /slow?ms=M&n=N     N chunks of 1000 bytes, M ms apart, as an attachment named by name=F (slow.bin when
+#                      absent); its length is said with size=1 only
+#   /page.html         a page that is one link, to /size/3000 with the download attribute
+#   /late?ms=M         a page titled "late" whose answer starts after M ms
+#   /plain.txt         a text file with no Content-Disposition (the browser shows it)
+#   /redirect-goodnet  a 302 to goodnet://settings
+#   /to?u=U            a 302 to U, percent-encoded
+#   /loop              a 302 to itself
+#   /status?n=N        an answer with the status N and no page
+#   /auth              a page titled "in" for the user ann with the password secret, else a 401
+#   /once?ms=M         the page of /late the first time, a file of 3000 bytes at once after that
+#   /nothing           a 204, which leaves the page where it is
+#   /html?b=B          a page with the HTML B, percent-encoded
+#   a path in images   that PNG, SVG or WAV
+#   a path in pages    that page
+#
+# Every path asked for is kept in hits, with what a request for one of the pages carried in told.
+@[Unsafe("builds a string from decoded bytes")]
+module tests/support/download_server
+
+import std/socket::{IyiSocket}
+
+PAGE = "<!doctype html><title>links</title><style>html,body{margin:0}a{display:block;width:100vw;height:100vh}</style><a id=l href=\"/size/3000?h=attachment%3B%20filename%3D%22ref.bin%22\" download>link</a>"
+OCTETS = "application/octet-stream"
+# The most one /size answer holds, so no request makes the test build a huge string.
+MAX_SIZE = 5_000_000
+
+pub class DownloadServer
+  getter listener : IyiSocket
+  getter hits : Array(String) = [] of String
+  # PNG files by path.
+  getter images : Hash(String, String) = {} of String => String
+  # Pages by path, and what each request for one had behind its "?" or in its body: "/path text".
+  getter pages : Hash(String, String) = {} of String => String
+  getter told : Array(String) = [] of String
+  # How many slow answers are still being written.
+  getter streaming : Int32 = 0
+  # After how many bytes a /ranged answer breaks off; 0 sends it whole.
+  property cut : Int32 = 0
+  # Milliseconds between the parts of 100000 bytes of a /ranged answer; 0 sends them at once.
+  property pace : Int32 = 0
+  # Every connection is closed with no answer, as with no server at all.
+  property down : Bool = false
+
+  def initialize
+    @listener = IyiSocket.listen("127.0.0.1", 0)
+  end
+
+  pub def port : Int32
+    @listener.local_port
+  end
+
+  pub def url(path : String) : String
+    "http://127.0.0.1:#{port}#{path}"
+  end
+
+  # Starts serving as a task of the group.
+  pub def start(g) : Nil
+    g.spawn(unit: :same) do
+      accept_loop
+      0
+    end
+  end
+
+  pub def stop : Nil
+    @listener.close
+  end
+
+  def accept_loop : Nil
+    group do |g|
+      while !@listener.closed?
+        c = @listener.accept
+        break unless c.is_a?(IyiSocket)
+        serve(c, g)
+      end
+    end
+  end
+
+  # One connection, answered by one task. The connection is the method's own argument: a block
+  # that named the loop's variable would see its last value when it ran, and two connections that
+  # came close together were both read by the second one's task (two fibers reading one fd).
+  def serve(c : IyiSocket, g) : Nil
+    c.read_timeout_ms = 3000
+    g.spawn(unit: :same) do
+      answer(c)
+      0
+    end
+  end
+
+  # The body of a request that says how long it is.
+  def body_of(c : IyiSocket, head : String) : String
+    at = head.byte_index("\r\n\r\n")
+    return "" if at.nil?
+    size = 0
+    head.split("\r\n").each { |l| size = l[15, l.bytesize - 15].strip.to_i? || 0 if l.downcase.starts_with?("content-length:") }
+    body = head[at + 4, head.bytesize - at - 4]
+    while body.bytesize < size
+      r = c.read(4096)
+      break unless r.is_a?(String)
+      break if r.empty?
+      body += r
+    end
+    body
+  end
+
+  def answer(c : IyiSocket) : Nil
+    head = ""
+    while !head.includes?("\r\n\r\n") && head.bytesize < 16384
+      r = c.read(4096)
+      break unless r.is_a?(String)
+      break if r.empty?
+      head += r
+    end
+    line = head.split('\n')[0]? || ""
+    parts = line.split(' ')
+    target = parts.size > 1 ? parts[1] : "/"
+    q = target.index('?')
+    path = q ? target[0, q] : target
+    query = q ? target[q + 1, target.bytesize - q - 1] : ""
+    @hits << path
+    if @down
+      c.close
+      return
+    end
+    if @images.has_key?(path)
+      send(c, 200, "OK", {"Content-Type" => path.ends_with?(".svg") ? "image/svg+xml" : (path.ends_with?(".wav") ? "audio/wav" : "image/png")}, @images[path])
+    elsif @pages.has_key?(path)
+      @told << "#{path} #{query}#{body_of(c, head)}"
+      send(c, 200, "OK", {"Content-Type" => "text/html; charset=utf-8"}, @pages[path])
+    elsif path.starts_with?("/size/")
+      n = path[6, path.bytesize - 6].to_i? || 0
+      n = 0 if n < 0
+      n = MAX_SIZE if n > MAX_SIZE
+      send(c, 200, "OK", {"Content-Type" => OCTETS, "Content-Disposition" => decode(param(query, "h", "attachment"))}, "x" * n)
+    elsif path == "/lie"
+      n = param(query, "n", "5000").to_i? || 5000
+      c.write(lines(200, "OK", {"Content-Type" => OCTETS, "Content-Disposition" => decode(param(query, "h", "attachment"))}) + "Content-Length: #{param(query, "say", "100")}\r\n\r\n" + "x" * (n > MAX_SIZE ? MAX_SIZE : n))
+    elsif path == "/drip"
+      drip(c, param(query, "say", "100"), param(query, "n", "20").to_i? || 20)
+    elsif path == "/ranged"
+      ranged(c, head, param(query, "n", "100").to_i? || 100, param(query, "whole", "0") == "1")
+    elsif path == "/slow"
+      slow(c, param(query, "ms", "50").to_i? || 50, param(query, "n", "100").to_i? || 100, decode(param(query, "name", "slow.bin")), param(query, "size", "0") == "1")
+    elsif path == "/page.html"
+      send(c, 200, "OK", {"Content-Type" => "text/html"}, PAGE)
+    elsif path == "/late"
+      sleep(param(query, "ms", "1000").to_i? || 1000)
+      send(c, 200, "OK", {"Content-Type" => "text/html"}, "<!doctype html><title>late</title>")
+    elsif path == "/plain.txt"
+      send(c, 200, "OK", {"Content-Type" => "text/plain"}, "plain text")
+    elsif path == "/to"
+      send(c, 302, "Found", {"Location" => decode(param(query, "u", "/"))}, "")
+    elsif path == "/loop"
+      send(c, 302, "Found", {"Location" => "/loop"}, "")
+    elsif path == "/status"
+      send(c, param(query, "n", "404").to_i? || 404, "No", {"Content-Type" => "text/html"}, "")
+    elsif path == "/auth"
+      if head.includes?("Basic YW5uOnNlY3JldA==")
+        send(c, 200, "OK", {"Content-Type" => "text/html"}, "<!doctype html><title>in</title>")
+      else
+        send(c, 401, "Unauthorized", {"Content-Type" => "text/html", "WWW-Authenticate" => "Basic realm=\"r\""}, "<!doctype html><title>out</title>")
+      end
+    elsif path == "/once"
+      if @hits.count { |h| h == path } == 1
+        sleep(param(query, "ms", "1000").to_i? || 1000)
+        send(c, 200, "OK", {"Content-Type" => "text/html"}, "<!doctype html><title>late</title>")
+      else
+        send(c, 200, "OK", {"Content-Type" => OCTETS, "Content-Disposition" => "attachment; filename=\"once.bin\""}, "x" * 3000)
+      end
+    elsif path == "/nothing"
+      c.write(lines(204, "No Content", {} of String => String) + "\r\n")
+    elsif path == "/html"
+      send(c, 200, "OK", {"Content-Type" => "text/html"}, decode(param(query, "b", "")))
+    elsif path == "/redirect-goodnet"
+      send(c, 302, "Found", {"Location" => "goodnet://settings"}, "")
+    else
+      send(c, 404, "Not Found", {"Content-Type" => "text/plain"}, "no")
+    end
+    c.close
+  end
+
+  def lines(status : Int32, reason : String, headers : Hash(String, String)) : String
+    text = "HTTP/1.1 #{status} #{reason}\r\nConnection: close\r\n"
+    headers.each { |k, v| text += "#{k}: #{v}\r\n" }
+    text
+  end
+
+  def send(c : IyiSocket, status : Int32, reason : String, headers : Hash(String, String), body : String) : Nil
+    c.write(lines(status, reason, headers) + "Content-Length: #{body.bytesize}\r\n\r\n" + body)
+    nil
+  end
+
+  def drip(c : IyiSocket, say : String, chunks : Int32) : Nil
+    c.write(lines(200, "OK", {"Content-Type" => OCTETS, "Content-Disposition" => "attachment; filename=\"drip.bin\""}) + "Content-Length: #{say}\r\n\r\n")
+    chunks.times do
+      break unless c.write("x" * 1000).is_a?(Int32)
+      sleep(50)
+    end
+    nil
+  end
+
+  def ranged(c : IyiSocket, head : String, n : Int32, whole : Bool) : Nil
+    n = MAX_SIZE if n > MAX_SIZE
+    from = 0
+    head.split("\r\n").each do |l|
+      next unless l.downcase.starts_with?("range: bytes=")
+      from = l[13, l.bytesize - 13].split('-')[0].to_i? || 0
+    end
+    from = 0 if whole || from >= n
+    headers = {"Content-Type" => OCTETS, "Content-Disposition" => "attachment; filename=\"ranged.bin\""}
+    unless whole
+      headers["Accept-Ranges"] = "bytes"
+      headers["ETag"] = "\"one\""
+      headers["Last-Modified"] = "Mon, 01 Jan 2024 00:00:00 GMT"
+    end
+    headers["Content-Range"] = "bytes #{from}-#{n - 1}/#{n}" if from > 0
+    @hits << "from #{from}"
+    left = n - from
+    left = @cut if @cut > 0 && left > @cut
+    c.write(lines(from > 0 ? 206 : 200, from > 0 ? "Partial Content" : "OK", headers) + "Content-Length: #{n - from}\r\n\r\n")
+    rest = left
+    while rest > 0
+      part = @pace > 0 && rest > 100_000 ? 100_000 : rest
+      break unless c.write("x" * part).is_a?(Int32)
+      rest -= part
+      sleep(@pace) if @pace > 0
+    end
+    return if left == n - from
+    # The bytes sent arrive before the connection breaks.
+    sleep(300)
+    nil
+  end
+
+  def slow(c : IyiSocket, ms : Int32, chunks : Int32, name : String, sized : Bool) : Nil
+    head = {"Content-Type" => OCTETS, "Content-Disposition" => "attachment; filename=\"#{name}\""}
+    head["Content-Length"] = "#{chunks * 1000}" if sized
+    r = c.write(lines(200, "OK", head) + "\r\n")
+    return unless r.is_a?(Int32)
+    @streaming += 1
+    chunk = "x" * 1000
+    i = 0
+    while i < chunks
+      w = c.write(chunk)
+      break unless w.is_a?(Int32)
+      sleep(ms)
+      i += 1
+    end
+    @streaming -= 1
+    nil
+  end
+
+  def param(query : String, name : String, default : String) : String
+    query.split('&').each do |kv|
+      i = kv.index('=')
+      next unless i
+      return kv[i + 1, kv.bytesize - i - 1] if kv[0, i] == name
+    end
+    default
+  end
+
+  # Percent-decoded text, as bytes: what the test encoded with pct.
+  def decode(s : String) : String
+    bytes = [] of UInt8
+    i = 0
+    while i < s.bytesize
+      c = s.byte_at(i)
+      if c == 37_u8 && i + 2 < s.bytesize
+        bytes << (hex(s.byte_at(i + 1)) * 16 + hex(s.byte_at(i + 2))).to_u8
+        i += 3
+      else
+        bytes << c
+        i += 1
+      end
+    end
+    String.new(bytes.size) { |t| bytes.each_with_index { |b, k| t[k] = b } }
+  end
+
+  def hex(c : UInt8) : Int32
+    return (c - 48_u8).to_i32 if c >= 48_u8 && c <= 57_u8
+    return (c - 87_u8).to_i32 if c >= 97_u8 && c <= 102_u8
+    return (c - 55_u8).to_i32 if c >= 65_u8 && c <= 70_u8
+    0
+  end
+end
+
+# Percent-encodes every byte that is not a letter or a digit.
+pub def pct(s : String) : String
+  acc = ""
+  i = 0
+  while i < s.bytesize
+    b = s.byte_at(i)
+    if (b >= 48_u8 && b <= 57_u8) || (b >= 65_u8 && b <= 90_u8) || (b >= 97_u8 && b <= 122_u8)
+      acc += b.chr.to_s
+    else
+      acc += "%" + (b < 16_u8 ? "0" : "") + b.to_s(16).upcase
+    end
+    i += 1
+  end
+  acc
+end

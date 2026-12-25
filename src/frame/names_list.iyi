@@ -1,0 +1,724 @@
+# The names used on a site, under the field for one: a row for each, with an x that forgets it, and the desk behind it, which hears what
+# the pages of a window tell of such fields and of sign-ins (src/tabs/sign_in, native/wvshim/names_script.h).
+#
+# The list is a window of goodnet's over the page and takes neither the focus nor the mouse from it. Nothing is said to the page before
+# the user has chosen a name: it cannot tell whether goodnet knows one. A press on a row or Enter fills it in; Up and Down light a row,
+# Escape closes the list, Shift+Delete or the x forgets the name. It goes as soon as the field is left or moves, and as another tab,
+# window or popup comes.
+#
+# There is one list for a field: where the page engine has filled in a password it saved, or shows a list of its own at the field, this
+# one stays away. The engine's other filling ("Fill in forms") would offer what was typed on any site under a field of the same name, so
+# it rests on a page whose site has names here, until the user goes into another field (hold).
+#
+# A private window has no desk. A tab an agent can see, its own or one that is shared, tells nothing and has no list. While guests
+# are watching no list comes, and what the user signs in with is remembered all the same.
+
+module src/frame/names_list
+
+import github.com/tuntii/kilim/kilim/canvas::{Canvas}
+import github.com/tuntii/kilim/kilim/event::*
+import github.com/tuntii/kilim/kilim/geom::{Rect, Size}
+import github.com/tuntii/kilim/kilim/popup::{Popup}
+import github.com/tuntii/kilim/kilim/widget::{Widget, Context}
+import src/app/browser_window::{BrowserWindow}
+import src/app/guests::{Guests}
+import src/app/native::{tick_ms}
+import src/frame/icons::{Pen, RowGlyph, DownloadGlyph}
+import src/frame/palette::{Palette}
+import src/frame/text_fit::{fit_text}
+import src/frame/ui_size::{UiSize}
+import src/store/site_names::{SiteNames}
+import src/tabs/sign_in::{SignIn, SignInStep, Seen, names_host}
+import src/tabs/tab::{Tab}
+import src/tabs/tab_events::{TabEvents, TabEvent, TabEventKind, TabField, WindowEvents, WindowEvent, WindowEventKind}
+
+pub NAMES_MIN_W = 240_f32
+pub NAMES_MAX_W = 420_f32
+PAD = 6_f32
+ROW_RADIUS = 7_f32
+ROW_BLEED = 2_f32
+ICON = 16_f32
+ICON_X = 10_f32
+TEXT_GAP = 10_f32
+CROSS = 24_f32
+CROSS_ICON = 12_f32
+CROSS_END = 4_f32
+FIELD_GAP = 4_f32
+# How long the engine has to show a list of its own before goodnet's comes, and how often it is looked for while that is up.
+pub ENGINE_MS = 140
+ENGINE_AGAIN_MS = 200
+# How far round the field a list of the engine's stands, in pixels.
+ENGINE_ROUND = 60
+# When the page is first looked at after a sign-in was sent, how often then, and how long its documents have to answer.
+LOOK_FIRST_MS = 500
+LOOK_AGAIN_MS = 1000
+LOOK_LATER_MS = 3000
+LOOKS_SOON = 10
+ANSWER_MS = 250
+
+VK_UP = 0x26
+VK_DOWN = 0x28
+VK_ESCAPE = 0x1B
+VK_DELETE = 0x2E
+
+pub class NamesList < Widget
+  getter names : Array(String)
+  # The row the keys are at, -1 for none.
+  getter lit : Int32 = -1
+  getter popup : Popup? = nil
+  @window : BrowserWindow
+  @field_w : Float32
+  # How far the page goes on from the field's left side.
+  @room : Float32
+  @hover : Int32 = -1
+  @hover_cross : Bool = false
+  @down : Int32 = -1
+  @down_cross : Bool = false
+  @pick : Proc(String, Nil)
+  @forget : Proc(String, Nil)
+
+  def initialize(@window : BrowserWindow, @names : Array(String), @field_w : Float32, @room : Float32, @pick : Proc(String, Nil), @forget : Proc(String, Nil))
+  end
+
+  pub def popup=(p : Popup) : Nil
+    @popup = p
+  end
+
+  pub def open? : Bool
+    p = @popup
+    !p.nil? && p.open?
+  end
+
+  # Other names: the row the keys are at stays with its name.
+  pub def names=(list : Array(String)) : Nil
+    return if list == @names
+    at = @lit >= 0 ? @names[@lit]? : nil
+    more = list.size != @names.size
+    @names = list
+    @lit = at ? (list.index(at) || -1) : -1
+    @hover = -1
+    invalidate
+    if more && (p = @popup)
+      p.refit
+    end
+  end
+
+  pub def move(down : Bool) : Nil
+    n = @names.size
+    return if n == 0
+    @lit = if @lit < 0
+             down ? 0 : n - 1
+           else
+             down ? (@lit + 1) % n : (@lit + n - 1) % n
+           end
+    invalidate
+  end
+
+  pub def lit_name : String?
+    @lit < 0 ? nil : @names[@lit]?
+  end
+
+  pub def row_rect(i : Int32) : Rect
+    b = bounds
+    Rect.new(b.x + PAD, b.y + PAD + i * UiSize.list_row_h, b.w - 2 * PAD, UiSize.list_row_h)
+  end
+
+  # The x of a row.
+  pub def cross_rect(i : Int32) : Rect
+    r = row_rect(i)
+    Rect.new(r.x + r.w - CROSS - CROSS_END, r.y + ((r.h - CROSS) / 2).round, CROSS, CROSS)
+  end
+
+  # As wide as the field, or as a longer name takes, as far as the page goes.
+  pub def preferred(c : Canvas) : Size
+    w = @field_w
+    @names.each do |n|
+      need = 2 * PAD + ICON_X + ICON + TEXT_GAP + c.measure(n).w + TEXT_GAP + CROSS + CROSS_END
+      w = need if need > w
+    end
+    most = @room < NAMES_MAX_W ? @room : NAMES_MAX_W
+    most = NAMES_MIN_W if most < NAMES_MIN_W
+    Size.new(w.clamp(NAMES_MIN_W, most).round, 2 * PAD + @names.size * UiSize.list_row_h)
+  end
+
+  def row_at(x : Float32, y : Float32) : Int32
+    @names.size.times { |i| return i if row_rect(i).contains?(x, y) }
+    -1
+  end
+
+  pub def handle(e : Event, ui : Context) : Bool
+    case e
+    when MouseMove
+      i = row_at(e.x, e.y)
+      cross = i >= 0 && cross_rect(i).contains?(e.x, e.y)
+      if i != @hover || cross != @hover_cross
+        @hover = i
+        @hover_cross = cross
+        invalidate
+      end
+      true
+    when MouseDown
+      return false unless e.button.left?
+      @down = row_at(e.x, e.y)
+      @down_cross = @down >= 0 && cross_rect(@down).contains?(e.x, e.y)
+      true
+    when MouseUp
+      return false unless e.button.left?
+      i = row_at(e.x, e.y)
+      was = @down
+      @down = -1
+      return true if i < 0 || i != was || cross_rect(i).contains?(e.x, e.y) != @down_cross
+      name = @names[i]
+      @down_cross ? @forget.call(name) : @pick.call(name)
+      true
+    else
+      false
+    end
+  end
+
+  pub def hovered=(on : Bool) : Nil
+    super(on)
+    if !on && @hover >= 0
+      @hover = -1
+      @hover_cross = false
+      invalidate
+    end
+  end
+
+  # What it is, for a screen reader, and its rows: each name, and what forgets it.
+  pub def panel_words : String
+    @names.size == 1 ? "1 name used here" : "#{@names.size} names used here"
+  end
+
+  pub def said : Array(Tuple(String, Rect, Bool))
+    out = [] of Tuple(String, Rect, Bool)
+    @names.each_with_index do |n, i|
+      out << {n, row_rect(i), i == @lit}
+      out << {"Forget #{n}", cross_rect(i), false}
+    end
+    out
+  end
+
+  # What the keys are at.
+  pub def spoken : String
+    n = lit_name
+    n ? "#{n}, #{@lit + 1} of #{@names.size}" : ""
+  end
+
+  pub def draw(c : Canvas) : Nil
+    base = @window.title_bar.palette
+    c.fill_rect(bounds, base.menu)
+    on = @hover >= 0 ? @hover : @lit
+    @names.each_with_index do |n, i|
+      r = row_rect(i)
+      p = base
+      if i == on
+        c.fill_round_rect(Rect.new(r.x - ROW_BLEED, r.y, r.w + 2 * ROW_BLEED, r.h), ROW_RADIUS, base.menu_selection)
+        p = base.chosen
+      end
+      Pen.new(r.x + ICON_X, r.y + ((r.h - ICON) / 2).round, ICON / 24_f32).draw_row(c, RowGlyph::Person, p.muted)
+      x = r.x + ICON_X + ICON + TEXT_GAP
+      cross = cross_rect(i)
+      c.text(x, r.y + ((r.h - c.line_height) / 2).round, fit_text(c, n, cross.x - TEXT_GAP - x), p.text)
+      over = i == @hover && @hover_cross
+      c.fill_round_rect(cross, 6_f32, p.hover) if over
+      Pen.new(cross.x + (CROSS - CROSS_ICON) / 2, cross.y + (CROSS - CROSS_ICON) / 2, CROSS_ICON / 24_f32).draw_download(c, DownloadGlyph::Cancel, over ? p.text : p.muted)
+    end
+  end
+end
+
+# A field for a name the user is in: where it is (pixels of the page's view) and what stands in it.
+class NameField
+  getter tab : Tab
+  getter frame : Int32
+  getter turn : String
+  getter host : String
+  getter x : Float64
+  getter y : Float64
+  getter w : Float64
+  getter h : Float64
+  property value : String
+  # The user closed its list with Escape.
+  property done : Bool = false
+
+  def initialize(@tab : Tab, @frame : Int32, @turn : String, @host : String, @x : Float64, @y : Float64, @w : Float64, @h : Float64, @value : String)
+  end
+end
+
+# A sign-in of a tab that is being watched, and the look at its page that waits for answers.
+class Watched
+  getter sign_in : SignIn = SignIn.new
+  property timer : Int32 = -1
+  property look : Int32 = 0
+  property looks : Int32 = 0
+  property answers : Array(Tuple(String, Seen)) = [] of Tuple(String, Seen)
+  # The page itself answered, not only a frame.
+  property whole : Bool = false
+end
+
+pub class NamesDesk
+  @@all : Array(NamesDesk) = [] of NamesDesk
+
+  getter window : BrowserWindow
+  getter list : NamesList? = nil
+  @names : SiteNames
+  @on : Proc(Bool)
+  @field : NameField? = nil
+  @timer : Int32 = -1
+  @watched : Hash(Int32, Watched) = {} of Int32 => Watched
+  # The engine's own filling of forms is to rest: the page shown has names here.
+  getter holds : Bool = false
+  @on_hold : Proc(Nil)
+  @listener : Int32 = -1
+
+  pub def self.of(window : BrowserWindow) : NamesDesk?
+    @@all.find { |d| d.window == window }
+  end
+
+  pub def self.all : Array(NamesDesk)
+    @@all
+  end
+
+  # on: whether names are remembered now. on_hold: hears that `holds` was said, for the window in use.
+  pub def self.attach(window : BrowserWindow, names : SiteNames, on : Proc(Bool), on_hold : Proc(Nil)) : NamesDesk?
+    return nil if window.private?
+    @@all = @@all.reject { |d| d.window.closing? }
+    desk = NamesDesk.new(window, names, on, on_hold)
+    @@all << desk
+    desk.listen
+    desk
+  end
+
+  def initialize(@window : BrowserWindow, @names : SiteNames, @on : Proc(Bool), @on_hold : Proc(Nil))
+  end
+
+  def listen : Nil
+    pages = @window.pages
+    pages.on_names { |tab, frame, text| told(tab, frame, text); nil }
+    pages.on_names_key { |tab, vk| key(tab, vk); nil }
+    pages.on_names_page { |tab, arrived, ok| page(tab, arrived, ok); nil }
+    pages.names = @on.call
+    @window.on_deactivated { close; nil }
+    @listener = TabEvents.listen { |e| tab_event(e); nil }
+    @window_listener = WindowEvents.listen { |e| window_event(e); nil }
+  end
+
+  @window_listener : Int32 = -1
+
+  # Another window is in use now: the engine's filling, which is one for all of them, goes by its page.
+  def window_event(e : WindowEvent) : Nil
+    if @window.closing?
+      WindowEvents.unlisten(@window_listener) if @window_listener >= 0
+      @window_listener = -1
+    elsif e.window_id == @window.id && e.kind == WindowEventKind::Activated
+      rest_or_not
+    end
+  end
+
+  # The setting was changed, or a name came or went.
+  pub def refresh : Nil
+    on = @on.call
+    @window.pages.names = on
+    unless on
+      close
+      @field = nil
+      forget_sent
+    end
+    rest_or_not
+  end
+
+  # What was typed in forms was cleared: the sign-ins of before go with it, those too of which nobody knows yet whether they went
+  # through.
+  pub def cleared : Nil
+    forget_sent
+    refresh
+  end
+
+  def forget_sent : Nil
+    @watched.each_value { |w| stop(w) }
+    @watched.clear
+  end
+
+  def tab_event(e : TabEvent) : Nil
+    if @window.closing?
+      TabEvents.unlisten(@listener) if @listener >= 0
+      @listener = -1
+      return
+    end
+    return unless e.window_id == @window.id
+    if e.kind == TabEventKind::Activated
+      close
+      # A press into the other page beside this one is told before that page is the one in use.
+      @field = nil unless (f = @field) && f.tab.id == e.tab_id
+      rest_or_not
+    elsif e.kind == TabEventKind::Removed || e.kind == TabEventKind::Detached
+      if w = @watched.delete(e.tab_id)
+        stop(w)
+      end
+      if (f = @field) && f.tab.id == e.tab_id
+        close
+        @field = nil
+      end
+    elsif e.kind == TabEventKind::Updated && e.field == TabField::Crashed && (f = @field) && f.tab.id == e.tab_id
+      close
+      @field = nil
+    elsif e.kind == TabEventKind::Updated && e.field == TabField::Agent
+      # An agent can see the tab now, or none any more.
+      if (t = @window.tabs.find(e.tab_id)) && ignores?(t)
+        drop(t)
+      end
+      rest_or_not
+    end
+  end
+
+  # Whether goodnet has nothing to do with names in the tab: an agent can see it, or it is off.
+  pub def ignores?(tab : Tab) : Bool
+    @window.closing? || !@on.call || tab.agent_tab? || !tab.secrets.nil?
+  end
+
+  # ---- What the pages tell ----
+
+  pub def told(tab : Tab, frame : Int32, text : String) : Nil
+    lines = text.split('\n')
+    return if lines.size < 4 || lines[3].empty?
+    if ignores?(tab)
+      drop(tab)
+      return
+    end
+    host = names_host(lines[0])
+    return if host.nil?
+    word = lines[3]
+    head = word[1, word.bytesize - 1]
+    case word[0]
+    when 'i' then entered(tab, frame, host, head, lines)
+    when 't' then typed(tab, frame, head, lines[4]? || "")
+    when 'l' then left(tab, frame, head)
+    when 'e' then enter(tab, frame, head)
+    when 'o' then rest(false)
+    when 's' then watched(tab).sign_in.step(host, lines[3][1, word.bytesize - 1], tick_ms)
+    when 'f' then sent(tab, host, head, lines)
+    when 'a'
+      if w = @watched[tab.id]?
+        w.sign_in.failed
+        stop(w)
+      end
+    when 'k' then answered(tab, frame, head, lines)
+    end
+  end
+
+  # Nothing of the tab is watched any more, as an agent can see it now.
+  def drop(tab : Tab) : Nil
+    if w = @watched.delete(tab.id)
+      stop(w)
+    end
+    if (f = @field) && f.tab == tab
+      close
+      @field = nil
+    end
+  end
+
+  # ---- The list ----
+
+  def number(s : String?) : Float64
+    n = s ? s.to_f? : nil
+    n && n.abs < 1.0e6 ? n : 0.0
+  end
+
+  # The user pressed into a field for a name, or pressed Down in it.
+  def entered(tab : Tab, frame : Int32, host : String, turn : String, lines : Array(String)) : Nil
+    return if lines.size < 13
+    close
+    @field = nil
+    return unless tab == @window.active_tab || tab == @window.active_tab.mate
+    x = number(lines[4])
+    y = number(lines[5])
+    k = number(lines[8])
+    return if k <= 0.0
+    x *= k
+    y *= k
+    if frame > 0
+      # A frame does not know where it is: the mouse does. By a key there is no such place.
+      mx = number(lines[9])
+      my = number(lines[10])
+      return if mx < 0.0 || number(lines[1]) < 0.0
+      x += number(lines[1]) - mx * k
+      y += number(lines[2]) - my * k
+    end
+    field = NameField.new(tab, frame, turn, host, x, y, number(lines[6]) * k, number(lines[7]) * k, lines[12])
+    rest(true) if @names.any?(host)
+    # The engine has a saved password for this page, and its name with it.
+    return if lines[11] == "1"
+    @field = field
+    wait(ENGINE_MS)
+  end
+
+  # What stands in the field changed: the names that begin so stay.
+  def typed(tab : Tab, frame : Int32, turn : String, value : String) : Nil
+    f = field_of(tab, frame, turn)
+    return if f.nil?
+    f.value = value
+    show unless @timer >= 0 && @list.nil?
+  end
+
+  def left(tab : Tab, frame : Int32, turn : String) : Nil
+    return if field_of(tab, frame, turn).nil?
+    @field = nil
+    close
+  end
+
+  def field_of(tab : Tab, frame : Int32, turn : String) : NameField?
+    f = @field
+    f && f.tab == tab && f.frame == frame && f.turn == turn ? f : nil
+  end
+
+  # The names for the field as it is: all when it is empty or has one of them, else those that begin with what stands there.
+  pub def offered(host : String, value : String) : Array(String)
+    all = @names.names_for(host)
+    typed = value.strip.downcase
+    return all if typed.empty?
+    others = all.reject { |n| n.downcase == typed }
+    return others if others.size < all.size
+    others.select { |n| n.downcase.starts_with?(typed) }
+  end
+
+  def wait(ms : Int32) : Nil
+    halt
+    @timer = @window.window.after(ms) { @timer = -1; show; nil }
+  end
+
+  def halt : Nil
+    @window.window.cancel_timer(@timer) if @timer >= 0
+    @timer = -1
+  end
+
+  # Guests came or went.
+  pub def follow_guests : Nil
+    show
+  end
+
+  # Shows the list for the field, or brings it up to date; it goes where there is nothing to show, or the engine has one.
+  def show : Nil
+    f = @field
+    return if f.nil?
+    names = f.done || Guests.on? ? [] of String : offered(f.host, f.value)
+    if names.empty? || f.tab != @window.active_tab || ignores?(f.tab) || engine_has?(f)
+      close
+      return
+    end
+    if l = @list
+      @window.tell_soon unless l.names == names
+      l.names = names
+    else
+      open(f, names)
+    end
+    # The engine's own list may come late.
+    wait(ENGINE_AGAIN_MS) unless @list.nil?
+  end
+
+  def engine_has?(f : NameField) : Bool
+    p = f.tab.page
+    return true if p.nil?
+    r = ENGINE_ROUND
+    p.engine_list?(f.x.to_i32 - r, f.y.to_i32 - r, f.w.to_i32 + 2 * r, f.h.to_i32 + 2 * r)
+  end
+
+  def open(f : NameField, names : Array(String)) : Nil
+    window = @window.window
+    up = Popup.current(window)
+    # A tip or a note gives way, a card or a menu does not.
+    return unless up.nil? || up == @window.tip_popup || up == @window.note_popup
+    at = @window.pages.pane_of(f.tab).rect
+    page = f.tab.page
+    return if at.nil? || page.nil? || !page.visible?
+    d = window.density
+    anchor = Rect.new((at[0] + f.x).to_f32 / d, (at[1] + f.y).to_f32 / d - FIELD_GAP, f.w.to_f32 / d, f.h.to_f32 / d + 2 * FIELD_GAP)
+    room = (at[2] - f.x).to_f32 / d - FIELD_GAP
+    list = NamesList.new(@window, names, anchor.w, room, ->(n : String) { pick(n); nil }, ->(n : String) { forget(n); nil })
+    p = Popup.open(window, list, anchor, keep: true, theme: @window.popup_theme, follows: false)
+    p.pointer_highlights = false
+    list.popup = p
+    @list = list
+    # It has no keys of the frame's: the page keeps the keyboard.
+    @window.tip_popup = p
+    page.names_list(f.frame, 1)
+    p.on_closed do
+      if @list == list
+        @list = nil
+        halt
+        page.names_list(f.frame, 0)
+      end
+      @window.tell_soon
+      nil
+    end
+    @window.tell_soon
+    @window.ui_tree.say("#{list.panel_words}. Down to choose.")
+  end
+
+  pub def close : Nil
+    halt
+    l = @list
+    return if l.nil?
+    if p = l.popup
+      p.close("the names have ended") if p.open?
+    end
+  end
+
+  # A key the engine gave to the list instead of the page.
+  pub def key(tab : Tab, vk : Int32) : Nil
+    l = @list
+    f = @field
+    return if l.nil? || f.nil? || f.tab != tab
+    case vk
+    when VK_UP, VK_DOWN
+      l.move(vk == VK_DOWN)
+      @window.tell_soon
+      @window.ui_tree.say(l.spoken)
+    when VK_ESCAPE
+      f.done = true
+      close
+    when VK_DELETE
+      if n = l.lit_name
+        forget(n)
+      end
+    end
+  end
+
+  def enter(tab : Tab, frame : Int32, turn : String) : Nil
+    l = @list
+    return if l.nil? || field_of(tab, frame, turn).nil?
+    if n = l.lit_name
+      pick(n)
+    end
+  end
+
+  # The user chose the name: only now the page hears it.
+  pub def pick(name : String) : Nil
+    f = @field
+    return if f.nil? || ignores?(f.tab)
+    f.done = true
+    close
+    if p = f.tab.page
+      p.names_say(f.frame, "f#{f.turn}\n#{name}")
+    end
+  end
+
+  pub def forget(name : String) : Nil
+    f = @field
+    return if f.nil?
+    @names.forget(f.host, name)
+    @window.ui_tree.say("Forgotten")
+    if l = @list
+      page = f.tab.page
+      lit = l.lit
+      show
+      page.names_list(f.frame, l.lit >= 0 ? 2 : 1) if page && lit != l.lit && l.open?
+    end
+    rest_or_not
+  end
+
+  # ---- The engine's own filling ----
+
+  def rest(on : Bool) : Nil
+    @holds = on && @on.call
+    @on_hold.call
+  end
+
+  # The page shown is one of a site that has names here.
+  pub def rest_or_not : Nil
+    return if @window.closing?
+    tab = @window.active_tab
+    host = names_host(tab.committed)
+    rest(!host.nil? && !ignores?(tab) && @names.any?(host))
+  end
+
+  # ---- Sign-ins ----
+
+  def watched(tab : Tab) : Watched
+    @watched[tab.id] ||= Watched.new
+  end
+
+  def stop(w : Watched) : Nil
+    @window.window.cancel_timer(w.timer) if w.timer >= 0
+    w.timer = -1
+  end
+
+  def sent(tab : Tab, host : String, document : String, lines : Array(String)) : Nil
+    return if lines.size < 7
+    w = watched(tab)
+    w.sign_in.sent(host, lines[6], document, lines[4], lines[5], tick_ms)
+    w.looks = 0
+    look_soon(tab, w, LOOK_FIRST_MS)
+  end
+
+  def look_soon(tab : Tab, w : Watched, ms : Int32) : Nil
+    stop(w)
+    w.timer = @window.window.after(ms) { w.timer = -1; look(tab, w); nil }
+  end
+
+  # Asks every document of the page whether the fields that were sent are there.
+  def look(tab : Tab, w : Watched) : Nil
+    return unless @watched[tab.id]? == w && w.sign_in.open?(tick_ms)
+    if ignores?(tab)
+      drop(tab)
+      return
+    end
+    page = tab.page
+    return if page.nil?
+    w.looks += 1
+    again = w.looks > LOOKS_SOON ? LOOK_LATER_MS : LOOK_AGAIN_MS
+    if tab.loading
+      look_soon(tab, w, again)
+      return
+    end
+    w.look += 1
+    w.answers = [] of Tuple(String, Seen)
+    w.whole = false
+    page.names_say(-1, "k#{w.look}\n#{w.sign_in.pass_field}\n#{w.sign_in.name_field}")
+    stop(w)
+    w.timer = @window.window.after(ANSWER_MS) { w.timer = -1; judge(tab, w, again); nil }
+  end
+
+  def answered(tab : Tab, frame : Int32, number : String, lines : Array(String)) : Nil
+    w = @watched[tab.id]?
+    return if w.nil? || lines.size < 6 || number != w.look.to_s
+    w.whole = true if frame == 0
+    w.answers << {lines[4], lines[5] == "1" ? Seen::Password : (lines[5] == "2" ? Seen::Name : Seen::Gone)}
+  end
+
+  def judge(tab : Tab, w : Watched, again : Int32) : Nil
+    return unless @watched[tab.id]? == w
+    # What a frame says alone is nothing yet: the page may be on its way.
+    w.answers = [] of Tuple(String, Seen) unless w.whole
+    case w.sign_in.seen(w.answers, tick_ms)
+    when SignInStep::Wait    then look_soon(tab, w, again)
+    when SignInStep::Through
+      s = w.sign_in
+      unless s.name.empty? || ignores?(tab)
+        @names.keep(s.host, s.name)
+        NamesDesk.all.each { |d| d.rest_or_not }
+      end
+    end
+  end
+
+  # A new document of the tab is shown (arrived), or its navigation ended; ok: with a page, and no error's.
+  def page(tab : Tab, arrived : Bool, ok : Bool) : Nil
+    if arrived
+      if (f = @field) && f.tab == tab
+        close
+        @field = nil
+      end
+      rest_or_not if tab == @window.active_tab
+    end
+    w = @watched[tab.id]?
+    return if w.nil?
+    if arrived
+      w.sign_in.committed
+    elsif !ok
+      w.sign_in.failed
+      stop(w)
+    elsif w.sign_in.waits
+      w.looks = 0
+      look_soon(tab, w, LOOK_FIRST_MS)
+    end
+  end
+end

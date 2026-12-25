@@ -1,0 +1,407 @@
+# Keeps the session file up to date: a change of what the file holds arms one timer; when it
+# fires the windows are put into a snapshot, and if its text differs from what was written
+# last it is written on a thread of its own. A busy page cannot starve the write (later
+# changes do not move the timer), a write that fails is tried again no sooner than RETRY_MS
+# and said once in the log, and the end of the run writes once more, synchronously, with
+# `running` false. A write that is still stuck then is told to give up, so it cannot swap an
+# older text over the last one. Changes of nothing but titles and addresses (a page whose
+# title ticks) are written no sooner than LIGHT_GAP_MS after the write before; any other
+# change (tabs or windows added, closed or moved, pins, the closed list) still within
+# DEBOUNCE_MS. A text too big to be read back at the next start is never written: what matters
+# least is left out of it (encode_within), and when that is not enough the file stays as it is.
+
+module src/session/session_keeper
+
+import src/app/native::{tick_ms, goodnet_log}
+import src/session/session_file::{SessionFile, SessionWrite}
+import src/session/session_model::{SessionData, SavedWindow, SavedClosed, encode_within, header_sum}
+import src/tabs/tab_events::{TabEvents, TabEvent, TabEventKind, TabField, WindowEvents, WindowEvent, WindowKind}
+
+pub DEBOUNCE_MS = 3000
+pub LIGHT_GAP_MS = 15_000
+pub RETRY_MS = 30_000
+# How often a write in flight is looked at.
+POLL_MS = 100
+# The end of a run waits this long for a write in flight.
+FLUSH_WAIT_MS = 3000
+# How long it then waits to learn whether a write given up on swapped anyway.
+CANCEL_WAIT_MS = 300
+
+# What the log says when a write failed; no address, no file name.
+pub WRITE_FAILED = "goodnet: the session file could not be written"
+# What it says when the open tabs alone are too much for the file.
+pub TOO_BIG = "goodnet: the session is too big to save, so the session file stays as it was"
+
+pub class SessionKeeper
+  @file : SessionFile
+  @after : Proc(Int32, Proc(Nil), Nil)
+  property builder : Proc(Bool, SessionData)
+  property logger : Proc(String, Nil)
+  # Takes the closed entries of a range of time out of the list the builder reads; how many went.
+  property closed_dropper : Proc(Int64, Int64, Int32) = ->(from : Int64, to : Int64) { 0 }
+  property clock : Proc(Int64) = -> { tick_ms }
+  # How long the end of a run waits for a write in flight; tests shorten it.
+  property flush_wait_ms : Int32 = FLUSH_WAIT_MS
+  getter writes : Int32 = 0
+  getter skipped : Int32 = 0
+  @dirty : Bool = false
+  # Some change not yet written is more than a title or an address.
+  @structural : Bool = false
+  # When the last write began; nil before the first.
+  @wrote_at : Int64? = nil
+  @armed : Bool = false
+  @hold : Bool = false
+  @frozen : Bool = false
+  @inflight : SessionWrite? = nil
+  @inflight_sum : String = ""
+  # Writes given up on at the end of the run; kept so their memory stays until they end.
+  @abandoned : Array(SessionWrite) = [] of SessionWrite
+  @off : Bool = false
+  @last_sum : String = ""
+  @retry_at : Int64 = 0_i64
+  @logged : Bool = false
+  # The last text was too big, which the log says once until one fits again.
+  @too_big : Bool = false
+  @seq : Int64 = 0_i64
+  @tab_listener : Int32 = 0
+  @window_listener : Int32 = 0
+  @listening : Bool = false
+  # A clear of the closed list: writes left, entries it took out, and what to tell at the end.
+  @rewrites : Int32 = 0
+  @rewrite_count : Int32 = 0
+  @rewrite_done : Proc(Int32, Bool, Nil)? = nil
+
+  def initialize(@file : SessionFile, @after : Proc(Int32, Proc(Nil), Nil))
+    @builder = ->(running : Bool) { SessionData.new([] of SavedWindow, 0, [] of SavedClosed, 0_i64, running) }
+    @logger = ->(text : String) { goodnet_log(text); nil }
+  end
+
+  # Whether the keeper does anything: not without a file, and not once it is turned off.
+  pub def enabled? : Bool
+    @file.enabled? && !@off
+  end
+
+  # This goodnet leaves the file to another one: nothing is written from now on.
+  pub def off : Nil
+    @off = true
+  end
+
+  # Marks the file out of date and arms the timer if none is armed. light: the change is
+  # only a tab's title or address (or its back and forward list, which goes with it).
+  # Ignored while frozen, holding, or without a file.
+  pub def changed(light : Bool = false) : Nil
+    return unless enabled?
+    return if @frozen || @hold
+    @dirty = true
+    @structural = true unless light
+    arm(DEBOUNCE_MS) unless @armed || !@inflight.nil?
+    nil
+  end
+
+  # No timer is armed while a restore runs.
+  pub def hold(on : Bool) : Nil
+    @hold = on
+  end
+
+  pub def frozen? : Bool
+    @frozen
+  end
+
+  # A write is under way on its thread.
+  pub def busy? : Bool
+    !@inflight.nil?
+  end
+
+  # The file is written once more with `running` false, now, and nothing is written after.
+  # False when that write failed.
+  pub def final_flush : Bool
+    return true unless enabled?
+    # A clear of the closed list is under way: this flush ends it, with a second write.
+    clearing = @rewrite_done
+    cleared = @rewrite_count
+    @rewrite_done = nil
+    @rewrites = 0
+    stuck = nil
+    if w = @inflight
+      w.wait(@flush_wait_ms)
+      if w.done?
+        finish(w)
+      else
+        # Still going: it may not swap its older text over the one written now.
+        w.cancel
+        @abandoned << w
+        @inflight = nil
+        stuck = w
+      end
+    end
+    @frozen = true
+    @dirty = false
+    ok = false
+    if text = session_text(false)
+      @writes += 1
+      ok = @file.write_sync(text)
+      @last_sum = header_sum(text) if ok
+      if w = stuck
+        # It had passed its last look before the cancel and swapped after all: write again.
+        if w.wait(CANCEL_WAIT_MS) && w.ok?
+          ok = @file.write_sync(text)
+        end
+      end
+      ok = @file.write_sync(text) if ok && !clearing.nil?
+    end
+    if f = clearing
+      remove_bad_copies if ok
+      f.call(cleared, ok)
+    end
+    ok
+  end
+
+  # The text of the windows as they are now, no bigger than what can be read back; nil when
+  # there is none that small.
+  def session_text(running : Bool) : String?
+    text = encode_within(@builder.call(running), @file.write_limit)
+    @logger.call(TOO_BIG) if text.nil? && !@too_big
+    @too_big = text.nil?
+    text
+  end
+
+  # Takes the closed entries of a range of time out of the list and writes the file twice, so the
+  # backup holds none of them either. done gets how many went and whether it worked, from the
+  # message loop. No file: nothing to write, ok. The file left to another goodnet: not ok.
+  pub def clear_closed(from_ms : Int64, to_ms : Int64, &done : Int32, Bool -> Nil) : Nil
+    n = @closed_dropper.call(from_ms, to_ms)
+    unless @file.enabled?
+      done.call(n, true)
+      return
+    end
+    if @off
+      done.call(n, false)
+      return
+    end
+    if @frozen
+      ok = false
+      if text = session_text(false)
+        ok = @file.write_sync(text) && @file.write_sync(text)
+      end
+      remove_bad_copies if ok
+      done.call(n, ok)
+      return
+    end
+    if !@rewrite_done.nil?
+      done.call(n, false)
+      return
+    end
+    @rewrite_count = n
+    @rewrite_done = done
+    @rewrites = 2
+    @dirty = false
+    rewrite_step unless busy?
+    nil
+  end
+
+  def rewrite_step : Nil
+    if @rewrites <= 0
+      end_rewrites(true)
+      return
+    end
+    @rewrites -= 1
+    text = session_text(true)
+    if text.nil?
+      end_rewrites(false)
+      return
+    end
+    sum = header_sum(text)
+    @writes += 1
+    w = @file.write_async(text)
+    if w.nil?
+      if @file.write_sync(text)
+        @last_sum = sum
+        rewrite_step
+      else
+        end_rewrites(false)
+      end
+      return
+    end
+    @inflight = w
+    @inflight_sum = sum
+    @after.call(POLL_MS, -> { poll; nil })
+    nil
+  end
+
+  def end_rewrites(ok : Bool) : Nil
+    f = @rewrite_done
+    @rewrite_done = nil
+    @rewrites = 0
+    remove_bad_copies if ok
+    f.call(@rewrite_count, ok) if f
+    # A change that came during the writes armed no timer, or one that found a write under way.
+    arm(DEBOUNCE_MS) if @dirty && !@armed && @inflight.nil? && !@frozen && !@hold
+  end
+
+  def remove_bad_copies : Nil
+    [".bad", ".bad1", ".bad2", ".bak.bad", ".bak.bad1", ".bak.bad2"].each { |s| @file.remove(@file.path + s) }
+  end
+
+  # A close was cancelled: the keeper writes again.
+  pub def resume : Nil
+    return unless @frozen
+    @frozen = false
+    changed
+  end
+
+  pub def seq : Int64
+    @seq
+  end
+
+  # The next stamp: above every one before it, also after a restart.
+  pub def next_stamp : Int64
+    @seq += 1_i64
+    @seq
+  end
+
+  # Takes the highest stamp the last run used.
+  pub def seed(seq : Int64) : Nil
+    @seq = seq if seq > @seq
+  end
+
+  # Listens to the changes of tabs and windows that the file holds. Private ones are
+  # ignored.
+  pub def listen : Nil
+    return if @listening || !enabled?
+    @listening = true
+    @tab_listener = TabEvents.listen { |e| tab_event(e); nil }
+    @window_listener = WindowEvents.listen { |e| window_event(e); nil }
+  end
+
+  pub def stop : Nil
+    return unless @listening
+    @listening = false
+    TabEvents.unlisten(@tab_listener)
+    WindowEvents.unlisten(@window_listener)
+  end
+
+  def tab_event(e : TabEvent) : Nil
+    return if e.private
+    case e.kind
+    when TabEventKind::Updated
+      f = e.field
+      if f == TabField::Url || f == TabField::Title || f == TabField::History || f == TabField::Zoom
+        changed(light: true)
+      elsif f == TabField::Pinned || f == TabField::Pair
+        changed
+      end
+    else
+      changed
+    end
+  end
+
+  def window_event(e : WindowEvent) : Nil
+    return if e.window_kind == WindowKind::Private
+    changed
+  end
+
+  def arm(ms : Int32) : Nil
+    @armed = true
+    @after.call(ms, -> { fire; nil })
+  end
+
+  def fire : Nil
+    @armed = false
+    return if @frozen || @hold || !@dirty
+    now = @clock.call
+    if now < @retry_at
+      arm((@retry_at - now).to_i32)
+      return
+    end
+    if !@inflight.nil?
+      return
+    end
+    # Only titles and addresses changed: the timer comes again until the gap is over, so a
+    # change of another kind meanwhile is still written within DEBOUNCE_MS.
+    if !@structural && (at = @wrote_at)
+      wait = LIGHT_GAP_MS.to_i64 - (now - at)
+      if wait > 0_i64
+        arm(wait < DEBOUNCE_MS.to_i64 ? wait.to_i32 : DEBOUNCE_MS)
+        return
+      end
+    end
+    text = session_text(true)
+    if text.nil?
+      # The file stays; the next change looks again.
+      @dirty = false
+      @structural = false
+      @wrote_at = now
+      return
+    end
+    sum = header_sum(text)
+    if sum == @last_sum
+      @dirty = false
+      @structural = false
+      @skipped += 1
+      return
+    end
+    @dirty = false
+    @structural = false
+    @wrote_at = now
+    @writes += 1
+    w = @file.write_async(text)
+    if w.nil?
+      ok = @file.write_sync(text)
+      if ok
+        @last_sum = sum
+        @logged = false
+        arm(DEBOUNCE_MS) if @dirty
+      else
+        failed
+      end
+      return
+    end
+    @inflight = w
+    @inflight_sum = sum
+    @after.call(POLL_MS, -> { poll; nil })
+    nil
+  end
+
+  def poll : Nil
+    w = @inflight
+    return if w.nil?
+    if w.done?
+      finish(w)
+    else
+      @after.call(POLL_MS, -> { poll; nil })
+    end
+  end
+
+  def finish(w : SessionWrite) : Nil
+    w.release
+    @inflight = nil
+    if !@rewrite_done.nil?
+      if w.ok?
+        @last_sum = @inflight_sum
+        rewrite_step
+      else
+        end_rewrites(false)
+        failed
+      end
+      return
+    end
+    if w.ok?
+      @last_sum = @inflight_sum
+      @logged = false
+      @retry_at = 0_i64
+      arm(DEBOUNCE_MS) if @dirty && !@armed && !@frozen && !@hold
+    else
+      failed
+    end
+  end
+
+  def failed : Nil
+    @dirty = true
+    @retry_at = @clock.call + RETRY_MS.to_i64
+    unless @logged
+      @logged = true
+      @logger.call(WRITE_FAILED)
+    end
+    arm(RETRY_MS) unless @armed || @frozen
+  end
+end

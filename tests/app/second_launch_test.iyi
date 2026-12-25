@@ -1,0 +1,144 @@
+# A second start of goodnet.exe (the test build) against an app that serves inside this
+# test, under a test-only name. The child hands its address over and exits 0 without
+# making a window; a refused address (javascript:) opens nothing but still brings the
+# window up; with a mutex and no window it waits, then exits 3 with no message box.
+# The child's time from start to exit is printed (median of 20 for the plain second
+# start) and checked only against 500 ms. Prints `second launch ok` and exits 0, or the
+# reason and 1.
+
+module tests/app/second_launch_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/process::{Process, Redirect, ChildProcess, ProcessError}
+import std/random::{Random}
+import std/time::{Time}
+import github.com/tuntii/kilim/kilim/win_window::{WinApp}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/app/launch::{LaunchRequest}
+import src/app/placement::{Place}
+import src/app/single_instance::{SingleInstance, Outcome}
+import src/frame/palette::{ThemeChoice}
+
+EXE = "build\\test\\goodnet.exe"
+BUDGET_MS = 500.0
+
+def fail(why : String) : NoReturn
+  puts "second launch FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+# Runs the test build's goodnet.exe with the arguments and the single-instance name,
+# stepping this program's loop meanwhile so the app answers. The exit code and the
+# milliseconds from the start to the exit.
+def run_child(args : Array(String), name : String, extra : Hash(String, String) = {} of String => String) : Tuple(Int32, Float64)
+  env = {"GOODNET_SINGLE" => name} of String => String
+  extra.each { |k, v| env[k] = v }
+  t0 = Time.monotonic
+  r = Process.spawn(EXE, args, input: Redirect::Null, output: Redirect::Null, error: Redirect::Null, env: env)
+  fail("goodnet.exe did not start: #{r.message}") if r.is_a?(ProcessError)
+  until r.ended?
+    WinApp.step
+    fail("the child did not end in 30 s") if (Time.monotonic - t0).total_seconds > 30.0
+    sleep(1)
+  end
+  s = r.wait
+  fail("the wait was cancelled") if s.is_a?(Cancelled)
+  {s.exit_code, (Time.monotonic - t0).total_milliseconds}
+end
+
+def pump(times : Int32 = 4) : Nil
+  times.times do
+    WinApp.step
+    sleep(5)
+  end
+end
+
+def main : Int32
+  dir = File.join(Dir.tempdir, "goodnet-second-#{Random.rand(1_000_000_000)}")
+  Dir.mkdir_p(dir)
+  name = "s#{Process.pid}"
+  app = GoodnetApp.new(File.join(dir, "data"), ThemeChoice::Light, -> { false }, state_path: File.join(dir, "state.json"))
+  app.place_applier = ->(_bw : BrowserWindow, _p : Place) { nil }
+  fronted = [] of Bool
+  app.fronter = ->(_bw : BrowserWindow, front : Bool) { fronted << front; nil }
+  app.restorer = ->(_bw : BrowserWindow) { nil }
+  bw = app.open
+
+  server = SingleInstance.new(name)
+  server.trusted_path = File.join([Dir.current, "build", "test", "goodnet.exe"])
+  expect(server.begin(LaunchRequest.new(nil), false, 100) == Outcome::First, "the test instance was not first")
+  expect(app.serve(server), "the app could not serve")
+
+  # An address.
+  windows = app.window_count
+  tabs = bw.tabs.tabs.size
+  code, ms = run_child(["https://gn.test/second"], name)
+  pump
+  expect(code == 0, "the second start exited #{code}, want 0")
+  expect(app.window_count == windows, "the second start made a window")
+  expect(bw.tabs.tabs.size == tabs + 1 && bw.active_tab.url == "https://gn.test/second", "the tab did not open: #{bw.active_tab.url.inspect}")
+  expect(ms < BUDGET_MS, "the second start took #{ms.round(0)} ms")
+  puts "second start with an address: exit 0, one tab, no window, #{ms.round(0)} ms"
+
+  # A refused address.
+  tabs = bw.tabs.tabs.size
+  calls = fronted.size
+  code, ms = run_child(["javascript:alert(1)"], name)
+  pump
+  expect(code == 0, "a refused address exited #{code}, want 0")
+  expect(bw.tabs.tabs.size == tabs && app.window_count == windows, "a refused address opened something")
+  expect(fronted.size == calls + 1, "a refused address did not bring the window up")
+  puts "refused address: exit 0, nothing opened, window brought up"
+
+  # A restart by Windows while goodnet runs: no tab, no window, the window comes up.
+  tabs = bw.tabs.tabs.size
+  calls = fronted.size
+  code, _ = run_child(["--restart", "https://gn.test/restart"], name)
+  pump
+  expect(code == 0, "a second start with --restart exited #{code}, want 0")
+  expect(bw.tabs.tabs.size == tabs && app.window_count == windows, "a second start with --restart opened something")
+  expect(fronted.size == calls + 1, "a second start with --restart did not bring the window up")
+  puts "second start with --restart: exit 0, nothing opened, window brought up"
+
+  # The time of a plain second start.
+  times = [] of Float64
+  20.times do
+    c, t = run_child([] of String, name)
+    expect(c == 0, "a plain second start exited #{c}")
+    times << t
+  end
+  pump
+  sorted = times.sorted
+  median = (sorted[9] + sorted[10]) / 2.0
+  puts "second start, 20 runs: median #{median.round(1)} ms, fastest #{sorted[0].round(1)}, slowest #{sorted[19].round(1)} (budget 50 ms; checked at #{BUDGET_MS.round(0)})"
+  expect(median < BUDGET_MS, "the median second start took #{median.round(0)} ms")
+
+  # A mutex and no window: the wait, then exit 3 with no box.
+  server.stop
+  held = SingleInstance.new(name + "u")
+  expect(held.begin(LaunchRequest.new(nil), false, 100) == Outcome::First, "the silent instance was not first")
+  code, ms = run_child([] of String, name + "u", {"GOODNET_SINGLE_WAIT" => "300", "GOODNET_SINGLE_QUIET" => "1"})
+  expect(code == 3, "a start with nobody answering exited #{code}, want 3")
+  expect(ms >= 250.0 && ms < 5000.0, "the wait took #{ms.round(0)} ms for 300")
+  held.stop
+  puts "no window: exit 3 after #{ms.round(0)} ms, no box"
+
+  app.live.each { |w| w.window.close }
+  tries = 0
+  while Dir.exists?(dir) && tries < 40
+    Process.run("cmd.exe", ["/c", "rd", "/s", "/q", dir])
+    sleep(250) if Dir.exists?(dir)
+    tries += 1
+  end
+  puts "temp folder left behind: #{dir}" if Dir.exists?(dir)
+  puts "second launch ok"
+  0
+end
+
+exit main

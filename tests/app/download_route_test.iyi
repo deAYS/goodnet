@@ -1,0 +1,272 @@
+# Downloads through goodnet, with the real engine and a local http server (127.0.0.1, no other
+# network; files go to a temporary folder, never the user's Downloads). The engine's own
+# download window stays shut, a download started by typing an address or a link with the
+# download attribute is a row of the app's list with its size and source, and the file is in the
+# folder under the engine's name (five downloads of a.txt: a.txt, a (1).txt, ... a (4).txt).
+# Names the engine cleans (CON.txt, x.., a.txt., a 300-character name, a Unicode name) end as
+# safe names within 259 characters. Every finished file carries ZoneId=3 with HostUrl, and
+# ReferrerUrl for a link; a private window's file carries ZoneId=3 alone and its row is in
+# memory only (the log holds the normal rows and none of the private one). Closing the tab of a
+# download going on keeps the view and the download until it ends. Pause, resume and cancel
+# change the state; retry starts the address again; a file deleted by hand reads exists false;
+# Open never opens a file of a risky type, an agent's file, one that is gone or one with no mark,
+# and only the test's own opener is ever called (Run anyway tells it so). A risky type (.js) is
+# held for the engine's own window, which stays shut until the row waits for it; the engine's
+# check of executables is not run here (the list is checked in risky_types_test).
+# Prints `download route ok` and exits 0, or the reason and 1.
+
+module tests/app/download_route_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import src/app/app::{GoodnetApp}
+import src/app/native::{tick_ms}
+import src/app/browser_window::{BrowserWindow}
+import src/downloads/download_list::{Download, DlState, decode_row}
+import src/frame/choice_card::{ChoiceCard}
+import src/tabs/tab::{Tab}
+import tests/support/download_seams::{read_mark, downloads_live, views_parked, dialog_open?}
+import tests/support/download_server::{DownloadServer, pct}
+import tests/support/page_click::{PageClick}
+import tests/support/private_rig::{Rig}
+import tests/support/record_rig::{HOST, Folders, make_app}
+
+def expect(ok : Bool, what : String) : Nil
+  Rig.expect(ok, what)
+end
+
+START = tick_ms
+
+def lap : String
+  "[#{(tick_ms - START) // 1000} s]"
+end
+
+def attachment(name : String, size : Int32 = 20000) : String
+  "/size/#{size}?h=" + pct("attachment; filename=\"#{name}\"")
+end
+
+def starred(name : String, size : Int32 = 20000) : String
+  "/size/#{size}?h=" + pct("attachment; filename*=UTF-8''" + pct(name))
+end
+
+def finished(bw : BrowserWindow, app : GoodnetApp, count : Int32, what : String) : Download
+  Rig.pump(bw, what, 30000) { app.downloads.size >= count && app.downloads.rows.size >= count && !app.downloads.rows[count - 1].running? }
+  app.downloads.rows[count - 1]
+end
+
+def run(app : GoodnetApp, bw : BrowserWindow, t : Tab, srv : DownloadServer, dl : String, f : Folders) : Nil
+  host = "127.0.0.1:#{srv.port}"
+  page = Rig.page_of(t)
+  # Five downloads of a.txt.
+  5.times do |i|
+    bw.submit(srv.url(attachment("a.txt")))
+    d = finished(bw, app, i + 1, "download #{i + 1} of a.txt")
+    expect(d.state == DlState::Complete && d.total_bytes == 20000 && d.bytes_received == 20000, "download #{i + 1} is #{d.state} #{d.bytes_received}/#{d.total_bytes}")
+  end
+  want = ["a.txt", "a (1).txt", "a (2).txt", "a (3).txt", "a (4).txt"]
+  expect(app.downloads.rows.map { |d| d.filename } == want, "the names are #{app.downloads.rows.map { |d| d.filename }}")
+  app.downloads.rows.each do |d|
+    expect(d.path == File.join(dl, d.filename) && File.exists?(d.path) && File.size(d.path) == 20000, "#{d.path} is not 20000 bytes in the folder")
+    expect(d.source_host == host && !d.private? && !d.agent? && d.marked && d.mime == "application/octet-stream", "row #{d.filename}: host #{d.source_host}, mime #{d.mime}")
+    mark = read_mark(d.path)
+    expect(!mark.nil?, "#{d.filename} has no Zone.Identifier")
+    m = mark.as(String)
+    expect(m.includes?("ZoneId=3") && m.includes?("HostUrl=" + srv.url("/size/20000")) && !m.includes?("ReferrerUrl"), "the mark of #{d.filename} is #{m.inspect}")
+  end
+  expect(!dialog_open?(page) && t.committed == HOST + "start.html" && downloads_live == 0 && views_parked == 0, "the engine's window opened, or the page moved, or a download still counts")
+  puts "#{lap} " + "five downloads of a.txt: a.txt, a (1).txt, a (2).txt, a (3).txt, a (4).txt, each with ZoneId=3 and HostUrl, no engine window, the tab stays on its page"
+
+  # A link with the download attribute, clicked: the page is the referrer.
+  before = app.downloads.size
+  bw.submit(srv.url("/page.html"))
+  Rig.pump(bw, "the link page", 30000) { t.committed == srv.url("/page.html") && !t.loading }
+  PageClick.click_until(bw, t, "left", "the link") { app.downloads.size > before }
+  d = finished(bw, app, before + 1, "the link's download")
+  expect(d.filename == "ref.bin" && d.referrer == srv.url("/page.html") && d.state == DlState::Complete, "the link's row is #{d.filename} from #{d.referrer.inspect}")
+  m = (read_mark(d.path) || "")
+  expect(m.includes?("ZoneId=3") && m.includes?("ReferrerUrl=" + srv.url("/page.html")) && m.includes?("HostUrl=" + srv.url("/size/3000")), "the mark of the link's file is #{m.inspect}")
+  expect(!dialog_open?(page), "the engine's window opened for a link")
+  puts "#{lap} " + "a link with the download attribute is a row from its page, with ReferrerUrl and HostUrl in the mark"
+
+  # Names the engine cleans, and one it keeps.
+  names = ["CON.txt", "x..", "a.txt.", "n" * 300 + ".txt", "ünï😀.txt", "  sp  .txt  ", "..\\..\\up.txt"]
+  names.each do |n|
+    count = app.downloads.size
+    bw.submit(srv.url(starred(n, 100)))
+    r = finished(bw, app, count + 1, "the download named #{n.size} characters")
+    safe = r.state == DlState::Complete && File.exists?(r.path) && r.path.size <= 259 && r.filename.size <= 128 && File.dirname(r.path) == dl && !r.filename.ends_with?(".") && !r.filename.ends_with?(" ") && r.filename.upcase != "CON.TXT" && r.filename.upcase != "CON"
+    expect(safe, "the name #{n.inspect} became #{r.path.inspect} (#{r.state})")
+  end
+  expect(app.downloads.rows.last(7).map { |r| r.filename }.includes?("ünï😀.txt"), "the Unicode name was not kept")
+  expect(app.downloads.rows.any? { |r| r.filename.starts_with?("nnnn") && r.filename.ends_with?(".txt") && r.filename.size <= 128 && r.path.size <= 259 }, "the long name was not shortened")
+  puts "#{lap} " + "CON.txt, x.., a.txt., a 300-character name, a Unicode name, a name with spaces and one with a path: safe names, within 259 characters, in the folder"
+
+  # The plain file the browser shows is not a download.
+  count = app.downloads.size
+  bw.submit(srv.url("/plain.txt"))
+  Rig.pump(bw, "the plain file", 30000) { t.committed == srv.url("/plain.txt") && !t.loading }
+  expect(app.downloads.size == count, "a page the browser shows was a download")
+
+  # A file of a risky type that the engine does not hold: the row says so, and Open does not run it.
+  bw.submit(srv.url(attachment("run.js", 50)))
+  js = finished(bw, app, count + 1, "the .js download")
+  expect(js.risky_type? && js.insecure? && js.held && !js.waiting && js.state == DlState::Complete, "run.js: risky #{js.risky_type?}, insecure #{js.insecure?}, held #{js.held}, waiting #{js.waiting}, #{js.state}")
+  opened = [] of String
+  anyway = [] of Bool
+  app.file_opener = ->(path : String, run : Bool) { opened << path; anyway << run; true }
+  expect(!app.open_download(js.id) && opened.empty?, "Open ran a risky file")
+  expect(app.run_download_anyway(js.id, -1_i64) && opened == [js.path] && anyway == [true], "Run anyway did not go to the opener, or did not say so")
+  plain = app.downloads.rows[0]
+  opened.clear
+  expect(app.open_download(plain.id) && opened == [plain.path] && anyway == [true, false], "Open on a plain file did not go to the opener")
+  shown = [] of String
+  app.folder_shower = ->(path : String) { shown << path; true }
+  expect(app.show_download(plain.id) && shown == [plain.path], "Show in folder did not go to the shower")
+  # A file deleted by hand.
+  File.delete(plain.path)
+  expect(!plain.exists, "a deleted file reads as there")
+  opened.clear
+  expect(!app.open_download(plain.id) && !app.show_download(plain.id) && opened.empty?, "a deleted file was opened")
+  puts "#{lap} " + "a risky type (.js) is flagged and never run by Open, Run anyway is the way; a file deleted by hand reads exists false"
+
+  # Closing the tab of a download going on keeps it, and the view.
+  other = bw.new_tab(HOST + "start.html", true)
+  Rig.pump(bw, "the other tab", 30000) { other.title == "start" && !other.loading }
+  count = app.downloads.size
+  bw.submit(srv.url("/slow?ms=20&n=150"))
+  Rig.pump(bw, "the slow download to start", 30000) { app.downloads.size > count && app.downloads.rows.last.bytes_received > 0 }
+  slow = app.downloads.rows.last
+  expect(slow.running? && app.running_downloads == 1 && other.downloading?, "the slow download is #{slow.state}, running #{app.running_downloads}")
+  bw.close_tab(other.id, false)
+  Rig.pump(bw, "the tab to close", 15000) { bw.tabs.find(other.id).nil? }
+  got = slow.bytes_received
+  Rig.pump(bw, "the download to go on with its tab gone", 15000) { slow.bytes_received > got + 2000 }
+  expect(views_parked == 1 && app.running_downloads == 1, "the view was not kept: #{views_parked} parked, #{app.running_downloads} running")
+  Rig.pump(bw, "the download to end", 30000) { !slow.running? }
+  expect(slow.state == DlState::Complete && File.size(slow.path) == 150_000 && slow.total_bytes == 0, "the slow file is #{slow.state}, #{File.size(slow.path)} bytes")
+  Rig.pump(bw, "the kept view to go", 15000) { views_parked == 0 && downloads_live == 0 }
+  puts "#{lap} " + "the tab of a download going on closes, the view is kept and the download ends with 150000 bytes, then the view goes"
+
+  # Pause, resume, cancel, retry.
+  count = app.downloads.size
+  bw.submit(srv.url("/slow?ms=30&n=400"))
+  Rig.pump(bw, "the second slow download", 30000) { app.downloads.size > count && app.downloads.rows.last.bytes_received > 3000 }
+  run = app.downloads.rows.last
+  expect(app.downloads.pause(run.id), "pause was refused")
+  Rig.pump(bw, "the pause", 15000) { run.state == DlState::Paused }
+  Rig.settle(bw, 300)
+  held_at = run.bytes_received
+  Rig.settle(bw, 600)
+  expect(run.bytes_received == held_at && run.running?, "a paused download went on: #{held_at} to #{run.bytes_received}")
+  expect(app.downloads.resume(run.id), "resume was refused")
+  Rig.pump(bw, "the resume", 15000) { run.state == DlState::InProgress && run.bytes_received > held_at + 2000 }
+  expect(app.downloads.cancel(run.id), "cancel was refused")
+  Rig.pump(bw, "the cancel", 15000) { run.state == DlState::Cancelled }
+  Rig.pump(bw, "the file to go", 5000) { !File.exists?(run.path) && Dir.children(dl).none? { |n| n.includes?(".crdownload") } }
+  expect(run.retryable? && !app.downloads.pause(run.id), "a cancelled download cannot be retried or can be paused")
+  count = app.downloads.size
+  expect(app.downloads.retry(run.id), "retry was refused")
+  Rig.pump(bw, "the retry to start a new row", 30000) { app.downloads.rows.last.id != run.id && app.downloads.rows.last.bytes_received > 0 }
+  again = app.downloads.rows.last
+  expect(again.id != run.id && again.url == run.url && again.running?, "the retry is #{again.state}, same row #{again.id == run.id}")
+  expect(app.downloads.size == count && app.downloads.find(run.id).nil?, "the cancelled row stayed beside the new one: #{app.downloads.size} rows, #{count} before")
+  expect(app.downloads.cancel(again.id), "cancel of the retry was refused")
+  Rig.pump(bw, "the retry's cancel", 15000) { again.state == DlState::Cancelled }
+  puts "#{lap} " + "pause holds the bytes, resume goes on, cancel deletes the file, retry starts a new row from the same address"
+
+  # A server that says a size no file has.
+  count = app.downloads.size
+  bw.submit(srv.url("/drip?say=9000000000000000000&n=20"))
+  Rig.pump(bw, "the download of an endless size", 30000) { app.downloads.size > count && app.downloads.rows.last.bytes_received > 1000 }
+  bw.open_downloads(false)
+  Rig.settle(bw, 600)
+  vast = app.downloads.rows.last
+  expect(vast.total_bytes == 0, "the row believes #{vast.total_bytes} bytes")
+  app.downloads.cancel(vast.id)
+  Rig.pump(bw, "the download of an endless size to end", 20000) { !vast.running? }
+  bw.close_downloads
+  puts "#{lap} " + "a size no file has is not believed, and the popup shows the row"
+
+  # A server that ends the connection early, each time the engine tries again: the row does not wait for ever.
+  count = app.downloads.size
+  bw.submit(srv.url("/lie?say=50000&n=5000"))
+  Rig.pump(bw, "the download that is cut off", 30000) { app.downloads.size > count }
+  cut = app.downloads.rows.last
+  Rig.pump(bw, "the download that is cut off to end", 20000) { !cut.running? }
+  expect(cut.state == DlState::Failed && cut.failure.includes?("connection") && cut.retryable? && !File.exists?(cut.path) && Dir.children(dl).none? { |n| n.includes?(".crdownload") } && app.running_downloads == 0, "the download that was cut off is #{cut.state} (#{cut.failure}), #{app.running_downloads} running")
+  # Cancel ends one at once, though the engine says nothing of it any more.
+  count = app.downloads.size
+  bw.submit(srv.url("/lie?say=40000&n=4000"))
+  Rig.pump(bw, "another that is cut off", 30000) { app.downloads.size > count && app.downloads.rows.last.bytes_received == 4000 }
+  Rig.settle(bw, 1500)
+  cut = app.downloads.rows.last
+  expect(cut.running? && app.downloads.cancel(cut.id), "the cut off download took no cancel, it is #{cut.state}")
+  Rig.settle(bw, 500)
+  expect(cut.state == DlState::Cancelled, "Cancel left the download that was cut off #{cut.state}")
+  puts "#{lap} " + "a download whose connection ends early each time is Failed, says so and can be tried again; Cancel ends it at once"
+
+  # A private window: its file is marked with the zone alone, its row stays in memory.
+  priv = app.open_private(HOST + "start.html")
+  expect(!priv.nil?, "no private window")
+  pw = priv.as(BrowserWindow)
+  Rig.pump(pw, "the private window", 30000) { pw.active_tab.title == "start" && !pw.active_tab.loading && pw.window.visible? }
+  count = app.downloads.size
+  pw.submit(srv.url(attachment("priv-secret.bin", 5000)))
+  Rig.pump(pw, "the private download", 30000) { app.downloads.size > count && !app.downloads.rows.last.running? }
+  pd = app.downloads.rows.last
+  expect(pd.private? && pd.state == DlState::Complete && pd.filename == "priv-secret.bin" && File.exists?(pd.path) && File.dirname(pd.path) == dl, "the private row is #{pd.filename} #{pd.state} private #{pd.private?}")
+  pm = read_mark(pd.path) || ""
+  expect(pm == "[ZoneTransfer]\r\nZoneId=3\r\n", "the private mark is #{pm.inspect}")
+  expect(!app.downloads.shown_in(false).includes?(pd) && app.downloads.shown_in(true).includes?(pd), "a window shows the wrong rows")
+  expect(!dialog_open?(Rig.page_of(pw.active_tab)), "the engine's window opened in the private window")
+  puts "#{lap} " + "a private download is in the folder with ZoneId=3 alone and no address, its row only in the private window's list"
+
+  # The log holds the normal rows and none of the private one.
+  logged = [] of String
+  gone = 0
+  done = false
+  app.store.read_downloads do |stored|
+    stored.each do |s|
+      if pair = decode_row(s)
+        pair[1] ? (gone += 1) : (logged << pair[0].filename)
+      end
+    end
+    done = true
+    nil
+  end
+  Rig.pump(bw, "the stored rows", 10000) { done }
+  expect(logged.includes?("a (4).txt") && logged.includes?("ref.bin") && logged.includes?("run.js") && logged.none? { |n| n.includes?("priv-secret") }, "the log holds #{logged}")
+  expect(logged.size == app.downloads.rows.count { |r| !r.private? && !r.agent? }, "the log holds #{logged.size} rows, the list #{app.downloads.rows.count { |r| !r.private? }} normal ones")
+  expect(gone == 1, "the log says of #{gone} rows that they are off the list: the one whose place its retry took is")
+  puts "#{lap} " + "the log holds the normal rows, flushed, and none of the private one"
+
+  # The private window closes: its row goes with it.
+  pw.close_window
+  Rig.pump(bw, "the private row to go with its window", 30000) { app.downloads.rows.none? { |r| r.private? } }
+  puts "#{lap} " + "the private row is gone with the last private window"
+end
+
+def main : Int32
+  Rig.name = "download_route"
+  f = Folders.new("dlroute")
+  dl = File.join(f.root, "downloads")
+  Dir.mkdir_p(dl)
+  f.page("start.html", "<!doctype html><title>start</title>")
+  app = make_app(f, "", dl)
+  bw = app.open(HOST + "start.html")
+  t = bw.active_tab
+  Rig.pump(bw, "the first page", 60000) { !t.page.nil? && !t.loading && t.last_nav_ok == true && app.store.open? && app.downloads.size == 0 }
+  srv = DownloadServer.new
+  group do |g|
+    srv.start(g)
+    run(app, bw, t, srv, dl, f)
+    srv.stop
+  end
+  app.quit
+  Rig.pump(bw, "the window to close", 30000) { bw.window.closed? }
+  Rig.remove(f.root)
+  puts "download route ok"
+  0
+end
+
+exit main

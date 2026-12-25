@@ -1,0 +1,302 @@
+# The pages the user has marked to be told what is new on them ("Tell me what is new here"), in page_news.json of the data folder.
+# Each has its address without what does not say which page it is (news_key), the day it was marked, the day it was last looked
+# at, and what the script in the page made of it: hashes of its texts, never the texts (native/wvshim/news_script.h; only that
+# script reads them, but for the days in it).
+#
+# One that nobody looked at for UNSEEN_MS goes, and with more than PAGES_MOST the one longest not looked at. "Clear browsing data"
+# takes with the history those marked in its time, and of the others what tells of a visit in it: they stay marked, and begin anew.
+# A page taken out of the history takes its mark along. Private windows have none of it.
+
+module src/store/page_news
+
+import std/file::{File}
+import std/json::{JSON, Any}
+import std/regex::{Regex}
+import src/nav/clean_link::{clean_link}
+import src/nav/url_parts::{split_url}
+import src/settings/file_swap::{FileSwap}
+import src/store/hidden_parts::{hide_site}
+
+pub PAGES_MOST = 200
+pub UNSEEN_MS = 365_i64 * 86_400_000_i64
+pub SAVE_MS = 1500
+# The most that is kept of one page, in bytes. The script keeps to less: 700 marks of 17 letters and 4000 of 4.
+pub KEPT_MOST = 60_000
+# A visit is noted once an hour, so a page that is only looked at does not have the file written each time.
+SEEN_STEP_MS = 3_600_000_i64
+
+# The number of a page in a thread or a list, in the path; as PAGE in news_script.h.
+PAGE_IN_PATH = Regex.new("[/-](?:page|pages|seite|pagina|sayfa|strona|pag)[-_/]?\\d{1,6}([/.]|$)", Regex::Options::IGNORE_CASE)
+# A place in a thread that the address follows as one reads: /t/<name>/<number>/<place>.
+PLACE_IN_THREAD = Regex.new("^(.*/t/[^/]+/\\d+)/\\d+$")
+FIRST_FILE = Regex.new("/(?:index|default)\\.(?:html?|php|aspx?|jsp)$", Regex::Options::IGNORE_CASE)
+SESSION_IN_PATH = Regex.new(";jsessionid=[^/?#]*", Regex::Options::IGNORE_CASE)
+PAGE_ASKS = ["page", "pg", "paged", "pagenum", "pageno", "page_no", "seite", "pagina", "sayfa", "strona", "cpage", "start", "st", "offset"]
+# What says how a page is shown, or who came to it from where, and not which page it is.
+VIEW_ASKS = ["sid", "phpsessid", "jsessionid", "sessionid", "hilit", "highlight", "ref", "referrer", "referer", "source", "sort", "order", "sortby", "orderby", "dir",
+             "unread", "nocache", "cache", "amp", "_", "ts", "timestamp", "theme"]
+
+# What an address is known by here: its site and path, and of its query what says which page it is; the pages of one thread are one.
+# nil for an address that is none of the web.
+pub def news_key(url : String) : String?
+  site = hide_site(url)
+  return nil if site.nil?
+  rest = clean_link(url)
+  mark = rest.byte_index("#", 0)
+  # The part after "#" is a place in the page, but in an app whose addresses are there.
+  route = mark ? rest[mark, rest.bytesize - mark] : ""
+  route = "" unless route.starts_with?("#/") || route.starts_with?("#!")
+  rest = rest[0, mark] if mark
+  start = rest.byte_index("://", 0)
+  return nil if start.nil?
+  slash = rest.byte_index("/", start + 3)
+  ask = rest.byte_index("?", start + 3)
+  stop = ask || rest.bytesize
+  path = slash && slash < stop ? rest[slash, stop - slash] : ""
+  path = path.gsub(SESSION_IN_PATH, "").gsub(FIRST_FILE, "/").gsub(PAGE_IN_PATH) { |_s, m| m[1] }
+  if m = PLACE_IN_THREAD.match(path)
+    path = m[1]
+  end
+  while path.ends_with?("/")
+    path = path[0, path.bytesize - 1]
+  end
+  asks = [] of String
+  if ask
+    rest[ask + 1, rest.bytesize - ask - 1].split('&').each do |part|
+      two = part.split('=')
+      name = two[0].downcase
+      next if name.empty? || VIEW_ASKS.includes?(name)
+      next if PAGE_ASKS.includes?(name) && two.size == 2 && !two[1].to_u64?.nil?
+      asks << part
+    end
+  end
+  asks.sort_in_place
+  key = site + path
+  key += "?" + asks.join("&") unless asks.empty?
+  key + route
+end
+
+pub class MarkedPage
+  getter key : String
+  getter made : Int64
+  property seen : Int64
+  # A JSON object as the script gave it; "" for a page whose marks are gone: it is marked anew when it is looked at next.
+  property kept : String
+
+  def initialize(@key : String, @made : Int64, @seen : Int64, @kept : String)
+  end
+end
+
+pub class PageNews
+  @pages : Hash(String, MarkedPage) = {} of String => MarkedPage
+  @path : String
+  @later : Proc(Int32, Proc(Nil), Nil)
+  # The time, which tests set.
+  property clock : Proc(Int64)
+  @dirty : Bool = false
+  @waits : Bool = false
+  # A file that is there and could not be read is not written over.
+  @locked : Bool = false
+  # Told the key of a page that is marked or no longer is, "" for any of them.
+  @on_change : Proc(String, Nil)? = nil
+  # The time that was cleared last: the script of a page that was open then may still tell of a visit in it.
+  @gone_from : Int64 = 0_i64
+  @gone_till : Int64 = -1_i64
+
+  # path "" keeps them in memory only.
+  def initialize(@path : String, @later : Proc(Int32, Proc(Nil), Nil), @clock : Proc(Int64))
+    load unless @path.empty?
+  end
+
+  pub def on_change(&fn : String -> Nil) : Nil
+    @on_change = fn
+  end
+
+  pub def now : Int64
+    @clock.call
+  end
+
+  pub def size : Int32
+    @pages.size
+  end
+
+  # The marked page an address is of, nil when it is none.
+  pub def of(url : String) : MarkedPage?
+    key = news_key(url)
+    key ? @pages[key]? : nil
+  end
+
+  pub def by_key(key : String) : MarkedPage?
+    @pages[key]?
+  end
+
+  # Marks the page of an address. Nil for one that cannot be.
+  pub def mark(url : String) : MarkedPage?
+    key = news_key(url)
+    return nil if key.nil?
+    now = @clock.call
+    p = @pages[key]?
+    return p if p
+    p = MarkedPage.new(key, now, now, "")
+    @pages[key] = p
+    trim(now)
+    changed(key)
+    p
+  end
+
+  # Brings one back that was taken off (an Undo of that).
+  pub def put(p : MarkedPage) : Nil
+    @pages[p.key] = p
+    trim(@clock.call)
+    changed(p.key)
+  end
+
+  pub def stop(key : String) : MarkedPage?
+    p = @pages.delete(key)
+    changed(key) if p
+    p
+  end
+
+  # What the script gives to be kept, {…}; nothing for a page that is no longer marked.
+  pub def keep(key : String, text : String) : Nil
+    p = @pages[key]?
+    return if p.nil? || text == p.kept || text.bytesize > KEPT_MOST
+    doc = JSON.parse?(text)
+    return if doc.nil? || doc.as_h?.nil?
+    return if days_in(text).any? { |at| at >= @gone_from && at <= @gone_till }
+    p.kept = text
+    p.seen = @clock.call
+    save_soon
+  end
+
+  # Somebody looks at it.
+  pub def looked_at(key : String) : Nil
+    p = @pages[key]?
+    now = @clock.call
+    return if p.nil? || (now - p.seen).abs < SEEN_STEP_MS
+    p.seen = now
+    save_soon
+  end
+
+  # The page went out of the history.
+  pub def forget(url : String) : Nil
+    key = news_key(url)
+    stop(key) if key
+  end
+
+  # Forgets those marked from from_ms to to_ms, and of the others what tells of a visit then.
+  pub def clear(from_ms : Int64, to_ms : Int64) : Nil
+    return if @pages.empty?
+    before = @clock.call - 1_i64
+    @gone_from = from_ms
+    @gone_till = to_ms < before ? to_ms : before
+    inside = ->(at : Int64) { at >= from_ms && at <= to_ms }
+    @pages.keys.each do |key|
+      p = @pages[key]
+      if inside.call(p.made)
+        @pages.delete(key)
+      elsif inside.call(p.seen) || days_in(p.kept).any? { |at| inside.call(at) }
+        p.kept = ""
+        p.seen = p.made
+      end
+    end
+    changed("")
+    save
+  end
+
+  # The days in what the script made: since when, the page's, and the last visit.
+  def days_in(kept : String) : Array(Int64)
+    days = [] of Int64
+    doc = kept.empty? ? nil : JSON.parse?(kept)
+    h = doc ? doc.as_h? : nil
+    return days if h.nil?
+    ["at", "load", "last"].each do |name|
+      n = number(h, name)
+      days << n if n
+    end
+    days
+  end
+
+  def changed(key : String) : Nil
+    save_soon
+    if f = @on_change
+      f.call(key)
+    end
+  end
+
+  def trim(now : Int64) : Nil
+    @pages.keys.each { |k| @pages.delete(k) if now - @pages[k].seen > UNSEEN_MS }
+    while @pages.size > PAGES_MOST
+      @pages.delete(@pages.keys.min_by { |k| @pages[k].seen })
+    end
+  end
+
+  def save_soon : Nil
+    @dirty = true
+    return if @waits
+    @waits = true
+    @later.call(SAVE_MS, -> { @waits = false; save; nil })
+  end
+
+  # Writes what changed, at once.
+  pub def save : Nil
+    return if !@dirty || @path.empty? || @locked
+    @dirty = false
+    tmp = @path + ".tmp"
+    # A write that fails is tried again with the next change.
+    if File.write?(tmp, to_json).nil?
+      @dirty = true unless FileSwap.replace(tmp, @path)
+    else
+      @dirty = true
+    end
+  end
+
+  def load : Nil
+    text = FileSwap.read_text(@path)
+    unless text.is_a?(String)
+      @locked = !File.info?(@path).nil?
+      return
+    end
+    doc = JSON.parse?(text)
+    root = doc ? doc.as_h? : nil
+    listed = root ? root["pages"]? : nil
+    list = listed ? listed.as_a? : nil
+    return if list.nil?
+    now = @clock.call
+    list.each do |one|
+      h = one.as_h?
+      next if h.nil?
+      k = h["key"]?
+      key = k ? k.as_s? : nil
+      made = number(h, "made")
+      seen = number(h, "seen")
+      next if key.nil? || made.nil? || seen.nil? || news_key("https://#{key}") != key
+      kept = h["kept"]?
+      kept_text = kept && kept.as_h? ? kept.to_json : ""
+      kept_text = "" if kept_text.bytesize > KEPT_MOST
+      # A clock that was ahead does not make one stay for ever.
+      @pages[key] = MarkedPage.new(key, made > now ? now : made, seen > now ? now : seen, kept_text)
+    end
+    trim(now)
+  end
+
+  def number(h : Hash(String, Any), name : String) : Int64?
+    v = h[name]?
+    v ? v.as_i64? : nil
+  end
+
+  def to_json : String
+    String.build do |b|
+      b << "{\"pages\":["
+      first = true
+      @pages.each do |key, p|
+        b << ',' unless first
+        first = false
+        b << "\n{\"key\":" << Any.new(key).to_json << ",\"made\":" << p.made << ",\"seen\":" << p.seen
+        b << ",\"kept\":" << p.kept unless p.kept.empty?
+        b << '}'
+      end
+      b << "]}\n"
+    end
+  end
+end

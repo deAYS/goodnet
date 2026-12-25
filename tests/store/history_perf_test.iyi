@@ -1,0 +1,146 @@
+# The speed and size of the history log with 100,000 addresses: the file with 300,000 visits
+# and 20,000 downloads under 40 MB; the open with 300,000 and with 500,000 visits, in its parts;
+# 1,000 prefix queries (p50, p95, p99); the memory the store holds and the process's private
+# bytes; one visit's write; one compaction of 500,000 visits. Times and memory are printed next
+# to their budgets; each is asserted only at 10 times its budget. Prints `history perf ok` and
+# exits 0, or the reason and 1.
+
+module tests/store/history_perf_test
+
+import std/file::{File}
+import std/time::{Time}
+import github.com/tuntii/kilim/kilim/win_window::{WinApp}
+import src/store/history_store::{HistoryStore, HistoryRow, QueryMode, Transition}
+import tests/support/store_seams::{test_clock}
+import tests/support/session_rig::{remove_folder}
+import tests/support/store_rig::{NOW, expect, wait, open_in, seeded}
+
+MB = 1_048_576_i64
+
+SYLLABLES = ["ka", "to", "mi", "ra", "ne", "lo", "su", "vi", "pa", "de", "ho", "zu", "fe", "ti", "mo", "ga", "bi", "ru", "sa", "no", "le", "da", "ku", "pi", "we", "jo", "ni", "ba", "re", "xo"]
+
+def open_at(dir : String) : HistoryStore
+  test_clock(NOW)
+  store = HistoryStore.new(dir)
+  store.clock = -> { NOW }
+  open_in(store)
+  store
+end
+
+def percentile(sorted : Array(Float64), p : Int32) : Float64
+  sorted[((sorted.size - 1) * p) // 100]
+end
+
+def elapsed_ms(t0 : Time::Span) : Float64
+  (Time.monotonic - t0).total_milliseconds
+end
+
+# Waits without sleeping, so a short time is not made longer by the timer.
+def spin(ms : Int32 = 20000, &cond : -> Bool) : Bool
+  t0 = Time.monotonic
+  until cond.call
+    return false if elapsed_ms(t0) > ms.to_f
+    WinApp.step
+  end
+  true
+end
+
+def prefixes(n : Int32) : Array(String)
+  list = [] of String
+  state = 31337_u32
+  n.times do
+    word = ""
+    3.times do
+      state = state &* 1664525_u32 &+ 1013904223_u32
+      word += SYLLABLES[((state >> 8) % 30_u32).to_i32]
+    end
+    state = state &* 1664525_u32 &+ 1013904223_u32
+    len = 1 + ((state >> 8) % 6_u32).to_i32
+    list << word[0, len]
+  end
+  list
+end
+
+def budget(what : String, value : Float64, limit : Float64, unit : String) : Nil
+  verdict = value < limit ? "met" : "NOT met"
+  puts "budget #{what}: #{value.round(1)} #{unit} against #{limit.round(0)} #{unit}, #{verdict}"
+end
+
+def check_size_and_open(visits : Int32) : String
+  dir = seeded("perf-#{visits}", 100_000, visits, 20_000)
+  size = File.size(File.join(dir, "history.log"))
+  puts "file with #{visits} visits: #{(size * 10 // MB) / 10.0} MB"
+  expect(visits != 300_000 || size < 40 * MB, "the file is #{size} bytes")
+  budget("file (#{visits} visits)", size.to_f / MB.to_f, 40.0, "MB") if visits == 300_000
+  mem0 = HistoryStore.new("").stats.private_bytes
+  t0 = Time.monotonic
+  store = open_at(dir)
+  total = elapsed_ms(t0)
+  s = store.stats
+  expect(s.urls == 100_000 && s.visits == visits && s.downloads == 20_000, "the store has #{s.urls}, #{s.visits}, #{s.downloads}")
+  mem = (s.private_bytes - mem0) // MB
+  own = s.store_bytes.to_f / MB.to_f
+  puts "open with #{visits} visits: #{s.open_us // 1000} ms on the worker (read #{s.read_us // 1000} ms, replay #{s.replay_us // 1000} ms, table #{s.table_us // 1000} ms, index #{s.index_us // 1000} ms; #{total.round(0)} ms until the event)"
+  puts "memory with #{visits} visits: the store holds #{own.round(1)} MB, private bytes +#{mem} MB"
+  budget("open (#{visits} visits)", s.open_us / 1000.0, 100.0, "ms")
+  budget("memory (#{visits} visits, the store's own)", own, 30.0, "MB")
+  budget("memory (#{visits} visits, private bytes)", mem.to_f, 30.0, "MB")
+  expect(s.open_us < 1_000_000, "the open took #{s.open_us // 1000} ms")
+  expect(mem < 300 && own < 300.0, "the store takes #{mem} MB of private bytes, #{own} MB of its own")
+  store.close
+  dir
+end
+
+def check_queries(dir : String) : Nil
+  store = open_at(dir)
+  times = [] of Float64
+  hits = 0
+  prefixes(1000).each do |text|
+    calls = 0
+    rows = 0
+    t0 = Time.monotonic
+    store.query(text, QueryMode::Suggest, [] of String) { |_id, r, _e| calls += 1; rows = r.size; nil }
+    spin { calls > 0 }
+    times << elapsed_ms(t0)
+    hits += 1 if rows > 0
+  end
+  sorted = times.sorted
+  p95 = percentile(sorted, 95)
+  puts "1000 prefixes of 1 to 6 characters (#{hits} with rows): p50 #{percentile(sorted, 50).round(3)} ms, p95 #{p95.round(3)} ms, p99 #{percentile(sorted, 99).round(3)} ms"
+  budget("query p95", p95, 5.0, "ms")
+  expect(p95 < 50.0, "a prefix query took #{p95} ms at p95")
+
+  writes = [] of Float64
+  1000.times do |i|
+    before = store.stats.visits
+    t0 = Time.monotonic
+    store.visit("https://perf.test/p#{i % 50}", "Perf", NOW + i.to_i64 * 1000_i64, Transition::Link)
+    spin { store.stats.visits > before }
+    writes << elapsed_ms(t0)
+  end
+  w = writes.sorted
+  puts "one visit written: p50 #{percentile(w, 50).round(3)} ms, p95 #{percentile(w, 95).round(3)} ms, max #{w.last.round(3)} ms"
+  expect(percentile(w, 95) < 10.0, "a visit took #{percentile(w, 95)} ms at p95")
+  store.close
+end
+
+def check_compaction(dir : String) : Nil
+  store = open_at(dir)
+  done = [] of Bool
+  t0 = Time.monotonic
+  store.compact(0_i64, 0_i64, 0_i64, false, false, false, 0) { |ok| done << ok; nil }
+  expect(spin { !done.empty? } && done[0], "the compaction did not finish")
+  total = elapsed_ms(t0)
+  puts "one compaction of #{store.stats.visits} visits: #{total.round(0)} ms (#{store.stats.compaction_us // 1000} ms in the store)"
+  expect(total < 1000.0, "the compaction took #{total} ms")
+  store.close
+end
+
+dir = check_size_and_open(300_000)
+remove_folder(dir)
+dir = check_size_and_open(500_000)
+check_queries(dir)
+check_compaction(dir)
+remove_folder(dir)
+test_clock(0_i64)
+puts "history perf ok"

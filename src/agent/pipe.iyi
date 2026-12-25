@@ -1,0 +1,870 @@
+# The local pipe agent access runs on. The server is goodnet's: a few instances of one
+# per-user named pipe that only the current user can open (no remote clients, no lower
+# integrity level), driven by manual-reset events the app's loop waits on, so the UI
+# thread never blocks on it; what is written to a client is queued. The client is what
+# `goodnet.exe --mcp` uses: it checks that the server belongs to the same user before
+# sending anything. Lines are text ending in a newline.
+
+@[Unsafe("named pipes with overlapped I/O, process tokens and security descriptors (kernel32, advapi32)")]
+module src/agent/pipe
+
+import std/env::{ENV}
+import std/int
+import std/process::{Process}
+
+# Functions the prelude declares as well keep its exact signatures (Int32 for DWORD,
+# Int32* out parameters).
+@[Link("kernel32")]
+lib LibPipe
+  fun CreateFileW(name : UInt16*, access : Int32, share : Int32, security : Void*, disposition : Int32, flags : Int32, template : Void*) : Void*
+  fun ReadFile(handle : Void*, buffer : Void*, number_of_bytes_to_read : Int32, number_of_bytes_read : Int32*, overlapped : Void*) : Int32
+  fun WriteFile(handle : Void*, buffer : Void*, number_of_bytes_to_write : Int32, number_of_bytes_written : Int32*, overlapped : Void*) : Int32
+  fun CloseHandle(handle : Void*) : Int32
+  fun CreateEventW(lp_event_attributes : Void*, b_manual_reset : Int32, b_initial_state : Int32, lp_name : UInt16*) : Void*
+  fun SetEvent(h_event : Void*) : Int32
+  fun WaitForSingleObject(h_handle : Void*, dw_milliseconds : Int32) : Int32
+  fun GetLastError : Int32
+  fun GetCurrentProcess : Void*
+  fun ConnectNamedPipe(h_named_pipe : Void*, lp_overlapped : Void*) : Int32
+  fun CancelIoEx(h_file : Void*, lp_overlapped : Void*) : Int32
+  fun GetFileType(h_file : Void*) : Int32
+  fun GetStdHandle(n_std_handle : Int32) : Void*
+  fun CreateNamedPipeW(name : UInt16*, open_mode : Int32, pipe_mode : Int32, max_instances : Int32, out_size : Int32, in_size : Int32, timeout : Int32, security : Void*) : Void*
+  fun DisconnectNamedPipe(pipe : Void*) : Int32
+  fun GetOverlappedResult(file : Void*, overlapped : Void*, transferred : Int32*, wait : Int32) : Int32
+  fun ResetEvent(event : Void*) : Int32
+  fun GetNamedPipeServerProcessId(pipe : Void*, pid : UInt32*) : Int32
+  fun GetNamedPipeClientProcessId(pipe : Void*, pid : UInt32*) : Int32
+  fun OpenProcess(access : UInt32, inherit : Int32, pid : UInt32) : Void*
+  fun LocalFree(mem : Void*) : Void*
+  fun ExitProcess(exit_code : Int32) : NoReturn
+  fun WaitNamedPipeW(name : UInt16*, ms : UInt32) : Int32
+  fun ProcessIdToSessionId(pid : UInt32, session : UInt32*) : Int32
+  fun GetCurrentProcessId : Int32
+  fun QueryFullProcessImageNameW(process : Void*, flags : Int32, name : UInt16*, size : Int32*) : Int32
+  fun GetLongPathNameW(path : UInt16*, dest : UInt16*, size : UInt32) : UInt32
+  fun GetTickCount64 : UInt64
+  fun CreateWaitableTimerExW(attrs : Void*, name : UInt16*, flags : Int32, access : Int32) : Void*
+  fun SetWaitableTimer(timer : Void*, due : Int64*, period : Int32, fn : Void*, arg : Void*, resume : Int32) : Int32
+  fun CancelWaitableTimer(timer : Void*) : Int32
+end
+
+@[Link("advapi32")]
+lib LibSec
+  fun OpenProcessToken(process : Void*, access : UInt32, token : Void**) : Int32
+  fun GetTokenInformation(token : Void*, klass : Int32, info : Void*, len : UInt32, ret : UInt32*) : Int32
+  fun ConvertSidToStringSidW(sid : Void*, out : UInt16**) : Int32
+  fun ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl : UInt16*, rev : UInt32, psd : Void**, size : UInt32*) : Int32
+  fun EqualSid(a : Void*, b : Void*) : Int32
+end
+
+PIPE_ACCESS_DUPLEX            = 3
+FILE_FLAG_OVERLAPPED          = 0x40000000
+FILE_FLAG_FIRST_PIPE_INSTANCE = 0x00080000
+PIPE_REJECT_REMOTE_CLIENTS    = 8
+SECURITY_SQOS_PRESENT         = 0x00100000
+SECURITY_IDENTIFICATION       = 0x00010000
+ERROR_IO_PENDING              = 997
+ERROR_PIPE_CONNECTED          = 535
+ERROR_IO_INCOMPLETE           = 996
+ERROR_NO_DATA                 = 232
+pub ERROR_FILE_NOT_FOUND      = 2
+pub ERROR_ACCESS_DENIED       = 5
+pub ERROR_PIPE_BUSY           = 231
+INVALID_HANDLE                = 0xFFFFFFFFFFFFFFFF_u64
+
+# How many instances the server keeps, so as many clients can be connected at once.
+pub PIPE_INSTANCES = 4
+# What one client may send as one line (the same as the biggest message goodnet reads),
+# and what may wait unsent to one.
+pub MAX_LINE_BYTES = 4_194_304
+pub MAX_QUEUED_BYTES = 67_108_864
+# A client that has sent no line in this long (milliseconds), and one that has sent
+# nothing at all in this long once it has, are disconnected.
+pub HELLO_MS = 5_000
+pub IDLE_MS = 600_000
+# How often the connections are looked at while any is open.
+SWEEP_MS = 1000
+# How long a new server waits for the name of a pipe that was only just closed.
+pub OPEN_RETRY_MS = 1000
+BUFFER_BYTES = 65536
+
+pub def wide(s : String) : Array(UInt16)
+  a = [] of UInt16
+  s.each_char { |c| a << c.ord.to_u16 }
+  a << 0_u16
+  a
+end
+
+def from_wide(p : UInt16*) : String
+  String.build do |b|
+    i = 0
+    while p[i] != 0_u16
+      b << p[i].to_i32.chr
+      i += 1
+    end
+  end
+end
+
+def zero(p : UInt8*, n : Int32) : Nil
+  i = 0
+  while i < n
+    p[i] = 0_u8
+    i += 1
+  end
+end
+
+# OVERLAPPED is 32 bytes on x64; hEvent is at offset 24.
+def new_overlapped(event : Void*) : UInt8*
+  p = Pointer(UInt8).malloc(32_u64)
+  zero(p, 32)
+  (p + 24).as(Void**).value = event
+  p
+end
+
+def reset_overlapped(p : UInt8*, event : Void*) : Nil
+  zero(p, 32)
+  (p + 24).as(Void**).value = event
+  LibPipe.ResetEvent(event)
+  nil
+end
+
+def new_event : Void*
+  LibPipe.CreateEventW(Pointer(Void).new(0_u64), 1, 0, Pointer(UInt16).new(0_u64))
+end
+
+def signaled?(event : Void*) : Bool
+  LibPipe.WaitForSingleObject(event, 0) == 0
+end
+
+# The SID of the user a process runs as, as text; nil when Windows does not say. The
+# buffer for the token's data stays inside (the memory is the collector's).
+def user_sid_of(process : Void*) : String?
+  tok = Pointer(Void).new(0_u64)
+  return nil if LibSec.OpenProcessToken(process, 8_u32, pointerof(tok)) == 0
+  need = 0_u32
+  LibSec.GetTokenInformation(tok, 1, Pointer(Void).new(0_u64), 0_u32, pointerof(need))
+  if need == 0_u32
+    LibPipe.CloseHandle(tok)
+    return nil
+  end
+  buf = Pointer(UInt8).malloc(need.to_u64 + 16_u64)
+  ok = LibSec.GetTokenInformation(tok, 1, buf.as(Void*), need, pointerof(need))
+  LibPipe.CloseHandle(tok)
+  return nil if ok == 0
+  sid = buf.as(Void**).value
+  w = Pointer(UInt16).new(0_u64)
+  return nil if LibSec.ConvertSidToStringSidW(sid, pointerof(w)) == 0
+  text = from_wide(w)
+  LibPipe.LocalFree(w.as(Void*))
+  text
+end
+
+# The SID of the user this process runs as, as text; "" when Windows does not say.
+pub def my_sid : String
+  user_sid_of(LibPipe.GetCurrentProcess) || ""
+end
+
+# The Windows session (the logon session of the desktop) a process runs in; -1 when
+# Windows does not say.
+pub def session_id_of(pid : UInt32) : Int32
+  id = 0_u32
+  return -1 if LibPipe.ProcessIdToSessionId(pid, pointerof(id)) == 0
+  id.to_i32
+end
+
+pub def my_session : Int32
+  session_id_of(LibPipe.GetCurrentProcessId.to_u32)
+end
+
+# The path of the program a process runs; "" when Windows does not say.
+def image_of(process : Void*) : String
+  buf = Pointer(UInt16).malloc(2049_u64)
+  size = 2048
+  return "" if LibPipe.QueryFullProcessImageNameW(process, 0, buf, pointerof(size)) == 0
+  buf[size] = 0_u16
+  from_wide(buf)
+end
+
+# A path made comparable: long names instead of 8.3 ones, one kind of slash, no
+# extended-path prefix, lower case.
+pub def resolved(path : String) : String
+  p = path
+  w = wide(p)
+  longer = Pointer(UInt16).malloc(2049_u64)
+  n = LibPipe.GetLongPathNameW(w.to_unsafe, longer, 2048_u32)
+  if n > 0_u32 && n < 2048_u32
+    longer[n.to_i32] = 0_u16
+    p = from_wide(longer)
+  end
+  flat = String.build do |b|
+    p.each_char { |c| b << (c == '/' ? '\\' : c) }
+  end
+  prefix = "\\\\?\\"
+  flat = flat[4, flat.bytesize - 4] if flat.starts_with?(prefix)
+  flat.downcase
+end
+
+pub def same_image?(a : String, b : String) : Bool
+  !a.empty? && resolved(a) == resolved(b)
+end
+
+pub def last_error : Int32
+  LibPipe.GetLastError
+end
+
+# Whether this is the test mode: only a program built for tests (build.ps1 -Test passes the
+# compile-time flag goodnet_test) that also runs quiet (KILIM_QUIET=1). The test seams of agent
+# access, the variables GOODNET_MCP_PIPE and GOODNET_MCP_NO_START, the relaxed check of the
+# program serving the pipe and the harmless `ping` tool, exist only in such a program. A
+# goodnet built normally has none of them in its code, so nothing a client puts in the
+# environment of `goodnet.exe --mcp` can point it at another pipe or at a server of another
+# program.
+pub def test_mode? : Bool
+  {% if flag?(:goodnet_test) %}
+    ENV["KILIM_QUIET"]? == "1"
+  {% else %}
+    false
+  {% end %}
+end
+
+# The pipe's name for a user in a Windows session: the SID makes it per user and the
+# session per desktop, so a goodnet in one session is not reached from another.
+# GOODNET_MCP_PIPE replaces it in the test mode (tests must not meet the pipe of a goodnet
+# that is running).
+pub def pipe_name(sid : String = my_sid, session : Int32 = my_session) : String
+  if test_mode?
+    if over = ENV["GOODNET_MCP_PIPE"]?
+      return over unless over.empty?
+    end
+  end
+  "goodnet-mcp-#{sid}-#{session}"
+end
+
+pub def pipe_path(name : String) : String
+  "\\\\.\\pipe\\" + name
+end
+
+pub MEDIUM = 0x2000_u32
+pub HIGH   = 0x3000_u32
+SYSTEM = 0x4000_u32
+TOKEN_INTEGRITY = 25
+
+# The integrity level this process runs at: MEDIUM for a normal program, HIGH for one run as
+# administrator. SYSTEM, which keeps everybody else out, when Windows does not say.
+pub def my_integrity : UInt32
+  tok = Pointer(Void).new(0_u64)
+  return SYSTEM if LibSec.OpenProcessToken(LibPipe.GetCurrentProcess, 8_u32, pointerof(tok)) == 0
+  need = 0_u32
+  # A TOKEN_MANDATORY_LABEL with its SID, which is far smaller than this.
+  buf = Pointer(UInt8).malloc(256_u64)
+  ok = LibSec.GetTokenInformation(tok, TOKEN_INTEGRITY, buf.as(Void*), 256_u32, pointerof(need))
+  LibPipe.CloseHandle(tok)
+  return SYSTEM if ok == 0
+  sid = buf.as(Pointer(UInt8)*).value
+  # The level is the last of the SID's numbers; how many it has is in its second byte.
+  (sid + 8 + 4 * (sid[1].to_i32 - 1)).as(UInt32*).value
+end
+
+# Only this user, and an integrity label at goodnet's own level (medium at least) that blocks
+# writing, reading and executing from below: a sandboxed program is refused, and so is a normal
+# one while goodnet runs as administrator, as it would have a browser with more rights than its
+# own do things for it.
+pub def pipe_sddl(sid : String, level : UInt32 = my_integrity) : String
+  label = level >= SYSTEM ? "SI" : level >= HIGH ? "HI" : "ME"
+  "D:P(A;;GA;;;#{sid})S:(ML;;NWNRNX;;;#{label})"
+end
+
+# One instance of the server pipe and what it is doing: waiting for a client (the
+# connect is pending), or connected with a read pending and possibly a write.
+class Slot
+  property pipe : Void*
+  property ev : Void*
+  property wev : Void*
+  property ov : UInt8*
+  property wov : UInt8*
+  property buf : UInt8*
+  property listening : Bool = true
+  property writing : Bool = false
+  # The connect or the read is in flight: the system still holds the buffers.
+  property pending : Bool = false
+  # The connection this instance carries; 0 while it waits for a client.
+  property conn : Int32 = 0
+  # When (the server's clock) the client connected and last sent anything, whether it
+  # has sent a line, and whether a line over the cap is being skipped up to its end.
+  property since : Int64 = 0_i64
+  property last : Int64 = 0_i64
+  property hello : Bool = false
+  property skipping : Bool = false
+  property acc : Array(UInt8) = [] of UInt8
+  property queue : Array(String) = [] of String
+  property queued : Int32 = 0
+  # The text being written now, kept alive until the write ends.
+  property sending : String = ""
+
+  def initialize(@pipe : Void*)
+    @ev = new_event
+    @wev = new_event
+    @ov = new_overlapped(@ev)
+    @wov = new_overlapped(@wev)
+    @buf = Pointer(UInt8).malloc(BUFFER_BYTES.to_u64)
+  end
+end
+
+# The server: PIPE_INSTANCES instances of one pipe. The owner has the loop watch
+# `handles` and call `service` when one is signaled.
+pub class PipeServer
+  @slots : Array(Slot)
+  @security : Void*
+  @on_line : Proc(Int32, String, Nil)
+  @on_connect : Proc(Int32, Nil)?
+  @on_drop : Proc(Int32, Nil)?
+  @on_oversize : Proc(Int32, Nil)?
+  @timer : Void*
+  @armed : Bool = false
+  @next_conn : Int32 = 1
+  @closed : Bool = false
+  @@open_error = 0
+  getter connections : Int32 = 0
+  # The time in milliseconds, and the limits on a connection's silence; tests replace them.
+  property clock : Proc(Int64) = -> { LibPipe.GetTickCount64.unsafe_to_i64 }
+  property hello_ms : Int64 = HELLO_MS.to_i64
+  property idle_ms : Int64 = IDLE_MS.to_i64
+  # The Windows session of a process: a client of another session than the server's is
+  # refused. Tests replace it.
+  property session_of : Proc(UInt32, Int32) = ->(pid : UInt32) { session_id_of(pid) }
+  property own_session : Int32 = my_session
+
+  def initialize(@slots : Array(Slot), @security : Void*, @on_line : Proc(Int32, String, Nil))
+    @on_connect = nil
+    @on_drop = nil
+    @on_oversize = nil
+    @timer = LibPipe.CreateWaitableTimerExW(Pointer(Void).new(0_u64), Pointer(UInt16).new(0_u64), 0, 0x1F0003)
+  end
+
+  # The server, listening; nil when the pipe could not be made (`last_error` says why):
+  # another program already has the name, or the descriptor was refused. The first
+  # instance is made with FIRST_PIPE_INSTANCE, so a program that owns the name before
+  # goodnet makes this fail instead of being served. on_line gets the connection and
+  # each line it sends, without the newline.
+  # A name that was only just closed can stay taken for a moment (a client still holds
+  # its end), so the first instance is tried again for up to retry_ms.
+  pub def self.open(name : String, sddl : String, on_line : Proc(Int32, String, Nil), retry_ms : Int32 = OPEN_RETRY_MS) : PipeServer?
+    psd = Pointer(Void).new(0_u64)
+    if LibSec.ConvertStringSecurityDescriptorToSecurityDescriptorW(wide(sddl).to_unsafe, 1_u32, pointerof(psd), Pointer(UInt32).new(0_u64)) == 0
+      @@open_error = LibPipe.GetLastError
+      return nil
+    end
+    slots = [] of Slot
+    PIPE_INSTANCES.times do |i|
+      s = PipeServer.instance(name, psd, i == 0)
+      waited = 0
+      while s.nil? && i == 0 && waited < retry_ms
+        @@open_error = LibPipe.GetLastError
+        sleep(50)
+        waited += 50
+        s = PipeServer.instance(name, psd, true)
+      end
+      if s.nil?
+        @@open_error = LibPipe.GetLastError
+        slots.each { |x| PipeServer.free_slot(x) }
+        LibPipe.LocalFree(psd)
+        return nil
+      end
+      slots << s
+    end
+    server = PipeServer.new(slots, psd, on_line)
+    slots.each { |s| server.listen(s) }
+    server
+  end
+
+  # The Windows error of the last open that failed.
+  pub def self.open_error : Int32
+    @@open_error
+  end
+
+  def self.instance(name : String, psd : Void*, first : Bool) : Slot?
+    sa = Pointer(UInt8).malloc(24_u64)
+    zero(sa, 24)
+    sa.as(UInt32*).value = 24_u32
+    (sa + 8).as(Void**).value = psd
+    mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED
+    mode |= FILE_FLAG_FIRST_PIPE_INSTANCE if first
+    h = LibPipe.CreateNamedPipeW(wide(pipe_path(name)).to_unsafe, mode, PIPE_REJECT_REMOTE_CLIENTS, PIPE_INSTANCES, BUFFER_BYTES, BUFFER_BYTES, 0, sa.as(Void*))
+    return nil if h.address == INVALID_HANDLE || h.address == 0
+    Slot.new(h)
+  end
+
+  def self.free_slot(s : Slot) : Nil
+    LibPipe.CloseHandle(s.pipe)
+    LibPipe.CloseHandle(s.ev)
+    LibPipe.CloseHandle(s.wev)
+  end
+
+  # What runs when a client connects (its connection number) and when one goes away.
+  pub def on_connect(&fn : Int32 -> Nil) : Nil
+    @on_connect = fn
+  end
+
+  pub def on_drop(&fn : Int32 -> Nil) : Nil
+    @on_drop = fn
+  end
+
+  # What runs when a client sends a line over the cap, which is skipped to its end; the
+  # connection goes on.
+  pub def on_oversize(&fn : Int32 -> Nil) : Nil
+    @on_oversize = fn
+  end
+
+  # The handles to wait on (as numbers): two events per instance, and a timer that runs
+  # only while a client is connected.
+  pub def handles : Array(UInt64)
+    list = [] of UInt64
+    @slots.each do |s|
+      list << s.ev.address
+      list << s.wev.address
+    end
+    list << @timer.address
+    list
+  end
+
+  # Handles what happened on any instance. The loop calls it when a handle of `handles`
+  # is signaled; it does nothing for the ones that are not.
+  pub def service : Nil
+    @slots.each do |s|
+      break if @closed
+      read_event(s) if signaled?(s.ev)
+      break if @closed
+      write_event(s) if signaled?(s.wev)
+    end
+    sweep unless @closed
+    nil
+  end
+
+  # Ends the connections that sent no line within hello_ms of connecting, and the ones
+  # that sent nothing for idle_ms.
+  pub def sweep : Nil
+    now = @clock.call
+    @slots.each do |s|
+      break if @closed
+      next if s.listening
+      if (!s.hello && now - s.since >= @hello_ms) || now - s.last >= @idle_ms
+        drop_slot(s)
+      end
+    end
+    nil
+  end
+
+  # The timer runs, once a second, while a client is connected, so the limits on silence
+  # are checked; an idle server with no client waits on nothing.
+  def refresh_timer : Nil
+    want = connected > 0 && !@closed
+    return if want == @armed
+    @armed = want
+    if want
+      due = -(SWEEP_MS.to_i64 * 10_000_i64)
+      LibPipe.SetWaitableTimer(@timer, pointerof(due), SWEEP_MS, Pointer(Void).new(0_u64), Pointer(Void).new(0_u64), 0)
+    else
+      LibPipe.CancelWaitableTimer(@timer)
+    end
+    nil
+  end
+
+  # How many clients are connected.
+  pub def connected : Int32
+    n = 0
+    @slots.each { |s| n += 1 unless s.listening }
+    n
+  end
+
+  pub def connected?(conn : Int32) : Bool
+    !slot_of(conn).nil?
+  end
+
+  # Queues the text and a newline for the connection; false when it is not connected or
+  # has too much waiting. It never waits for the client.
+  pub def write_line(conn : Int32, text : String) : Bool
+    s = slot_of(conn)
+    return false if s.nil?
+    data = text + "\n"
+    if s.queued + data.bytesize > MAX_QUEUED_BYTES
+      drop_slot(s)
+      return false
+    end
+    s.queue << data
+    s.queued += data.bytesize
+    start_write(s) unless s.writing
+    true
+  end
+
+  # Ends the connection: what it sent last is ignored, the client sees the pipe close,
+  # and the instance listens again.
+  pub def drop(conn : Int32) : Nil
+    if s = slot_of(conn)
+      drop_slot(s)
+    end
+  end
+
+  # The process id of the program at the other end of the connection; 0 when unknown.
+  pub def client_pid(conn : Int32) : UInt32
+    s = slot_of(conn)
+    return 0_u32 if s.nil?
+    pid = 0_u32
+    LibPipe.GetNamedPipeClientProcessId(s.pipe, pointerof(pid))
+    pid
+  end
+
+  # Closes every instance and every client. The owner stops watching `handles` first.
+  pub def close : Nil
+    return if @closed
+    @closed = true
+    @slots.each do |s|
+      ended = s.conn
+      stop_io(s)
+      LibPipe.DisconnectNamedPipe(s.pipe) unless s.listening
+      s.listening = true
+      s.conn = 0
+      PipeServer.free_slot(s)
+      if ended != 0 && (f = @on_drop)
+        f.call(ended)
+      end
+    end
+    LibPipe.CancelWaitableTimer(@timer)
+    LibPipe.CloseHandle(@timer)
+    LibPipe.LocalFree(@security)
+    nil
+  end
+
+  def slot_of(conn : Int32) : Slot?
+    return nil if conn == 0 || @closed
+    @slots.each { |s| return s if s.conn == conn && !s.listening }
+    nil
+  end
+
+  # Waits for a client on the instance.
+  def listen(s : Slot) : Nil
+    s.listening = true
+    s.conn = 0
+    s.acc = [] of UInt8
+    s.queue = [] of String
+    s.queued = 0
+    s.writing = false
+    s.pending = false
+    s.sending = ""
+    s.hello = false
+    s.skipping = false
+    reset_overlapped(s.ov, s.ev)
+    r = LibPipe.ConnectNamedPipe(s.pipe, s.ov.as(Void*))
+    if r == 0
+      e = LibPipe.GetLastError
+      if e == ERROR_IO_PENDING
+        s.pending = true
+      elsif e == ERROR_PIPE_CONNECTED
+        LibPipe.SetEvent(s.ev)
+      elsif e == ERROR_NO_DATA
+        LibPipe.DisconnectNamedPipe(s.pipe)
+        reset_overlapped(s.ov, s.ev)
+        r2 = LibPipe.ConnectNamedPipe(s.pipe, s.ov.as(Void*))
+        if r2 == 0
+          e2 = LibPipe.GetLastError
+          s.pending = true if e2 == ERROR_IO_PENDING
+          LibPipe.SetEvent(s.ev) if e2 == ERROR_PIPE_CONNECTED
+        end
+      end
+    end
+    nil
+  end
+
+  # Cancels what is pending on the instance and waits until the system lets go of its
+  # buffers.
+  def stop_io(s : Slot) : Nil
+    LibPipe.CancelIoEx(s.pipe, Pointer(Void).new(0_u64))
+    n = 0
+    LibPipe.GetOverlappedResult(s.pipe, s.ov.as(Void*), pointerof(n), 1) if s.pending
+    LibPipe.GetOverlappedResult(s.pipe, s.wov.as(Void*), pointerof(n), 1) if s.writing
+    s.pending = false
+    nil
+  end
+
+  def drop_slot(s : Slot) : Nil
+    ended = s.conn
+    stop_io(s)
+    LibPipe.DisconnectNamedPipe(s.pipe)
+    listen(s)
+    refresh_timer
+    if ended != 0 && (f = @on_drop)
+      f.call(ended)
+    end
+    nil
+  end
+
+  def issue_read(s : Slot) : Nil
+    reset_overlapped(s.ov, s.ev)
+    r = LibPipe.ReadFile(s.pipe, s.buf.as(Void*), BUFFER_BYTES, Pointer(Int32).new(0_u64), s.ov.as(Void*))
+    if r == 0
+      if LibPipe.GetLastError == ERROR_IO_PENDING
+        s.pending = true
+      else
+        drop_slot(s)
+      end
+    end
+    nil
+  end
+
+  def read_event(s : Slot) : Nil
+    n = 0
+    ok = LibPipe.GetOverlappedResult(s.pipe, s.ov.as(Void*), pointerof(n), 0)
+    if ok == 0
+      return if LibPipe.GetLastError == ERROR_IO_INCOMPLETE
+      s.pending = false
+      drop_slot(s)
+      return
+    end
+    s.pending = false
+    if s.listening
+      pid = 0_u32
+      LibPipe.GetNamedPipeClientProcessId(s.pipe, pointerof(pid))
+      if @session_of.call(pid) != @own_session
+        drop_slot(s)
+        return
+      end
+      s.listening = false
+      s.conn = @next_conn
+      @next_conn += 1
+      @connections += 1
+      s.since = @clock.call
+      s.last = s.since
+      refresh_timer
+      if f = @on_connect
+        f.call(s.conn)
+      end
+      issue_read(s) if !@closed && !s.listening
+      return
+    end
+    conn = s.conn
+    s.last = @clock.call if n > 0
+    i = 0
+    while i < n
+      b = s.buf[i]
+      if b == 10_u8
+        if s.skipping
+          s.skipping = false
+        else
+          line = String.new(s.acc)
+          s.acc = [] of UInt8
+          s.hello = true
+          @on_line.call(conn, line.chomp('\r'))
+          # The line's handler ended the connection or the server.
+          return if @closed || s.conn != conn
+        end
+      elsif !s.skipping
+        s.acc << b
+        if s.acc.size > MAX_LINE_BYTES
+          # Too long to read: the rest of the line is thrown away as it arrives, the
+          # client is told, and the connection goes on with the next line.
+          s.acc = [] of UInt8
+          s.skipping = true
+          s.hello = true
+          if f = @on_oversize
+            f.call(conn)
+            return if @closed || s.conn != conn
+          end
+        end
+      end
+      i += 1
+    end
+    issue_read(s)
+  end
+
+  def start_write(s : Slot) : Nil
+    return if s.queue.empty?
+    data = s.queue.shift
+    s.queued -= data.bytesize
+    s.sending = data
+    s.writing = true
+    reset_overlapped(s.wov, s.wev)
+    r = LibPipe.WriteFile(s.pipe, data.to_unsafe.as(Void*), data.bytesize, Pointer(Int32).new(0_u64), s.wov.as(Void*))
+    if r == 0 && LibPipe.GetLastError != ERROR_IO_PENDING
+      s.writing = false
+      drop_slot(s)
+    end
+    nil
+  end
+
+  def write_event(s : Slot) : Nil
+    return unless s.writing
+    n = 0
+    if LibPipe.GetOverlappedResult(s.pipe, s.wov.as(Void*), pointerof(n), 0) == 0
+      return if LibPipe.GetLastError == ERROR_IO_INCOMPLETE
+      s.writing = false
+      drop_slot(s)
+      return
+    end
+    s.writing = false
+    s.sending = ""
+    start_write(s)
+  end
+end
+
+# The client: one overlapped handle whose reads and writes each wait on an event of
+# their own, so a reader thread and a writer thread can use it together. It asks for
+# SECURITY_IDENTIFICATION: the server cannot act as the client.
+pub class PipeClient
+  @h : Void*
+  @rev : Void*
+  @wev : Void*
+  @rov : UInt8*
+  @wov : UInt8*
+
+  def initialize(@h : Void*)
+    @rev = new_event
+    @wev = new_event
+    @rov = new_overlapped(@rev)
+    @wov = new_overlapped(@wev)
+  end
+
+  # The connected client; nil when it cannot connect (`last_error` says why:
+  # ERROR_FILE_NOT_FOUND when no server has the name, ERROR_ACCESS_DENIED when this
+  # process may not open it). A busy pipe is waited for, up to 2 s a try.
+  pub def self.connect(name : String) : PipeClient?
+    path = wide(pipe_path(name))
+    tries = 0
+    while tries < 3
+      h = LibPipe.CreateFileW(path.to_unsafe, -1073741824, 0, Pointer(Void).new(0_u64), 3, FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, Pointer(Void).new(0_u64))
+      return PipeClient.new(h) if h.address != INVALID_HANDLE
+      return nil if LibPipe.GetLastError != ERROR_PIPE_BUSY
+      LibPipe.WaitNamedPipeW(path.to_unsafe, 2000_u32)
+      tries += 1
+    end
+    nil
+  end
+
+  # Whether the process serving the pipe runs as the user with this SID and, when exe is
+  # given, is that program (the same file, whatever the case or the form of the path).
+  pub def server_is?(sid : String, exe : String? = nil) : Bool
+    pid = 0_u32
+    return false if LibPipe.GetNamedPipeServerProcessId(@h, pointerof(pid)) == 0
+    p = LibPipe.OpenProcess(0x1000_u32, 0, pid)
+    return false if p.address == 0
+    theirs = user_sid_of(p)
+    path = exe ? image_of(p) : ""
+    LibPipe.CloseHandle(p)
+    return false if theirs.nil? || theirs != sid
+    if want = exe
+      return false unless same_image?(want, path)
+    end
+    true
+  end
+
+  # The same user as this process, running this very program: the check before anything
+  # is sent. The test mode only checks the user (the tests serve from another program).
+  pub def server_is_me? : Bool
+    mine = my_sid
+    return false if mine.empty?
+    return server_is?(mine) if test_mode?
+    exe = Process.executable
+    return false if exe.nil?
+    server_is?(mine, exe)
+  end
+
+  pub def handle_address : UInt64
+    @h.address
+  end
+
+  # Bytes read into the buffer (more than 0), or -1 at the end of the pipe.
+  pub def read(buf : UInt8*, max : Int32) : Int32
+    reset_overlapped(@rov, @rev)
+    r = LibPipe.ReadFile(@h, buf.as(Void*), max, Pointer(Int32).new(0_u64), @rov.as(Void*))
+    if r == 0
+      return -1 if LibPipe.GetLastError != ERROR_IO_PENDING
+    end
+    n = 0
+    return -1 if LibPipe.GetOverlappedResult(@h, @rov.as(Void*), pointerof(n), 1) == 0
+    n
+  end
+
+  pub def write(s : String) : Bool
+    write_bytes(s.to_unsafe, s.bytesize)
+  end
+
+  pub def write_bytes(p : UInt8*, n : Int32) : Bool
+    reset_overlapped(@wov, @wev)
+    r = LibPipe.WriteFile(@h, p.as(Void*), n, Pointer(Int32).new(0_u64), @wov.as(Void*))
+    if r == 0
+      return false if LibPipe.GetLastError != ERROR_IO_PENDING
+    end
+    k = 0
+    LibPipe.GetOverlappedResult(@h, @wov.as(Void*), pointerof(k), 1) != 0
+  end
+
+  # Reads up to the next newline into a string, without it; nil at the end of the pipe.
+  # For callers that use the client from one thread (tests).
+  pub def read_line : String?
+    buf = Pointer(UInt8).malloc(BUFFER_BYTES.to_u64)
+    acc = [] of UInt8
+    while true
+      n = read(buf, BUFFER_BYTES)
+      return nil if n <= 0
+      i = 0
+      while i < n
+        if buf[i] == 10_u8
+          return String.new(acc).chomp('\r')
+        end
+        acc << buf[i]
+        i += 1
+      end
+    end
+    nil
+  end
+
+  pub def close : Nil
+    LibPipe.CloseHandle(@h)
+  end
+end
+
+# A client on a handle another PipeClient owns, with events of its own (for a thread).
+pub def attach_client(addr : UInt64) : PipeClient
+  PipeClient.new(Pointer(Void).new(addr))
+end
+
+# What a standard handle is: 0 none (no handle at all), 1 a disk file, 2 a character
+# device (a console or NUL), 3 a pipe. n is -10 for input, -11 for output.
+pub def std_kind(n : Int32) : Int32
+  h = LibPipe.GetStdHandle(n)
+  return 0 if h.address == 0 || h.address == INVALID_HANDLE
+  LibPipe.GetFileType(h)
+end
+
+# Raw write to the process's output handle, for a thread (iyi's own output is not
+# shared between threads); false when the reader is gone.
+pub def write_stdout(buf : UInt8*, n : Int32) : Bool
+  h = LibPipe.GetStdHandle(-11)
+  done = 0
+  while done < n
+    w = 0
+    return false if LibPipe.WriteFile(h, (buf + done).as(Void*), n - done, pointerof(w), Pointer(Void).new(0_u64)) == 0
+    done += w
+  end
+  true
+end
+
+pub def hard_exit(code : Int32) : Nil
+  LibPipe.ExitProcess(code)
+end
+
+# Thread body: raw bytes from the process's input to the pipe until the input ends or
+# the pipe breaks, then closes the pipe, which ends the main thread's pump. Raw calls
+# only, no allocation after the start.
+pub def pump_stdin_to_pipe(addr : UInt64) : Nil
+  c = attach_client(addr)
+  buf = Pointer(UInt8).malloc(BUFFER_BYTES.to_u64)
+  h = LibPipe.GetStdHandle(-10)
+  while true
+    n = 0
+    break if LibPipe.ReadFile(h, buf.as(Void*), BUFFER_BYTES, pointerof(n), Pointer(Void).new(0_u64)) == 0
+    break if n <= 0
+    break unless c.write_bytes(buf, n)
+  end
+  c.close
+  nil
+end

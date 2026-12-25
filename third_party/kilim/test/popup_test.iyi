@@ -1,0 +1,1006 @@
+# Popup windows: opening takes neither the foreground nor the focus; Escape, a
+# mouse-down outside (replayed to what is under it), WM_ACTIVATEAPP(false), hiding or
+# minimising the owner and `close` close it; one owner hook however many open; a click
+# on a row inside fires its action and leaves it open; keys reach it before the owner;
+# placement below or above the anchor, kept on the monitor; on a fake clock, the fade
+# and slide of opening and the fade of closing, a closing popup that is no longer
+# current, lets go of the mouse and takes no clicks, and one popup left when another
+# opens during a close, and a chain of a popup with a child beside one of its rows (a press in
+# either is not outside, Escape and Left close the child only, Right opens it). Windows only; elsewhere it only checks that it builds.
+
+@[Unsafe("sends window messages and reads window state through the Win32 API")]
+module test/popup_test
+
+import kilim/testing::*
+
+{% if flag?(:win32) && !flag?(:sdl) %}
+  import kilim/win32::*
+  import kilim/win_window::{WinWindow, quiet_mode?, QUIET_ORIGIN}
+  import kilim/held_keys::{HeldKeys}
+  import kilim/popup::{Popup, POPUP_SLIDE, QUIET_WORK_W, QUIET_WORK_H}
+  import kilim/geom::{Rect}
+  import kilim/event::*
+  import kilim/widget::{Widget, Context}
+  import kilim/box::{Box, Axis}
+  import kilim/button::{Button}
+  import kilim/label::{Label}
+  import kilim/textbox::{Textbox}
+  import kilim/clock::{Clock}
+  import kilim/theme::{Theme}
+  import kilim/animation::{Ease, Motion, MotionLevel}
+
+  @[Link("user32")]
+  lib LibPopupTest
+    fun GetForegroundWindow : Void*
+    fun GetFocus : Void*
+    fun GetWindowRect(hwnd : Void*, r : LibWin::RectI*) : Int32
+    fun IsWindow(hwnd : Void*) : Int32
+    fun GetLayeredWindowAttributes(hwnd : Void*, key : UInt32*, alpha : UInt8*, flags : UInt32*) : Int32
+  end
+
+  class Log
+    property clicks : Array(String) = [] of String
+    property closed : Int32 = 0
+    property presses : Array(Tuple(Float32, Float32)) = [] of Tuple(Float32, Float32)
+    property replays : Array(Tuple(Int32, Int32, UInt32)) = [] of Tuple(Int32, Int32, UInt32)
+  end
+
+  # A row that is switched off: it cannot take the focus.
+  class OffButton < Button
+    pub def focusable? : Bool
+      false
+    end
+  end
+
+  def rows(log : Log) : Tuple(Box, Button, Button)
+    one = Button.new("one", -> { log.clicks << "one"; nil })
+    two = Button.new("two", -> { log.clicks << "two"; nil })
+    {Box.new(Axis::Column, [one, two] of Widget), one, two}
+  end
+
+  def lparam(x : Int32, y : Int32) : Int64
+    (x & 0xFFFF).to_i64 | ((y & 0xFFFF).to_i64 << 16)
+  end
+
+  def key_down(win : WinWindow, vk : UInt64) : Nil
+    LibWin.SendMessageW(win.handle, WM_KEYDOWN, vk, 0_i64)
+  end
+
+  # The centre of a widget of the popup, in its client pixels.
+  def centre(pop : WinWindow, w : Widget) : Int64
+    d = pop.density
+    lparam(((w.bounds.x + w.bounds.w / 2) * d).round.to_i, ((w.bounds.y + w.bounds.h / 2) * d).round.to_i)
+  end
+
+  # Opens a popup and sends it a button-down outside it.
+  def replay_once(owner : WinWindow, anchor : Rect, log : Log, msg : UInt32) : Nil
+    root, _a, _b = rows(log)
+    p = Popup.open(owner, root, anchor)
+    LibWin.SendMessageW(p.window.handle, msg, 0_u64, lparam(-30, -30))
+    expect !p.open?, "a mouse-down outside closes the popup"
+  end
+
+  def screen_rect(win : WinWindow) : LibWin::RectI
+    r = LibWin::RectI.new
+    LibPopupTest.GetWindowRect(win.handle, pointerof(r))
+    r
+  end
+
+  def ex_style(win : WinWindow) : Int64
+    LibWin.GetWindowLongPtrW(win.handle, GWL_EXSTYLE)
+  end
+
+  # The window's opacity, 0 to 255; 255 when it is not layered.
+  def alpha_of(win : WinWindow) : Int32
+    return 255 if ex_style(win) & WS_EX_LAYERED.to_i64 == 0
+    key = 0_u32
+    a = 0_u8
+    flags = 0_u32
+    LibPopupTest.GetLayeredWindowAttributes(win.handle, pointerof(key), pointerof(a), pointerof(flags))
+    a.to_i
+  end
+
+  # Steps the loop every 10 ms of the fake clock, from since + from to since + to.
+  def advance(owner : WinWindow, since : Float64, from : Float64, to : Float64) : Nil
+    t = from
+    while t < to
+      t += 10.0
+      Clock.fake = since + t
+      owner.step
+    end
+  end
+
+  # A popup opened with a theme draws with it; without one, with the current theme.
+  def check_theme : Nil
+    Motion.level = MotionLevel::Off
+    owner = WinWindow.new("owner", 400, 300, Label.new("owner"))
+    owner.step
+    anchor = Rect.new(20_f32, 40_f32, 100_f32, 24_f32)
+    own = Theme.dark
+    p = Popup.open(owner, Label.new("a"), anchor, theme: own)
+    expect p.theme == own, "a popup opened with a theme has it"
+    expect p.theme.popup_bg != Theme.current.popup_bg, "the popup's own fill is not the current one"
+    p.close("test")
+    q = Popup.open(owner, Label.new("b"), anchor)
+    expect q.theme == Theme.current, "a popup opened without a theme uses the current one"
+    q.close("test")
+    owner.close
+  end
+
+  # A row that opens a child when chosen or when Right is pressed on it.
+  class FolderRow < Button
+    pub def handle(e : Event, ui : Context) : Bool
+      if e.is_a?(KeyDown) && e.key.right?
+        click unless e.repeat
+        return true
+      end
+      super
+    end
+  end
+
+  # The centre of a widget of a popup in the client pixels of another window.
+  def centre_in(from : WinWindow, w : Widget, into : WinWindow) : Int64
+    a = screen_rect(from)
+    b = screen_rect(into)
+    d = from.density
+    lparam(a.left - b.left + ((w.bounds.x + w.bounds.w / 2) * d).round.to_i, a.top - b.top + ((w.bounds.y + w.bounds.h / 2) * d).round.to_i)
+  end
+
+  def check_chain : Nil
+    Motion.level = MotionLevel::Off
+    owner = WinWindow.new("owner", 600, 400, Label.new("owner"))
+    owner.step
+    anchor = Rect.new(20_f32, 40_f32, 100_f32, 24_f32)
+    log = Log.new
+    Popup.injector = ->(x : Int32, y : Int32, flag : UInt32) { log.replays << {x, y, flag}; nil }
+    kids = [] of Popup
+    parents = [] of Popup
+    leaf = Button.new("leaf", -> { log.clicks << "leaf"; nil })
+    other = Button.new("other", -> { log.clicks << "other"; nil })
+    folder_ref = [] of Widget
+    folder = FolderRow.new("folder", -> {
+      kids << parents[0].open_child(Box.new(Axis::Column, [leaf] of Widget), folder_ref[0].bounds)
+      nil
+    })
+    folder_ref << folder
+    open_chain = -> {
+      kids.clear
+      parents.clear
+      parents << Popup.open(owner, Box.new(Axis::Column, [folder, other] of Widget), anchor)
+      owner.step
+      nil
+    }
+
+    # A click on the folder row opens the child at its right, the parent stays open and the
+    # child holds the mouse.
+    open_chain.call
+    p = parents[0]
+    LibWin.SendMessageW(p.window.handle, WM_LBUTTONDOWN, 1_u64, centre(p.window, folder))
+    LibWin.SendMessageW(p.window.handle, WM_LBUTTONUP, 0_u64, centre(p.window, folder))
+    expect kids.size == 1 && kids[0].open?, "a click on the folder row opens a child"
+    c = kids[0]
+    expect p.open? && p.child == c && c.parent == p, "the parent stays open and knows its child"
+    pr = screen_rect(p.window)
+    cr = screen_rect(c.window)
+    expect (cr.left - pr.right).abs <= 2, "the child sits at the right of its parent"
+    expect_eq LibWin.GetCapture.address, c.window.handle.address, "the child holds the mouse"
+    expect Popup.current(owner) == p, "the parent is still the owner's popup"
+
+    # A click in the child is not outside and leaves both open.
+    LibWin.SendMessageW(c.window.handle, WM_LBUTTONDOWN, 1_u64, centre(c.window, leaf))
+    LibWin.SendMessageW(c.window.handle, WM_LBUTTONUP, 0_u64, centre(c.window, leaf))
+    expect_eq log.clicks, ["leaf"], "a click in the child fires its row"
+    expect p.open? && c.open?, "a click in the child closes neither popup"
+    expect log.replays.empty?, "a click in the child is not replayed"
+
+    # A press in the parent closes the child and reaches the parent's row.
+    LibWin.SendMessageW(c.window.handle, WM_LBUTTONDOWN, 1_u64, centre_in(p.window, other, c.window))
+    expect !c.open? && p.open?, "a press in the parent closes only the child"
+    expect log.replays.empty?, "a press in the parent is not replayed"
+    expect_eq LibWin.GetCapture.address, p.window.handle.address, "the parent has the mouse back"
+    LibWin.SendMessageW(p.window.handle, WM_LBUTTONUP, 0_u64, centre(p.window, other))
+    expect_eq log.clicks, ["leaf", "other"], "the press went on to the parent's row"
+    expect p.child.nil?, "the parent has no child after it closed"
+
+    # The pointer over the parent while the child is up still highlights the parent's rows.
+    LibWin.SendMessageW(p.window.handle, WM_LBUTTONDOWN, 1_u64, centre(p.window, folder))
+    LibWin.SendMessageW(p.window.handle, WM_LBUTTONUP, 0_u64, centre(p.window, folder))
+    c = kids[kids.size - 1]
+    LibWin.SendMessageW(c.window.handle, WM_MOUSEMOVE, 0_u64, centre_in(p.window, other, c.window))
+    expect p.highlighted == other, "the pointer over the parent highlights its row"
+    p.close
+    expect !c.open?, "closing the parent closes the child"
+
+    # A press outside both closes the chain and is replayed once.
+    open_chain.call
+    p = parents[0]
+    LibWin.SendMessageW(p.window.handle, WM_LBUTTONDOWN, 1_u64, centre(p.window, folder))
+    LibWin.SendMessageW(p.window.handle, WM_LBUTTONUP, 0_u64, centre(p.window, folder))
+    c = kids[0]
+    log.replays.clear
+    LibWin.SendMessageW(c.window.handle, WM_LBUTTONDOWN, 1_u64, lparam(-3000, -3000))
+    expect !c.open? && !p.open?, "a press outside both closes the chain"
+    expect_eq log.replays.size, 1, "the press is replayed once"
+
+    # Right opens the child and Left closes it; Escape closes the child, then the parent.
+    open_chain.call
+    p = parents[0]
+    key_down(owner, VK_RIGHT)
+    expect p.child.nil?, "Right with no row highlighted opens nothing"
+    key_down(owner, VK_DOWN)
+    expect p.highlighted == folder, "Down highlights the folder row"
+    key_down(owner, VK_RIGHT)
+    expect kids.size == 1 && kids[0].open?, "Right on the folder row opens the child"
+    c = kids[0]
+    key_down(owner, VK_DOWN)
+    expect c.highlighted == leaf, "Down moves the highlight in the child"
+    expect p.highlighted == folder, "the parent keeps its highlight"
+    key_down(owner, VK_LEFT)
+    expect !c.open? && p.open?, "Left closes the child only"
+    key_down(owner, VK_LEFT)
+    expect p.open?, "Left in the first popup does nothing"
+    key_down(owner, VK_RIGHT)
+    c = kids[kids.size - 1]
+    expect c.open?, "Right opens the child again"
+    key_down(owner, VK_ESCAPE)
+    expect !c.open? && p.open?, "Escape closes the child only"
+    key_down(owner, VK_ESCAPE)
+    expect !p.open?, "Escape closes the parent"
+
+    # The owner being deactivated closes both.
+    open_chain.call
+    p = parents[0]
+    LibWin.SendMessageW(p.window.handle, WM_LBUTTONDOWN, 1_u64, centre(p.window, folder))
+    LibWin.SendMessageW(p.window.handle, WM_LBUTTONUP, 0_u64, centre(p.window, folder))
+    c = kids[0]
+    LibWin.SendMessageW(owner.handle, WM_ACTIVATEAPP, 0_u64, 0_i64)
+    expect !p.open? && !c.open?, "WM_ACTIVATEAPP(false) closes the chain"
+    owner.close
+    Popup.injector = nil
+  end
+
+  def check_popup : Nil
+    # Instant; the motion is checked in check_motion.
+    Motion.level = MotionLevel::Off
+    owner = WinWindow.new("owner", 400, 300, Label.new("owner"))
+    owner.step
+    anchor = Rect.new(20_f32, 40_f32, 100_f32, 24_f32)
+    d = owner.density
+
+    log = Log.new
+    Popup.injector = ->(x : Int32, y : Int32, flag : UInt32) { log.replays << {x, y, flag}; nil }
+    root, one, two = rows(log)
+    fg = LibPopupTest.GetForegroundWindow
+    focus = LibPopupTest.GetFocus
+    p = Popup.open(owner, root, anchor)
+    p.on_closed { log.closed += 1; nil }
+    expect p.open?, "a popup is open after open"
+    expect p.window.visible?, "its window is shown"
+    expect_eq LibPopupTest.GetForegroundWindow.address, fg.address, "opening a popup leaves the foreground window"
+    expect_eq LibPopupTest.GetFocus.address, focus.address, "opening a popup leaves the focus"
+    expect_eq LibWin.GetCapture.address, p.window.handle.address, "an open popup holds the mouse"
+    expect_eq p.window.density, d, "the popup has the owner's density"
+
+    # Placement: below the anchor, left edges together, on the monitor.
+    o = LibWin::Point.new
+    LibWin.ClientToScreen(owner.handle, pointerof(o))
+    r = screen_rect(p.window)
+    expect_eq r.left, o.x + (20 * d).round.to_i, "the popup's left edge is the anchor's"
+    expect_eq r.top, o.y + (64 * d).round.to_i, "the popup is below the anchor"
+    mi = LibWin::MonitorInfo.new
+    mi.size = sizeof(LibWin::MonitorInfo).to_u32
+    LibWin.GetMonitorInfoW(LibWin.MonitorFromWindow(owner.handle, MONITOR_DEFAULTTONEAREST), pointerof(mi))
+    if quiet_mode?
+      # Off the screen: a fixed work area at the windows' place.
+      mi.work_left = QUIET_ORIGIN
+      mi.work_top = QUIET_ORIGIN
+      mi.work_right = QUIET_ORIGIN + (QUIET_WORK_W * d).round.to_i
+      mi.work_bottom = QUIET_ORIGIN + (QUIET_WORK_H * d).round.to_i
+    end
+    expect r.right <= mi.work_right && r.bottom <= mi.work_bottom && r.left >= mi.work_left, "the popup is inside the work area"
+
+    # A click on a row fires its action and the popup stays open, still holding the mouse.
+    LibWin.SendMessageW(p.window.handle, WM_LBUTTONDOWN, 1_u64, centre(p.window, two))
+    LibWin.SendMessageW(p.window.handle, WM_LBUTTONUP, 0_u64, centre(p.window, two))
+    expect_eq log.clicks, ["two"], "a click inside a row fires its action"
+    expect p.open?, "a click inside leaves the popup open"
+    expect_eq LibWin.GetCapture.address, p.window.handle.address, "the popup holds the mouse after a click inside"
+
+    # Keys go to the popup first; the ones it does not use go on to the owner.
+    p.window.ui.focus(one)
+    key_down(owner, VK_RETURN)
+    expect_eq log.clicks, ["two", "one"], "Enter on the owner reaches the popup's focused row"
+    expect !p.key(KeyDown.new(Key::A, Mods.new)), "a letter is not the popup's"
+    expect_eq LibWin.SendMessageW(owner.handle, WM_KEYDOWN, VK_UP, 0_i64), 0_i64, "Up is handled"
+    expect p.open?, "Up keeps it open"
+
+    # Escape closes it.
+    key_down(owner, VK_ESCAPE)
+    expect !p.open? && p.window.closed?, "Escape closes the popup"
+    expect_eq log.closed, 1, "on_closed ran once"
+    expect_eq LibPopupTest.GetForegroundWindow.address, fg.address, "closing leaves the foreground window"
+    expect LibWin.GetCapture.address != p.window.handle.address, "a closed popup lets go of the mouse"
+    key_down(owner, VK_ESCAPE)
+    expect_eq log.closed, 1, "a closed popup does not see keys"
+
+    # The owner losing the foreground to another app closes it.
+    root, _a, _b = rows(log)
+    p = Popup.open(owner, root, anchor)
+    p.on_closed { log.closed += 1; nil }
+    LibWin.SendMessageW(owner.handle, WM_ACTIVATEAPP, 0_u64, 0_i64)
+    expect !p.open?, "WM_ACTIVATEAPP(false) on the owner closes the popup"
+    expect_eq log.closed, 2, "on_closed ran"
+
+    # The owner deactivated in favour of another window of the same app closes it too.
+    root, _a, _b = rows(log)
+    p = Popup.open(owner, root, anchor)
+    LibWin.SendMessageW(owner.handle, WM_ACTIVATE, WA_INACTIVE, 0_i64)
+    expect !p.open?, "WM_ACTIVATE(WA_INACTIVE) on the owner closes the popup"
+    expect_eq LibPopupTest.GetForegroundWindow.address, fg.address, "the deactivation left the foreground window"
+
+    # A mouse-down outside it, which arrives in the popup's coordinates while it holds the mouse.
+    # It is replayed at the same screen point (recorded here, never sent for real). Here the
+    # buttons are not swapped and the button is still held.
+    Popup.button_state = {false, true}
+    root, _a, _b = rows(log)
+    p = Popup.open(owner, root, anchor)
+    p.on_outside_press { |x, y| log.presses << {x, y}; nil }
+    expect_eq LibWin.GetCapture.address, p.window.handle.address, "the new popup holds the mouse"
+    spot = LibWin::Point.new
+    spot.x = -30
+    spot.y = -30
+    LibWin.ClientToScreen(p.window.handle, pointerof(spot))
+    LibWin.SendMessageW(p.window.handle, WM_LBUTTONDOWN, 1_u64, lparam(-30, -30))
+    expect !p.open?, "a mouse-down outside closes the popup"
+    expect_eq log.replays.size, 1, "the outside mouse-down is replayed once"
+    expect_eq log.replays[0], {spot.x, spot.y, MOUSEEVENTF_LEFTDOWN}, "it is replayed at its screen point as a left button-down"
+    oo = LibWin::Point.new
+    LibWin.ClientToScreen(owner.handle, pointerof(oo))
+    expect_eq log.presses.size, 1, "on_outside_press ran once"
+    expect_eq log.presses[0], {(spot.x - oo.x).to_f32 / d, (spot.y - oo.y).to_f32 / d}, "it got the press point in the owner's client units"
+    expect !p.open?, "the popup was closed by then"
+    root, _a, _b = rows(log)
+    p = Popup.open(owner, root, anchor)
+    LibWin.SendMessageW(p.window.handle, WM_RBUTTONDOWN, 2_u64, lparam(2000, 5))
+    expect !p.open?, "a right mouse-down outside closes the popup"
+    expect_eq log.replays.size, 2, "the right button-down is replayed"
+    expect_eq log.replays[1][2], MOUSEEVENTF_RIGHTDOWN, "as a right button-down"
+    root, _a, _b = rows(log)
+    p = Popup.open(owner, root, anchor)
+    LibWin.SendMessageW(p.window.handle, WM_MBUTTONDOWN, 16_u64, lparam(5, -9))
+    expect_eq log.replays.size, 3, "the middle button-down is replayed"
+    expect_eq log.replays[2][2], MOUSEEVENTF_MIDDLEDOWN, "as a middle button-down"
+    root, _a, inside = rows(log)
+    p = Popup.open(owner, root, anchor)
+    LibWin.SendMessageW(p.window.handle, WM_LBUTTONDOWN, 1_u64, centre(p.window, inside))
+    expect p.open?, "a mouse-down inside is not replayed"
+    expect_eq log.replays.size, 3, "nothing was replayed for a click inside"
+    p.close
+
+    # SendInput names physical buttons, Windows reports the primary one as left: with the
+    # buttons swapped, left and right trade places.
+    Popup.button_state = {true, true}
+    {
+      {WM_LBUTTONDOWN, MOUSEEVENTF_RIGHTDOWN, "a primary press is replayed as the physical right button"},
+      {WM_LBUTTONDBLCLK, MOUSEEVENTF_RIGHTDOWN, "a primary double-click press too"},
+      {WM_RBUTTONDOWN, MOUSEEVENTF_LEFTDOWN, "a secondary press is replayed as the physical left button"},
+      {WM_MBUTTONDOWN, MOUSEEVENTF_MIDDLEDOWN, "the middle button stays the middle one"},
+    }.each do |msg, flags, what|
+      replay_once(owner, anchor, log, msg)
+      expect_eq log.replays[log.replays.size - 1][2], flags, "swapped buttons: #{what}"
+    end
+    # A button released before the replay is pressed and released, so none stays held.
+    Popup.button_state = {false, false}
+    replay_once(owner, anchor, log, WM_LBUTTONDOWN)
+    expect_eq log.replays[log.replays.size - 1][2], MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_LEFTUP, "a released left button is pressed and released"
+    replay_once(owner, anchor, log, WM_MBUTTONDOWN)
+    expect_eq log.replays[log.replays.size - 1][2], MOUSEEVENTF_MIDDLEDOWN | MOUSEEVENTF_MIDDLEUP, "a released middle button is pressed and released"
+    Popup.button_state = {true, false}
+    replay_once(owner, anchor, log, WM_LBUTTONDOWN)
+    expect_eq log.replays[log.replays.size - 1][2], MOUSEEVENTF_RIGHTDOWN | MOUSEEVENTF_RIGHTUP, "swapped and released: the physical right button is pressed and released"
+    Popup.button_state = {false, true}
+
+    # The virtual desktop's 0..65535 range.
+    expect_eq sizeof(LibWin::MouseInput), 40, "an INPUT is 40 bytes"
+    expect_eq Popup.virtual_point(0, 0, 0, 0, 1000, 500), {0, 0}, "the desktop's first pixel is 0, 0"
+    expect_eq Popup.virtual_point(999, 499, 0, 0, 1000, 500), {65535, 65535}, "its last pixel is 65535, 65535"
+    expect_eq Popup.virtual_point(-1920, 0, -1920, 0, 3840, 1080), {0, 0}, "an origin left of the primary monitor is allowed for"
+    expect_eq Popup.virtual_point(100, 50, 0, 0, 1000, 500), {6560, 6567}, "a point in between is scaled and rounded"
+
+    # The owner hides, or is minimised: the popup goes.
+    root, _a, _b = rows(log)
+    p = Popup.open(owner, root, anchor)
+    LibWin.SendMessageW(owner.handle, WM_SHOWWINDOW, 0_u64, 0_i64)
+    expect !p.open?, "the owner being hidden closes the popup"
+    root, _a, _b = rows(log)
+    p = Popup.open(owner, root, anchor)
+    LibWin.SendMessageW(owner.handle, WM_SIZE, SIZE_MINIMIZED, 0_i64)
+    expect !p.open?, "the owner being minimised closes the popup"
+
+    # One owner hook per owner however many popups open; a closed popup is not kept.
+    root, _a, _b = rows(log)
+    p = Popup.open(owner, root, anchor)
+    expect Popup.current(owner) == p, "the owner's current popup is the open one"
+    hooks = owner.hook_count
+    root, _a, _b = rows(log)
+    q = Popup.open(owner, root, anchor)
+    expect !p.open?, "opening a popup closes the owner's previous one"
+    expect Popup.current(owner) == q, "the new popup is the owner's current one"
+    q.close
+    expect Popup.current(owner).nil?, "a closed popup is no longer current"
+    50.times do
+      root, _a, _b = rows(log)
+      n = Popup.open(owner, root, anchor)
+      n.close
+    end
+    expect owner.hook_count <= hooks + 1, "50 popups added at most one hook to the owner"
+    expect Popup.current(owner).nil?, "none is current after they are closed"
+
+    # A row's action that closes the popup, during the mouse-up that clicked it.
+    holder = [] of Popup
+    shut = Button.new("shut", -> { holder[0].close; log.clicks << "shut"; nil })
+    p = Popup.open(owner, Box.new(Axis::Column, [shut] of Widget), anchor)
+    holder << p
+    p.on_closed { log.closed += 1; nil }
+    before = log.closed
+    LibWin.SendMessageW(p.window.handle, WM_LBUTTONDOWN, 1_u64, centre(p.window, shut))
+    LibWin.SendMessageW(p.window.handle, WM_LBUTTONUP, 0_u64, centre(p.window, shut))
+    expect !p.open?, "an action that closes the popup closes it"
+    expect_eq log.closed, before + 1, "on_closed ran once"
+    expect !p.window.closed?, "the window is still there right after the click"
+    passes = 0
+    while !p.window.closed? && passes < 200
+      sleep(5)
+      owner.step
+      passes += 1
+    end
+    expect p.window.closed?, "the window is destroyed on a later loop pass"
+    expect LibWin.GetCapture.address != p.window.handle.address, "the closed popup does not hold the mouse"
+
+    # Someone else taking the mouse closes it.
+    root, _a, _b = rows(log)
+    p = Popup.open(owner, root, anchor)
+    LibWin.SendMessageW(p.window.handle, WM_CAPTURECHANGED, 0_u64, owner.handle.address.unsafe_to_i64)
+    expect !p.open?, "losing the mouse to another window closes the popup"
+
+    # close, twice.
+    root, _a, _b = rows(log)
+    p = Popup.open(owner, root, anchor)
+    p.on_closed { log.closed += 1; nil }
+    before = log.closed
+    p.close
+    p.close
+    expect !p.open? && p.window.closed?, "close closes the popup"
+    expect_eq log.closed, before + 1, "on_closed ran once for two closes"
+
+    # With no room below it opens above; asked to open above it does; too far right it is moved in.
+    root, _a, _b = rows(log)
+    low = Rect.new(20_f32, (mi.work_bottom - o.y) / d - 4, 100_f32, 24_f32)
+    p = Popup.open(owner, root, low)
+    r = screen_rect(p.window)
+    expect r.bottom <= o.y + (low.y * d).round.to_i + 1, "a popup with no room below opens above the anchor"
+    p.close
+    root, _a, _b = rows(log)
+    p = Popup.open(owner, root, anchor, below: false)
+    r = screen_rect(p.window)
+    expect r.bottom <= o.y + (40 * d).round.to_i + 1, "below: false opens above the anchor"
+    p.close
+    root, _a, _b = rows(log)
+    far = Rect.new((mi.work_right - o.x) / d + 500, 40_f32, 100_f32, 24_f32)
+    p = Popup.open(owner, root, far)
+    r = screen_rect(p.window)
+    expect r.right <= mi.work_right && r.left >= mi.work_left, "a popup anchored past the screen's edge is moved onto it"
+    p.close
+
+    # Keys move a highlight over the rows (the widgets that can take the focus), and the
+    # popup never takes the system's focus: none at first, Down the first, past what is
+    # not a row or is switched off, round at either end; Home and End; Enter and Space
+    # choose the highlighted row; the pointer moves the highlight too.
+    log.clicks.clear
+    one = Button.new("one", -> { log.clicks << "one"; nil })
+    note = Label.new("note")
+    off = OffButton.new("off", -> { log.clicks << "off"; nil })
+    two = Button.new("two", -> { log.clicks << "two"; nil })
+    focus = LibPopupTest.GetFocus
+    p = Popup.open(owner, Box.new(Axis::Column, [one, note, off, two] of Widget), anchor)
+    owner.step
+    expect p.highlighted.nil?, "a popup opens with no row highlighted"
+    key_down(owner, VK_DOWN)
+    expect p.highlighted == one, "Down highlights the first row"
+    key_down(owner, VK_DOWN)
+    expect p.highlighted == two, "Down skips a label and a switched-off row"
+    key_down(owner, VK_DOWN)
+    expect p.highlighted == one, "Down on the last row goes round to the first"
+    key_down(owner, VK_UP)
+    expect p.highlighted == two, "Up on the first row goes round to the last"
+    key_down(owner, VK_HOME)
+    expect p.highlighted == one, "Home highlights the first row"
+    key_down(owner, VK_END)
+    expect p.highlighted == two, "End highlights the last row"
+    key_down(owner, VK_RETURN)
+    expect_eq log.clicks, ["two"], "Enter chooses the highlighted row"
+    key_down(owner, VK_HOME)
+    key_down(owner, VK_SPACE)
+    expect_eq log.clicks, ["two", "one"], "Space chooses the highlighted row"
+    expect_eq LibPopupTest.GetFocus.address, focus.address, "keys in the popup leave the focus where it was"
+    LibWin.SendMessageW(p.window.handle, WM_MOUSEMOVE, 0_u64, centre(p.window, two))
+    expect p.highlighted == two, "the pointer over a row highlights it"
+    LibWin.SendMessageW(p.window.handle, WM_MOUSEMOVE, 0_u64, centre(p.window, note))
+    expect p.highlighted.nil?, "the pointer over no row highlights none"
+    key_down(owner, VK_UP)
+    expect p.highlighted == two, "Up with none highlighted highlights the last row"
+    p.highlight_first
+    expect p.highlighted == one, "highlight_first highlights the first row"
+    p.close
+
+    # The owner closing takes the popup with it.
+    root, _a, _b = rows(log)
+    p = Popup.open(owner, root, anchor)
+    owner.close
+    expect !p.open?, "closing the owner closes the popup"
+    expect Popup.current(owner).nil?, "a closed owner has no current popup"
+    Popup.injector = nil
+    Popup.button_state = nil
+  end
+
+  # A kept popup: no capture, nothing outside closes it, the owner hands it input, it
+  # follows the owner, and only close, hiding or closing the owner ends it.
+  def check_keep : Nil
+    Motion.level = MotionLevel::Off
+    owner = WinWindow.new("owner", 400, 300, Label.new("owner"))
+    owner.step
+    anchor = Rect.new(20_f32, 40_f32, 100_f32, 24_f32)
+    log = Log.new
+    Popup.injector = ->(x : Int32, y : Int32, flag : UInt32) { log.replays << {x, y, flag}; nil }
+    fg = LibPopupTest.GetForegroundWindow
+    focus = LibPopupTest.GetFocus
+
+    box = Textbox.new
+    p = Popup.open(owner, box, anchor, keep: true)
+    expect p.open?, "a kept popup is open"
+    expect LibWin.GetCapture.address != p.window.handle.address, "a kept popup takes no capture"
+    expect_eq LibPopupTest.GetForegroundWindow.address, fg.address, "a kept popup leaves the foreground"
+    expect_eq LibPopupTest.GetFocus.address, focus.address, "a kept popup leaves the focus"
+
+    LibWin.SendMessageW(p.window.handle, WM_LBUTTONDOWN, 1_u64, lparam(-30, -30))
+    expect p.open?, "a press outside leaves it open"
+    expect_eq log.replays.size, 0, "a press outside is not replayed"
+    LibWin.SendMessageW(owner.handle, WM_ACTIVATE, WA_INACTIVE, 0_i64)
+    expect p.open?, "WM_ACTIVATE(WA_INACTIVE) leaves it open"
+    LibWin.SendMessageW(owner.handle, WM_ACTIVATEAPP, 0_u64, 0_i64)
+    expect p.open?, "WM_ACTIVATEAPP(0) leaves it open"
+    LibWin.SendMessageW(p.window.handle, WM_CAPTURECHANGED, 0_u64, 0_i64)
+    expect p.open?, "lost capture leaves it open"
+    expect_eq Popup.current(owner).nil?, false, "it is still the owner's popup"
+
+    expect !p.text("ab"), "text with nothing focused is not taken"
+    p.window.ui.focus(box)
+    expect p.text("ab"), "text goes to the focused box"
+    expect_eq box.text, "ab", "the box has the text"
+    key_down(owner, VK_ESCAPE)
+    expect p.open?, "the owner's keys are not the popup's"
+    expect p.key(KeyDown.new(Key::Escape, Mods.new)), "key hands it a key"
+    expect !p.open?, "Escape through key closes it"
+
+    p = Popup.open(owner, Label.new("kept"), anchor, keep: true)
+    LibWin.SendMessageW(owner.handle, WM_SHOWWINDOW, 0_u64, 0_i64)
+    expect !p.open?, "hiding the owner closes a kept popup"
+
+    p = Popup.open(owner, Label.new("kept"), anchor, keep: true)
+    p.close
+    expect !p.open? && p.window.closed?, "close ends a kept popup"
+
+    # It moves with the owner.
+    p = Popup.open(owner, Label.new("kept"), anchor, keep: true)
+    before = screen_rect(p.window)
+    o = screen_rect(owner)
+    LibWin.SetWindowPos(owner.handle, null, o.left + 30, o.top + 20, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
+    after = screen_rect(p.window)
+    expect_eq after.left, before.left + 30, "a kept popup follows the owner sideways"
+    expect_eq after.top, before.top + 20, "a kept popup follows the owner down"
+    expect p.open?, "moving the owner leaves it open"
+
+    # The owner minimised closes it.
+    p = Popup.open(owner, Label.new("kept"), anchor, keep: true)
+    LibWin.SendMessageW(owner.handle, WM_SIZE, SIZE_MINIMIZED, 0_i64)
+    expect !p.open?, "minimising the owner closes a kept popup"
+
+    # The pointer lights a row and goes out of the popup, whose window has no frame of its own to go to.
+    root, one, _two = rows(log)
+    p = Popup.open(owner, root, anchor, keep: true)
+    LibWin.SendMessageW(p.window.handle, WM_MOUSEMOVE, 0_u64, centre(p.window, one))
+    expect one.hovered, "the pointer lights the row under it"
+    LibWin.SendMessageW(p.window.handle, WM_MOUSELEAVE, 0_u64, 0_i64)
+    expect !one.hovered, "the pointer leaving the popup leaves nothing lit"
+    p.close
+
+    # Its own click reaches its row, with no capture taken.
+    root, _one, two = rows(log)
+    p = Popup.open(owner, root, anchor, keep: true)
+    LibWin.SendMessageW(p.window.handle, WM_LBUTTONDOWN, 1_u64, centre(p.window, two))
+    LibWin.SendMessageW(p.window.handle, WM_LBUTTONUP, 0_u64, centre(p.window, two))
+    expect_eq log.clicks, ["two"], "a click on a kept popup's row fires its action"
+    expect LibWin.GetCapture.address != p.window.handle.address, "a click on a kept popup takes no capture"
+    expect p.open?, "a click inside leaves a kept popup open"
+    p.close
+
+    owner.close
+    expect !p.open?, "the owner closing ends a kept popup"
+    Motion.level = MotionLevel::Full
+    Popup.injector = nil
+  end
+
+  def check_scroll : Nil
+    before = Motion.level
+    Motion.level = MotionLevel::Off
+    owner = WinWindow.new("scroll owner", 400, 300, Label.new("owner"))
+    owner.step
+    d = owner.density
+    o = LibWin::Point.new
+    LibWin.ClientToScreen(owner.handle, pointerof(o))
+    # A work area as tall as the owner's client area, with the anchor low in it.
+    work_top = o.y
+    work_bottom = o.y + (300 * d).round.to_i
+    Popup.work_area = {o.x - 50, work_top, o.x + (900 * d).round.to_i, work_bottom}
+    anchor = Rect.new(20_f32, 200_f32, 100_f32, 24_f32)
+    anchor_top = o.y + (200 * d).round.to_i
+    anchor_bottom = o.y + (224 * d).round.to_i
+
+    list = [] of Button
+    kids = [] of Widget
+    24.times do |i|
+      b = Button.new("row #{i}", -> { nil })
+      list << b
+      kids << b
+    end
+    p = Popup.open(owner, Box.new(Axis::Column, kids), anchor)
+    r = screen_rect(p.window)
+    expect r.bottom <= anchor_top, "a popup taller than both sides opens on the larger side without covering the anchor"
+    expect r.top >= work_top, "a clamped popup stays inside the work area"
+    expect_eq r.bottom - r.top, anchor_top - work_top, "a clamped popup takes all the room on its side"
+    expect list[23].bounds.y + list[23].bounds.h > (r.bottom - r.top) / d, "the last row starts out of view"
+
+    first = list[0].bounds.y
+    wheel_down = (0xFF88_u64 << 16)
+    expect_eq LibWin.SendMessageW(owner.handle, WM_MOUSEWHEEL, wheel_down, 0_i64), 0_i64, "the wheel is the popup's"
+    expect list[0].bounds.y < first, "the wheel scrolls the content"
+    wheel_up = (120_u64 << 16)
+    LibWin.SendMessageW(owner.handle, WM_MOUSEWHEEL, wheel_up, 0_i64)
+    expect_eq list[0].bounds.y, first, "the wheel scrolls back"
+
+    expect !p.wheel(0_f32), "a sideways wheel is not the popup's"
+    key_down(owner, VK_END)
+    expect p.highlighted == list[23], "End highlights the last row"
+    room = (r.bottom - r.top) / d
+    expect list[23].bounds.y + list[23].bounds.h <= room, "End scrolls the last row into view"
+    last = list[23].bounds
+    expect p.window.ui.hit_at(last.x + last.w / 2, last.y + last.h / 2) == list[23], "a click on the last row after scrolling hits it"
+    expect p.window.ui.hit_at(list[0].bounds.x + 5, list[0].bounds.y + 5) != list[0], "a row scrolled out of view cannot be hit"
+    key_down(owner, VK_HOME)
+    expect p.highlighted == list[0] && list[0].bounds.y == first, "Home scrolls the first row back into view"
+    key_down(owner, VK_NEXT)
+    expect p.highlighted != list[0] && p.highlighted != list[23], "PageDown moves the highlight a page"
+    p.close
+
+    # Room below: it opens below the anchor and does not scroll.
+    high = Rect.new(20_f32, 10_f32, 100_f32, 24_f32)
+    log = Log.new
+    root, _a, _b = rows(log)
+    p = Popup.open(owner, root, high)
+    r = screen_rect(p.window)
+    expect_eq r.top, o.y + (34 * d).round.to_i, "a popup that fits opens below the anchor"
+    expect !p.wheel(-1_f32), "a popup that fits does not scroll"
+    p.close
+
+    owner.close
+    Popup.work_area = nil
+    Motion.level = before
+  end
+
+  # A kept popup follows its owner in one move: the owner's new anchor plus the slide
+  # it is in, and its size unchanged.
+  def check_follow : Nil
+    before = Motion.level
+    Motion.level = MotionLevel::Full
+    Clock.fake_period = 10.0
+    owner = WinWindow.new("follow owner", 400, 300, Label.new("owner"))
+    owner.step
+    anchor = Rect.new(20_f32, 40_f32, 100_f32, 24_f32)
+    d = owner.density
+    Clock.fake = 1000.0
+    p = Popup.open(owner, Label.new("kept"), anchor, keep: true)
+    advance(owner, 1000.0, 0.0, 30.0)
+    start = screen_rect(p.window)
+    o = screen_rect(owner)
+    LibWin.SetWindowPos(owner.handle, null, o.left + 30, o.top + 20, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
+    c = LibWin::Point.new
+    LibWin.ClientToScreen(owner.handle, pointerof(c))
+    anchor_y = c.y + (64 * d).round.to_i
+    r = screen_rect(p.window)
+    slide = start.top - (anchor_y - 20)
+    expect slide != 0, "the popup is mid-slide when the owner moves"
+    expect_eq r.top, anchor_y + slide, "a move mid-slide keeps the slide offset"
+    expect_eq r.left, start.left + 30, "a move mid-slide shifts it sideways"
+    expect_eq r.right - r.left, start.right - start.left, "a move leaves its width"
+    expect_eq r.bottom - r.top, start.bottom - start.top, "a move leaves its height"
+    advance(owner, 1000.0, 30.0, 140.0)
+    expect_eq screen_rect(p.window).top, anchor_y, "the slide ends on the new anchor"
+    p.close
+    owner.close
+    Motion.level = before
+    Clock.fake = nil
+    Clock.fake_period = nil
+  end
+
+  # The owner starts a move (WM_ENTERSIZEMOVE) or moves (WM_MOVE): a popup that does not
+  # follow it closes at once, a kept one follows it and stays, and a kept popup with
+  # `follows: false` closes like a menu.
+  def check_owner_moves : Nil
+    anchor = Rect.new(20_f32, 40_f32, 100_f32, 24_f32)
+    menu_owner = WinWindow.new("menu owner", 400, 300, Label.new("owner"))
+    menu_owner.step
+    menu = Popup.open(menu_owner, Label.new("menu"), anchor)
+    LibWin.SendMessageW(menu_owner.handle, WM_ENTERSIZEMOVE, 0_u64, 0_i64)
+    expect !menu.open?, "WM_ENTERSIZEMOVE closes a menu"
+    expect Popup.current(menu_owner).nil?, "a closed menu is no longer the owner's"
+    menu_owner.close
+
+    move_owner = WinWindow.new("move owner", 400, 300, Label.new("owner"))
+    move_owner.step
+    moved = Popup.open(move_owner, Label.new("moved"), anchor)
+    o = screen_rect(move_owner)
+    LibWin.SetWindowPos(move_owner.handle, null, o.left + 20, o.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
+    LibWin.SendMessageW(move_owner.handle, WM_MOVE, 0_u64, 0_i64)
+    expect !moved.open?, "WM_MOVE closes a popup that does not follow"
+    move_owner.close
+
+    kept_owner = WinWindow.new("kept owner", 400, 300, Label.new("owner"))
+    kept_owner.step
+    kept = Popup.open(kept_owner, Label.new("kept"), anchor, keep: true)
+    LibWin.SendMessageW(kept_owner.handle, WM_ENTERSIZEMOVE, 0_u64, 0_i64)
+    expect kept.open? && Popup.current(kept_owner) == kept, "WM_ENTERSIZEMOVE leaves a kept popup open"
+    kept.close
+    kept_owner.close
+
+    card_owner = WinWindow.new("card owner", 400, 300, Label.new("owner"))
+    card_owner.step
+    card = Popup.open(card_owner, Label.new("card"), anchor, keep: true, follows: false)
+    LibWin.SendMessageW(card_owner.handle, WM_ENTERSIZEMOVE, 0_u64, 0_i64)
+    expect !card.open?, "a kept popup that does not follow closes on WM_ENTERSIZEMOVE"
+    card_owner.close
+  end
+
+  # A real click on a button whose action opens a popup: the popup takes the mouse during
+  # the button-up, and the owner must not let go of it afterwards.
+  def check_click_opens : Nil
+    holder = [] of Popup
+    owner_ref = [] of WinWindow
+    btn = Button.new("open", -> {
+      holder << Popup.open(owner_ref[0], Box.new(Axis::Column, [Label.new("menu")] of Widget), Rect.new(0_f32, 0_f32, 100_f32, 24_f32))
+      nil
+    })
+    owner = WinWindow.new("click owner", 400, 300, btn)
+    owner_ref << owner
+    owner.step
+    at = centre(owner, btn)
+    LibWin.SendMessageW(owner.handle, WM_LBUTTONDOWN, 1_u64, at)
+    LibWin.SendMessageW(owner.handle, WM_LBUTTONUP, 0_u64, at)
+    expect holder.size == 1, "the click opened a popup"
+    p = holder[0]
+    expect p.open?, "the popup is still open after the button-up"
+    expect_eq LibWin.GetCapture.address, p.window.handle.address, "the popup holds the mouse after the button-up"
+    p.close
+    owner.close
+  end
+
+  def check_motion : Nil
+    before = Motion.level
+    Motion.level = MotionLevel::Full
+    Clock.fake_period = 10.0
+    owner = WinWindow.new("motion owner", 400, 300, Label.new("owner"))
+    owner.step
+    anchor = Rect.new(20_f32, 40_f32, 100_f32, 24_f32)
+    log = Log.new
+    Popup.injector = ->(x : Int32, y : Int32, flag : UInt32) { log.replays << {x, y, flag}; nil }
+    Popup.button_state = {false, true}
+    o = LibWin::Point.new
+    LibWin.ClientToScreen(owner.handle, pointerof(o))
+    d = owner.density
+    top = o.y + (64 * d).round.to_i
+    lift = -POPUP_SLIDE * d
+
+    # Opening: transparent and POPUP_SLIDE above its place at 0 ms, on the ease-out
+    # curve at 70 ms, opaque and in place at 140 ms.
+    Clock.fake = 1000.0
+    root, one, _b = rows(log)
+    shown = [] of Tuple(Bool, Int32)
+    Popup.on_shown = ->(x : Popup) { shown << {ex_style(x.window) & WS_EX_LAYERED.to_i64 != 0, alpha_of(x.window)}; nil }
+    p = Popup.open(owner, root, anchor)
+    Popup.on_shown = nil
+    expect_eq shown.size, 1, "the popup was shown once"
+    expect shown[0][0], "the window is layered when it is shown"
+    expect_eq shown[0][1], 0, "the window is transparent when it is shown"
+    expect ex_style(p.window) & WS_EX_LAYERED.to_i64 != 0, "Full: the popup is layered"
+    expect_eq alpha_of(p.window), 0, "0 ms: the popup is transparent"
+    expect_eq screen_rect(p.window).top, top + lift.round.to_i, "0 ms: the popup is above its place"
+    expect_eq LibWin.GetCapture.address, p.window.handle.address, "an opening popup holds the mouse"
+    advance(owner, 1000.0, 0.0, 10.0)
+    r = screen_rect(p.window)
+    expect r.top > top + lift.round.to_i && r.top <= top, "10 ms: the popup is on its way down (#{r.top})"
+    advance(owner, 1000.0, 10.0, 70.0)
+    e = Ease::Out.at(0.5_f32)
+    expect_eq alpha_of(p.window), (e * 255_f32).round.to_i, "70 ms: the opacity follows the curve"
+    expect_eq screen_rect(p.window).top, top + (lift + (0_f32 - lift) * e).round.to_i, "70 ms: the place follows the curve"
+    key_down(owner, VK_DOWN)
+    expect p.highlighted == one, "keys move the highlight while the popup opens"
+    advance(owner, 1000.0, 70.0, 140.0)
+    expect_eq alpha_of(p.window), 255, "140 ms: the popup is opaque"
+    expect_eq screen_rect(p.window).top, top, "140 ms: the popup is in its place"
+    expect !p.window.animating?, "140 ms: nothing moves"
+
+    # Closing: at once not current, not holding the mouse, letting clicks through and
+    # on_closed run; the window fades out and is then destroyed.
+    p.on_closed { log.closed += 1; nil }
+    closed = log.closed
+    Clock.fake = 2000.0
+    p.close
+    expect Popup.current(owner).nil?, "right after close the popup is not current"
+    expect_eq log.closed, closed + 1, "right after close on_closed has run"
+    expect LibWin.GetCapture.address != p.window.handle.address, "right after close the popup does not hold the mouse"
+    expect ex_style(p.window) & WS_EX_TRANSPARENT.to_i64 != 0, "right after close the popup lets clicks through"
+    expect_eq LibWin.SendMessageW(p.window.handle, WM_NCHITTEST, 0_u64, 0_i64), HTTRANSPARENT, "a closing popup hit-tests as transparent"
+    expect p.window.visible?, "a closing popup stays on screen to fade out"
+    advance(owner, 2000.0, 0.0, 40.0)
+    a = alpha_of(p.window)
+    expect a > 0 && a < 255, "40 ms into the close the popup is fading (#{a})"
+    advance(owner, 2000.0, 40.0, 90.0)
+    expect p.window.closed?, "90 ms: the closed popup's window is destroyed"
+    expect_eq log.closed, closed + 1, "on_closed ran once"
+
+    # An outside press closes it and is replayed; that replay, or any click, reaching
+    # the fading popup is not taken by it.
+    Clock.fake = 3000.0
+    root, _a, inside = rows(log)
+    p = Popup.open(owner, root, anchor)
+    advance(owner, 3000.0, 0.0, 140.0)
+    p.on_outside_press { |x, y| log.presses << {x, y}; nil }
+    replays = log.replays.size
+    LibWin.SendMessageW(p.window.handle, WM_LBUTTONDOWN, 1_u64, lparam(-30, -30))
+    expect !p.open? && Popup.current(owner).nil?, "an outside press closes the popup"
+    expect_eq log.replays.size, replays + 1, "the outside press is replayed"
+    expect ex_style(p.window) & WS_EX_TRANSPARENT.to_i64 != 0, "the popup the press closed lets clicks through"
+    clicks = log.clicks.size
+    LibWin.SendMessageW(p.window.handle, WM_LBUTTONDOWN, 1_u64, lparam(-30, -30))
+    LibWin.SendMessageW(p.window.handle, WM_LBUTTONDOWN, 1_u64, centre(p.window, inside))
+    LibWin.SendMessageW(p.window.handle, WM_LBUTTONUP, 0_u64, centre(p.window, inside))
+    expect_eq log.replays.size, replays + 1, "a press reaching the closing popup is not replayed again"
+    expect_eq log.presses.size, 1, "on_outside_press ran once"
+    expect_eq log.clicks.size, clicks, "a click reaching the closing popup chooses no row"
+    expect LibWin.GetCapture.address != p.window.handle.address, "a click reaching the closing popup does not give it the mouse"
+    expect !p.window.closed?, "the popup is still fading"
+
+    # Opening another while one fades out destroys the fading one at once.
+    root, _a, _b = rows(log)
+    q = Popup.open(owner, root, anchor)
+    expect p.window.closed?, "opening a popup destroys the one fading out"
+    expect q.open? && Popup.current(owner) == q, "the new popup is current"
+    root, _a, _b = rows(log)
+    n = Popup.open(owner, root, anchor)
+    expect q.window.closed?, "opening a popup over an open one destroys that one at once"
+    expect_eq [p, q, n].select { |x| !x.window.closed? }.size, 1, "one popup is left"
+    Clock.fake = 4000.0
+    n.close
+    advance(owner, 4000.0, 0.0, 90.0)
+    expect n.window.closed?, "the last popup is destroyed after its fade"
+
+    # A row that closes the popup during its own mouse-up: the window fades out and is
+    # destroyed on a later pass.
+    holder = [] of Popup
+    shut = Button.new("shut", -> { holder[0].close; log.clicks << "shut"; nil })
+    Clock.fake = 5000.0
+    p = Popup.open(owner, Box.new(Axis::Column, [shut] of Widget), anchor)
+    holder << p
+    advance(owner, 5000.0, 0.0, 140.0)
+    LibWin.SendMessageW(p.window.handle, WM_LBUTTONDOWN, 1_u64, centre(p.window, shut))
+    LibWin.SendMessageW(p.window.handle, WM_LBUTTONUP, 0_u64, centre(p.window, shut))
+    expect !p.open? && !p.window.closed?, "a row closing the popup leaves it fading"
+    expect LibWin.GetCapture.address != p.window.handle.address, "the popup closed by its row does not hold the mouse"
+    advance(owner, 5000.0, 140.0, 240.0)
+    passes = 0
+    while !p.window.closed? && passes < 200
+      sleep(5)
+      owner.step
+      passes += 1
+    end
+    expect p.window.closed?, "the popup closed by its row is destroyed after its fade"
+
+    # Closed 70 ms into opening: the opacity never rises again, and the window goes
+    # 90 ms after the close.
+    Clock.fake = 8000.0
+    root, _a, _b = rows(log)
+    p = Popup.open(owner, root, anchor)
+    advance(owner, 8000.0, 0.0, 70.0)
+    Clock.fake = 9000.0
+    p.close
+    top_alpha = alpha_of(p.window)
+    rose = false
+    t = 0.0
+    while t < 80.0
+      t += 10.0
+      Clock.fake = 9000.0 + t
+      owner.step
+      a = alpha_of(p.window)
+      rose = true if a > top_alpha
+      top_alpha = a
+    end
+    expect !rose, "closing during the opening never raises the opacity"
+    expect !p.window.closed?, "80 ms after the close the window is still there"
+    advance(owner, 9000.0, 80.0, 90.0)
+    expect p.window.closed?, "90 ms after the close the window is destroyed"
+
+    # The owner closing during a close fade takes the popup with it.
+    Clock.fake = 10000.0
+    owner2 = WinWindow.new("motion owner 2", 400, 300, Label.new("owner"))
+    owner2.step
+    root, _a, _b = rows(log)
+    p = Popup.open(owner2, root, anchor)
+    advance(owner2, 10000.0, 0.0, 140.0)
+    p.close
+    expect !p.window.closed?, "the popup is fading out"
+    owner2.close
+    expect p.window.closed?, "closing the owner destroys the fading popup"
+    expect Popup.current(owner2).nil?, "the closed owner has no popup"
+
+    # Reduced: the fade only, at most 100 ms.
+    Motion.level = MotionLevel::Reduced
+    Clock.fake = 6000.0
+    root, _a, _b = rows(log)
+    p = Popup.open(owner, root, anchor)
+    expect_eq screen_rect(p.window).top, top, "Reduced: the popup is in its place at once"
+    expect_eq alpha_of(p.window), 0, "Reduced: the popup fades in"
+    advance(owner, 6000.0, 0.0, 100.0)
+    expect_eq alpha_of(p.window), 255, "Reduced: the popup is opaque at 100 ms"
+    Clock.fake = 7000.0
+    p.close
+    expect !p.window.closed?, "Reduced: the popup fades out"
+    advance(owner, 7000.0, 0.0, 90.0)
+    expect p.window.closed?, "Reduced: the popup is destroyed after its fade"
+
+    # Off: opaque and in place at once; close destroys it at once.
+    Motion.level = MotionLevel::Off
+    root, _a, _b = rows(log)
+    p = Popup.open(owner, root, anchor)
+    expect_eq alpha_of(p.window), 255, "Off: the popup is opaque at once"
+    expect_eq screen_rect(p.window).top, top, "Off: the popup is in its place at once"
+    expect !p.window.animating?, "Off: nothing moves"
+    p.close
+    expect p.window.closed?, "Off: close destroys the popup at once"
+
+    owner.close
+    Motion.level = before
+    Clock.fake = nil
+    Clock.fake_period = nil
+    Popup.injector = nil
+    Popup.button_state = nil
+  end
+{% end %}
+
+def main : Int32
+  {% if flag?(:win32) && !flag?(:sdl) %}
+    # The key messages sent see no key held, whatever is held on the keyboard.
+    HeldKeys.fake = [] of Int32
+    check_theme
+    check_popup
+    check_chain
+    check_keep
+    check_scroll
+    check_click_opens
+    check_motion
+    check_follow
+    check_owner_moves
+  {% end %}
+  puts "popup ok"
+  0
+end
+
+exit main

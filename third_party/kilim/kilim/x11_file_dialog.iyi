@@ -1,0 +1,226 @@
+# File dialogs on Linux: xdg-desktop-portal's when the session has it (the desktop's own
+# dialog, attached to the window, and the only way out of a Flatpak or Snap), else zenity
+# or kdialog. The window's loop polls fd and calls pump; nothing here waits for the user.
+
+@[Unsafe("starts programs through libc")]
+module kilim/x11_file_dialog
+
+import std/static_array
+import kilim/x11::*
+import kilim/dbus::*
+import kilim/linux_dialogs::*
+import kilim/x11_bus::{SessionBus, BUS, match_call, read_ready}
+import kilim/file_dialog::{FileRequest, with_ext}
+
+# How long the portal has to say it is there: it may have to be started first.
+pub PORTAL_WAIT_MS = 5000
+
+VERSION_CALL = 4_u32
+DIALOG_CALL = 5_u32
+
+O_CLOEXEC = 0x80000
+O_WRONLY = 1
+SIGKILL = 9
+
+enum Stage
+  # Asking the portal its version, which also starts it.
+  Version
+  # The portal has the dialog.
+  Portal
+  # zenity or kdialog is running.
+  Program
+end
+
+pub class X11FileDialog
+  # done gets the paths, none when the dialog was cancelled, or why there was none.
+  def initialize(@window : UInt64, r : FileRequest, &@done : (Array(String), String) -> Nil)
+    folder = r.folder.starts_with?("/") && exists?(r.folder) ? r.folder : ""
+    @r = FileRequest.new(r.ask, r.title, r.types, folder, r.name)
+    @stage = Stage::Version
+    @bus = nil
+    @out = -1
+    @in = [] of UInt8
+    @handle = ""
+    @pid = 0
+    kde = (ENV["XDG_CURRENT_DESKTOP"]? || "").includes?("KDE")
+    @programs = kde ? ["kdialog", "zenity"] : ["zenity", "kdialog"]
+  end
+
+  # What the loop polls: the bus, or the program's output.
+  pub def fd : Int32
+    b = @bus
+    b ? b.fd : @out
+  end
+
+  # Starts the dialog; why, when there is no way to.
+  pub def open : String?
+    b = SessionBus.new(version_calls)
+    return open_program unless b.open
+    @bus = b
+    nil
+  end
+
+  # The portal has not answered in time: on to the programs.
+  pub def late : Nil
+    fall_back if @bus && @stage.version?
+  end
+
+  # Ends the dialog without an answer. The portal closes it when its caller goes.
+  pub def close : Nil
+    if b = @bus
+      b.close
+      @bus = nil
+    end
+    LibX11.close(@out) if @out >= 0
+    @out = -1
+    return if @pid == 0
+    LibX11.kill(@pid, SIGKILL)
+    reap
+  end
+
+  # Takes what has arrived.
+  pub def pump : Nil
+    if b = @bus
+      hear(b)
+    elsif @out >= 0 && read_ready(@out, @in)
+      program_ended
+    end
+  end
+
+  # ---- the portal
+
+  def hear(b : SessionBus) : Nil
+    b.read
+    while m = b.next_message
+      handle(b, m)
+      # Answered, or a program took over.
+      return unless @bus
+    end
+    return unless b.lost
+    @stage.portal? ? finish([] of String, "lost the connection to xdg-desktop-portal") : fall_back
+  end
+
+  def version_calls : Array(UInt8)
+    version = DbusWriter.new
+    version.string(FILE_CHOOSER)
+    version.string("version")
+    b = match_call(2_u32, "type='signal',sender='#{PORTAL}',interface='org.freedesktop.portal.Request',member='Response'")
+    # A portal that dies while its dialog is open never answers.
+    b.concat(match_call(3_u32, "type='signal',sender='#{BUS}',member='NameOwnerChanged',arg0='#{PORTAL}'"))
+    b.concat(dbus_call(VERSION_CALL, PORTAL, PORTAL_PATH, "org.freedesktop.DBus.Properties", "Get", "ss", version))
+  end
+
+  def handle(b : SessionBus, m : DbusMessage) : Nil
+    if @stage.version?
+      return unless m.reply_to == VERSION_CALL
+      m.body.signature # of the variant
+      version = m.type == METHOD_RETURN ? m.body.u32 : 0_u32
+      # Folders came with version 3.
+      return fall_back if version < (@r.ask.folder? ? 3_u32 : 1_u32)
+      @stage = Stage::Portal
+      fall_back unless b.say(portal_call(DIALOG_CALL, @window, @r))
+    elsif m.reply_to == DIALOG_CALL
+      return fall_back if m.type == ERROR
+      # Portals before 0.9 name the request themselves.
+      @handle = m.body.string
+    elsif m.type == SIGNAL && m.member == "Response" && (m.path == @handle || m.path.ends_with?("/#{TOKEN}"))
+      paths, type = portal_answer(m.body)
+      finish(paths, "", type)
+    elsif m.type == SIGNAL && m.member == "NameOwnerChanged"
+      finish([] of String, "xdg-desktop-portal stopped")
+    end
+  end
+
+  # ---- zenity and kdialog
+
+  def fall_back : Nil
+    close
+    if why = open_program
+      finish([] of String, why)
+    end
+  end
+
+  def open_program : String?
+    @in.clear
+    until @programs.empty?
+      name = @programs.shift
+      if start(name == "zenity" ? zenity_args(@r, @window) : kdialog_args(@r, @window, ENV["HOME"]? || "/"))
+        @stage = Stage::Program
+        return nil
+      end
+    end
+    "none of xdg-desktop-portal, zenity and kdialog works here"
+  end
+
+  # Runs args with its output in a pipe and its warnings dropped.
+  def start(args : Array(String)) : Bool
+    pipe = StaticArray(Int32, 2).new(0)
+    return false if LibX11.pipe2(pointerof(pipe).as(Int32*), O_CLOEXEC) != 0
+    # posix_spawn_file_actions_t: 80 bytes in glibc and musl.
+    actions = StaticArray(UInt64, 16).new(0_u64)
+    a = pointerof(actions).as(Void*)
+    LibX11.posix_spawn_file_actions_init(a)
+    LibX11.posix_spawn_file_actions_adddup2(a, pipe[1], 1)
+    LibX11.posix_spawn_file_actions_addopen(a, 2, "/dev/null".to_unsafe, O_WRONLY, 0_u32)
+    argv = args.map { |s| s.to_unsafe }
+    argv << Pointer(UInt8).new(0_u64)
+    pid = 0
+    ok = LibX11.posix_spawnp(pointerof(pid), args[0].to_unsafe, a, Pointer(Void).new(0_u64), argv.to_unsafe, LibX11.environ) == 0
+    LibX11.posix_spawn_file_actions_destroy(a)
+    LibX11.close(pipe[1])
+    if ok
+      @pid = pid
+      @out = pipe[0]
+    else
+      LibX11.close(pipe[0])
+    end
+    ok
+  end
+
+  def program_ended : Nil
+    case reap
+    when 0
+      text = String.new(@in).chomp('\n')
+      paths = @r.ask.open_many? ? text.split('\n') : [text]
+      finish(text.empty? ? [] of String : paths)
+    when 1 then finish([] of String)
+    else        fall_back
+    end
+  end
+
+  # The program's exit code; -1 when a signal ended it.
+  def reap : Int32
+    status = 0
+    LibX11.waitpid(@pid, pointerof(status), 0)
+    @pid = 0
+    status & 0x7F == 0 ? (status >> 8) & 0xFF : -1
+  end
+
+  # type: the type picked in the dialog, "" when it did not say.
+  def finish(paths : Array(String), why : String = "", type : String = "") : Nil
+    close
+    if @r.ask.save?
+      paths = paths.map { |p| with_ext(p, @r.default_ext(type)) { |full| exists?(full) } }
+    end
+    @done.call(paths, why)
+  end
+
+  def exists?(path : String) : Bool
+    LibX11.access(path.to_unsafe, 0) == 0
+  end
+
+  @window : UInt64
+  @r : FileRequest
+  @done : (Array(String), String) -> Nil
+  @stage : Stage
+  # The bus, while the portal is asked.
+  @bus : SessionBus?
+  # The program's output, or -1, and what it has printed.
+  @out : Int32
+  @in : Array(UInt8)
+  @handle : String
+  # The program running, or 0.
+  @pid : Int32
+  # Those not tried yet.
+  @programs : Array(String)
+end

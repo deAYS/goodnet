@@ -1,0 +1,301 @@
+# The handlers of settings.get and settings.set. A read gives the value of one setting, or of all of
+# them. A change is checked against the schema, written to settings.json, and then applied by the app
+# through the hook it attached. Private windows read everything and change no data setting. Nothing
+# here touches a window: the app's apply does that.
+module src/content/settings_page
+
+import std/json::{Any}
+import src/app/key_list::{key_lines_json}
+import src/content/answer::{Answer}
+import src/content/update_page::{UpdatePage}
+import src/settings/schema::{find_setting, setting_entries, hidden_entries, SECTIONS, EXTENSIONS_KEYWORDS, NOT_ROWS, RESET_KEY, Setting, SettingKind, ApplyWhen}
+import src/tabs/tab_rest::{site_of}
+import src/settings/settings_file::{SettingsFile}
+
+# The settings a reset keeps: the first-run flags and the sidebar's width (hidden, the app keeps them for itself), and how
+# long history is kept, as the page promises that history stays and the default deletes what is older than 90 days.
+RESET_KEEPS = ["first_run.done", "practice.told", "tabs.sidebar_width", "keep_history"]
+
+# The app's side of the Download folder row. look gives the folder files go to now, as the page is told it: its path and
+# its state ("" there, "gone" when it is not and its drive is, "away" when its drive is not). choose opens the folder
+# dialog and calls back with the folder, "" for the usual one or nil for a cancel; false when no dialog can open now.
+# problem says why files cannot be saved in a folder: "" (they can), "gone", "locked" or "long".
+pub class FolderPorts
+  getter look : Proc(Any)
+  getter choose : Proc(Proc(String?, Nil), Bool)
+  getter problem : Proc(String, String)
+
+  def initialize(@look : Proc(Any), @choose : Proc(Proc(String?, Nil), Bool), @problem : Proc(String, String))
+  end
+end
+
+pub class SettingsPage
+  @@file : SettingsFile? = nil
+  @@apply : Proc(String, Nil)? = nil
+  @@before : Proc(String, Any, Bool)? = nil
+  @@appearance : Proc(Any)? = nil
+  @@picture : Proc(Proc(Bool, Nil), Bool)? = nil
+  @@folder : FolderPorts? = nil
+  @@rewind : Proc(Proc(Bool, Nil), Nil)? = nil
+
+  # What clears all that Rewind keeps; it calls back with whether that worked. Nothing attached: the button is refused.
+  pub def self.attach_rewind(clear : Proc(Proc(Bool, Nil), Nil)?) : Nil
+    @@rewind = clear
+    nil
+  end
+
+  # The Clear button of the Rewind row. A private window changes nothing.
+  pub def self.clear_rewind(private_view : Bool, done : Proc(Answer, Nil)) : Nil
+    return done.call(Answer.refused("private")) if private_view
+    clear = @@rewind
+    return done.call(Answer.refused("unavailable")) if clear.nil?
+    clear.call(->(ok : Bool) { done.call(ok ? Answer.done(Any.new({} of String => Any)) : Answer.refused("clear")); nil })
+    nil
+  end
+
+  # What the "Add a picture" row runs: the app's file dialog for the new tab's picture. It calls back once the dialog is
+  # closed, with whether a picture was added (the app tells the user itself why a file was not taken), and gives false
+  # when no dialog can open now. Nothing attached: the choice is refused.
+  pub def self.attach_picture(chooser : Proc(Proc(Bool, Nil), Bool)?) : Nil
+    @@picture = chooser
+    nil
+  end
+
+  # The "Add a picture" button: the answer comes when the dialog is closed. A private window has no dialog.
+  pub def self.choose_picture(private_view : Bool, done : Proc(Answer, Nil)) : Nil
+    if private_view
+      done.call(Answer.refused("private"))
+      return nil
+    end
+    chooser = @@picture
+    if chooser.nil?
+      done.call(Answer.refused("unavailable"))
+      return nil
+    end
+    opened = chooser.call(->(added : Bool) do
+      wrapped = {} of String => Any
+      wrapped["added"] = Any.new(added)
+      done.call(Answer.done(Any.new(wrapped)))
+      nil
+    end)
+    done.call(Answer.refused("busy")) unless opened
+    nil
+  end
+
+  # The Download folder row's dialog and what the page is told of the folder. Nothing attached: the choice is refused.
+  pub def self.attach_folder(ports : FolderPorts?) : Nil
+    @@folder = ports
+    nil
+  end
+
+  # The "Choose folder" button: the answer comes when the dialog is closed. A cancel changes nothing. A private window
+  # has no dialog.
+  pub def self.choose_folder(private_view : Bool, done : Proc(Answer, Nil)) : Nil
+    if private_view
+      done.call(Answer.refused("private"))
+      return nil
+    end
+    ports = @@folder
+    if ports.nil?
+      done.call(Answer.refused("unavailable"))
+      return nil
+    end
+    opened = ports.choose.call(->(path : String?) { done.call(SettingsPage.folder_chosen(path)); nil })
+    done.call(Answer.refused("busy")) unless opened
+    nil
+  end
+
+  # The dialog's answer: a folder files cannot be saved in is refused with the reason; any other goes the way settings.set
+  # takes it, with every check of its own.
+  def self.folder_chosen(path : String?) : Answer
+    return Answer.done(Any.new({} of String => Any)) if path.nil?
+    if (ports = @@folder) && !path.empty?
+      problem = ports.problem.call(path)
+      return Answer.refused(problem) unless problem.empty?
+    end
+    change = {} of String => Any
+    change["name"] = Any.new("downloads_folder")
+    change["value"] = Any.new(path)
+    set(change, false)
+  end
+
+  # The file the pages read and write, what runs after a change is written (the app's apply), what runs
+  # before it is written (key and new value; false refuses the change, and the same hook is called again
+  # with the old value when the write then fails), and the colours of the Appearance section (the app's
+  # palettes, as the data the page draws its swatches from). Nothing attached: reads give the defaults,
+  # changes are refused, and the section has no colours.
+  pub def self.attach(file : SettingsFile?, apply : Proc(String, Nil)?, before : Proc(String, Any, Bool)? = nil, appearance : Proc(Any)? = nil) : Nil
+    @@file = file
+    @@apply = apply
+    @@before = before
+    @@appearance = appearance
+    nil
+  end
+
+  # Without a name: every value, the schema the page is drawn from, its sections, the words the search finds
+  # the Extensions section by, every shortcut in words, the Appearance colours, the folder files go to (with an app attached), and
+  # whether the window is private (its data settings are read-only then). Settings a later plan adds are not
+  # on the page, so they are not in the schema either.
+  pub def self.get(h : Hash(String, Any), private_view : Bool) : Answer
+    name = text_of(h, "name")
+    if name.nil?
+      values = {} of String => Any
+      shown = setting_entries.reject { |s| s.later }
+      shown.each { |s| values[s.key] = current(s.key) }
+      wrapped = {} of String => Any
+      wrapped["values"] = Any.new(values)
+      wrapped["schema"] = Any.new(shown.reject { |s| NOT_ROWS.includes?(s.key) }.map { |s| schema_row(s) })
+      wrapped["sections"] = Any.new(SECTIONS.reject { |n| only_later?(n) }.map { |n| Any.new(n) })
+      wrapped["extension_words"] = Any.new(EXTENSIONS_KEYWORDS.map { |k| Any.new(k) })
+      wrapped["shortcuts"] = key_lines_json(private_view)
+      wrapped["appearance"] = appearance
+      if ports = @@folder
+        wrapped["downloads"] = ports.look.call
+      end
+      wrapped["update"] = UpdatePage.data(private_view, false)
+      wrapped["private_window"] = Any.new(private_view)
+      return Answer.done(Any.new(wrapped))
+    end
+    return Answer.refused("name") if find_setting(name).nil?
+    wrapped = {} of String => Any
+    wrapped["value"] = current(name)
+    Answer.done(Any.new(wrapped))
+  end
+
+  pub def self.set(h : Hash(String, Any), private_view : Bool) : Answer
+    file = @@file
+    return Answer.refused("unavailable") if file.nil?
+    key = text_of(h, "name")
+    return Answer.refused("name") if key.nil?
+    entry = find_setting(key)
+    return Answer.refused("name") if entry.nil?
+    return Answer.refused("later") if entry.later
+    return Answer.refused("card") if entry.by_card
+    return Answer.refused("action") if key == RESET_KEY
+    return Answer.refused("private") if private_view && entry.private_read_only
+    value = h["value"]?
+    return Answer.refused("value") if value.nil?
+    return Answer.refused("value") unless file.accepts?(key, value)
+    if key == "search_engine" && value.as_s? == "custom" && file.engine_choice.custom.nil?
+      return Answer.refused("value")
+    end
+    changes = {} of String => Any
+    changes[key] = value
+    previous = file.value_of(key)
+    before = @@before
+    if before
+      return Answer.refused("write") unless before.call(key, value)
+    end
+    unless file.save_values(changes)
+      before.call(key, previous) if before
+      return Answer.refused("write")
+    end
+    if apply = @@apply
+      apply.call(key)
+    end
+    wrapped = {} of String => Any
+    wrapped["value"] = current(key)
+    Answer.done(Any.new(wrapped))
+  end
+
+  # Puts a site on the list of those that stay loaded, or takes it off (settings.keep_site); answers the list.
+  pub def self.keep_site(h : Hash(String, Any), private_view : Bool) : Answer
+    site = site_of(text_of(h, "site") || "")
+    return Answer.refused("value") if site.nil?
+    on = (v = h["on"]?) ? v.as_bool? == true : false
+    sites = [] of Any
+    (current("tabs.keep_loaded").as_a? || [] of Any).each { |s| sites << s unless s.as_s? == site }
+    sites << Any.new(site) if on
+    change = {} of String => Any
+    change["name"] = Any.new("tabs.keep_loaded")
+    change["value"] = Any.new(sites)
+    set(change, private_view)
+  end
+
+  # Puts every setting back to its default, as settings.reset asks. The hook before each change is asked first (a
+  # refusal stops the reset), the file keeps only RESET_KEEPS and the keys that are not settings, and the apply runs for
+  # each setting that changed. A private window changes no data setting, so it cannot reset either.
+  pub def self.reset(private_view : Bool) : Answer
+    file = @@file
+    return Answer.refused("unavailable") if file.nil?
+    return Answer.refused("private") if private_view
+    changed = [] of Setting
+    (setting_entries + hidden_entries).each do |s|
+      next if RESET_KEEPS.includes?(s.key)
+      changed << s unless file.value_of(s.key) == s.default
+    end
+    if before = @@before
+      changed.each { |s| return Answer.refused("write") unless before.call(s.key, s.default) }
+    end
+    return Answer.refused("write") unless file.reset_values(RESET_KEEPS)
+    if apply = @@apply
+      changed.each { |s| apply.call(s.key) }
+    end
+    wrapped = {} of String => Any
+    Answer.done(Any.new(wrapped))
+  end
+
+  # Whether a section's settings are all for a later plan, so the section has nothing to show yet.
+  def self.only_later?(name : String) : Bool
+    rows = setting_entries.select { |s| s.section == name }
+    !rows.empty? && rows.all? { |s| s.later }
+  end
+
+  # The colours of the Appearance section: the app's answer, or nothing with no app attached.
+  def self.appearance : Any
+    if colours = @@appearance
+      return colours.call
+    end
+    Any.new(nil)
+  end
+
+  # The value a setting has now: the file's, or the default with no file attached.
+  pub def self.current(key : String) : Any
+    if file = @@file
+      return file.value_of(key)
+    end
+    entry = find_setting(key)
+    entry.nil? ? Any.new(nil) : entry.default
+  end
+
+  # One setting as the page draws it: its name, text, kind, limits, keywords and when it applies.
+  def self.schema_row(s : Setting) : Any
+    row = {} of String => Any
+    row["key"] = Any.new(s.key)
+    row["section"] = Any.new(s.section)
+    row["name"] = Any.new(s.name)
+    row["description"] = Any.new(s.description)
+    row["kind"] = Any.new(kind_name(s.kind))
+    row["default"] = s.default
+    row["choices"] = Any.new(s.choices.map { |c| Any.new(c) })
+    row["min"] = Any.new(s.min)
+    row["max"] = Any.new(s.max)
+    row["apply"] = Any.new(apply_name(s.apply))
+    row["keywords"] = Any.new(s.keywords.map { |k| Any.new(k) })
+    row["later"] = Any.new(s.later)
+    row["private_read_only"] = Any.new(s.private_read_only)
+    row["by_card"] = Any.new(s.by_card)
+    Any.new(row)
+  end
+
+  def self.apply_name(a : ApplyWhen) : String
+    a == ApplyWhen::Live ? "live" : "next"
+  end
+
+  def self.kind_name(k : SettingKind) : String
+    case k
+    when SettingKind::Choice then "choice"
+    when SettingKind::Number then "number"
+    when SettingKind::Flag   then "flag"
+    when SettingKind::Text   then "text"
+    when SettingKind::Colour then "colour"
+    when SettingKind::Sites  then "sites"
+    else                          "object"
+    end
+  end
+
+  def self.text_of(h : Hash(String, Any), key : String) : String?
+    v = h[key]?
+    v ? v.as_s? : nil
+  end
+end

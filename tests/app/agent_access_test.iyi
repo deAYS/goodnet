@@ -1,0 +1,213 @@
+# The "Let AI agents use goodnet" row: off by default with no pipe; choosing it makes the
+# pipe and opens the card, which says where data goes and what an agent cannot see, and
+# whose three copy buttons hand over the settings with this program's path; Done
+# closes the card; the row shows a check mark while it is on; choosing it again closes
+# the pipe; a name already taken by another program leaves it off and the card says so;
+# the pipe goes with the app. Nothing is sent to the real clipboard.
+# Prints `agent_access ok` and exits 0, or the reason and 1.
+
+@[Unsafe("sends window messages to the test windows")]
+module tests/app/agent_access_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/process::{Process}
+import std/random::{Random}
+import github.com/tuntii/kilim/kilim/win32::*
+import github.com/tuntii/kilim/kilim/event::*
+import github.com/tuntii/kilim/kilim/widget::{Widget}
+import github.com/tuntii/kilim/kilim/popup::{Popup}
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import src/agent/access::{AgentAccess, ACCESS_LABEL, desktop_json, code_command}
+import src/agent/pipe::{PipeServer, PipeClient, pipe_sddl, my_sid}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/frame/agent_card::{AgentCard, CARD_LINES, COPIED_TEXT, COPY_NAMES, WHERE_LINES}
+import src/frame/main_menu::{MainMenu}
+import src/frame/palette::{ThemeChoice}
+
+def fail(why : String) : NoReturn
+  puts "agent_access FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def lparam(x : Int32, y : Int32) : Int64
+  (x & 0xFFFF).to_i64 | ((y & 0xFFFF).to_i64 << 16)
+end
+
+def now_ms : Int64
+  LibWin.GetTickCount64.unsafe_to_i64
+end
+
+def pump(bw : BrowserWindow, what : String, &cond : -> Bool) : Nil
+  start = now_ms
+  until cond.call
+    fail("still waiting for #{what} after 30 s") if now_ms - start > 30000
+    bw.window.step
+    sleep(10)
+  end
+end
+
+def click(bw : BrowserWindow, w : Widget) : Nil
+  b = w.bounds
+  bw.window.inject MouseDown.new(b.x + b.w / 2, b.y + b.h / 2, MouseButton::Left)
+  bw.window.inject MouseUp.new(b.x + b.w / 2, b.y + b.h / 2, MouseButton::Left)
+end
+
+def click_in(p : Popup, w : Widget) : Nil
+  d = p.window.density
+  b = w.bounds
+  at = lparam(((b.x + b.w / 2) * d).round.to_i, ((b.y + b.h / 2) * d).round.to_i)
+  LibWin.SendMessageW(p.window.handle, WM_LBUTTONDOWN, 1_u64, at)
+  LibWin.SendMessageW(p.window.handle, WM_LBUTTONUP, 0_u64, at)
+end
+
+def open_menu(bw : BrowserWindow) : MainMenu
+  click(bw, bw.toolbar.more)
+  p = Popup.current(bw.window)
+  fail("the menu button did not open the menu") unless p
+  p.window.step
+  m = MainMenu.shown
+  fail("no menu shown") unless m
+  m
+end
+
+# Chooses the row; the card opens once the click is over.
+def choose_row(bw : BrowserWindow) : Nil
+  m = open_menu(bw)
+  row = m.row(ACCESS_LABEL)
+  fail("no #{ACCESS_LABEL} row") unless row
+  p = m.popup
+  fail("the menu has no popup") unless p
+  click_in(p, row)
+  expect !p.open?, "choosing the row left the menu open"
+end
+
+def main : Int32
+  HeldKeys.fake = [] of Int32
+  name = "goodnet-test-agent-#{Random.rand(1_000_000_000)}"
+  access = AgentAccess.new(name)
+  dir = File.join(Dir.tempdir, "goodnet-test-#{Random.rand(1_000_000_000)}")
+  app = GoodnetApp.new(dir, ThemeChoice::Light, -> { false }, agents: access)
+  bw = app.open
+  pump(bw, "the page") { !bw.page.nil? && !bw.placed.nil? }
+  pump(bw, "layout") { bw.toolbar.more.bounds.w > 0 }
+  copied = [] of String
+  AgentCard.clipboard = ->(s : String) { copied << s; true }
+
+  expect !access.on?, "agent access is on before it was asked for"
+  expect PipeClient.connect(name).nil?, "a pipe exists while the switch is off"
+  m = open_menu(bw)
+  row = m.row(ACCESS_LABEL)
+  fail("no #{ACCESS_LABEL} row") unless row
+  expect !row.checked, "the row is checked while the switch is off"
+  if open = Popup.current(bw.window)
+    open.close
+  end
+  puts "off at the start: no pipe, row unchecked"
+
+  # Turn on.
+  choose_row(bw)
+  expect access.on?, "choosing the row did not turn agent access on"
+  c = PipeClient.connect(name)
+  fail("no pipe after turning on") if c.nil?
+  expect c.server_is_me?, "the pipe is served by another user"
+  c.close
+  pump(bw, "the card") { !AgentCard.shown.nil? }
+  card = AgentCard.shown
+  fail("no card") unless card
+  expect card.paragraphs == CARD_LINES, "the card says #{card.paragraphs}"
+  text = card.paragraphs.join(" ")
+  expect text.includes?("sent to the AI service your app uses"), "the card does not say where data goes"
+  expect text.includes?("can't see your other tabs unless you share one"), "the card does not say what it cannot see"
+  expect text.includes?("copy these settings into your AI app"), "the card does not say how to connect"
+  cp = card.popup
+  fail("the card has no popup") unless cp
+  expect cp.open?, "the card is not open"
+  exe = Process.executable || "goodnet.exe"
+  want = [desktop_json(exe), code_command(exe), desktop_json(exe)]
+  buttons = [card.copy, card.code, card.other]
+  3.times do |k|
+    b = buttons[k]
+    fail("no #{COPY_NAMES[k]} button") unless b
+    expect b.label == COPY_NAMES[k], "the button says #{b.label.inspect}"
+    click_in(cp, b)
+    expect copied.size == k + 1, "#{COPY_NAMES[k]} put #{copied.size} texts on the clipboard"
+    expect copied[k] == want[k], "the copied text is #{copied[k].inspect}"
+    expect b.label == "#{COPY_NAMES[k]}: #{COPIED_TEXT}", "the button says #{b.label.inspect} after copying"
+  end
+  expect copied[0].starts_with?("{\"mcpServers\": {\"goodnet\": {\"command\": \""), "the settings are #{copied[0]}"
+  expect copied[0].ends_with?("\"args\": [\"--mcp\"]}}}"), "the settings are #{copied[0]}"
+  expect copied[1].starts_with?("claude mcp add goodnet -- \"") && copied[1].ends_with?("\" --mcp"), "the command is #{copied[1]}"
+  expect WHERE_LINES == ["Claude Desktop: Settings > Developer > Edit config.", "Claude Code: run it in a terminal.", "Other apps: their MCP settings."], "the where lines are #{WHERE_LINES}"
+  expect cp.open?, "copying closed the card"
+  click_in(cp, card.done)
+  expect !cp.open?, "Done left the card open"
+  puts "turn on: pipe up, card says where data goes, settings copied, Done closes it"
+
+  # The row shows it is on; choosing it again opens the card at once, and its Turn off closes the pipe.
+  m = open_menu(bw)
+  row = m.row(ACCESS_LABEL)
+  fail("no row") unless row
+  expect row.checked, "the row is not checked while the switch is on"
+  p = m.popup
+  fail("no popup") unless p
+  click_in(p, row)
+  pump(bw, "the card again") { !AgentCard.shown.nil? }
+  again = AgentCard.shown
+  fail("choosing the row while on did not open the card") unless again
+  expect access.on?, "opening the card again turned agent access off"
+  off = again.off
+  fail("the card has no Turn off") unless off
+  ap = again.popup
+  fail("no card popup") unless ap
+  click_in(ap, off)
+  expect !access.on?, "Turn off left agent access on"
+  expect PipeClient.connect(name).nil?, "the pipe is still there after turning off"
+  expect !ap.open?, "Turn off left the card open"
+  puts "turn off: row checked while on, opens the card, Turn off closes the pipe"
+
+  # Another program has the name: the switch stays off and the card says why.
+  squatter = PipeServer.open(name, pipe_sddl(my_sid), ->(conn : Int32, line : String) { nil })
+  fail("the squatter could not open the pipe") if squatter.nil?
+  choose_row(bw)
+  expect !access.on?, "agent access turned on over a pipe another program holds"
+  pump(bw, "the failure card") { !AgentCard.shown.nil? }
+  failed = AgentCard.shown
+  fail("no card") unless failed
+  expect failed.copy.nil?, "the failure card offers settings"
+  expect failed.paragraphs.size == 1 && failed.paragraphs[0].includes?("couldn't open its agent pipe"), "the failure card says #{failed.paragraphs}"
+  if fp = failed.popup
+    fp.close
+  end
+  squatter.close
+  puts "name taken: stays off, the card says why"
+
+  # The pipe goes with the app.
+  choose_row(bw)
+  expect access.on?, "agent access did not turn on once the name was free"
+  pump(bw, "the card") { !AgentCard.shown.nil? }
+  if last = AgentCard.shown
+    if lp = last.popup
+      lp.close
+    end
+  end
+  LibWin.PostMessageW(bw.window.handle, 0x0010_u32, 0_u64, 0_i64)
+  app.run
+  expect !access.on?, "the pipe outlived the app"
+  expect PipeClient.connect(name).nil?, "a client connected after the app ended"
+  tries = 0
+  while Dir.exists?(dir) && tries < 40
+    Process.run("cmd.exe", ["/c", "rd", "/s", "/q", dir])
+    sleep(250) if Dir.exists?(dir)
+    tries += 1
+  end
+  puts "agent_access ok"
+  0
+end
+
+exit main

@@ -1,0 +1,134 @@
+# The reload button while a page loads. A real navigation to a page that takes 1.5 s
+# to load turns the button into Stop, named "Stop", and its end brings Reload back.
+# Through the page's events: NAV_START shows Stop, its NAV_DONE brings Reload back, a
+# NAV_DONE of an older navigation leaves Stop, and a click on Stop stops the page (the
+# shim's call is replaced) and brings Reload back. A real click on Stop during the slow
+# page stops it, and Reload stays when its NAV_DONE arrives.
+# Prints `loading ok` and exits 0, or the reason and 1.
+
+@[Unsafe("posts a window message through the Win32 API")]
+module tests/app/loading_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/process::{Process}
+import std/random::{Random}
+import github.com/tuntii/kilim/kilim/win32::*
+import github.com/tuntii/kilim/kilim/event::*
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/frame/icons::{Glyph}
+import src/frame/palette::{ThemeChoice}
+import src/web/shim::{WV_EVENT_NAV_START, WV_EVENT_NAV_DONE}
+import src/web/web_view::{WebView}
+
+# Its load event comes after a script has run for 1.5 s.
+SLOW_URL = "data:text/html,<title>slow</title><script>let t=Date.now();while(Date.now()-t<1500);</script>"
+# Navigation ids above any the page reaches in this test.
+BASE = 1_000_000
+
+def fail(why : String) : NoReturn
+  puts "loading FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def now_ms : Int64
+  LibWin.GetTickCount64.unsafe_to_i64
+end
+
+def pump(bw : BrowserWindow, what : String, limit : Int64 = 30000_i64, &cond : -> Bool) : Nil
+  start = now_ms
+  until cond.call
+    fail("still waiting for #{what} after #{limit} ms") if now_ms - start > limit
+    bw.window.step
+    sleep(10)
+  end
+end
+
+def stop_shown?(bw : BrowserWindow) : Bool
+  b = bw.toolbar.reload
+  b.glyph == Glyph::Stop && b.text == "Stop" && bw.toolbar.loading?
+end
+
+def reload_shown?(bw : BrowserWindow) : Bool
+  b = bw.toolbar.reload
+  b.glyph == Glyph::Reload && b.text == "Reload" && !bw.toolbar.loading?
+end
+
+def done(id : Int32, ok : Bool = true) : Int32
+  (ok ? 1 : 0) | (id << 1)
+end
+
+def main : Int32
+  dir = File.join(Dir.tempdir, "goodnet-test-#{Random.rand(1_000_000_000)}")
+  app = GoodnetApp.new(dir, ThemeChoice::Light, -> { false })
+  bw = app.open
+  pump(bw, "the page") { !bw.page.nil? && !bw.placed.nil? }
+  page = bw.page
+  fail("no page") unless page
+  pump(bw, "layout") { bw.toolbar.reload.bounds.w > 0 }
+  expect(reload_shown?(bw), "the placeholder's loading shows Stop")
+
+  bw.submit(SLOW_URL)
+  pump(bw, "Stop while the slow page loads") { stop_shown?(bw) }
+  expect(page.loading?, "Stop shows but the page is not loading")
+  pump(bw, "Reload once the slow page loaded") { reload_shown?(bw) }
+  expect(!page.loading? && bw.last_nav_ok == true, "the slow page ended loading #{page.loading?}, ok #{bw.last_nav_ok}")
+  puts "real navigation: Stop while it loads, Reload after"
+
+  # A real click on Stop while the slow page loads stops it with the shim's real call;
+  # the NAV_DONE that follows leaves Reload. The test takes over the page's completion
+  # callback to see it arrive.
+  bw.submit(SLOW_URL)
+  pump(bw, "Stop while the slow page loads again") { stop_shown?(bw) }
+  ends = 0
+  page.on_nav_done { |_ok, _url, _id| ends += 1; nil }
+  r = bw.toolbar.reload.bounds
+  bw.window.inject MouseDown.new(r.x + r.w / 2, r.y + r.h / 2, MouseButton::Left)
+  bw.window.inject MouseUp.new(r.x + r.w / 2, r.y + r.h / 2, MouseButton::Left)
+  expect(reload_shown?(bw) && !page.loading?, "after a real Stop the button shows #{bw.toolbar.reload.glyph}")
+  pump(bw, "the end of the stopped navigation", 8000_i64) { ends > 0 }
+  expect(reload_shown?(bw) && !page.loading?, "the end of the stopped navigation brought #{bw.toolbar.reload.glyph}")
+  puts "real Stop: the page stops, Reload stays through its NAV_DONE"
+
+  page.event(WV_EVENT_NAV_START, BASE, "")
+  expect(stop_shown?(bw), "NAV_START did not show Stop")
+  page.event(WV_EVENT_NAV_DONE, done(BASE), "")
+  expect(reload_shown?(bw), "NAV_DONE did not bring Reload back")
+  page.event(WV_EVENT_NAV_START, BASE + 1, "")
+  page.event(WV_EVENT_NAV_START, BASE + 2, "")
+  page.event(WV_EVENT_NAV_DONE, done(BASE + 1, false), "")
+  expect(stop_shown?(bw), "the end of an older navigation brought Reload back")
+  page.event(WV_EVENT_NAV_DONE, done(BASE + 2), "")
+  expect(reload_shown?(bw), "the end of the current navigation left Stop")
+  puts "events: NAV_START shows Stop named Stop, its NAV_DONE Reload, an older NAV_DONE nothing"
+
+  stopped = [] of WebView
+  WebView.stopper = ->(v : WebView) { stopped << v; nil }
+  page.event(WV_EVENT_NAV_START, BASE + 3, "")
+  r = bw.toolbar.reload.bounds
+  bw.window.inject MouseDown.new(r.x + r.w / 2, r.y + r.h / 2, MouseButton::Left)
+  bw.window.inject MouseUp.new(r.x + r.w / 2, r.y + r.h / 2, MouseButton::Left)
+  expect(stopped.size == 1 && stopped[0] == page, "a click on Stop stopped #{stopped.size} pages")
+  expect(reload_shown?(bw) && !page.loading?, "after Stop the button shows #{bw.toolbar.reload.glyph}")
+  WebView.stopper = nil
+  puts "click on Stop: the page is stopped, Reload is back"
+
+  LibWin.PostMessageW(bw.window.handle, WM_CLOSE, 0_u64, 0_i64)
+  app.run
+  tries = 0
+  while Dir.exists?(dir) && tries < 40
+    Process.run("cmd.exe", ["/c", "rd", "/s", "/q", dir])
+    sleep(250) if Dir.exists?(dir)
+    tries += 1
+  end
+  puts "temp folder left behind: #{dir}" if Dir.exists?(dir)
+  puts "loading ok"
+  0
+end
+
+exit main

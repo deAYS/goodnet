@@ -1,0 +1,133 @@
+# The agent pipe is closed to a program with fewer rights than goodnet: its label, at goodnet's own
+# integrity level, blocks writing, reading and executing from below. The test makes copies of its own
+# token at the Low and Medium levels, makes the calling thread act as one for the single call that
+# opens the pipe (no process is started, nothing is sent anywhere), and expects "access denied"; at
+# its own level the same call works. Run as administrator it sees a normal program refused too; run
+# normally it can only check the label's text for that, and that a normal program is let in.
+# Prints `integrity ok` and exits 0, or the reason and 1.
+
+@[Unsafe("makes a low-integrity copy of the process token and impersonates it for one call (advapi32, kernel32)")]
+module tests/agent/integrity_test
+
+import std/random::{Random}
+import src/agent/pipe::{PipeServer, PipeClient, pipe_sddl, my_sid, my_integrity, last_error, ERROR_ACCESS_DENIED, MEDIUM, HIGH}
+
+@[Link("kernel32")]
+lib LibLow
+  fun CloseHandle(handle : Void*) : Int32
+  fun GetCurrentProcess : Void*
+  fun LocalFree(mem : Void*) : Void*
+end
+
+@[Link("advapi32")]
+lib LibLowSec
+  fun OpenProcessToken(process : Void*, access : UInt32, token : Void**) : Int32
+  fun DuplicateTokenEx(token : Void*, access : UInt32, attributes : Void*, level : Int32, kind : Int32, out_token : Void**) : Int32
+  fun ConvertStringSidToSidW(text : UInt16*, sid : Void**) : Int32
+  fun GetLengthSid(sid : Void*) : UInt32
+  fun SetTokenInformation(token : Void*, klass : Int32, info : Void*, len : UInt32) : Int32
+  fun SetThreadToken(thread : Void**, token : Void*) : Int32
+  fun RevertToSelf : Int32
+end
+
+TOKEN_DUPLICATE = 0x2_u32
+TOKEN_QUERY = 0x8_u32
+TOKEN_ADJUST_DEFAULT = 0x80_u32
+TOKEN_IMPERSONATE = 0x4_u32
+MAXIMUM_ALLOWED = 0x02000000_u32
+SECURITY_IMPERSONATION = 2
+TOKEN_IMPERSONATION = 2
+TOKEN_INTEGRITY_LEVEL = 25
+SE_GROUP_INTEGRITY = 0x20_u32
+LOW_INTEGRITY_SID = "S-1-16-4096"
+MEDIUM_INTEGRITY_SID = "S-1-16-8192"
+
+def fail(why : String) : NoReturn
+  puts "integrity FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def wide(s : String) : Array(UInt16)
+  a = [] of UInt16
+  s.each_char { |c| a << c.ord.to_u16 }
+  a << 0_u16
+  a
+end
+
+# An impersonation token of this process at a lower integrity level.
+def lowered_token(level : String) : Void*
+  mine = Pointer(Void).new(0_u64)
+  fail("OpenProcessToken failed") if LibLowSec.OpenProcessToken(LibLow.GetCurrentProcess, TOKEN_DUPLICATE | TOKEN_QUERY, pointerof(mine)) == 0
+  low = Pointer(Void).new(0_u64)
+  ok = LibLowSec.DuplicateTokenEx(mine, MAXIMUM_ALLOWED, Pointer(Void).new(0_u64), SECURITY_IMPERSONATION, TOKEN_IMPERSONATION, pointerof(low))
+  LibLow.CloseHandle(mine)
+  fail("DuplicateTokenEx failed") if ok == 0
+  sid = Pointer(Void).new(0_u64)
+  fail("the integrity SID could not be made") if LibLowSec.ConvertStringSidToSidW(wide(level).to_unsafe, pointerof(sid)) == 0
+  len = LibLowSec.GetLengthSid(sid)
+  # TOKEN_MANDATORY_LABEL: the SID's address and the attributes, then the SID itself.
+  info = Pointer(UInt8).malloc(16_u64 + len.to_u64)
+  info.as(Void**).value = sid
+  (info + 8).as(UInt32*).value = SE_GROUP_INTEGRITY
+  ok2 = LibLowSec.SetTokenInformation(low, TOKEN_INTEGRITY_LEVEL, info.as(Void*), 16_u32 + len)
+  LibLow.LocalFree(sid)
+  fail("the token could not be lowered") if ok2 == 0
+  low
+end
+
+# Opens the pipe as the lowered copy: the client, or nil with the error.
+def connect_as_low(name : String, token : Void*) : Tuple(PipeClient?, Int32)
+  fail("the thread could not take the lowered token") if LibLowSec.SetThreadToken(Pointer(Void*).new(0_u64), token) == 0
+  c = PipeClient.connect(name)
+  err = last_error
+  LibLowSec.RevertToSelf
+  {c, err}
+end
+
+def main : Int32
+  sid = my_sid
+  expect !sid.empty?, "Windows names the user"
+  expect pipe_sddl(sid, MEDIUM).ends_with?("S:(ML;;NWNRNX;;;ME)"), "the label blocks write, read and execute from below: #{pipe_sddl(sid, MEDIUM)}"
+  expect pipe_sddl(sid, HIGH).ends_with?("S:(ML;;NWNRNX;;;HI)"), "the label of a goodnet run as administrator: #{pipe_sddl(sid, HIGH)}"
+  elevated = my_integrity >= HIGH
+  expect my_integrity >= MEDIUM, "this test runs at the level #{my_integrity}"
+  name = "goodnet-test-integrity-#{Random.rand(1_000_000_000)}"
+  server = PipeServer.open(name, pipe_sddl(sid), ->(conn : Int32, line : String) { nil })
+  fail("the pipe could not be made") if server.nil?
+  token = lowered_token(LOW_INTEGRITY_SID)
+  low, err = connect_as_low(name, token)
+  expect low.nil?, "a low-integrity client opened the pipe"
+  expect err == ERROR_ACCESS_DENIED, "the low-integrity client was refused with error #{err}, not access denied"
+  normal = lowered_token(MEDIUM_INTEGRITY_SID)
+  middle, err = connect_as_low(name, normal)
+  LibLow.CloseHandle(normal)
+  if elevated
+    expect middle.nil?, "a normal program opened the pipe of a goodnet that runs as administrator"
+    expect err == ERROR_ACCESS_DENIED, "the normal program was refused with error #{err}, not access denied"
+  else
+    expect !middle.nil?, "a normal program was refused by a normal goodnet with error #{err}"
+  end
+  middle.close if middle
+  puts "a program below goodnet's level is refused#{elevated ? ", a normal one by a goodnet run as administrator too" : ""}"
+  same = PipeClient.connect(name)
+  expect !same.nil?, "the same user at its own level opens the pipe"
+  same.close if same
+  server.close
+  # A pipe labelled Low lets the same client in: the medium label is what keeps it out.
+  open_name = "goodnet-test-integrity-open-#{Random.rand(1_000_000_000)}"
+  unlabelled = PipeServer.open(open_name, "D:P(A;;GA;;;" + sid + ")S:(ML;;NWNRNX;;;LW)", ->(conn : Int32, line : String) { nil })
+  fail("the control pipe could not be made") if unlabelled.nil?
+  got, e2 = connect_as_low(open_name, token)
+  expect !got.nil?, "the control pipe labelled Low refused the low client with error #{e2}, so the test proves nothing"
+  got.close if got
+  unlabelled.close
+  LibLow.CloseHandle(token)
+  puts "integrity ok"
+  0
+end
+
+exit main

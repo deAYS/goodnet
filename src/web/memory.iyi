@@ -1,0 +1,108 @@
+# How much memory each tab's page uses, read from the engine's process list. A tab maps to
+# the renderer that holds its main frame; the frame's id is read when the list arrives, as a
+# navigation can change it. Another tab "shares" that renderer when one of its frames is in
+# it too; a cross-site frame's own renderer is not the tab's and is never counted.
+
+module src/web/memory
+
+import src/app/process_memory::{private_bytes}
+import src/tabs/tab::{Tab}
+import src/web/web_view::{WebEnv}
+
+# The engine's code for a renderer in the process list.
+RENDERER = 1
+
+pub struct TabMemory
+  getter bytes : UInt64
+  # How many other tabs have a frame in the same renderer.
+  getter shared_with : Int32
+  # The renderer's process id.
+  getter pid : UInt32
+
+  def initialize(@bytes : UInt64, @shared_with : Int32, @pid : UInt32 = 0_u32)
+  end
+end
+
+# The tabs' memory from a flat process list (see Src::Web::Shim.env_process_infos) and the
+# main frame id of each tab by tab id. A tab with no renderer in the list, or whose
+# renderer cannot be read, is absent. `read` gives a process's private bytes.
+pub def map_memory(flat : Array(Int32), frames : Hash(Int32, UInt32), read : Proc(UInt32, UInt64?)) : Hash(Int32, TabMemory)
+  pids = [] of Int32
+  holds = [] of Array(UInt32)
+  i = 0
+  while i + 2 < flat.size
+    n = flat[i + 2]
+    break if n < 0 || i + 3 + 3 * n > flat.size
+    # A negative process id or frame id is no id: such a renderer is left out, and such a
+    # frame is not counted, rather than wrapped around into some other number.
+    if flat[i + 1] == RENDERER && flat[i] >= 0
+      ids = [] of UInt32
+      k = 0
+      while k < n
+        id = flat[i + 3 + 3 * k]
+        ids << id.to_u32 if id >= 0
+        k += 1
+      end
+      pids << flat[i]
+      holds << ids
+    end
+    i += 3 + 3 * n
+  end
+  out = {} of Int32 => TabMemory
+  # The renderer index each tab's main frame is in.
+  at = {} of Int32 => Int32
+  frames.each do |tab_id, frame|
+    j = holds.index { |ids| ids.includes?(frame) }
+    at[tab_id] = j if j
+  end
+  at.each do |tab_id, j|
+    bytes = read.call(pids[j].to_u32)
+    next unless bytes
+    sharing = 0
+    at.each { |other, k| sharing += 1 if other != tab_id && k == j }
+    out[tab_id] = TabMemory.new(bytes, sharing, pids[j].to_u32)
+  end
+  out
+end
+
+# Asks for the memory of the tabs that have a page, by tab id; a tab with no page (asleep,
+# or its view not made) is absent. `done` runs once, from the message loop, and not at all
+# after the environment is released; a refusal of the engine, or an environment with no
+# engine, gives an empty result at once.
+pub def tab_memory(env : WebEnv, tabs : Array(Tab), &done : Hash(Int32, TabMemory) -> Nil) : Nil
+  if env.handle.nil?
+    done.call({} of Int32 => TabMemory)
+    return
+  end
+  asked = tabs.select { |t| !t.page.nil? }
+  accepted = env.process_infos do |flat, hr|
+    frames = {} of Int32 => UInt32
+    if hr == 0
+      asked.each do |t|
+        if page = t.page
+          if f = page.frame_id
+            frames[t.id] = f
+          end
+        end
+      end
+    end
+    done.call(hr == 0 ? map_memory(flat, frames, ->(pid : UInt32) { private_bytes(pid) }) : {} of Int32 => TabMemory)
+    nil
+  end
+  done.call({} of Int32 => TabMemory) unless accepted
+end
+
+# "under 1 MB", "2.7 MB", "148 MB", "1.5 GB".
+pub def format_bytes(n : UInt64) : String
+  mb = 1_048_576_u64
+  return "under 1 MB" if n < mb
+  return "#{(n.to_f64 / 1_073_741_824.0 * 10.0).round / 10.0} GB" if n >= 1_073_741_824_u64
+  return "#{(n.to_f64 / mb.to_f64).round.to_i} MB" if n >= 10_u64 * mb
+  "#{(n.to_f64 / mb.to_f64 * 10.0).round / 10.0} MB"
+end
+
+# "" for 0, else "Shares its process with 1 other tab" or "... with 3 other tabs".
+pub def shared_text(n : Int32) : String
+  return "" if n <= 0
+  n == 1 ? "Shares its process with 1 other tab" : "Shares its process with #{n} other tabs"
+end

@@ -1,0 +1,491 @@
+# Importing bookmarks through the app, below the file dialog (a seam answers with a path, so no
+# dialog is shown), in a temp folder with no real input: an HTML export of 5,000 items in 100
+# folders with Unicode titles, 500 repeats in the same folder, and javascript:, place:, ftp: and
+# file: items adds each address once per folder, makes a folder named after the source and the
+# day, prints the result line and does it again for nothing; a hostile file gives what it can;
+# a Chrome profile (a fake `User Data` tree) is read from a copy in the temp folder that is
+# gone after, with the original and its neighbour `Login Data` as they were; a keyword that
+# clashes with `g` is dropped and the bookmark kept; a file over 64 MB, a missing file and a
+# foreign JSON each say so; the model's cap and its depth hold; the app menu's Import row
+# lists the HTML file and each profile and is not in a private window; 100,000 items go in
+# in steps of 5,000 that each stay short; a Chrome file over 16 MB, a locked one, one nested 300
+# deep, a file that is not named Bookmarks, and a request while the dialog is up are each
+# handled; a job still running when its window closes or goodnet quits ends cleanly. Prints
+# `import ok` and exits 0, or the reason and 1.
+
+@[Unsafe("sends window messages through the Win32 API")]
+module tests/app/import_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/time::{Time}
+import github.com/tuntii/kilim/kilim/win32::*
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import github.com/tuntii/kilim/kilim/widget::{Widget}
+import github.com/tuntii/kilim/kilim/popup::{Popup}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/frame/app_menu::{AppMenu}
+import src/frame/bookmarks_menu::{BookmarksMenu, IMPORT_TITLE, IMPORT_HTML, DELETED_TITLE}
+import src/frame/restore_note::{RestoreNote}
+import src/store/bookmarks::{Bookmarks, BookmarkNode, ImportResult, ROOT_ID, MAX_NODES, MAX_DEPTH}
+import src/store/import_job::{ImportJob, JSON_MAX_BYTES}
+import src/store/import_html::{ImportItem, IMPORT_MAX_BYTES}
+import tests/support/private_rig::{Rig}
+import tests/support/record_rig::{HOST, Folders, make_app}
+
+@[Link("kernel32")]
+lib LibLock
+  fun CreateFileW(name : UInt16*, access : Int32, share : Int32, security : Void*, disposition : Int32, flags : Int32, template : Void*) : Void*
+  fun CloseHandle(handle : Void*) : Int32
+end
+
+def expect(ok : Bool, what : String) : Nil
+  Rig.expect(ok, what)
+end
+
+# Holds a file open for reading with no sharing, as a browser that is writing it does; the
+# handle, to be closed.
+def lock(path : String) : Void*
+  h = LibLock.CreateFileW(wide(path).to_unsafe, -2147483648, 0, Pointer(Void).new(0_u64), 3, 128, Pointer(Void).new(0_u64))
+  Rig.fail("the test could not lock #{path}") if h.address == 0xFFFFFFFFFFFFFFFF_u64
+  h
+end
+
+# Chrome's file with a folder inside a folder, `depth` levels, and one address at the bottom.
+def nested_file(depth : Int32) : String
+  inner = "{\"id\":\"9\",\"name\":\"bottom\",\"type\":\"url\",\"url\":\"https://bottom.test/\"}"
+  depth.times { |k| inner = "{\"children\":[#{inner}],\"id\":\"8\",\"name\":\"f#{k}\",\"type\":\"folder\"}" }
+  "{\"roots\":{\"bookmark_bar\":#{inner},\"other\":{\"children\":[],\"id\":\"2\",\"name\":\"Other\",\"type\":\"folder\"}},\"version\":1}"
+end
+
+# An export of `count` items, 100 to a folder, each at an address of its own.
+def big_export(count : Int32) : String
+  String.build do |b|
+    b << "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n<TITLE>Bookmarks</TITLE>\n<H1>Bookmarks</H1>\n<DL><p>\n"
+    count.times do |k|
+      b << "<DT><H3>F#{k // 100}</H3>\n<DL><p>\n" if k % 100 == 0
+      b << "<DT><A HREF=\"https://many#{k}.test/p\" ADD_DATE=\"1700000000\">Item #{k}</A>\n"
+      b << "</DL><p>\n" if k % 100 == 99
+    end
+    b << "</DL><p>\n"
+  end
+end
+
+def lparam(x : Int32, y : Int32) : Int64
+  (x & 0xFFFF).to_i64 | ((y & 0xFFFF).to_i64 << 16)
+end
+
+def click(p : Popup, w : Widget) : Nil
+  d = p.window.density
+  b = w.bounds
+  at = lparam(((b.x + b.w / 2) * d).round.to_i, ((b.y + b.h / 2) * d).round.to_i)
+  LibWin.SendMessageW(p.window.handle, WM_LBUTTONDOWN, 1_u64, at)
+  LibWin.SendMessageW(p.window.handle, WM_LBUTTONUP, 0_u64, at)
+end
+
+def link(url : String, title : String, extra : String = "") : String
+  "<DT><A HREF=\"#{url}\" ADD_DATE=\"1700000000\"#{extra}>#{title}</A>\n"
+end
+
+# The export Chrome writes: 100 folders under the bookmarks bar, 50 items each; every tenth
+# item repeats the address before it, and the first folder holds four items that are no pages.
+def export : String
+  out = String.build do |b|
+    b << "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n<TITLE>Bookmarks</TITLE>\n<H1>Bookmarks</H1>\n<DL><p>\n"
+    b << "<DT><H3 PERSONAL_TOOLBAR_FOLDER=\"true\">Bookmarks bar</H3>\n<DL><p>\n"
+    5000.times do |k|
+      if k % 50 == 0
+        b << "<DT><H3>Folder #{k // 50}</H3>\n<DL><p>\n"
+        if k == 0
+          b << link("javascript:alert(1)", "Bookmarklet")
+          b << link("place:sort=8&maxResults=10", "Recent")
+          b << link("ftp://files.test/x", "FTP")
+          b << link("file:///C:/secret.txt", "A file")
+        end
+      end
+      address = k % 10 == 9 ? "https://site#{k - 1}.test/page?q=\u00e9" : "https://site#{k}.test/page?q=\u00e9"
+      b << link(address, "T\u00ed\u0442\u043b \u{1F600} #{k}", k == 3 ? " SHORTCUTURL=\"g\"" : (k == 4 ? " SHORTCUTURL=\"nws\"" : ""))
+      b << "</DL><p>\n" if k % 50 == 49
+    end
+    b << "</DL><p>\n</DL><p>\n"
+  end
+  out
+end
+
+def chrome_file(names : Array(String)) : String
+  items = names.map { |n| "{\"date_added\":\"13340000000000000\",\"id\":\"9\",\"name\":\"#{n}\",\"type\":\"url\",\"url\":\"https://#{n.downcase.gsub(" ", "-")}.test/\"}" }
+  "{\"roots\":{\"bookmark_bar\":{\"children\":[#{items.join(",")}],\"id\":\"1\",\"name\":\"Bookmarks bar\",\"type\":\"folder\"},\"other\":{\"children\":[],\"id\":\"2\",\"name\":\"Other bookmarks\",\"type\":\"folder\"},\"synced\":{\"children\":[],\"id\":\"3\",\"name\":\"Mobile bookmarks\",\"type\":\"folder\"}},\"version\":1}"
+end
+
+def put(path : String, text : String) : Nil
+  Dir.mkdir_p(File.dirname(path))
+  File.write(path, text)
+end
+
+# Waits for the import to end and its note to show; the note's line.
+def line_after(bw : BrowserWindow, app : GoodnetApp, what : String) : String
+  Rig.pump(bw, "the import of #{what} to end", 60000) { !app.importer.busy? }
+  Rig.pump(bw, "the note of #{what}", 20000) do
+    n = RestoreNote.shown
+    !n.nil? && !n.popup.nil? && n.popup.as(Popup).open? && n.text != ""
+  end
+  RestoreNote.shown.as(RestoreNote).text
+end
+
+def forget_note(bw : BrowserWindow) : Nil
+  if n = RestoreNote.shown
+    if p = n.popup
+      p.close("test")
+    end
+  end
+  Rig.settle(bw, 50)
+end
+
+def from_picker(bw : BrowserWindow, app : GoodnetApp, path : String, what : String) : String
+  forget_note(bw)
+  app.file_chooser = ->(w : BrowserWindow, answer : Proc(String?, Nil)) { answer.call(path); nil }
+  bw.import_bookmarks("", "")
+  line_after(bw, app, what)
+end
+
+def from_source(bw : BrowserWindow, app : GoodnetApp, file : String, name : String) : String
+  forget_note(bw)
+  bw.import_bookmarks(file, name)
+  line_after(bw, app, name)
+end
+
+def open_list(bw : BrowserWindow) : BookmarksMenu
+  bw.open_app_menu
+  p = Popup.current(bw.window)
+  Rig.fail("the app menu did not open") if p.nil?
+  click(p.as(Popup), AppMenu.shown.as(AppMenu).row("Bookmarks").as(Widget))
+  Rig.fail("the Bookmarks row opened no list") if p.as(Popup).child.nil?
+  BookmarksMenu.shown.as(BookmarksMenu)
+end
+
+def close_all(bw : BrowserWindow) : Nil
+  if p = Popup.current(bw.window)
+    p.close("test")
+  end
+end
+
+# The copies of another browser's files an import leaves in a folder.
+def copies(dir : String) : Array(String)
+  Dir.children(dir).select { |n| n.starts_with?("goodnet-import-") }
+end
+
+def kids_of(b : Bookmarks, title : String) : BookmarkNode?
+  b.children(ROOT_ID).find { |n| n.folder? && n.title == title }
+end
+
+# Ten times what each took on a quiet PC (480 ms, 450 ms, 1.2 s and a 27 ms longest step; the
+# step aims at 50 ms).
+CEILING_5000_MS = 4_800_i64
+CEILING_HOSTILE_MS = 4_500_i64
+CEILING_100K_MS = 12_000_i64
+CEILING_STEP_MS = 500.0
+
+def main : Int32
+  Rig.name = "import"
+  HeldKeys.fake = [] of Int32
+  f = Folders.new("import")
+  f.page("a.html", "<!doctype html><title>Page a</title>")
+  app = make_app(f)
+  bw = app.open(HOST + "a.html")
+  t = bw.active_tab
+  Rig.pump(bw, "the first page") { !t.page.nil? && !t.loading && t.last_nav_ok == true && bw.title_bar.app_button.bounds.w > 0 }
+  b = app.bookmarks
+  app.importer.temp = f.temp
+  app.importer.clock = -> { Time.utc(2026, 12, 16) }
+  local = File.join(f.root, "local")
+  app.import_root = local
+  exports = File.join(f.root, "exports")
+  Dir.mkdir_p(exports)
+
+  # An HTML export of 5,000 items.
+  html = File.join(exports, "chrome-bookmarks.html")
+  File.write(html, export)
+  t0 = Time.utc.to_unix_ms
+  line = from_picker(bw, app, html, "the export")
+  took = Time.utc.to_unix_ms - t0
+  puts "5,000 items imported in #{took} ms"
+  expect(took < CEILING_5000_MS, "5,000 items took #{took} ms, over #{CEILING_5000_MS}")
+  want = "Imported 4500 bookmarks into chrome-bookmarks, 16 Dec 2026. 500 were already there. 4 addresses were not a web page and left out."
+  expect(line == want, "the line is #{line.inspect}")
+  home = kids_of(b, "chrome-bookmarks, 16 Dec 2026")
+  expect(!home.nil?, "no folder named after the file and the day")
+  expect(b.count == 4500 + 100 + 1 + 1, "the model holds #{b.count} nodes")
+  expect(b.by_url("https://site0.test/page?q=\u00e9").size == 1 && b.by_url("https://site8.test/page?q=\u00e9").size == 1, "an address of a repeat was added twice to a folder")
+  expect(b.by_url("javascript:alert(1)").empty? && b.by_url("place:sort=8&maxResults=10").empty? && b.by_url("ftp://files.test/x").empty? && b.by_url("file:///C:/secret.txt").empty?, "a refused address was added")
+  first = b.by_url("https://site0.test/page?q=\u00e9")[0]
+  expect(first.title == "T\u00ed\u0442\u043b \u{1F600} 0" && first.date_added == 1_700_000_000_000_i64, "title or date: #{first.title} #{first.date_added}")
+  bar = b.children(home.as(BookmarkNode).id)[0]
+  expect(bar.title == "Bookmarks bar" && b.children(bar.id).size == 100, "the folders below the import folder")
+  expect(b.by_alias("g").nil?, "a keyword that is Google's was kept")
+  clash = b.by_url("https://site3.test/page?q=\u00e9")
+  expect(clash.size == 1 && clash[0].alias.nil?, "the bookmark with the clashing keyword was lost or kept the keyword")
+  expect(!b.by_alias("nws").nil? && b.by_alias("nws").as(BookmarkNode).title.ends_with?(" 4"), "a free keyword was not kept")
+  puts "5,000 items: each address once per folder, a folder named after the source and the day"
+
+  # Again: nothing is added.
+  line = from_picker(bw, app, html, "the export again")
+  expect(line == "Imported 0 bookmarks into chrome-bookmarks, 16 Dec 2026. All 5000 were already there. 4 addresses were not a web page and left out.", "the second line is #{line.inspect}")
+  expect(b.count == 4500 + 100 + 1 + 1, "the second import changed the model to #{b.count} nodes")
+  expect(b.children(ROOT_ID).count { |n| n.title == "chrome-bookmarks, 16 Dec 2026" } == 1, "a second folder was made")
+  puts "importing twice adds nothing"
+
+  # A file that does not exist, and a cancelled dialog.
+  line = from_picker(bw, app, File.join(exports, "nowhere.html"), "a missing file")
+  expect(line == "Could not read nowhere.", "the missing file says #{line.inspect}")
+  forget_note(bw)
+  before = b.count
+  app.file_chooser = ->(w : BrowserWindow, answer : Proc(String?, Nil)) { answer.call(nil); nil }
+  bw.import_bookmarks("", "")
+  Rig.settle(bw, 400)
+  expect(!app.importer.busy? && b.count == before, "a cancelled dialog started an import")
+  puts "a missing file and a cancelled dialog"
+
+  # A hostile file.
+  hostile = File.join(exports, "hostile.htm")
+  File.write(hostile, "<DL><p><DT><A HREF=\"" + "x" * 3_000_000 + "\">huge</A>\n" + "<A " * 30_000 + "<DT><A HREF=\"https://fine.test/\" TITLE=\"#{"y" * 500_000}\">Fine &amp; good</A>\n<!-- never ends " + "<DT><H3>" * 3000 + "<DT><A HREF=\"https://after.test/\">after</A>")
+  t0 = Time.utc.to_unix_ms
+  line = from_picker(bw, app, hostile, "the hostile file")
+  took = Time.utc.to_unix_ms - t0
+  puts "hostile file imported in #{took} ms: #{line}"
+  expect(took < CEILING_HOSTILE_MS, "the hostile file took #{took} ms, over #{CEILING_HOSTILE_MS}")
+  expect(line.starts_with?("Imported 1 bookmark into hostile, 16 Dec 2026.") || line.starts_with?("Imported 2 bookmarks into hostile, 16 Dec 2026."), "hostile: #{line.inspect}")
+  fine = b.by_url("https://fine.test/")
+  expect(fine.size == 1 && fine[0].title == "Fine & good", "the item in the hostile file")
+  expect(b.by_url("https://after.test/").empty?, "an item behind an unfinished comment was read")
+  puts "a hostile file gives what it holds"
+
+  # A Chrome profile: read from a copy, the original and Login Data as they were.
+  chrome = File.join(local, "Google\\Chrome\\User Data")
+  edge = File.join(local, "Microsoft\\Edge\\User Data")
+  put(File.join(chrome, "Default\\Bookmarks"), chrome_file(["Alpha", "Beta", "Gamma"]))
+  put(File.join(chrome, "Default\\Login Data"), "never read this")
+  put(File.join(chrome, "Profile 1\\Bookmarks"), chrome_file(["Delta"]))
+  put(File.join(edge, "Default\\Bookmarks"), chrome_file(["Epsilon", "Zeta"]))
+  original = File.join(chrome, "Default\\Bookmarks")
+  bytes = File.read(original)
+  stamp = File.info(original).modification_time
+  login = File.info(File.join(chrome, "Default\\Login Data")).modification_time
+  forget_note(bw)
+  bw.import_bookmarks(original, "Chrome, Default")
+  job = app.importer.job
+  expect(!job.nil?, "no job for the Chrome profile")
+  line = line_after(bw, app, "Chrome, Default")
+  expect(line == "Imported 3 bookmarks into Chrome, Default, 16 Dec 2026.", "the Chrome line is #{line.inspect}")
+  read = job.as(ImportJob).read_path
+  expect(read != original && read.starts_with?(f.temp) && !File.exists?(read), "the read came from #{read}, which is #{File.exists?(read) ? "still there" : "gone"}")
+  expect(File.read(original) == bytes && File.info(original).modification_time == stamp, "the original changed")
+  expect(File.info(File.join(chrome, "Default\\Login Data")).modification_time == login && File.read(File.join(chrome, "Default\\Login Data")) == "never read this", "Login Data changed")
+  expect(copies(f.temp).empty?, "the temp folder holds #{copies(f.temp)}")
+  folder = kids_of(b, "Chrome, Default, 16 Dec 2026")
+  expect(!folder.nil? && b.children(folder.as(BookmarkNode).id)[0].title == "Bookmarks bar", "the Chrome folder")
+  expect(b.by_url("https://beta.test/").size == 1, "an item of the profile")
+  line = from_source(bw, app, original, "Chrome, Default")
+  expect(line == "Imported 0 bookmarks into Chrome, Default, 16 Dec 2026. All 3 were already there.", "the Chrome line again is #{line.inspect}")
+  puts "a Chrome profile is read from a copy and imported once"
+
+  # A file over the limit, and one that is not a bookmarks file.
+  huge = File.join(exports, "huge.html")
+  File.write(huge, "")
+  File.truncate(huge, IMPORT_MAX_BYTES.to_i64 + 1_i64)
+  line = from_picker(bw, app, huge, "a huge file")
+  expect(line == "huge is too big to import (over 64 MB).", "the big file says #{line.inspect}")
+  File.delete(huge)
+  junk = File.join(local, "Google\\Chrome\\User Data\\Profile 9\\Bookmarks")
+  put(junk, "{\"hello\":1}")
+  line = from_source(bw, app, junk, "Chrome, Profile 9")
+  expect(line == "Chrome, Profile 9 is not a Chrome or Edge bookmarks file.", "the foreign JSON says #{line.inspect}")
+  expect(copies(f.temp).empty?, "a copy was left in the temp folder")
+  puts "a file over 64 MB and a file that is not bookmarks"
+
+  # The model's caps, below the file reader.
+  big = Bookmarks.new
+  items = [] of ImportItem
+  (MAX_NODES + 10).times { |k| items << ImportItem.new([] of String, "n#{k}", "https://cap#{k}.test/", 0_i64, nil, [] of String) }
+  t0 = Time.utc.to_unix_ms
+  r = big.import(items, "Cap").as(ImportResult)
+  puts "#{MAX_NODES + 10} items put in the model in #{Time.utc.to_unix_ms - t0} ms"
+  expect(r.added == MAX_NODES - 1 && r.left_out == 11 && big.count == MAX_NODES, "cap: added #{r.added}, left out #{r.left_out}, count #{big.count}")
+  deep = Bookmarks.new
+  path = [] of String
+  60.times { |k| path << "d#{k}" }
+  r2 = deep.import([ImportItem.new(path, "bottom", "https://bottom.test/", 0_i64, nil, [] of String)], "Deep").as(ImportResult)
+  node = deep.by_url("https://bottom.test/")[0]
+  levels = 0
+  at = node.parent_id
+  while at != ROOT_ID
+    levels += 1
+    at = deep.get(at).as(BookmarkNode).parent_id
+  end
+  expect(r2.added == 1 && levels <= MAX_DEPTH, "deep path: added #{r2.added}, #{levels} folders deep")
+  expect(deep.import([ImportItem.new([] of String, "x", "https://x.test/", 0_i64, nil, [] of String)], "Hold").as(ImportResult).added == 1, "plain import")
+  puts "the cap and the depth of the model hold"
+
+  # Too long an address is counted apart from one that is not a web page.
+  long_file = File.join(exports, "long.html")
+  File.write(long_file, link("https://long.test/" + "x" * 9000, "Long") + link("ftp://x.test/", "Ftp") + link("https://short.test/", "Short"))
+  line = from_picker(bw, app, long_file, "a file with a long address")
+  expect(line == "Imported 1 bookmark into long, 16 Dec 2026. 1 address was not a web page and left out. 1 address was too long and left out.", "the long address line is #{line.inspect}")
+  puts "an address that is too long is counted apart"
+
+  # A heading with no list does not name the next list.
+  orphan = File.join(exports, "orphan.html")
+  File.write(orphan, "<DL><p><DT><H3>Orphan</H3>\n" + link("https://o1.test/", "One") + "<DT><H3>Real</H3>\n<DL><p>\n" + link("https://o2.test/", "Two") + "</DL><p>\n" + "<DT><H3>Lonely</H3>\n" + link("https://o3.test/", "Three") + "<DL><p>\n" + link("https://o4.test/", "Four") + "</DL><p></DL>")
+  from_picker(bw, app, orphan, "a heading with no list")
+  oh = kids_of(b, "orphan, 16 Dec 2026").as(BookmarkNode)
+  expect(b.by_url("https://o1.test/")[0].parent_id == oh.id, "an item after a lone heading is not at the top")
+  expect(b.by_url("https://o4.test/")[0].parent_id == oh.id, "a lone heading named the list after the next item")
+  expect(b.get(b.by_url("https://o2.test/")[0].parent_id).as(BookmarkNode).title == "Real", "a real folder lost its name")
+  puts "a heading with no list leaks no name"
+
+  # Chrome's file: a file that is not named Bookmarks is never opened for it.
+  other = File.join(f.root, "other")
+  login_data = File.join(other, "Default\\Login Data")
+  put(login_data, chrome_file(["Secret"]))
+  forget_note(bw)
+  bw.import_bookmarks(login_data, "Chrome, Default")
+  line = line_after(bw, app, "a file with another name")
+  expect(line == "Chrome, Default is not a Chrome or Edge bookmarks file." && app.importer.job.nil? && b.by_url("https://secret.test/").empty?, "a Login Data file was read: #{line.inspect}")
+  puts "only a file named Bookmarks is opened for another browser"
+
+  # A locked file says to close the browser and leaves no copy.
+  locked = File.join(other, "Profile 2\\Bookmarks")
+  put(locked, chrome_file(["Locked"]))
+  h = lock(locked)
+  line = from_source(bw, app, locked, "Edge, Profile 2")
+  LibLock.CloseHandle(h)
+  expect(line == "Could not read Edge, Profile 2. Close Edge and try again.", "the locked file says #{line.inspect}")
+  expect(copies(f.temp).empty?, "a locked file left #{copies(f.temp)}")
+  line = from_picker(bw, app, File.join(exports, "nowhere.html"), "a missing HTML file")
+  expect(line == "Could not read nowhere.", "an HTML file that is missing says #{line.inspect}")
+  puts "a locked Chrome or Edge file says to close the browser"
+
+  # An old copy an earlier run left is swept at the start; other files stay.
+  old = File.join(f.temp, "goodnet-import-1-2.tmp")
+  keep = File.join(f.temp, "keep-me.tmp")
+  File.write(old, "left behind")
+  File.write(keep, "not ours")
+  app.importer.stale_ms = 0_i64
+  line = from_source(bw, app, original, "Chrome, Default")
+  app.importer.stale_ms = 600_000_i64
+  expect(!File.exists?(old) && File.exists?(keep), "the sweep left #{File.exists?(old)} for the old copy, #{File.exists?(keep)} for the other file")
+  File.delete(keep)
+  puts "an old copy is swept at the start"
+
+  # A Chrome file over 16 MB is too big; one nested 300 deep is refused or read, never a crash.
+  fat = File.join(other, "Profile 3\\Bookmarks")
+  put(fat, "")
+  File.truncate(fat, JSON_MAX_BYTES.to_i64 + 1_i64)
+  line = from_source(bw, app, fat, "Chrome, Profile 3")
+  expect(line == "Chrome, Profile 3 is too big to import (over 16 MB).", "the fat JSON says #{line.inspect}")
+  File.delete(fat)
+  expect(copies(f.temp).empty?, "the big JSON left a copy")
+  tall = File.join(other, "Profile 4\\Bookmarks")
+  put(tall, nested_file(300))
+  line = from_source(bw, app, tall, "Chrome, Profile 4")
+  expect(line == "Chrome, Profile 4 is not a Chrome or Edge bookmarks file." || line.starts_with?("Imported 1 bookmark into Chrome, Profile 4"), "JSON nested 300 deep says #{line.inspect}")
+  deep_ok = line.starts_with?("Imported")
+  expect(!deep_ok || b.by_url("https://bottom.test/").size == 1, "a deep file gave the wrong item")
+  mild = File.join(other, "Profile 5\\Bookmarks")
+  put(mild, nested_file(60))
+  line = from_source(bw, app, mild, "Chrome, Profile 5")
+  expect(line.starts_with?("Imported 1 bookmark into Chrome, Profile 5"), "JSON nested 60 deep says #{line.inspect}")
+  puts "a Chrome file over 16 MB is too big; JSON nested 300 deep is #{deep_ok ? "read" : "refused"} and 60 deep is read"
+
+  # One file dialog at a time, whatever the window.
+  asks = [] of Proc(String?, Nil)
+  app.file_chooser = ->(w : BrowserWindow, answer : Proc(String?, Nil)) { asks << answer; nil }
+  bw2 = app.open(HOST + "a.html")
+  Rig.pump(bw2, "the second window", 20000) { bw2.window.visible? && bw2.host.bounds.w > 0 }
+  forget_note(bw)
+  bw.import_bookmarks("", "")
+  bw2.import_bookmarks("", "")
+  bw.import_bookmarks("", "")
+  expect(asks.size == 1, "#{asks.size} file dialogs were asked for at once")
+  # Each press that opened none was told why, in a note a moment later.
+  expect(line_after(bw, app, "a second dialog") == "Another file dialog is open. Close it first.", "a second dialog says #{RestoreNote.shown.as(RestoreNote).text}")
+  Rig.settle(bw, 500)
+  forget_note(bw)
+  asks[0].call(nil)
+  bw2.import_bookmarks("", "")
+  expect(asks.size == 2, "a new dialog was not allowed after the first closed (#{asks.size})")
+  asks[1].call(nil)
+  puts "one file dialog at a time"
+
+  # A window closed while its job runs: the import still ends and its line shows in another.
+  app.importer.stall_ms = 1500
+  forget_note(bw)
+  bw2.import_bookmarks(original, "Chrome, Default")
+  expect(app.importer.busy?, "the import did not start")
+  bw2.close_window
+  Rig.pump(bw, "the second window to go", 10000) { app.live.size == 1 }
+  line = line_after(bw, app, "an import that outlived its window")
+  app.importer.stall_ms = 0
+  expect(line.starts_with?("Imported 0 bookmarks into Chrome, Default, 16 Dec 2026.") && !app.importer.busy?, "the line is #{line.inspect}")
+  expect(copies(f.temp).empty?, "a window closed mid-import left a copy")
+  puts "an import ends when its window was closed"
+
+  # The menu: the Import row lists the HTML file and every profile, and a private window has none.
+  m = open_list(bw)
+  expect(m.row(IMPORT_TITLE).nil? == false && m.row(DELETED_TITLE).nil? == false, "the root list has #{m.rows.map { |r| r.label }}")
+  click(Popup.current(bw.window).as(Popup).child.as(Popup), m.row(IMPORT_TITLE).as(Widget))
+  im = BookmarksMenu.shown.as(BookmarksMenu)
+  labels = im.rows.map { |r| r.label }
+  expect(labels == [IMPORT_HTML, "Chrome, Default", "Chrome, Profile 1", "Chrome, Profile 9", "Edge, Default"], "the import list is #{labels}")
+  forget_note(bw)
+  click(Popup.current(bw.window).as(Popup).child.as(Popup).child.as(Popup), im.row("Edge, Default").as(Widget))
+  expect(Popup.current(bw.window).nil?, "the menu stayed open after a choice")
+  line = line_after(bw, app, "Edge, Default from the menu")
+  expect(line == "Imported 2 bookmarks into Edge, Default, 16 Dec 2026.", "the Edge line is #{line.inspect}")
+  app.import_root = File.join(f.root, "nobody")
+  m = open_list(bw)
+  click(Popup.current(bw.window).as(Popup).child.as(Popup), m.row(IMPORT_TITLE).as(Widget))
+  expect(BookmarksMenu.shown.as(BookmarksMenu).rows.map { |r| r.label } == [IMPORT_HTML], "with no profile the list is #{BookmarksMenu.shown.as(BookmarksMenu).rows.map { |r| r.label }}")
+  close_all(bw)
+  priv = app.open_private(HOST + "a.html")
+  expect(!priv.nil?, "no private window")
+  pw = priv.as(BrowserWindow)
+  Rig.pump(pw, "the private page", 30000) { pw.active_tab.title == "Page a" && !pw.active_tab.loading && pw.window.visible? }
+  pm = open_list(pw)
+  expect(pm.row(IMPORT_TITLE).nil? && !pm.row(DELETED_TITLE).nil?, "a private window's list has #{pm.rows.map { |r| r.label }}")
+  close_all(pw)
+  before = b.count
+  app.file_chooser = ->(w : BrowserWindow, answer : Proc(String?, Nil)) { answer.call(html); nil }
+  pw.import_bookmarks("", "")
+  Rig.settle(pw, 300)
+  expect(!app.importer.busy? && b.count == before, "a private window started an import")
+  puts "the app menu lists the sources, and a private window has no Import row"
+
+  # 100,000 items go in in steps; no step is long.
+  big_path = File.join(exports, "many.html")
+  File.write(big_path, big_export(100_000))
+  t0 = Time.utc.to_unix_ms
+  line = from_picker(bw, app, big_path, "100,000 items")
+  took = Time.utc.to_unix_ms - t0
+  puts "100,000 items imported in #{took} ms, the longest step #{app.importer.longest_ms.round(1)} ms: #{line}"
+  expect(took < CEILING_100K_MS, "100,000 items took #{took} ms")
+  expect(app.importer.longest_ms < CEILING_STEP_MS, "a step took #{app.importer.longest_ms} ms")
+  expect(b.count == MAX_NODES && line.includes?(" did not fit."), "the model holds #{b.count} nodes, the line is #{line.inspect}")
+  File.delete(big_path)
+  puts "100,000 items go in in steps of 5,000"
+
+  pw.close_window
+  Rig.pump(bw, "the private window to go", 10000) { app.live.size == 1 }
+  # goodnet quits while a job runs: it ends without waiting for it and without a crash.
+  app.importer.stall_ms = 4000
+  bw.import_bookmarks(original, "Chrome, Default")
+  expect(app.importer.busy?, "the last import did not start")
+  app.quit
+  bw.window.after(10000) { Rig.fail("the window did not close"); nil }
+  app.run
+  Rig.remove(f.root)
+  puts "import ok"
+  0
+end
+
+exit main

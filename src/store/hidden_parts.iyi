@@ -1,0 +1,297 @@
+# The parts of pages the user has hidden ("Hide this part"), by site, in hidden_parts.json of the data folder. Each has a name
+# for the list, the rule the page's script made to know it by (native/wvshim/hide_script.h; only that script reads it), the day it
+# was hidden and the day it was last found. The shim has the rules too (a book of its own for each HiddenParts), as it gives them
+# to pages before they are drawn.
+#
+# One not found for UNFOUND_MS goes, and with more than SITES_MOST sites the one longest without a find. "Clear browsing data"
+# takes with the history those hidden in its time, and leaves no word of a visit in it with the others. A private window has one of
+# its own in memory, which ends with it; those of the normal windows are not used there, as a site could tell the user by them.
+
+module src/store/hidden_parts
+
+import std/file::{File}
+import std/json::{JSON, Any}
+import src/nav/url_parts::{host_of}
+import src/settings/file_swap::{FileSwap}
+import src/tabs/tab_rest::{site_of}
+import src/web/shim::{hide_rules}
+
+pub SITES_MOST = 300
+# On one site; the one longest without a find makes room.
+pub PARTS_MOST = 50
+pub UNFOUND_MS = 90_i64 * 86_400_000_i64
+# A find is noted once a day at most, so a site that is only visited does not have the file written each time.
+FOUND_STEP_MS = 86_400_000_i64
+pub SAVE_MS = 1500
+# The longest rule and name that are kept, in bytes. The script's are far below that.
+RULE_MOST = 8000
+NAME_MOST = 240
+# What a part is called that has no words of its own.
+pub NO_NAME = "A part without words"
+
+pub class HiddenPart
+  getter id : Int32
+  getter name : String
+  # A JSON object, as the script gave it.
+  getter rule : String
+  getter made : Int64
+  property found : Int64
+
+  def initialize(@id : Int32, @name : String, @rule : String, @made : Int64, @found : Int64)
+  end
+end
+
+# The site whose pages share their hidden parts: the host of a web address without "www."; nil for any other address.
+pub def hide_site(url : String) : String?
+  lower = url[0, 8].downcase
+  return nil unless lower.starts_with?("https://") || lower.starts_with?("http://")
+  site_of(host_of(url))
+end
+
+pub class HiddenParts
+  @@books : Int32 = 0
+
+  # The number the shim knows these rules by.
+  getter book : Int32
+  @sites : Hash(String, Array(HiddenPart)) = {} of String => Array(HiddenPart)
+  @path : String
+  @later : Proc(Int32, Proc(Nil), Nil)
+  @now : Proc(Int64)
+  @last : Int32 = 0
+  @dirty : Bool = false
+  @waits : Bool = false
+  # A file that is there and could not be read is not written over.
+  @locked : Bool = false
+
+  # path "" keeps them in memory only.
+  def initialize(@path : String, @later : Proc(Int32, Proc(Nil), Nil), @now : Proc(Int64))
+    @@books += 1
+    @book = @@books
+    load unless @path.empty?
+  end
+
+  # Those of a site, the one hidden last first.
+  pub def of(site : String) : Array(HiddenPart)
+    @sites[site]? || [] of HiddenPart
+  end
+
+  pub def size : Int32
+    n = 0
+    @sites.each { |_site, list| n += list.size }
+    n
+  end
+
+  # Hides a part on a site from now on: said is what the script answered to keep(), {"name":…,"rule":{…}}. Nil when that is not one.
+  pub def add(site : String, said : String) : HiddenPart?
+    doc = JSON.parse?(said)
+    h = doc ? doc.as_h? : nil
+    return nil if h.nil?
+    p = part_of(h, @now.call, @now.call)
+    return nil if p.nil?
+    put(site, p)
+    p
+  end
+
+  # Brings a part back that was taken off (an Undo of that).
+  pub def put(site : String, p : HiddenPart) : Nil
+    list = of(site).reject { |x| x.id == p.id }
+    @sites[site] = [p] + list
+    trim(@now.call)
+    changed(site)
+  end
+
+  pub def remove(site : String, id : Int32) : HiddenPart?
+    p = of(site).find { |x| x.id == id }
+    return nil if p.nil?
+    rest = of(site).reject { |x| x.id == id }
+    rest.empty? ? @sites.delete(site) : (@sites[site] = rest)
+    changed(site)
+    p
+  end
+
+  pub def remove_all(site : String) : Nil
+    return if of(site).empty?
+    @sites.delete(site)
+    changed(site)
+  end
+
+  # The script found these on a page of the site.
+  pub def found(site : String, ids : Array(Int32)) : Nil
+    now = @now.call
+    noted = false
+    of(site).each do |p|
+      next unless ids.includes?(p.id) && (now - p.found).abs >= FOUND_STEP_MS
+      p.found = now
+      noted = true
+    end
+    save_soon if noted
+  end
+
+  # Forgets those hidden from from_ms to to_ms, and of the others that they were found then.
+  pub def clear(from_ms : Int64, to_ms : Int64) : Nil
+    return if @sites.empty?
+    @sites.keys.each do |site|
+      list = of(site)
+      left = list.reject { |p| p.made >= from_ms && p.made <= to_ms }
+      left.each { |p| p.found = p.made if p.found >= from_ms && p.found <= to_ms }
+      left.empty? ? @sites.delete(site) : (@sites[site] = left)
+      teach(site) if left.size != list.size
+    end
+    @dirty = true
+    save
+  end
+
+  # The window they were for is gone: the shim forgets them too.
+  pub def forget : Nil
+    sites = @sites.keys
+    @sites = {} of String => Array(HiddenPart)
+    sites.each { |s| teach(s) }
+  end
+
+  # The rules of a site for the script, "" for none.
+  pub def rules(site : String) : String
+    list = of(site)
+    return "" if list.empty?
+    String.build do |b|
+      b << '['
+      list.each_with_index do |p, i|
+        b << ',' if i > 0
+        b << "{\"id\":" << p.id << ',' << p.rule[1, p.rule.bytesize - 1]
+      end
+      b << ']'
+    end
+  end
+
+  def teach(site : String) : Nil
+    hide_rules(@book, site, rules(site))
+  end
+
+  def changed(site : String) : Nil
+    teach(site)
+    save_soon
+  end
+
+  def trim(now : Int64) : Nil
+    @sites.keys.each do |site|
+      list = of(site)
+      left = list.reject { |p| now - p.found > UNFOUND_MS }
+      while left.size > PARTS_MOST
+        old = left.min_by { |p| p.found }
+        left = left.reject { |p| p == old }
+      end
+      next if left.size == list.size
+      left.empty? ? @sites.delete(site) : (@sites[site] = left)
+      teach(site)
+    end
+    while @sites.size > SITES_MOST
+      site = @sites.keys.min_by { |s| last_found(s) }
+      @sites.delete(site)
+      teach(site)
+    end
+  end
+
+  def last_found(site : String) : Int64
+    at = 0_i64
+    of(site).each { |p| at = p.found if p.found > at }
+    at
+  end
+
+  def save_soon : Nil
+    @dirty = true
+    return if @waits
+    @waits = true
+    @later.call(SAVE_MS, -> { @waits = false; save; nil })
+  end
+
+  # Writes what changed, at once.
+  pub def save : Nil
+    return if !@dirty || @path.empty? || @locked
+    @dirty = false
+    tmp = @path + ".tmp"
+    # A write that fails is tried again with the next change.
+    if File.write?(tmp, to_json).nil?
+      @dirty = true unless FileSwap.replace(tmp, @path)
+    else
+      @dirty = true
+    end
+  end
+
+  def load : Nil
+    text = FileSwap.read_text(@path)
+    unless text.is_a?(String)
+      @locked = !File.info?(@path).nil?
+      return
+    end
+    doc = JSON.parse?(text)
+    root = doc ? doc.as_h? : nil
+    listed = root ? root["sites"]? : nil
+    sites = listed ? listed.as_h? : nil
+    return if sites.nil?
+    now = @now.call
+    sites.each do |site, v|
+      list = v.as_a?
+      next if list.nil? || hide_site("https://#{site}/") != site
+      parts = [] of HiddenPart
+      list.each do |one|
+        h = one.as_h?
+        next if h.nil?
+        made = number(h, "made")
+        found = number(h, "found")
+        next if made.nil? || found.nil?
+        # A clock that was ahead does not make one stay for ever.
+        p = part_of(h, made > now ? now : made, found > now ? now : found)
+        parts << p if p
+      end
+      @sites[site] = parts unless parts.empty?
+    end
+    trim(now)
+    @sites.keys.each { |s| teach(s) }
+  end
+
+  # A part from its name and rule; the rule is written anew from what was read, so nothing but JSON gets to the script.
+  def part_of(h : Hash(String, Any), made : Int64, found : Int64) : HiddenPart?
+    rule = h["rule"]?
+    fields = rule ? rule.as_h? : nil
+    return nil if rule.nil? || fields.nil? || fields.empty? || !fields.has_key?("tag")
+    fields.delete("id")
+    text = String.build do |b|
+      b << '{'
+      first = true
+      fields.each do |k, v|
+        b << ',' unless first
+        first = false
+        b << Any.new(k).to_json << ':' << v.to_json
+      end
+      b << '}'
+    end
+    return nil if text.bytesize > RULE_MOST
+    n = h["name"]?
+    name = n ? (n.as_s? || "") : ""
+    name = NO_NAME if name.strip.empty? || name.bytesize > NAME_MOST
+    @last += 1
+    HiddenPart.new(@last, name, text, made, found)
+  end
+
+  def number(h : Hash(String, Any), name : String) : Int64?
+    v = h[name]?
+    v ? v.as_i64? : nil
+  end
+
+  def to_json : String
+    String.build do |b|
+      b << "{\"sites\":{"
+      first = true
+      @sites.each do |site, list|
+        b << ',' unless first
+        first = false
+        b << '"' << site << "\":["
+        list.each_with_index do |p, i|
+          b << ',' if i > 0
+          b << "{\"name\":" << Any.new(p.name).to_json << ",\"made\":" << p.made << ",\"found\":" << p.found << ",\"rule\":" << p.rule << '}'
+        end
+        b << ']'
+      end
+      b << "}}\n"
+    end
+  end
+end

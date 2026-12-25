@@ -1,0 +1,148 @@
+# Decodes the bookmarks file on a thread of its own, so the window never waits for the
+# checksum or the JSON of a file that may be 32 MB or hold 100,000 items. The bytes were read
+# by the session file's read thread; this thread takes them, tries the main file, then the
+# backup, then the dated copies (newest first), each into a model of its own, and the first
+# that is good is handed back. The UI thread then only judges the files (the renames) and
+# swaps the model in. The thread touches nothing the UI thread uses meanwhile: the job object
+# is its own until `done?` says it ended.
+
+@[Unsafe("starts a thread of the runtime and hands it the job by its address")]
+module src/store/bookmark_worker
+
+import std/atomic
+import std/box::{Box}
+import std/dir::{Dir}
+import std/file::{File}
+import src/session/session_file::{SessionFile, FileRead}
+import src/session/session_model::{Problem}
+import src/store/bookmark_codec::{decode, sum_of}
+import src/store/bookmarks::{Bookmarks}
+
+# Whether a name is a dated copy, `bookmarks-2026-12-16.json`.
+pub def dated_file?(name : String) : Bool
+  return false unless name.bytesize == 25 && name.starts_with?("bookmarks-") && name.ends_with?(".json")
+  i = 10
+  while i < 20
+    c = name[i]
+    if i == 14 || i == 17
+      return false unless c == '-'
+    else
+      return false unless c >= '0' && c <= '9'
+    end
+    i += 1
+  end
+  true
+end
+
+# The names of the dated copies in a folder, newest first.
+pub def dated_files(dir : String) : Array(String)
+  found = [] of String
+  return found unless Dir.exists?(dir)
+  Dir.children(dir).each { |n| found << n if dated_file?(n) }
+  found.sorted.reversed
+end
+
+pub class DecodeJob
+  # The status of the main file and the backup, as the read thread saw them.
+  getter statuses : Array(Int32)
+  # What was wrong with each that was read; nil for a good one or one not read.
+  getter problems : Array(Problem?) = [nil, nil] of Problem?
+  getter model : Bookmarks? = nil
+  # 0 the main file, 1 the backup, 2 a dated copy, -1 nothing.
+  getter used : Int32 = -1
+  # The day of the dated copy that was used, "2026-12-16".
+  getter date : String = ""
+  # There were dated copies to try.
+  getter tried : Bool = false
+  # The sum in the header of the text that was used.
+  getter sum : String = ""
+  # Tests only: how long the thread waits before it starts, as a big file.
+  property stall_ms : Int32 = 0
+  @flag : Atomic(Int32) = Atomic(Int32).new(0)
+  @thread : IyiThread? = nil
+  # What the thread takes the job from. The thread has only its address, which the garbage collector
+  # does not see, so it is held here.
+  @box : Void*? = nil
+
+  def initialize(@read : FileRead, @statuses : Array(Int32), @file : SessionFile)
+  end
+
+  # The decoding is over, whatever came of it.
+  pub def done? : Bool
+    @flag.get_acquire == 1
+  end
+
+  # Starts the thread. The job must stay referenced until it is over.
+  pub def start : Nil
+    box = Box(DecodeJob).box(self)
+    @box = box
+    addr = box.address
+    @thread = IyiThread.start(-> { DecodeJob.run_at(addr); nil })
+    nil
+  end
+
+  # Lets the thread's end be seen; call once it is done.
+  pub def join : Nil
+    if t = @thread
+      t.join
+      @thread = nil
+    end
+    nil
+  end
+
+  def self.run_at(addr : UInt64) : Nil
+    Box(DecodeJob).unbox(Pointer(Void).new(addr)).run
+  end
+
+  def run : Nil
+    sleep(@stall_ms) if @stall_ms > 0
+    work
+    @flag.set_release(1)
+    nil
+  end
+
+  def work : Nil
+    i = 0
+    while i < 2
+      s = @statuses[i]
+      # A file that is there and cannot be opened ends it: nothing after it is used.
+      return if s == 3
+      if s == 1
+        text = @read.text(i)
+        if text.nil?
+          @problems[i] = Problem::TooBig
+        else
+          fresh = Bookmarks.new
+          d = decode(text, fresh)
+          @problems[i] = d.problem
+          if d.problem.nil?
+            @model = fresh
+            @used = i
+            @sum = sum_of(text)
+            return
+          end
+        end
+      elsif s == 2
+        @problems[i] = Problem::TooBig
+      end
+      i += 1
+    end
+    dir = File.dirname(@file.path)
+    names = dated_files(dir)
+    @tried = !names.empty?
+    names.each do |name|
+      text = @file.read_text(File.join(dir, name))
+      next if text.nil?
+      fresh = Bookmarks.new
+      d = decode(text, fresh)
+      if d.problem.nil?
+        @model = fresh
+        @used = 2
+        @date = name[10, 10]
+        @sum = sum_of(text)
+        return
+      end
+    end
+    nil
+  end
+end

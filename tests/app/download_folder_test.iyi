@@ -1,0 +1,214 @@
+# The Download folder row's side in the app, with the real engine and a local server (127.0.0.1, no other
+# network; the files go to temporary folders, never the user's Downloads). The page's "Choose folder" asks for
+# the dialog over a window; the folder it answers is in settings.json, is what the page is told and takes the
+# next download, in a view that was open before. A cancel changes nothing, a second question while a dialog is
+# up is refused, and so is a folder that is gone, one with no room for a file name and one Windows does not let
+# the user write to, each with its reason. The usual Downloads folder chosen by its path is no other folder.
+# A folder deleted later is told as gone and the next download makes it again; one whose drive is not there is
+# told as away and a download into it is interrupted. In quiet mode the dialog itself is never shown.
+# Prints `download folder ok` and exits 0, or the reason and 1.
+
+module tests/app/download_folder_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/json::{JSON, Any}
+import std/process::{Process}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/app/file_picker::{FilePicker, FOS_PICKFOLDERS, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_DONTADDTORECENT}
+import src/content/bridge::{Bridge}
+import src/downloads/download_list::{Download, DlState, ShimRow}
+import src/settings/settings_file::{SettingsFile}
+import src/web/shim::{downloads_folder, folder_state}
+import tests/support/download_server::{DownloadServer, pct}
+import tests/support/private_rig::{Rig}
+import tests/support/record_rig::{HOST, Folders, make_app}
+
+def expect(ok : Bool, what : String) : Nil
+  Rig.expect(ok, what)
+end
+
+def attachment(name : String) : String
+  "/size/20000?h=" + pct("attachment; filename=\"#{name}\"")
+end
+
+# The settings page's messages, answered at once or later, in the order the answers come.
+class Page
+  getter answers : Array(String) = [] of String
+  @bridge : Bridge
+  @clock : Array(Int64)
+  @id : Int32 = 0
+
+  def initialize
+    clock = [0_i64]
+    @clock = clock
+    @bridge = Bridge.standard(-> { clock[0] })
+  end
+
+  # Sends a message, a second after the one before; its answer, when it came at once, is the last of answers.
+  def send(type : String, fields : String = "") : Nil
+    @id += 1
+    @clock[0] += 1000_i64
+    now = @bridge.receive_later(true, "goodnet://settings/\ntoken\n{\"type\":\"#{type}\",\"id\":#{@id},\"token\":\"token\"#{fields}}", ->(r : String) { @answers << r; nil })
+    @answers << now unless now.nil?
+    nil
+  end
+
+  # The last answer's code; "ok" when it is no refusal.
+  def last : String
+    return "none" if @answers.empty?
+    doc = JSON.parse?(@answers.last)
+    h = doc ? doc.as_h? : nil
+    return "not json" if h.nil?
+    code = h["code"]?
+    code ? code.as_s : "ok"
+  end
+
+  # The folder files go to as settings.get gives it: its path and its state.
+  def folder : Tuple(String, String)
+    send("settings.get")
+    doc = JSON.parse?(@answers.last)
+    h = doc ? doc.as_h? : nil
+    data = h ? h["data"]? : nil
+    all = data ? data.as_h? : nil
+    look = all ? all["downloads"]? : nil
+    d = look ? look.as_h? : nil
+    return {"none", "none"} if d.nil?
+    {d["path"].as_s, d["state"].as_s}
+  end
+end
+
+def ended(bw : BrowserWindow, app : GoodnetApp, count : Int32, what : String) : Download
+  Rig.pump(bw, what, 15000) { app.downloads.rows.size >= count && !app.downloads.rows[count - 1].running? }
+  app.downloads.rows[count - 1]
+end
+
+def saved(f : Folders) : String
+  SettingsFile.new(f.settings).value_of("downloads_folder").as_s? || "?"
+end
+
+# A path on a drive this PC does not have; "" when every letter is taken.
+def no_drive : String
+  ["Q", "R", "O", "N", "M", "L", "K", "J", "I", "B"].each do |l|
+    return "#{l}:\\Files" if folder_state("#{l}:\\") == "away"
+  end
+  ""
+end
+
+def run(app : GoodnetApp, bw : BrowserWindow, srv : DownloadServer, f : Folders, dl : String) : Nil
+  page = Page.new
+  expect(page.folder == {dl, ""}, "the page is told #{page.folder}")
+
+  # Quiet mode: the dialog has the options of a folder's, and is not shown.
+  page.send("settings.choose_folder")
+  want = FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST
+  expect(page.last == "ok" && FilePicker.quiet_flags & want == want && FilePicker.quiet_flags & FOS_DONTADDTORECENT == 0_u32, "the quiet dialog: #{page.answers.last}, options #{FilePicker.quiet_flags}")
+  expect(saved(f) == "" && page.folder == {dl, ""}, "a dialog that was not shown changed the folder to #{saved(f)}")
+  puts "in quiet mode no dialog is shown and nothing changes"
+
+  asked = [] of BrowserWindow
+  answers = [] of Proc(String?, Nil)
+  app.folder_chooser = ->(w : BrowserWindow, answer : Proc(String?, Nil)) { asked << w; answers << answer; nil }
+
+  # The answer waits for the dialog; a second question meanwhile opens none.
+  picked = File.join(f.root, "picked folder")
+  Dir.mkdir_p(picked)
+  before = page.answers.size
+  page.send("settings.choose_folder")
+  expect(asked.size == 1 && asked[0].id == bw.id && page.answers.size == before, "the dialog was asked #{asked.size} times, #{page.answers.size - before} answers")
+  page.send("settings.choose_folder")
+  expect(page.last == "busy" && asked.size == 1, "a second question gave #{page.last}, #{asked.size} dialogs")
+  answers[0].call(nil)
+  expect(page.last == "ok" && saved(f) == "" && page.folder == {dl, ""}, "a cancel gave #{page.answers.last} and #{saved(f)}")
+  puts "a cancel changes nothing, and one dialog is up at a time"
+
+  # A folder is saved, told to the page and takes the next download of the view that is open.
+  page.send("settings.choose_folder")
+  answers[1].call(picked)
+  expect(page.last == "ok" && saved(f) == picked && page.folder == {picked, ""}, "the choice gave #{page.answers.last}, saved #{saved(f)}")
+  bw.submit(srv.url(attachment("a.txt")))
+  d = ended(bw, app, 1, "the download into the folder chosen")
+  expect(d.state == DlState::Complete && d.path == File.join(picked, "a.txt") && File.size(d.path) == 20000, "the download is #{d.state} at #{d.path}")
+  expect(!File.exists?(File.join(dl, "a.txt")), "the file is in the folder of before")
+  puts "a folder chosen is saved and takes the next download"
+
+  # Folders files cannot be saved in: each is refused with its reason, and the one of before stays.
+  # The path alone says that one is too deep, so it is not made.
+  long = File.join(f.root, "deep")
+  while long.size < 255
+    long = File.join(long, "a folder with a name of forty characters")
+  end
+  # Nobody may add a file to this one (S-1-1-0 is everyone, WD the right to add a file).
+  locked = File.join(f.root, "locked")
+  Dir.mkdir_p(locked)
+  Process.run("icacls.exe", [locked, "/deny", "*S-1-1-0:(WD)"], capture: true)
+  [{File.join(f.root, "nowhere"), "gone"}, {f.settings, "gone"}, {long, "long"}, {locked, "locked"}].each do |r|
+    page.send("settings.choose_folder")
+    answers.last.call(r[0])
+    expect(page.last == r[1] && saved(f) == picked && page.folder == {picked, ""}, "#{r[0]} gave #{page.answers.last} and #{saved(f)}")
+  end
+  puts "a folder that is gone, too deep or not to be written to is refused with its reason"
+
+  # Deleted by hand: the page says so, and the next download makes the folder again.
+  File.delete(d.path)
+  Dir.delete(picked)
+  expect(page.folder == {picked, "gone"}, "a deleted folder is told as #{page.folder}")
+  bw.submit(srv.url(attachment("b.txt")))
+  d = ended(bw, app, 2, "the download into the deleted folder")
+  expect(d.state == DlState::Complete && d.path == File.join(picked, "b.txt") && File.exists?(d.path), "with the folder gone the download is #{d.state} at #{d.path}")
+  expect(page.folder == {picked, ""}, "the folder made again is told as #{page.folder}")
+  puts "a deleted folder is told as gone, and the next download makes it again"
+
+  # A drive that is not there, as a USB stick that was taken out.
+  away = no_drive
+  expect(!away.empty?, "every drive letter is taken")
+  expect(app.set_downloads_folder(away) && page.folder == {away, "away"}, "a folder with no drive is told as #{page.folder}")
+  bw.submit(srv.url(attachment("c.txt")))
+  Rig.pump(bw, "the download with no drive", 15000) { app.downloads.rows.size >= 3 && app.downloads.rows[2].state != DlState::InProgress }
+  d = app.downloads.rows[2]
+  expect(d.state == DlState::Interrupted && d.path == File.join(away, "c.txt") && !File.exists?(File.join(picked, "c.txt")) && !File.exists?(File.join(dl, "c.txt")), "with no drive the download is #{d.state} at #{d.path}")
+  puts "a folder whose drive is not there is told as away, and a download into it is interrupted, not saved elsewhere"
+  # The user gives it up, and nothing is left for the quit to ask about.
+  expect(app.downloads.cancel(d.id), "Cancel was refused")
+  Rig.pump(bw, "the download with no drive to be cancelled", 10000) { d.state == DlState::Cancelled }
+  expect(app.running_downloads == 0, "#{app.running_downloads} downloads still count as running")
+  puts "a download that was interrupted can be cancelled"
+  expect(app.set_downloads_folder(picked), "the folder could not be set again")
+
+  # Use Downloads, and the usual folder chosen by its path: the setting is empty again. Nothing is downloaded there.
+  usual = downloads_folder || ""
+  expect(!usual.empty?, "Windows does not say where Downloads is")
+  page.send("settings.set", ",\"name\":\"downloads_folder\",\"value\":\"\"")
+  expect(page.last == "ok" && saved(f) == "" && page.folder[0] == usual, "Use Downloads gave #{page.answers.last}, #{page.folder}")
+  page.send("settings.choose_folder")
+  answers.last.call(picked)
+  page.send("settings.choose_folder")
+  answers.last.call(usual.upcase)
+  expect(page.last == "ok" && saved(f) == "" && page.folder[0] == usual, "Downloads chosen by its path gave #{saved(f)}, #{page.folder}")
+  puts "Use Downloads, or choosing Downloads by its path, goes back to the usual folder"
+end
+
+def main : Int32
+  Rig.name = "download_folder"
+  f = Folders.new("dlfolder")
+  dl = File.join(f.root, "downloads")
+  f.page("start.html", "<!doctype html><title>start</title>")
+  app = make_app(f, "", dl)
+  bw = app.open(HOST + "start.html")
+  t = bw.active_tab
+  Rig.pump(bw, "the first page", 60000) { !t.page.nil? && !t.loading && t.last_nav_ok == true && app.store.open? && app.downloads.size == 0 }
+  srv = DownloadServer.new
+  group do |g|
+    srv.start(g)
+    run(app, bw, srv, f, dl)
+    srv.stop
+  end
+  app.quit
+  Rig.pump(bw, "the window to close", 30000) { bw.window.closed? }
+  Rig.remove(f.root)
+  puts "download folder ok"
+  0
+end
+
+exit main

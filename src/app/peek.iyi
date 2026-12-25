@@ -1,0 +1,495 @@
+# A look at a link over the page it is on (Shift and a click): the page of the link on a card (src/frame/peek_stage), the pages
+# in view dimmed behind it. It is a real page, a tab in all but the strip: it lives in a list and in pages of its own, as that of
+# a popup window does, so that nothing that goes by the window's tabs (the strip, the session, an agent, Rewind) knows of it.
+# Kept, it goes over to the window's tabs with its page, which is not loaded again. A window has one at a time. It belongs to the
+# tab it was opened over: it is out of sight, and silent, while another tab is shown, and ends with its own.
+# Its visit is history once the user looked at it for SEEN_MS, or kept it.
+# What the window does with it, the keyboard above all, is in src/app/browser_window.
+
+module src/app/peek
+
+import std/math::{Math}
+import github.com/tuntii/kilim/kilim/animation::{Tween, Ease, Motion}
+import github.com/tuntii/kilim/kilim/canvas::{Image}
+import github.com/tuntii/kilim/kilim/geom::{Rect}
+import github.com/tuntii/kilim/kilim/window::{Window}
+import src/frame/error_card::{ErrorCard}
+import src/frame/layout::{PageFrame}
+import src/frame/palette::{Palette}
+import src/frame/peek_stage::{PeekStage}
+import src/nav/url_parts::{host_of}
+import src/store/image_file::{unpack_shot}
+import src/store/recorder::{Recorder}
+import src/tabs/page_pane::{PagePane}
+import src/tabs/tab::{Tab}
+import src/tabs/tab_events::{TabIds}
+import src/tabs/tab_list::{TabList}
+import src/tabs/tab_pages::{TabPages}
+import src/web/web_view::{NewWindowRequest, WebView}
+
+# How long the card takes to come, to go, and to grow into a tab.
+pub PEEK_OPEN_MS = 200_f32
+pub PEEK_CLOSE_MS = 150_f32
+pub PEEK_KEEP_MS = 230_f32
+# A page looked at for this long was visited, though it was not kept.
+pub SEEN_MS = 5000
+# The page area keeps its new size this long before the pages behind are pictured anew.
+AGAIN_MS = 250
+
+pub class Peek
+  # The id its tab's events carry: no window has it.
+  getter id : Int32
+  getter tabs : TabList
+  getter pages : TabPages
+  getter stage : PeekStage
+  # The tab it lies over, and the one with the page peeked at; nil while there is none.
+  getter over : Tab? = nil
+  getter tab : Tab? = nil
+  # Its tab is the one shown, so it is seen.
+  getter in_view : Bool = false
+  # The visit is in the history.
+  getter counted : Bool = false
+  property recorder : Recorder? = nil
+  # How long a look is one; tests shorten it.
+  property seen_ms : Int32 = SEEN_MS
+  # Kept as soon as its page is made.
+  property wanted : Bool = false
+  # Over the engine's error page of an address that did not load, once made.
+  getter error_card : ErrorCard? = nil
+  @tween : Tween? = nil
+  @seen_timer : Int32 = -1
+  @again_timer : Int32 = -1
+  # Counts what comes up and goes, so that the end of a motion that was overtaken does nothing.
+  @turn : Int32 = 0
+  @area : Tuple(Float32, Float32) = {0_f32, 0_f32}
+  @pictures : Array(Image) = [] of Image
+
+  def initialize(@window : Window, @frame : PageFrame, @main : TabPages, @palette : -> Palette, on_keep : -> Nil, on_close : -> Nil)
+    @id = TabIds.next_window
+    @tabs = TabList.new(@id)
+    @pages = TabPages.new(@window, @tabs)
+    @pages.private = @main.private
+    # It has no card for a page that stopped working: the engine's own page says it.
+    @pages.hide_crashed = false
+    @pages.pip_on_switch = false
+    @pages.main.one_of_two = true
+    @stage = PeekStage.new(@palette, on_keep, on_close)
+    @stage.window = @window
+    s = @stage
+    s.on_beside = on_close
+    s.on_area = ->(r : Rect) { area_changed(r); nil }
+    s.page.density = @window.density
+    s.page.on_place { |x, y, w, h| @pages.place(x, y, w, h, s.page.corners); nil }
+    s.page.on_glide = ->(x : Int32, y : Int32, w : Int32, h : Int32, ms : Int32) { @pages.glide(x, y, w, h, s.page.corners, ms) }
+    s.page.on_site = -> { @pages.site_shown? }
+  end
+
+  # The tab peeked at while the user sees it; nil while it is out of sight, or on its way out.
+  pub def shown : Tab?
+    @in_view ? @tab : nil
+  end
+
+  # Opens the card over the tab, for a request of its page or the address the new tab has.
+  pub def open(over : Tab, tab : Tab, req : NewWindowRequest? = nil) : Nil
+    settle
+    @over = over
+    @tab = tab
+    @counted = false
+    @wanted = false
+    @pages.recorder = nil
+    @pages.hushed = false
+    @tabs.add(tab)
+    @tabs.activate(tab.id)
+    url = req ? req.url : tab.url
+    host = host_of(url)
+    @stage.cover = nil
+    @stage.loading(host.empty? ? "Loading" : "Loading #{host}")
+    if r = req
+      @pages.adopt(tab, r)
+    else
+      @pages.ensure(tab)
+    end
+    rise
+  end
+
+  def rise : Nil
+    @in_view = true
+    picture_behind
+    s = @stage
+    s.bare = false
+    s.picture = nil
+    s.grown = 0_f32
+    s.shown = 0_f32
+    s.rises = Motion.level.full?
+    # The page draws beside the window meanwhile, and is there once the card stands.
+    @pages.under = true
+    @pages.frame_visible = true
+    turn = go_under
+    t = Tween.run(@window, 0_f32, 1_f32, PEEK_OPEN_MS, Ease::Out) { |v| s.shown = v if turn == @turn; nil }
+    @tween = t
+    t.on_done { show_page if turn == @turn; nil }
+    look_begins
+  end
+
+  # The page is seen once the card stands.
+  def show_page : Nil
+    @pages.under = false
+    @pages.frame_visible = @in_view && @stage.cover.nil?
+  end
+
+  # The stage takes the place of the pages, which go aside once it is drawn: they lie over all the window draws.
+  def go_under : Int32
+    @turn += 1
+    turn = @turn
+    @frame.stage = @stage
+    @window.after(1) { @main.under = true if turn == @turn; nil }
+    turn
+  end
+
+  # The pages behind as they look now, each at its place in the page area.
+  def picture_behind : Nil
+    d = @window.density
+    list = [] of Tuple(Image, Rect)
+    sites_behind.each do |pane|
+      img = pane.picture(d)
+      list << {img, place_in(pane)} if img
+    end
+    show_behind(list)
+  end
+
+  def sites_behind : Array(PagePane)
+    [@main.main, @main.second].compact.select { |p| p.site_shown? && !p.rect.nil? }
+  end
+
+  def place_in(pane : PagePane) : Rect
+    d = @window.density
+    a = @frame.area_of(@frame.bounds)
+    r = pane.rect || {0, 0, 0, 0}
+    Rect.new(r[0] / d - a.x, r[1] / d - a.y, r[2] / d, r[3] / d)
+  end
+
+  def show_behind(list : Array(Tuple(Image, Rect))) : Nil
+    let_go
+    @pictures = list.map { |x| x[0] }
+    @stage.behind = list
+  end
+
+  # The same while they stand beside the window, where Windows has no picture of them: the engine is asked for one.
+  def picture_again : Nil
+    turn = @turn
+    panes = sites_behind
+    list = [] of Tuple(Image, Rect)
+    left = [panes.size]
+    panes.each do |pane|
+      tab = pane.tab.call
+      page = tab ? tab.page : nil
+      if page.nil?
+        left[0] -= 1
+        next
+      end
+      page.dev_call("Page.captureScreenshot", "{\"format\":\"jpeg\",\"quality\":80,\"optimizeForSpeed\":true}") do |_hr, json|
+        left[0] -= 1
+        if turn == @turn && @in_view && (img = unpack_shot(json, @window.density))
+          at = place_in(pane)
+          # Of a size it has no longer, it is of no use.
+          list << {cornered(img, pane.radius), at} if (at.w * @window.density).round.to_i == img.width
+        end
+        show_behind(list) if left[0] == 0 && turn == @turn && @in_view && !list.empty?
+        nil
+      end
+    end
+  end
+
+  # The picture with the corners of its page (PageHost#corners): what lies beside them is see-through.
+  def cornered(img : Image, corners : Int32) : Image
+    r = corners & 0xFFF
+    return img if r <= 0 || r * 2 > img.width || r * 2 > img.height
+    w = img.width
+    h = img.height
+    r.times do |y|
+      dy = r - y - 0.5_f32
+      out = (r - Math.sqrt((r * r).to_f32 - dy * dy)).round.to_i
+      out.times do |x|
+        img.pixels[y * w + x] = 0_u32 if corners & 0x1000 == 0
+        img.pixels[y * w + w - 1 - x] = 0_u32 if corners & 0x2000 == 0
+        img.pixels[(h - 1 - y) * w + x] = 0_u32
+        img.pixels[(h - 1 - y) * w + w - 1 - x] = 0_u32
+      end
+    end
+    img
+  end
+
+  def let_go : Nil
+    @pictures.each { |img| @window.canvas.let_go(img.serial) }
+    @pictures.clear
+  end
+
+  # The window was sized, or its bars moved: the pages behind are drawn anew, and pictured so once that rests.
+  def area_changed(r : Rect) : Nil
+    was = @area
+    @area = {r.w, r.h}
+    return if was == @area || !@in_view || !@main.under?
+    again_soon
+  end
+
+  pub def again_soon : Nil
+    @window.cancel_timer(@again_timer) if @again_timer >= 0
+    @again_timer = @window.after(AGAIN_MS) do
+      @again_timer = -1
+      picture_again if @in_view && @main.under?
+      nil
+    end
+  end
+
+  # ---- the end ----
+
+  # The page closes, and the card goes. at_once: with no motion, as for another page that takes its place.
+  pub def close(at_once : Bool = false) : Nil
+    tab = @tab
+    return if tab.nil?
+    seen = @in_view && !at_once
+    # A page that draws nothing any more has no picture.
+    pic = seen && @pages.site_shown? ? @pages.picture(@window.density) : nil
+    leave(tab)
+    @pages.close(tab)
+    @tabs.remove(tab.id)
+    return put_away(@turn) unless seen
+    @stage.picture = pic
+    turn = @turn
+    t = Tween.run(@window, @stage.shown, 0_f32, PEEK_CLOSE_MS, Ease::Out) { |v| @stage.shown = v if turn == @turn; nil }
+    @tween = t
+    t.on_done { put_away(turn); nil }
+  end
+
+  # The tab leaves with its page, for the window, whose tab it is from now on; nil for one with none. grow shows it on the way.
+  pub def give_up(to : Int32) : WebView?
+    tab = @tab
+    return nil if tab.nil?
+    tab.leave_page_full
+    @stage.picture = @pages.site_shown? ? @pages.picture(@window.density) : nil
+    leave(tab)
+    @tabs.detach(tab.id, to)
+    @pages.release(tab)
+  end
+
+  # The card goes with no motion, once its page has left.
+  pub def go_away : Nil
+    put_away(@turn)
+  end
+
+  # The card becomes the page area.
+  pub def grow : Nil
+    turn = @turn
+    @main.under = true
+    t = Tween.run(@window, 0_f32, 1_f32, PEEK_KEEP_MS, Ease::Soft, true) { |v| @stage.grown = v if turn == @turn; nil }
+    @tween = t
+    t.on_done { put_away(turn); nil }
+  end
+
+  def leave(tab : Tab) : Nil
+    @turn += 1
+    cancel_timers
+    if t = @tween
+      t.cancel
+      @tween = nil
+    end
+    @in_view = false
+    @wanted = false
+    @tab = nil
+    if over = @over
+      over.peek_busy = 0
+    end
+    @over = nil
+    @stage.cover = nil
+    @pages.frame_visible = false
+  end
+
+  # The pages are where they were; what the stage drew goes after they are seen.
+  def put_away(turn : Int32) : Nil
+    return if turn != @turn
+    @tween = nil
+    @main.under = false
+    @window.after(1) { clear if turn == @turn; nil }
+    clear unless @window.animatable?
+  end
+
+  def clear : Nil
+    @frame.stage = nil
+    @stage.behind = [] of Tuple(Image, Rect)
+    if img = @stage.picture
+      @window.canvas.let_go(img.serial)
+    end
+    @stage.picture = nil
+    let_go
+  end
+
+  # A motion that still runs is over at once.
+  def settle : Nil
+    if t = @tween
+      t.finish
+      @tween = nil
+    end
+    clear if @tab.nil? && !@frame.stage.nil?
+  end
+
+  # ---- another tab is shown, and this one again ----
+
+  pub def out_of_sight : Nil
+    tab = @tab
+    return if tab.nil? || !@in_view
+    @turn += 1
+    cancel_timers
+    if t = @tween
+      t.cancel
+      @tween = nil
+    end
+    @stage.shown = 1_f32
+    @in_view = false
+    @pages.frame_visible = false
+    @main.under = false
+    @frame.stage = nil
+    if p = tab.page
+      p.visible = false
+    end
+    @pages.hushed = true
+  end
+
+  pub def into_sight : Nil
+    tab = @tab
+    return if tab.nil? || @in_view
+    @in_view = true
+    go_under
+    if p = tab.page
+      p.visible = true
+    end
+    @pages.hushed = false
+    show_page
+    look_begins
+    again_soon
+  end
+
+  # Nobody can see the window: the page draws nothing meanwhile, and the card has its picture, as the pages of tabs do.
+  pub def rest(on : Bool) : Nil
+    return if @tab.nil? || !@in_view || on == @pages.unseen
+    if on
+      pic = @pages.site_shown? ? @pages.picture(@window.density) : nil
+      @pages.unseen = true
+      @stage.picture = pic if @pages.unseen
+      return
+    end
+    @pages.unseen = false
+    turn = @turn
+    @window.after(AGAIN_MS) { @stage.picture = nil if turn == @turn && !@pages.unseen; nil }
+  end
+
+  # The window closes.
+  pub def shut : Nil
+    cancel_timers
+    @turn += 1
+    @in_view = false
+    if tab = @tab
+      @pages.cancel_ask_timer(tab)
+    end
+    @tab = nil
+    @over = nil
+    @pages.close_all
+    @tabs.tabs.dup.each { |t| @tabs.remove(t.id, true) }
+  end
+
+  def cancel_timers : Nil
+    @window.cancel_timer(@seen_timer) if @seen_timer >= 0
+    @seen_timer = -1
+    @window.cancel_timer(@again_timer) if @again_timer >= 0
+    @again_timer = -1
+  end
+
+  # ---- its visit ----
+
+  def look_begins : Nil
+    return if @counted || @seen_timer >= 0
+    @seen_timer = @window.after(@seen_ms) do
+      @seen_timer = -1
+      count if @in_view
+      nil
+    end
+  end
+
+  # The page is a visit, and what the user goes on to from it.
+  pub def count : Nil
+    tab = @tab
+    return if tab.nil? || @counted
+    @counted = true
+    @pages.recorder = @recorder
+    @pages.record_shown(tab)
+  end
+
+  # ---- what the card says ----
+
+  # The address as far as the page committed, as a popup window's bar has it: before that the page that asked could write
+  # the empty one, so no address is given for it.
+  pub def refresh : Nil
+    tab = @tab
+    return if tab.nil?
+    if tab.committed.empty?
+      return
+    end
+    p = tab.page
+    @stage.address(tab.committed, p ? p.trusted?(tab.committed) && !p.error_page : true)
+  end
+
+  # What the link led to is no page: a download, or an address another program has.
+  pub def empty? : Bool
+    tab = @tab
+    return false if tab.nil? || tab.loading || !tab.creating.nil? || tab.page.nil?
+    !tab.last_nav_ok.nil? && (tab.committed.empty? || tab.committed == "about:blank")
+  end
+
+  # Whether the address did not load, and the card tells why.
+  pub def error_shown? : Bool
+    tab = @tab
+    e = tab ? tab.load_error : nil
+    !e.nil? && !e.kind.nil?
+  end
+
+  # The address did not load, more is known of why, it is being loaded again, or another page came. True when what the card
+  # says of it is new.
+  pub def refresh_error : Bool
+    tab = @tab
+    return false if tab.nil?
+    e = tab.load_error
+    if e.nil?
+      return false if @stage.cover.nil?
+      @stage.cover = nil
+      show_page if @tween.nil? || @stage.shown >= 1_f32
+      return true
+    end
+    card = @error_card || ErrorCard.new(-> { load_again; nil }, @palette)
+    @error_card = card
+    told = @stage.cover == card ? card.spoken : ""
+    card.show(e.kind, host_of(e.url), e.name, tab.loading)
+    @stage.cover = card
+    @pages.frame_visible = false
+    card.spoken != told
+  end
+
+  pub def load_again : Nil
+    tab = @tab
+    @pages.reload(tab) if tab && !tab.loading
+  end
+
+  # The page wants the whole window, or no longer does.
+  pub def full=(on : Bool) : Nil
+    @stage.bare = on
+  end
+
+  pub def dress(palette : Palette, background : UInt32, scheme : Int32) : Nil
+    @pages.dress(background, scheme)
+    @stage.page.palette = palette
+    @stage.invalidate
+  end
+
+  pub def density=(d : Float32) : Nil
+    @stage.page.density = d
+    again_soon if @in_view
+  end
+end

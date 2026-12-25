@@ -1,0 +1,448 @@
+# Single-line text box; scrolling keeps the caret visible.
+
+module kilim/textbox
+
+import std/float
+import kilim/geom::{Rect, Size}
+import kilim/canvas::{Canvas}
+import kilim/event::*
+import kilim/widget::*
+import kilim/theme::*
+import kilim/text_edit::{TextEdit}
+
+# What a user edit was, as `on_edit` is told.
+pub enum EditCause
+  Typed
+  Pasted
+  Deleted
+  Other
+end
+
+# What a right click on any box does, and the menu key in one. Apart from Textbox, as each kind of box has class
+# variables of its own.
+pub class BoxMenu
+  @@open : Proc(Textbox, Context, Float32, Float32, Bool, Nil)? = nil
+
+  # Told the box, the Ui it is in, where (that Ui's units), and whether a key asked.
+  pub def self.open=(f : Proc(Textbox, Context, Float32, Float32, Bool, Nil)?) : Nil
+    @@open = f
+  end
+
+  pub def self.open : Proc(Textbox, Context, Float32, Float32, Bool, Nil)?
+    @@open
+  end
+end
+
+pub class Textbox < Widget
+  property caret_visible : Bool = true
+  getter scroll_x : Float32 = 0_f32
+  # Told after every edit by the user, with its cause; not for `text=`, the caret or the selection.
+  property on_edit : Proc(EditCause, Nil)? = nil
+  # Given the clipboard text before it goes in; the text it answers is inserted, nil refuses the
+  # paste. Without it the text is made one line.
+  property on_paste : Proc(String, String?)? = nil
+  # Width kept free at the left end of the box (for something drawn over it).
+  getter inset_left : Float32 = 0_f32
+  # Width kept free at the right end of the box (for something drawn over it); the text
+  # and the caret stay left of it.
+  getter inset_right : Float32 = 0_f32
+  # A single click on a box without the focus selects all its text (a click on a focused box
+  # places the caret; a press that drags selects a range from where it began).
+  property select_all_on_click : Bool = false
+  # The press that is waiting for its release to select all, where it was, and whether the
+  # pointer has moved DRAG_THRESHOLD from it since.
+  @select_on_release : Bool = false
+  @press_x : Float32 = 0_f32
+  @press_y : Float32 = 0_f32
+  @pressed_moved : Bool = false
+  # The right button went down here.
+  @secondary : Bool = false
+  getter placeholder : String
+
+  def initialize(@placeholder : String = "", text : String = "", @on_change : (String -> Nil)? = nil, @on_submit : (String -> Nil)? = nil)
+    @edit = TextEdit.new
+    @edit.set(text)
+    @canvas = nil
+    @last = text
+    @sizing = Sizing.fill
+  end
+
+  pub def text : String
+    @edit.text
+  end
+
+  pub def text=(s : String) : Nil
+    @edit.set(s)
+    # Not a user edit: remember the text so the next real edit compares against it.
+    @last = @edit.text
+    changed
+  end
+
+  pub def inset_left=(w : Float32) : Nil
+    return if w == @inset_left
+    @inset_left = w
+    adjust_scroll
+    invalidate
+  end
+
+  # Where the first character of the text is drawn, on x.
+  pub def text_x : Float32
+    bounds.x + style.padding.l + @inset_left - @scroll_x
+  end
+
+  pub def inset_right=(w : Float32) : Nil
+    return if w == @inset_right
+    @inset_right = w
+    adjust_scroll
+    invalidate
+  end
+
+  # The caret as a character index.
+  pub def caret : Int32
+    @edit.cursor
+  end
+
+  # Moves the caret to character i (clamped to the text; inside an emoji, to its start),
+  # drops the selection and scrolls the caret into view. Not a user edit: no on_change.
+  pub def caret=(i : Int32) : Nil
+    @edit.move_to(i, false)
+    changed
+  end
+
+  # The selected text; "" when nothing is selected.
+  pub def selected_text : String
+    @edit.selected_text
+  end
+
+  # Selects the whole text, as Ctrl/Cmd+A does (e.g. when focusing a search field).
+  pub def select_all : Nil
+    @edit.select_all
+    changed
+  end
+
+  pub def focusable? : Bool
+    true
+  end
+
+  pub def wants_text_input? : Bool
+    true
+  end
+
+  # Focused, the caret is kept in view; not focused, the text shows its start.
+  pub def focus_changed : Nil
+    @caret_visible = true
+    adjust_scroll
+    invalidate
+  end
+
+  pub def blink : Nil
+    @caret_visible = !@caret_visible
+    invalidate
+  end
+
+  pub def style_type : String
+    "textbox"
+  end
+
+  pub def part_type : String
+    "textbox"
+  end
+
+  pub def style_parts : Array(String)
+    type_parts
+  end
+
+  pub def preferred(c : Canvas) : Size
+    Size.new(style.min_width, style.height)
+  end
+
+  pub def layout(r : Rect, c : Canvas) : Nil
+    @bounds = r
+    @canvas = c
+    adjust_scroll
+  end
+
+  # What the text leaves free at the right, for a subclass that draws there.
+  def tail : Float32
+    0_f32
+  end
+
+  pub def draw(c : Canvas) : Nil
+    s = style
+    draw_shadow(c, bounds, s.radius, s)
+    s.paint_background(c, bounds, s.radius)
+    draw_border(c, bounds, s.radius, s.border_color, s)
+    ty = bounds.y + (bounds.h - c.line_height) / 2
+    clip = bounds.inset(s.padding.l / 2)
+    c.push_clip(Rect.new(clip.x, clip.y, clip.w - tail, clip.h))
+    if sel = @edit.selection
+      x0 = text_x
+      xa = x0 + c.measure(@edit.prefix(sel[0])).w
+      xb = x0 + c.measure(@edit.prefix(sel[1])).w
+      sp = part_style("selection")
+      sp.faded(c) { c.fill_rect(Rect.new(xa, ty, xb - xa, c.line_height), sp.background) }
+    end
+    if @edit.size == 0
+      c.text(bounds.x + s.padding.l + @inset_left, ty, @placeholder, s.muted)
+    else
+      c.text(text_x, ty, @edit.text, s.color)
+    end
+    if focused && @caret_visible
+      draw_caret(c, caret_at(c))
+    end
+    c.pop_clip
+  end
+
+  pub def caret_rect : Rect?
+    if c = @canvas
+      return caret_at(c)
+    end
+    nil
+  end
+
+  def caret_at(c : Canvas) : Rect
+    ty = bounds.y + (bounds.h - c.line_height) / 2
+    Rect.new(text_x + c.measure(@edit.before_cursor).w, ty, 1_f32, c.line_height)
+  end
+
+  # The caret index nearest to logical x (binary search over prefix widths).
+  pub def index_at(x : Float32) : Int32
+    c = @canvas
+    return 0 unless c
+    @edit.index_near(c, 0, @edit.size, x - text_x)
+  end
+
+  # The index of the character under logical x (not the nearest caret position).
+  def char_at(x : Float32) : Int32
+    i = index_at(x)
+    if c = @canvas
+      i = @edit.before(i) if i > 0 && text_x + c.measure(@edit.prefix(i)).w > x
+    end
+    i
+  end
+
+  pub def handle(e : Event, ui : Context) : Bool
+    case e
+    when MouseDown
+      if e.button.right? && BoxMenu.open
+        # A selection under the pointer stays, as the menu is about it; else the caret goes there. A box that selects
+        # all when it is clicked does so here too.
+        @secondary = true
+        if @select_all_on_click && !focused
+          @edit.select_all
+        elsif !((s = @edit.selection) && index_at(e.x) >= s[0] && index_at(e.x) <= s[1])
+          @edit.move_to(index_at(e.x), false)
+        end
+        changed
+        return true
+      end
+      return false unless e.button.left?
+      @select_on_release = @select_all_on_click && !focused && e.clicks == 1
+      @press_x = e.x
+      @press_y = e.y
+      @pressed_moved = false
+      if e.clicks >= 3
+        @edit.select_all
+      elsif e.clicks == 2
+        @edit.select_word(char_at(e.x))
+      else
+        @edit.move_to(index_at(e.x), false)
+      end
+      changed
+      true
+    when MouseMove
+      return true if @secondary
+      # Windows sends a move at the press's own point, or a pixel off, within a click: only a
+      # pointer that got DRAG_THRESHOLD away from the press makes a drag.
+      dx = e.x - @press_x
+      dy = e.y - @press_y
+      @pressed_moved = true if dx * dx + dy * dy >= DRAG_THRESHOLD * DRAG_THRESHOLD
+      @edit.move_to(index_at(e.x), true)
+      changed
+      true
+    when MouseUp
+      if @secondary
+        @secondary = false
+        if (f = BoxMenu.open) && bounds.contains?(e.x, e.y)
+          f.call(self, ui, e.x, e.y, false)
+        end
+        return true
+      end
+      if @select_on_release && !@pressed_moved
+        @edit.select_all
+        changed
+      end
+      @select_on_release = false
+      true
+    when TextInput
+      @cause = EditCause::Typed
+      @edit.insert(e.text)
+      changed
+      true
+    when KeyDown
+      if (e.key.menu? || (e.key.f10? && e.mods.shift)) && (f = BoxMenu.open)
+        r = caret_rect || bounds
+        f.call(self, ui, r.x, r.y + r.h, true) unless e.repeat
+        return true
+      end
+      @cause = nil
+      case e.key
+      when Key::Backspace
+        @cause = EditCause::Deleted
+        @edit.backspace
+      when Key::Delete
+        @cause = EditCause::Deleted
+        @edit.delete
+      when Key::Left
+        e.mods.word ? @edit.word_left(e.mods.shift) : @edit.left(e.mods.shift)
+      when Key::Right
+        e.mods.word ? @edit.word_right(e.mods.shift) : @edit.right(e.mods.shift)
+      when Key::Home
+        @edit.home(e.mods.shift)
+      when Key::End
+        @edit.end_(e.mods.shift)
+      when Key::Enter
+        # Without on_submit, Enter belongs to the modal (a Dialog's OK).
+        return false unless f = @on_submit
+        f.call(@edit.text) unless e.repeat
+        return true
+      when Key::C
+        return false unless e.mods.primary
+        ui.clipboard.set(@edit.selected_text) if @edit.selection
+        return true
+      when Key::X
+        return false unless e.mods.primary
+        return true unless @edit.selection
+        # The text goes only once the clipboard holds it.
+        return true unless ui.clipboard.set(@edit.selected_text)
+        @cause = EditCause::Deleted
+        @edit.delete_selection
+      when Key::A
+        return false unless e.mods.primary
+        @edit.select_all
+      when Key::Z
+        return false unless e.mods.primary
+        @cause = EditCause::Other
+        e.mods.shift ? @edit.redo : @edit.undo
+      when Key::Y
+        return false unless e.mods.primary
+        @cause = EditCause::Other
+        @edit.redo
+      when Key::V
+        return false unless e.mods.primary
+        paste(ui.clipboard.get)
+      when Key::Insert
+        return false unless e.mods.shift
+        paste(ui.clipboard.get)
+      else
+        return false
+      end
+      changed
+      true
+    else
+      false
+    end
+  end
+
+  # Puts clipboard text in, as one line, unless on_paste refuses it.
+  pub def paste(raw : String) : Nil
+    text = raw
+    if f = @on_paste
+      given = f.call(raw)
+      return if given.nil?
+      text = given
+    end
+    insert_pasted(text)
+  end
+
+  # Inserts text as a paste (as one line), for a paste that was asked about first.
+  pub def insert_pasted(text : String) : Nil
+    @cause = EditCause::Pasted
+    @edit.insert(one_line(text))
+    changed
+  end
+
+  # The text and then `tail` after it, the tail selected with the caret before it.
+  pub def append_selected(tail : String) : Nil
+    @edit.set(@edit.text + tail)
+    n = @edit.size - tail.size
+    @edit.move_to(@edit.size, false)
+    @edit.move_to(n, true)
+    @last = @edit.text
+    @caret_visible = true
+    adjust_scroll
+    invalidate
+  end
+
+  # After every edit: caret visible, scroll fixed up, on_change (if the text changed).
+  def changed : Nil
+    @caret_visible = true
+    adjust_scroll
+    invalidate
+    cause = @cause
+    @cause = nil
+    t = @edit.text
+    return if t == @last
+    @last = t
+    if f = @on_change
+      f.call(t)
+    end
+    if cause && (g = @on_edit)
+      g.call(cause)
+    end
+  end
+
+  # The caret x stays within [bounds.x + style.padding.l, bounds.right - style.padding.r - tail]. A box that
+  # does not have the focus is not scrolled: it shows the start of its text, cut at the right.
+  def adjust_scroll : Nil
+    c = @canvas
+    return unless c
+    unless focused
+      @scroll_x = 0_f32
+      return
+    end
+    left = style.padding.l + @inset_left
+    cx = left + c.measure(@edit.before_cursor).w
+    right = bounds.w - style.padding.r - tail - @inset_right
+    @scroll_x = cx - right if cx - @scroll_x > right
+    @scroll_x = cx - left if cx - @scroll_x < left
+    # Text that got shorter leaves no blank strip on the right while it is scrolled.
+    over = left + c.measure(@edit.text).w - right
+    @scroll_x = over if @scroll_x > over
+    @scroll_x = 0_f32 if @scroll_x < 0
+  end
+
+  # "\r\n", "\r", "\n" and tab become a single space; other control characters are dropped.
+  def one_line(s : String) : String
+    cs = [] of Char
+    s.each_char { |ch| cs << ch }
+    String.build do |b|
+      i = 0
+      while i < cs.size
+        ch = cs[i]
+        if ch == '\r' && i + 1 < cs.size && cs[i + 1] == '\n'
+          i += 1
+          b << ' '
+        elsif ch == '\r' || ch == '\n' || ch == '\t'
+          b << ' '
+        elsif !control?(ch)
+          b << ch
+        end
+        i += 1
+      end
+    end
+  end
+
+  # C0, DEL and C1: nothing a text box can show.
+  def control?(ch : Char) : Bool
+    o = ch.ord
+    o < 0x20 || (o >= 0x7f && o < 0xa0)
+  end
+
+  @on_change : (String -> Nil)?
+  @on_submit : (String -> Nil)?
+  @edit : TextEdit
+  @canvas : Canvas?
+  @last : String
+  @cause : EditCause? = nil
+end

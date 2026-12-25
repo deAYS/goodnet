@@ -1,0 +1,257 @@
+# What the history store tests share: the store's answers need the thread's message loop, so
+# waiting steps it; a record walker that reads the log's bytes without trusting them; CRC-32C;
+# and files read and written as bytes. Everything lives in temporary folders.
+@[Unsafe("copies file bytes through raw pointers")]
+module tests/support/store_rig
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/process::{Process, ProcessResult}
+import github.com/tuntii/kilim/kilim/win_window::{WinApp}
+import src/app/native::{tick_ms}
+import src/store/history_store::{HistoryStore, HistoryRow, Frecency, OpenResult, QueryMode}
+import tests/support/store_seams::{test_fill}
+import tests/support/session_rig::{temp_folder, remove_folder}
+
+# A fixed "now" in ms, so seeded stores and queries agree.
+pub NOW = 1_760_000_000_000_i64
+pub DAY = 86_400_000_i64
+
+def fail(why : String) : NoReturn
+  puts "store FAIL: #{why}"
+  exit 1
+end
+
+pub def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+# Steps the message loop until cond holds; false after ms.
+pub def wait(ms : Int32 = 15000, &cond : -> Bool) : Bool
+  start = tick_ms
+  until cond.call
+    return false if tick_ms - start > ms.to_i64
+    WinApp.step
+    sleep(1)
+  end
+  true
+end
+
+pub def settle(ms : Int32) : Nil
+  start = tick_ms
+  while tick_ms - start < ms.to_i64
+    WinApp.step
+    sleep(1)
+  end
+end
+
+pub class Answer
+  property rows : Array(HistoryRow) = [] of HistoryRow
+  property extras : Array(Frecency) = [] of Frecency
+  property calls : Int32 = 0
+  property id : Int32 = 0
+end
+
+# Opens the store in folder and waits for it; the result.
+pub def open_in(store : HistoryStore) : OpenResult
+  got = [] of OpenResult
+  store.on_open { |r| got << r; nil }
+  store.open
+  expect(wait { !got.empty? }, "the store did not open")
+  got[0]
+end
+
+# One query, waited for.
+pub def ask(store : HistoryStore, text : String, mode : QueryMode = QueryMode::Suggest, extra : Array(String) = [] of String) : Answer
+  a = Answer.new
+  a.id = store.query(text, mode, extra) { |_id, rows, extras| a.rows = rows; a.extras = extras; a.calls += 1; nil }
+  expect(wait { a.calls > 0 }, "no answer for #{text.inspect}")
+  a
+end
+
+pub def urls_of(a : Answer) : Array(String)
+  a.rows.map { |r| r.url }
+end
+
+# Bytes of a file; empty when it is not there.
+pub def read_bytes(path : String) : Array(UInt8)
+  text = File.read?(path)
+  text.is_a?(String) ? bytes_of(text) : [] of UInt8
+end
+
+pub def bytes_of(text : String) : Array(UInt8)
+  found = [] of UInt8
+  p = text.to_unsafe
+  i = 0
+  while i < text.bytesize
+    found << p[i]
+    i += 1
+  end
+  found
+end
+
+pub def write_bytes(path : String, bytes : Array(UInt8)) : Nil
+  n = bytes.size
+  src = bytes.to_unsafe
+  text = String.new(n) { |t| t.copy_from(src, n) }
+  File.write(path, text)
+end
+
+pub def u32_at(b : Array(UInt8), at : Int32) : UInt32
+  b[at].to_u32 | (b[at + 1].to_u32 << 8) | (b[at + 2].to_u32 << 16) | (b[at + 3].to_u32 << 24)
+end
+
+pub def crc32c(b : Array(UInt8), from : Int32, count : Int32) : UInt32
+  crc = 0xFFFFFFFF_u32
+  i = from
+  while i < from + count
+    crc ^= b[i].to_u32
+    8.times do
+      crc = (crc & 1_u32) != 0_u32 ? (crc >> 1) ^ 0x82F63B78_u32 : crc >> 1
+    end
+    i += 1
+  end
+  crc ^ 0xFFFFFFFF_u32
+end
+
+pub def le32(v : UInt32) : Array(UInt8)
+  [(v & 0xFF_u32).to_u8, ((v >> 8) & 0xFF_u32).to_u8, ((v >> 16) & 0xFF_u32).to_u8, (v >> 24).to_u8]
+end
+
+# A record's bytes: the payload's length, the type, the payload and the sum of type and payload.
+pub def log_record(type : UInt8, payload : Array(UInt8)) : Array(UInt8)
+  b = le32(payload.size.to_u32)
+  b << type
+  payload.each { |x| b << x }
+  le32(crc32c(b, 4, 1 + payload.size)).each { |x| b << x }
+  b
+end
+
+pub def text_bytes(text : String) : Array(UInt8)
+  found = [] of UInt8
+  i = 0
+  while i < text.bytesize
+    found << text.byte_at(i)
+    i += 1
+  end
+  found
+end
+
+# One record of a log: where it starts, its type and its payload.
+pub struct Rec
+  getter at : Int32
+  getter type : UInt8
+  getter payload : Array(UInt8)
+
+  def initialize(@at : Int32, @type : UInt8, @payload : Array(UInt8))
+  end
+end
+
+# The records of a log, read by their length fields alone.
+pub def records(b : Array(UInt8)) : Array(Rec)
+  list = [] of Rec
+  at = 16
+  while at + 9 <= b.size
+    len = u32_at(b, at).to_i32
+    e = at + 4 + 1 + len + 4
+    break if len < 0 || e > b.size
+    list << Rec.new(at, b[at + 4], b[at + 5, len])
+    at = e
+  end
+  list
+end
+
+# What a walk over a log's bytes found.
+pub struct Walked
+  getter urls : Int32
+  getter visits : Int32
+  getter downloads : Int32
+  getter end_at : Int32
+  getter visit_times : Array(UInt32)
+
+  def initialize(@urls : Int32, @visits : Int32, @downloads : Int32, @end_at : Int32, @visit_times : Array(UInt32))
+  end
+end
+
+# The records that end at or before limit, read by their length fields alone (no sums).
+pub def walk(b : Array(UInt8), limit : Int32 = -1) : Walked
+  limit = b.size if limit < 0 || limit > b.size
+  urls = 0
+  visits = 0
+  downloads = 0
+  times = [] of UInt32
+  at = 16
+  while at + 9 <= limit
+    len = u32_at(b, at).to_i32
+    e = at + 4 + 1 + len + 4
+    break if len < 0 || e > limit
+    type = b[at + 4]
+    if type == 1_u8
+      # A later record for a known address changes only its title.
+      urls += 1 if u32_at(b, at + 5) == (urls + 1).to_u32
+    elsif type == 2_u8 || type == 3_u8
+      visits += 1
+      times << u32_at(b, at + 9)
+    elsif type == 4_u8
+      downloads += 1
+    end
+    at = e
+  end
+  Walked.new(urls, visits, downloads, at, times)
+end
+
+# A seeded log in a new folder (the same seed gives the same file).
+pub def seeded(what : String, urls : Int32, visits : Int32, downloads : Int32 = 0, seed : UInt32 = 7_u32) : String
+  dir = temp_folder(what)
+  expect(test_fill(dir, seed, urls, visits, downloads, NOW) == 0, "the seeded log was not made")
+  dir
+end
+
+# A new folder holding a copy of the log (and nothing else).
+pub def copy_log(from : String, what : String) : String
+  dir = temp_folder(what)
+  write_bytes(File.join(dir, "history.log"), read_bytes(File.join(from, "history.log")))
+  dir
+end
+
+# The entries icacls lists for a path.
+pub def acl_entries(path : String) : Int32
+  r = Process.run("icacls", [path])
+  return -1 unless r.is_a?(ProcessResult)
+  text = r.stdout
+  count = 0
+  i = 0
+  while i + 1 < text.bytesize
+    count += 1 if text.byte_at(i) == 58_u8 && text.byte_at(i + 1) == 40_u8
+    i += 1
+  end
+  count
+end
+
+# Every file of a folder as bytes, with its name.
+pub def folder_files(dir : String) : Hash(String, Array(UInt8))
+  found = {} of String => Array(UInt8)
+  Dir.children(dir).each do |name|
+    path = File.join(dir, name)
+    found[name] = read_bytes(path) unless Dir.exists?(path)
+  end
+  found
+end
+
+pub def contains?(hay : Array(UInt8), needle : String) : Bool
+  n = needle.bytesize
+  return false if n == 0 || hay.size < n
+  first = needle.byte_at(0)
+  i = 0
+  while i + n <= hay.size
+    if hay[i] == first
+      k = 1
+      while k < n && hay[i + k] == needle.byte_at(k)
+        k += 1
+      end
+      return true if k == n
+    end
+    i += 1
+  end
+  false
+end

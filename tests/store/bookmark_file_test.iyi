@@ -1,0 +1,853 @@
+# The bookmarks file on disk: the text and its checksum, a round trip of 5,000 bookmarks, the
+# damage path (main, then the backup, then the newest dated copy that reads, then nothing),
+# writing one second after a change off the UI thread, the dated copies, a full disk, a folder
+# not yet known to be private, the single-user access list, a change made before the file is
+# read, a write that is stuck at the end of the run, a file another program holds, and a file
+# made to hurt: huge counts, bad addresses, deep nesting, giant strings. Everything is in
+# temporary folders; time is a fake clock the test moves. Prints `bookmark file ok` and exits
+# 0, or the reason and 1.
+
+module tests/store/bookmark_file_test
+
+import std/dir::{Dir}
+import std/digest::{SHA256}
+import std/file::{File}
+import std/time::{Time}
+import src/session/session_file::{SessionFile}
+import src/session/session_model::{Problem}
+import src/store/bookmark_codec::{encode, decode, BOOKMARKS_MAX_BYTES}
+import src/store/bookmark_keeper::{BookmarkKeeper, BookmarkSource, LoadedBookmarks, WRITE_MS, DATED_KEEP, SAVE_FULL, LOCKED_NOTE, dated_name?}
+import src/store/bookmarks::{Bookmarks, BookmarkNode, ROOT_ID, MAX_DEPTH, MAX_NODES}
+import tests/support/file_lock::{lock_file}
+import tests/support/session_rig::{temp_folder, remove_folder}
+
+def fail(why : String) : NoReturn
+  puts "bookmark file FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+# A bookmark or folder the model must take; the test fails when it is refused.
+def put(b : Bookmarks, url : String, title : String, folder : String? = nil) : BookmarkNode
+  b.add(url, title, folder) || fail("a bookmark was refused: #{url}")
+end
+
+def put_folder(b : Bookmarks, title : String, parent : String) : BookmarkNode
+  b.add_folder(title, parent) || fail("a folder was refused: #{title}")
+end
+
+def content(path : String) : String
+  text = File.read?(path)
+  text.is_a?(String) ? text : "<none>"
+end
+
+# A clock the test moves: what the keeper asks to be called later, and when.
+class Sched
+  getter now : Int64 = 0_i64
+  @items : Array(Tuple(Int64, Proc(Nil))) = [] of Tuple(Int64, Proc(Nil))
+
+  def after(ms : Int32, f : Proc(Nil)) : Nil
+    @items << {@now + ms.to_i64, f}
+    nil
+  end
+
+  def advance(ms : Int32) : Nil
+    target = @now + ms.to_i64
+    loop do
+      best = -1
+      @items.each_with_index do |it, i|
+        best = i if it[0] <= target && (best < 0 || it[0] < @items[best][0])
+      end
+      break if best < 0
+      it = @items[best]
+      @items.delete_at(best)
+      @now = it[0] if it[0] > @now
+      it[1].call
+    end
+    @now = target
+    nil
+  end
+end
+
+class Rig
+  getter dir : String
+  getter path : String
+  getter sched : Sched = Sched.new
+  getter file : SessionFile
+  getter bookmarks : Bookmarks = Bookmarks.new
+  getter keeper : BookmarkKeeper
+  property private_folder : Bool? = true
+  getter notes : Array(String) = [] of String
+  getter logs : Array(String) = [] of String
+  property day : String = "2026-12-16"
+
+  def initialize(@dir : String)
+    @path = File.join(@dir, "bookmarks.json")
+    @file = SessionFile.new(@path)
+    @file.make_folder = true
+    s = @sched
+    @keeper = BookmarkKeeper.new(@file, @bookmarks, ->(ms : Int32, f : Proc(Nil)) { s.after(ms, f); nil })
+    @keeper.clock = -> { s.now }
+    @keeper.folder = -> { @private_folder }
+    @keeper.on_note = ->(t : String) { @notes << t; nil }
+    @keeper.logger = ->(t : String) { @logs << t; nil }
+    @keeper.today = -> { @day }
+  end
+
+  # Reads the file on its thread and decodes it, as the app does at start.
+  def start : LoadedBookmarks
+    got = begin_load
+    # A big file takes real time on its thread, more when other tests run at once: wait for
+    # the answer by the clock, not by a count of steps.
+    deadline = now_ms + 60_000_i64
+    while got.empty? && now_ms < deadline
+      @sched.advance(20)
+      sleep(3)
+    end
+    expect(!got.empty?, "the load never finished")
+    got[0]
+  end
+
+  # Asks for the load and returns at once; what it gave comes into the list.
+  def begin_load : Array(LoadedBookmarks)
+    got = [] of LoadedBookmarks
+    @keeper.load { |l| got << l; nil }
+    got
+  end
+
+  # Moves time on in steps of 20 ms, up to ms, until the load has answered.
+  def pump(got : Array(LoadedBookmarks), ms : Int32) : Nil
+    (ms // 20).times do
+      break unless got.empty?
+      @sched.advance(20)
+      sleep(10)
+    end
+  end
+
+  # Moves time past the write delay and waits for the write on its thread.
+  def settle : Nil
+    @sched.advance(WRITE_MS + 1)
+    400.times do
+      break unless @keeper.busy?
+      @sched.advance(100)
+      sleep(3)
+    end
+    @sched.advance(100)
+    expect(!@keeper.busy?, "a write never finished")
+  end
+
+  def add(url : String, title : String) : BookmarkNode
+    put(@bookmarks, url, title)
+  end
+
+  def names : Array(String)
+    Dir.children(@dir).sorted
+  end
+end
+
+def id_of(n : BookmarkNode?) : String
+  n ? n.id : "<none>"
+end
+
+def tags_of(n : BookmarkNode?) : Array(String)
+  n ? n.tags : ["<none>"]
+end
+
+def alias_of(n : BookmarkNode?) : String
+  (n ? n.alias : nil) || ""
+end
+
+def parent_of(n : BookmarkNode?) : String
+  n ? n.parent_id : "<none>"
+end
+
+def title_of(n : BookmarkNode?) : String
+  n ? n.title : "<none>"
+end
+
+def folder_of(n : BookmarkNode?) : Bool
+  n ? n.folder? : false
+end
+
+def now_ms : Int64
+  Time.utc.to_unix_ms
+end
+
+# A list with unicode titles, tags and aliases in many folders.
+def big(count : Int32, folders : Int32) : Bookmarks
+  b = Bookmarks.new
+  ids = [] of String
+  folders.times do |i|
+    parent = i < 10 || ids.empty? ? ROOT_ID : ids[(i * 7) % ids.size]
+    ids << put_folder(b, "Mappe #{i} ä", parent).id
+  end
+  alias_n = 0
+  count.times do |i|
+    n = put(b, "https://site#{i % 97}.test/page/#{i}?q=%C3%A4", "Zażółć gęślą jaźń 日本語 🙂 #{i}", ids[i % ids.size])
+    tags = i % 3 == 0 ? ["tag#{i % 11}", "ünï"] : [] of String
+    nick = nil
+    if i % 100 == 0
+      nick = "q#{alias_n}"
+      alias_n += 1
+    end
+    b.update(n.id, n.title, n.url || "", n.parent_id, tags, nick)
+  end
+  b
+end
+
+def lines_of(b : Bookmarks) : Array(String)
+  b.all_nodes.map { |n| "#{n.id}|#{n.parent_id}|#{n.index}|#{n.title}|#{n.url}|#{n.date_added}|#{n.tags.join(",")}|#{n.alias}" }
+end
+
+def check_text : Nil
+  b = big(5000, 200)
+  text = encode(b)
+  first = text[0, text.index('\n') || 0]
+  expect(first.starts_with?("goodnet-bookmarks 1 ") && first.bytesize == 20 + 64, "the header line is #{first}")
+  hex = first[20, 64]
+  hex.each_char { |c| expect((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'), "the sum is not hex: #{hex}") }
+  body = text[first.bytesize + 1, text.bytesize - first.bytesize - 1]
+  expect(SHA256.hexdigest(body) == hex, "the sum is not the body's")
+  start = now_ms
+  d = decode(text)
+  took = now_ms - start
+  expect(!d.bookmarks.nil? && d.problem.nil?, "the text did not decode: #{d.problem.inspect}")
+  r = d.bookmarks || Bookmarks.new
+  expect(r.count == 5200, "#{r.count} nodes after the round trip")
+  puts "decode of 5,000 bookmarks in 200 folders: #{took} ms, #{text.bytesize} bytes"
+  # 160 ms when the test runs alone (77 ms here); the other tests running at once can double
+  # it, so the ceiling is ten times that.
+  expect(took < 1600, "decoding took #{took} ms")
+  la = lines_of(r)
+  lb = lines_of(b)
+  la.each_with_index { |l, i| expect(i < lb.size && l == lb[i], "line #{i} differs:\n#{l}\n#{i < lb.size ? lb[i] : "<none>"}") }
+  expect(la.size == lb.size, "the round trip changed something")
+  expect(encode(r) == text, "the round trip is not byte for byte")
+  puts "text: header, sum and a round trip of 5,000 bookmarks"
+end
+
+def check_damage_path : Nil
+  dir = temp_folder("bm-damage")
+  r = Rig.new(dir)
+  expect(r.start.source == BookmarkSource::None && r.names.empty?, "an empty folder gave #{r.names}")
+  r.add("https://one.test/", "One")
+  r.settle
+  r.add("https://two.test/", "Two")
+  r.settle
+  expect(r.names.includes?("bookmarks.json") && r.names.includes?("bookmarks.json.bak"), "files: #{r.names}")
+
+  # A clean start reads main.
+  s = Rig.new(dir)
+  l = s.start
+  expect(l.source == BookmarkSource::Main && l.note.nil? && s.bookmarks.count == 2, "a clean start gave #{l.source}, #{s.bookmarks.count}")
+
+  # One byte of main changed: set aside as .bad, the backup used.
+  good = content(r.path)
+  nl = good.index('\n') || 0
+  bad = good[0, nl + 2] + "N" + good[nl + 3, good.bytesize - nl - 3]
+  File.write(r.path, bad)
+  s = Rig.new(dir)
+  l = s.start
+  note = l.note || ""
+  expect(l.source == BookmarkSource::Backup && l.set_aside && s.bookmarks.count == 1, "damaged main gave #{l.source}, #{s.bookmarks.count}")
+  expect(note.includes?("damaged") && note.includes?("backup"), "the note is #{note.inspect}")
+  expect(content(r.path + ".bad") == bad && !File.exists?(r.path), "main was not set aside as .bad")
+  puts "one byte changed: main set aside, backup used (#{note})"
+
+  # A second start finds no main and does not rename again.
+  File.write(r.path + ".bad", "kept as it is")
+  s = Rig.new(dir)
+  l = s.start
+  expect(l.source == BookmarkSource::Backup && !l.set_aside, "a second start gave #{l.source}, aside #{l.set_aside}")
+  expect(content(r.path + ".bad") == "kept as it is" && !File.exists?(r.path), "the second start renamed again")
+
+  # Main and the backup both damaged, three dated copies: the newest that reads.
+  File.write(r.path, "garbage")
+  File.write(r.path + ".bak", "more garbage")
+  File.delete(File.join(dir, "bookmarks-2026-12-16.json"))
+  [{"2026-12-10", "Ten"}, {"2026-12-11", "Eleven"}, {"2026-12-12", "Twelve"}].each do |d|
+    x = Bookmarks.new
+    put(x, "https://dated.test/", d[1])
+    File.write(File.join(dir, "bookmarks-#{d[0]}.json"), encode(x))
+  end
+  File.write(File.join(dir, "bookmarks-2026-12-12.json"), "this one is damaged")
+  s = Rig.new(dir)
+  l = s.start
+  note = l.note || ""
+  expect(l.source == BookmarkSource::Dated && l.date == "2026-12-11", "dated gave #{l.source} #{l.date}")
+  expect(s.bookmarks.children(ROOT_ID).size == 1 && s.bookmarks.children(ROOT_ID)[0].title == "Eleven", "the wrong copy was used")
+  expect(note.includes?("11 December"), "the note is #{note.inspect}")
+  puts "main and backup damaged: #{note}"
+
+  # Nothing good anywhere: empty, no crash.
+  File.write(File.join(dir, "bookmarks-2026-12-11.json"), "bad")
+  File.write(File.join(dir, "bookmarks-2026-12-10.json"), "bad")
+  File.write(r.path, "garbage again")
+  File.write(r.path + ".bak", "more garbage again")
+  s = Rig.new(dir)
+  l = s.start
+  expect(l.source == BookmarkSource::None && s.bookmarks.count == 0 && !(l.note.nil?), "nothing good gave #{l.source}")
+  expect((l.note || "").includes?("no copy"), "the note is #{l.note.inspect}")
+  puts "nothing good: #{l.note}"
+  remove_folder(dir)
+end
+
+def check_writing : Nil
+  dir = temp_folder("bm-writing")
+  r = Rig.new(dir)
+  r.start
+  a = r.add("https://a.test/", "A")
+  r.bookmarks.update(a.id, "A2", "https://a.test/", ROOT_ID, [] of String, nil)
+  r.sched.advance(WRITE_MS - 10)
+  expect(r.names.empty?, "a file was written before the second was over")
+  r.settle
+  expect(r.keeper.writes == 1, "two changes inside a second wrote #{r.keeper.writes} times")
+  expect(content(r.path).starts_with?("goodnet-bookmarks 1 "), "main is not there")
+  expect(r.names.includes?("bookmarks-2026-12-16.json"), "no dated copy: #{r.names}")
+
+  # Every file is private to the user.
+  r.add("https://b.test/", "B")
+  r.settle
+  expect(r.names.includes?("bookmarks.json.bak"), "no backup: #{r.names}")
+  r.names.each do |n|
+    expect(!n.includes?(".tmp"), "a write copy was left: #{n}")
+    expect(SessionFile.new(File.join(dir, n)).acl_ok?, "#{n} is not private to the user")
+  end
+
+  # Not written while the folder is not known to be private.
+  before = content(r.path)
+  r.private_folder = nil
+  r.add("https://c.test/", "C")
+  r.sched.advance(5000)
+  expect(content(r.path) == before && !r.keeper.busy?, "written while the folder was unknown")
+  r.private_folder = true
+  r.settle
+  expect(content(r.path) != before, "not written once the folder was known")
+  before = content(r.path)
+  r.private_folder = false
+  r.add("https://d.test/", "D")
+  r.sched.advance(5000)
+  expect(content(r.path) == before, "written into a folder that is not private")
+  puts "writing: one write for two changes, private files, not into an unchecked folder"
+
+  # A full disk keeps the old file byte for byte and says so once per run.
+  r.private_folder = true
+  before = content(r.path)
+  r.file.fail_writes = 112
+  r.add("https://e.test/", "E")
+  r.settle
+  r.sched.advance(40_000)
+  r.add("https://f.test/", "F")
+  r.settle
+  r.sched.advance(40_000)
+  expect(content(r.path) == before, "the old file changed on a full disk")
+  expect(r.notes.size == 1 && r.notes[0] == SAVE_FULL, "notes: #{r.notes}")
+  expect(r.names.all? { |n| !n.includes?(".tmp") }, "a copy was left: #{r.names}")
+  r.file.fail_writes = 0
+  # A write on its thread takes real time, so wait for it a little at a time.
+  300.times do
+    break if content(r.path) != before
+    r.sched.advance(5000)
+    sleep(5)
+  end
+  r.settle
+  expect(content(r.path) != before, "the write was not tried again after the disk had room")
+  puts "a full disk: old file kept, one note"
+  remove_folder(dir)
+end
+
+def check_dated : Nil
+  dir = temp_folder("bm-dated")
+  r = Rig.new(dir)
+  r.start
+  8.times do |i|
+    r.day = "2026-12-#{10 + i}"
+    r.add("https://day#{i}.test/", "Day #{i}")
+    r.settle
+  end
+  dated = r.names.select { |n| dated_name?(n) }
+  expect(dated.size == DATED_KEEP, "#{dated.size} dated copies: #{dated}")
+  expect(!dated.includes?("bookmarks-2026-12-10.json") && dated.includes?("bookmarks-2026-12-17.json"), "the wrong copies stayed: #{dated}")
+  # The same day again adds no copy.
+  r.add("https://again.test/", "Again")
+  r.settle
+  expect(r.names.select { |n| dated_name?(n) }.size == DATED_KEEP, "a second write in a day made another copy")
+  expect(!dated_name?("bookmarks-2026-12-1.json") && !dated_name?("bookmarks-2026-12-10.json.bak") && !dated_name?("bookmarks-aaaa-bb-cc.json"), "dated_name? takes other names")
+  puts "dated copies: 8 days keep #{DATED_KEEP}"
+  remove_folder(dir)
+end
+
+def with_header(body : String) : String
+  "goodnet-bookmarks 1 #{SHA256.hexdigest(body)}\n#{body}"
+end
+
+def node_json(id : String, parent : String, index : Int32, title : String, url : String?, extra : String = "") : String
+  u = url ? ",\"url\":\"#{url}\"" : ""
+  "{\"id\":\"#{id}\",\"parent_id\":\"#{parent}\",\"index\":#{index},\"title\":\"#{title}\"#{u}#{extra}}"
+end
+
+# What must be true of anything the model loaded.
+def sound(b : Bookmarks, what : String) : Nil
+  seen = {} of String => Bool
+  aliases = {} of String => Bool
+  b.all_nodes.each do |n|
+    expect(!seen.has_key?(n.id), "#{what}: id #{n.id} twice")
+    seen[n.id] = true
+    expect(folder_of(b.get(n.parent_id)), "#{what}: #{n.id} has no folder above it")
+    if u = n.url
+      expect(u.bytesize <= 8192 && !u.starts_with?("javascript") && !u.starts_with?("data"), "#{what}: address #{u[0, 30]}")
+    end
+    if a = n.alias
+      expect(!aliases.has_key?(a), "#{what}: alias #{a} twice")
+      aliases[a] = true
+    end
+    expect(n.title.size <= 512 && n.tags.size <= 20, "#{what}: title or tags too long")
+  end
+  depth_ok = true
+  b.all_nodes.each do |n|
+    d = 1
+    cur = n.parent_id
+    while cur != ROOT_ID && d <= MAX_DEPTH + 5
+      cur = (b.get(cur) || n).parent_id
+      d += 1
+    end
+    depth_ok = false if d > MAX_DEPTH
+  end
+  expect(depth_ok, "#{what}: a node lies deeper than #{MAX_DEPTH}")
+  expect(b.next_id > 1_i64, "#{what}: next_id")
+  b.all_nodes.each { |n| expect(id_of(b.get(n.id)) == n.id && n.index >= 0, "#{what}: index") }
+end
+
+def check_hostile : Nil
+  # Bad addresses, repeated ids, alias abuse, loops, bookmarks as parents, wrong types.
+  rows = [] of String
+  rows << node_json("2", "1", 0, "good", "https://ok.test/", ",\"alias\":\"ok\",\"tags\":[\"A\",\"a\",\"" + ("t" * 40) + "\"]")
+  rows << node_json("3", "1", 1, "js", "javascript:alert(1)")
+  rows << node_json("4", "1", 2, "data", "data:text/html,hi")
+  rows << node_json("5", "1", 3, "empty", "")
+  rows << node_json("6", "1", 4, "long", "https://a.test/" + ("x" * 9000))
+  rows << node_json("7", "1", 5, "no scheme", "just words")
+  rows << node_json("2", "1", 6, "same id", "https://dup.test/")
+  rows << node_json("8", "1", 7, "same alias", "https://x.test/", ",\"alias\":\"ok\"")
+  rows << node_json("9", "1", 8, "bad aliases", "https://y.test/", ",\"alias\":\"com\"")
+  rows << node_json("10", "1", 9, "reserved", "https://z.test/", ",\"alias\":\"goodnet\"")
+  rows << node_json("11", "12", 0, "loop a", nil)
+  rows << node_json("12", "11", 0, "loop b", nil)
+  rows << node_json("13", "2", 0, "child of a bookmark", "https://c.test/")
+  rows << node_json("14", "999", 0, "orphan", "https://o.test/")
+  rows << node_json("x1", "1", 0, "not a number", "https://n.test/")
+  rows << node_json("15", "1", -5, "negative index", "https://neg.test/")
+  rows << "{\"id\":16,\"parent_id\":\"1\",\"title\":\"id is a number\"}"
+  rows << "[1,2,3]"
+  rows << "null"
+  rows << node_json("17", "1", 2000000000, "huge index", "https://huge.test/")
+  rows << node_json("18", "1", 0, "tabs\\tand\\u0000control" + ("z" * 100000), "https://t.test/")
+  body = "{\"next\":3,\"last\":\"nope\",\"recent\":[\"1\",\"77\",\"11\"],\"nodes\":[" + rows.join(",") + "],\"deleted\":[{\"deleted_at\":-4,\"former_parent\":\"zz\",\"node\":" +
+         node_json("30", "1", 0, "gone", "https://g.test/") + ",\"children\":[" + node_json("31", "30", 0, "inner", "javascript:x") + "," + node_json("32", "31", 0, "orphan inner", "https://i.test/") + "]},5,{\"node\":3}]}\n"
+  d = decode(with_header(body))
+  b = d.bookmarks
+  expect(!b.nil? && d.problem.nil?, "hostile rows: #{d.problem.inspect}")
+  expect(!b.nil?, "no bookmarks")
+  if b
+    sound(b, "hostile rows")
+    expect(id_of(b.by_alias("ok")) == "2" && b.by_alias("com").nil? && b.by_alias("goodnet").nil?, "aliases kept wrongly")
+    expect(tags_of(b.get("2")) == ["a"], "tags: #{tags_of(b.get("2"))}")
+    expect(b.get("3").nil? && b.get("4").nil? && b.get("5").nil? && b.get("6").nil? && b.get("7").nil?, "a bad address was kept")
+    expect(alias_of(b.get("8")) == "", "the repeated alias stayed")
+    expect(parent_of(b.get("13")) == ROOT_ID, "13 is under #{parent_of(b.get("13"))}")
+    expect(parent_of(b.get("14")) == ROOT_ID, "14 is under #{parent_of(b.get("14"))}")
+    expect(b.get("x1").nil? && b.get("16").nil?, "bad ids kept")
+    expect(parent_of(b.get("11")) == ROOT_ID || parent_of(b.get("12")) == ROOT_ID, "a loop of folders stayed")
+    expect(b.next_id > 18_i64, "next_id #{b.next_id} is not above the highest id")
+    expect(b.deleted.size == 1 && b.deleted[0].node.id == "30" && b.deleted[0].deleted_at == 0_i64, "deleted: #{b.deleted.size}")
+    expect(b.deleted[0].children.size == 1 && b.deleted[0].children[0].id == "32" && b.deleted[0].children[0].parent_id == "30", "inner nodes: #{b.deleted[0].children.size}")
+    expect(b.last_folder == ROOT_ID && b.recent_folders.size == 2, "last or recent: #{b.last_folder} #{b.recent_folders.size}")
+    expect(title_of(b.get("18")).size == 512, "a title of 100,000 characters was not cut")
+    again = decode(encode(b))
+    expect(again.problem.nil? && !again.bookmarks.nil?, "what was loaded does not read back")
+    expect(lines_of(again.bookmarks || Bookmarks.new) == lines_of(b), "reading it back changed it")
+  end
+  puts "hostile rows: bad addresses, repeats, loops and orphans are dropped or mended"
+
+  # Folders nested 3,000 deep (by parent ids): lifted to at most MAX_DEPTH.
+  chain = [] of String
+  3000.times { |i| chain << node_json("#{i + 2}", i == 0 ? "1" : "#{i + 1}", 0, "level #{i}", nil) }
+  chain << node_json("5000", "3001", 0, "leaf", "https://leaf.test/")
+  d = decode(with_header("{\"next\":2,\"nodes\":[" + chain.join(",") + "]}\n"))
+  expect(d.problem.nil? && !d.bookmarks.nil?, "deep chain: #{d.problem.inspect}")
+  if b2 = d.bookmarks
+    sound(b2, "deep chain")
+    expect(b2.count == 3001, "deep chain kept #{b2.count}")
+  end
+  puts "nesting: a chain of 3,000 folders is cut to #{MAX_DEPTH}"
+
+  # JSON nested 100,000 deep, and a body that is not an object.
+  deep = with_header("{\"nodes\":" + ("[" * 100_000) + ("]" * 100_000) + "}\n")
+  expect(decode(deep).bookmarks.nil? && !decode(deep).problem.nil?, "deep JSON was accepted")
+  expect(decode(with_header("[1,2]\n")).problem == Problem::Shape, "an array body")
+  expect(decode(with_header("{\"nodes\":5}\n")).problem == Problem::Shape, "nodes that are not a list")
+  expect(decode(with_header("not json\n")).problem == Problem::BadJson, "not json")
+  expect(decode("goodnet-bookmarks 2 " + ("a" * 64) + "\n{}").problem == Problem::BadVersion, "a version 2")
+  expect(decode("goodnet-session 1 " + ("a" * 64) + "\n{}").problem == Problem::NoHeader, "the session header")
+  expect(decode("").problem == Problem::NoHeader && decode("goodnet-bookmarks 1\n{}").problem == Problem::NoHeader, "short headers")
+  expect(decode("goodnet-bookmarks 1 " + ("a" * 64) + "\n{}").problem == Problem::BadSum, "a wrong sum")
+  expect(decode("x" * (BOOKMARKS_MAX_BYTES + 1)).problem == Problem::TooBig, "a file over the limit")
+  puts "nesting and headers: refused, no crash"
+
+  # More nodes than the model holds.
+  many = [] of String
+  (MAX_NODES + 500).times { |i| many << node_json("#{i + 2}", "1", i, "", "https://m.test/") }
+  text = with_header("{\"next\":1,\"nodes\":[" + many.join(",") + "]}\n")
+  start = now_ms
+  d = decode(text)
+  took = now_ms - start
+  expect(d.problem.nil? && !d.bookmarks.nil?, "huge count: #{d.problem.inspect}")
+  if b3 = d.bookmarks
+    expect(b3.count == MAX_NODES, "#{b3.count} nodes kept of #{MAX_NODES + 500}")
+    expect(b3.next_id > MAX_NODES.to_i64, "next_id after a huge count")
+  end
+  puts "huge count: #{MAX_NODES + 500} nodes read in #{took} ms, #{MAX_NODES} kept (#{text.bytesize} bytes)"
+
+  # The same file through the thread that reads it: bigger than a session file may be, and kept.
+  dir = temp_folder("bm-huge")
+  File.write(File.join(dir, "bookmarks.json"), text)
+  r = Rig.new(dir)
+  l = r.start
+  expect(l.source == BookmarkSource::Main && !l.set_aside && r.bookmarks.count == MAX_NODES, "the big file gave #{l.source}, #{r.bookmarks.count}")
+  # The list is full: what load would not keep is not taken either.
+  expect(r.bookmarks.add("https://one.more.test/", "one more").nil? && r.bookmarks.add_folder("one more", ROOT_ID).nil? && r.bookmarks.count == MAX_NODES, "a full list took one more")
+  victim = r.bookmarks.children(ROOT_ID)[0]
+  r.bookmarks.remove(victim.id, now_ms)
+  expect(r.bookmarks.add("https://one.more.test/", "one more").nil?, "the list took one more while a deleted one still holds a place")
+  expect(!r.bookmarks.restore(victim.id).nil? && r.bookmarks.count == MAX_NODES, "restore changed the count")
+  puts "a full list (#{MAX_NODES}) takes no more"
+  remove_folder(dir)
+end
+
+# The text of a file with a few bookmarks, as the keeper writes it.
+def file_text(titles : Array(String)) : String
+  m = Bookmarks.new
+  titles.each_with_index { |t, i| put(m, "https://site#{i}.test/", t) }
+  encode(m)
+end
+
+def titles_of(b : Bookmarks) : Array(String)
+  b.all_nodes.map { |n| n.title }
+end
+
+# A change made before the file has been read is not wiped by the load: it is made again on
+# what the file held, written, and the read is on a thread, not on the one that asks.
+def check_before_load : Nil
+  dir = temp_folder("bm-early")
+  File.write(File.join(dir, "bookmarks.json"), file_text(["File one", "File two"]))
+  r = Rig.new(dir)
+  r.keeper.decode_stall_ms = 300
+  # A change made even before the load is asked for.
+  put(r.bookmarks, "https://earliest.test/", "Earliest")
+  got = r.begin_load
+  early = put(r.bookmarks, "https://early.test/", "Early")
+  expect(!r.keeper.loaded? && got.empty?, "the load was over before it could be asked")
+  # The decoding waits 300 ms on its thread; the polls that go by meanwhile do not wait for it.
+  began = now_ms
+  5.times do
+    r.sched.advance(20)
+    sleep(10)
+  end
+  expect(got.empty? && !r.keeper.loaded?, "the decoding was over after #{now_ms - began} ms of a 300 ms wait")
+  r.pump(got, 8000)
+  expect(!got.empty? && got[0].source == BookmarkSource::Main, "the load gave #{got.empty? ? "nothing" : got[0].source.to_s}")
+  expect(titles_of(r.bookmarks) == ["File one", "File two", "Earliest", "Early"], "after the load: #{titles_of(r.bookmarks)}")
+  expect(!early.id.empty?, "the early bookmark has no id")
+  r.settle
+  s = Rig.new(dir)
+  s.start
+  expect(titles_of(s.bookmarks) == ["File one", "File two", "Earliest", "Early"], "the early change was not written: #{titles_of(s.bookmarks)}")
+  # And on an empty folder, where nothing is read at all.
+  empty = temp_folder("bm-early-empty")
+  e = Rig.new(empty)
+  got = e.begin_load
+  put(e.bookmarks, "https://only.test/", "Only")
+  e.pump(got, 8000)
+  e.settle
+  f = Rig.new(empty)
+  f.start
+  expect(titles_of(f.bookmarks) == ["Only"], "an early change on a new folder: #{titles_of(f.bookmarks)}")
+  puts "a change before the load: kept, written, and the decoding is off the asking thread"
+  remove_folder(dir)
+  remove_folder(empty)
+end
+
+# At the end of the run a write that is stuck is given up and the bookmarks are written on
+# the spot; one that is only waiting for its timer is written too; nothing is written after.
+def check_flush : Nil
+  dir = temp_folder("bm-flush")
+  r = Rig.new(dir)
+  r.start
+  r.keeper.flush_wait_ms = 100
+  r.file.stall_ms = 1500
+  put(r.bookmarks, "https://stuck.test/", "Stuck")
+  r.sched.advance(WRITE_MS + 1)
+  expect(r.keeper.busy?, "the write did not start")
+  ok = r.keeper.flush
+  expect(ok, "flush said it could not save")
+  d = decode(content(r.path))
+  expect(d.problem.nil? && (d.bookmarks || Bookmarks.new).count == 1, "the stuck write was given up and nothing was written: #{content(r.path)[0, 40].inspect}")
+  # What is written after the end is not written.
+  put(r.bookmarks, "https://after.test/", "After")
+  r.sched.advance(5000)
+  expect((decode(content(r.path)).bookmarks || Bookmarks.new).count == 1, "something was written after the end")
+  # The stuck thread ends on its own and leaves the newer file alone.
+  sleep(1800)
+  expect((decode(content(r.path)).bookmarks || Bookmarks.new).count == 1, "the stale write replaced the newer file")
+  expect(r.names.all? { |n| !n.includes?(".tmp") }, "a copy was left: #{r.names}")
+  # A cancelled sign-out: the keeper writes again, and the newer change is what the file holds.
+  r.file.stall_ms = 0
+  r.keeper.resume
+  r.settle
+  expect((decode(content(r.path)).bookmarks || Bookmarks.new).count == 2, "a change after a cancelled sign-out was not written")
+  puts "flush: a stuck write is given up and the change is written; a resume writes again"
+
+  # A write that has not started (its timer has not run).
+  other = temp_folder("bm-flush-pending")
+  p = Rig.new(other)
+  p.start
+  put(p.bookmarks, "https://pending.test/", "Pending")
+  expect(!p.keeper.busy? && !File.exists?(p.path), "a write started before its time")
+  expect(p.keeper.flush, "flush of a pending change failed")
+  expect((decode(content(p.path)).bookmarks || Bookmarks.new).count == 1, "the pending change was not written")
+  expect(p.keeper.flush, "a second flush failed")
+  # A change made while frozen is written after a resume.
+  put(p.bookmarks, "https://frozen.test/", "Frozen")
+  p.keeper.resume
+  p.settle
+  expect((decode(content(p.path)).bookmarks || Bookmarks.new).count == 2, "a change made while frozen was not written after resume")
+  # Nothing to write: true, no file made.
+  third = temp_folder("bm-flush-none")
+  t = Rig.new(third)
+  t.start
+  expect(t.keeper.flush && !File.exists?(t.path), "flush with nothing changed wrote")
+  # A folder not known to be private: nothing is written, and flush says so.
+  fourth = temp_folder("bm-flush-open")
+  q = Rig.new(fourth)
+  q.start
+  q.private_folder = false
+  put(q.bookmarks, "https://open.test/", "Open")
+  expect(!q.keeper.flush && !File.exists?(q.path), "flush wrote into a folder that is not private")
+  puts "flush: a pending change is written; nothing to write is true; a folder that is not private is false"
+  remove_folder(dir)
+  remove_folder(other)
+  remove_folder(third)
+  remove_folder(fourth)
+end
+
+# A main file that is there and cannot be opened is looked at once more after two seconds; if
+# it still cannot be opened it is left alone, nothing takes its place, and nothing is written.
+def check_locked : Nil
+  dir = temp_folder("bm-locked")
+  r0 = Rig.new(dir)
+  r0.start
+  put(r0.bookmarks, "https://one.test/", "One")
+  r0.settle
+  put(r0.bookmarks, "https://two.test/", "Two")
+  r0.settle
+  main_before = content(r0.path)
+  bak_before = content(r0.path + ".bak")
+  expect(main_before != bak_before && File.exists?(r0.path + ".bak"), "no main and backup to start from")
+  lock = lock_file(r0.path)
+  expect(lock.held?, "the test could not hold the file")
+  r = Rig.new(dir)
+  got = r.begin_load
+  r.pump(got, 1500)
+  expect(got.empty?, "the load gave up before the second look")
+  r.pump(got, 6000)
+  expect(!got.empty?, "the load never finished")
+  l = got[0]
+  expect(l.locked && l.source == BookmarkSource::None && r.bookmarks.count == 0, "held main gave #{l.source}, locked #{l.locked}, #{r.bookmarks.count} nodes")
+  expect(l.note == LOCKED_NOTE && !l.set_aside, "the note is #{l.note.inspect}")
+  expect(File.exists?(r.path + ".bak") && !File.exists?(r.path + ".bad") && !File.exists?(r.path + ".bak.bad"), "files were moved: #{r.names}")
+  # Edits are not written; the backup stays what it was; flush says they are not saved.
+  put(r.bookmarks, "https://new.test/", "New")
+  r.sched.advance(10_000)
+  expect(!r.keeper.busy? && content(r.path + ".bak") == bak_before && r.keeper.writes == 0, "something was written over a held file")
+  expect(!r.keeper.flush && r.keeper.writes == 0, "flush wrote over a held file")
+  lock.release
+  expect(content(r.path) == main_before && content(r.path + ".bak") == bak_before && r.names.all? { |n| !n.includes?(".tmp") && !n.includes?(".bad") }, "the held file changed: #{r.names}")
+  puts "locked: after two looks the file is left alone, nothing is read in its place or written"
+
+  # Let go before the second look: it is read as usual.
+  lock = lock_file(r0.path)
+  s = Rig.new(dir)
+  got = s.begin_load
+  s.pump(got, 600)
+  expect(got.empty?, "the load did not wait")
+  lock.release
+  s.pump(got, 6000)
+  expect(!got.empty? && !got[0].locked && got[0].source == BookmarkSource::Main && got[0].note.nil? && s.bookmarks.count == 2, "after it was let go: #{got.empty? ? "nothing" : got[0].source.to_s}")
+  puts "locked: let go before the second look, it reads"
+  remove_folder(dir)
+end
+
+# With no thread to read on, the file is read in place and judged the same way: a damaged main
+# is set aside, the backup is used and the main is made again from it.
+def check_no_read_thread : Nil
+  dir = temp_folder("bm-inline")
+  File.write(File.join(dir, "bookmarks.json"), "damaged bytes")
+  File.write(File.join(dir, "bookmarks.json.bak"), file_text(["Safe"]))
+  r = Rig.new(dir)
+  r.file.no_read_thread = true
+  l = r.start
+  expect(l.source == BookmarkSource::Backup && l.set_aside && titles_of(r.bookmarks) == ["Safe"], "read in place gave #{l.source}, aside #{l.set_aside}")
+  expect(content(r.path + ".bad") == "damaged bytes", "the damaged main was not set aside")
+  r.settle
+  expect(content(r.path + ".bak").includes?("goodnet-bookmarks") && decode(content(r.path)).problem.nil?, "the main was not made again")
+  expect(content(r.path + ".bad") == "damaged bytes" && (decode(content(r.path + ".bak")).bookmarks || Bookmarks.new).count == 1, "the backup was moved over")
+  puts "read in place: a damaged main is set aside, the backup survives the first write"
+  remove_folder(dir)
+end
+
+# After a start from the backup or a dated copy the main file is written again, so the next
+# start reads it and the damage note is not shown again.
+def check_restore_main : Nil
+  dir = temp_folder("bm-restore")
+  File.write(File.join(dir, "bookmarks.json"), "damaged bytes")
+  File.write(File.join(dir, "bookmarks.json.bak"), file_text(["From backup"]))
+  r = Rig.new(dir)
+  l = r.start
+  expect(l.source == BookmarkSource::Backup && !l.note.nil?, "first start: #{l.source}")
+  r.settle
+  s = Rig.new(dir)
+  l = s.start
+  expect(l.source == BookmarkSource::Main && l.note.nil? && titles_of(s.bookmarks) == ["From backup"], "second start: #{l.source}, #{l.note.inspect}")
+
+  other = temp_folder("bm-restore-dated")
+  File.write(File.join(other, "bookmarks.json"), "damaged bytes")
+  File.write(File.join(other, "bookmarks.json.bak"), "damaged too")
+  File.write(File.join(other, "bookmarks-2026-12-10.json"), file_text(["From a day"]))
+  a = Rig.new(other)
+  l = a.start
+  expect(l.source == BookmarkSource::Dated && l.date == "2026-12-10", "dated start: #{l.source}")
+  a.settle
+  b = Rig.new(other)
+  l = b.start
+  expect(l.source == BookmarkSource::Main && l.note.nil? && titles_of(b.bookmarks) == ["From a day"], "after a dated copy: #{l.source}, #{l.note.inspect}")
+  puts "a start from a copy writes the main file again"
+  remove_folder(dir)
+  remove_folder(other)
+end
+
+# A damaged file is kept as .bad, the three most recent as .bad, .bad1 and .bad2.
+def check_bad_files : Nil
+  dir = temp_folder("bm-bad")
+  path = File.join(dir, "bookmarks.json")
+  4.times do |i|
+    File.write(path, "damaged #{i + 1}")
+    r = Rig.new(dir)
+    l = r.start
+    expect(l.set_aside && l.source == BookmarkSource::None, "damage #{i + 1} gave #{l.source}, aside #{l.set_aside}")
+  end
+  expect(content(path + ".bad") == "damaged 4" && content(path + ".bad1") == "damaged 3" && content(path + ".bad2") == "damaged 2", "the .bad files: #{Dir.children(dir).sorted}")
+  expect(!File.exists?(path + ".bad3") && !File.exists?(path), "a fourth .bad file or main is there: #{Dir.children(dir).sorted}")
+  puts "damaged files: .bad, .bad1 and .bad2 are kept"
+  remove_folder(dir)
+end
+
+# A dated copy with a date after today is neither counted nor deleted; the rest keep the
+# newest DATED_KEEP.
+def check_prune_future : Nil
+  dir = temp_folder("bm-future")
+  File.write(File.join(dir, "bookmarks-2099-01-01.json"), file_text(["Future"]))
+  8.times { |i| File.write(File.join(dir, "bookmarks-2026-12-0#{i + 1}.json"), file_text(["Day #{i}"])) }
+  r = Rig.new(dir)
+  r.start
+  put(r.bookmarks, "https://today.test/", "Today")
+  r.settle
+  dated = r.names.select { |n| dated_name?(n) }
+  expect(dated.includes?("bookmarks-2099-01-01.json"), "the future copy was deleted: #{dated}")
+  rest = dated.reject { |n| n.includes?("2099") }
+  expect(rest.size == DATED_KEEP && rest.includes?("bookmarks-2026-12-16.json") && !rest.includes?("bookmarks-2026-12-01.json") && !rest.includes?("bookmarks-2026-12-02.json"), "kept: #{rest}")
+  puts "dated copies: one dated after today stays and is not counted"
+  remove_folder(dir)
+end
+
+# An alias a file holds that is now a search keyword is left out and told to the log; 'hn',
+# which is a country code but the one short name allowed, stays.
+def check_dropped_alias : Nil
+  dir = temp_folder("bm-alias")
+  rows = [] of String
+  rows << node_json("2", "1", 0, "Google", "https://g.test/", ",\"alias\":\"g\"")
+  rows << node_json("3", "1", 1, "Hacker News", "https://news.ycombinator.com/", ",\"alias\":\"hn\"")
+  rows << node_json("4", "1", 2, "Mine", "https://mine.test/", ",\"alias\":\"mine\"")
+  File.write(File.join(dir, "bookmarks.json"), with_header("{\"next\":5,\"nodes\":[" + rows.join(",") + "]}\n"))
+  r = Rig.new(dir)
+  l = r.start
+  expect(l.source == BookmarkSource::Main && r.bookmarks.count == 3, "the file gave #{l.source}")
+  expect(alias_of(r.bookmarks.get("2")) == "" && alias_of(r.bookmarks.get("3")) == "hn" && alias_of(r.bookmarks.get("4")) == "mine", "aliases: #{alias_of(r.bookmarks.get("2"))}, #{alias_of(r.bookmarks.get("3"))}")
+  expect(r.logs.size == 1 && r.logs[0].includes?("alias g "), "the log: #{r.logs}")
+  puts "an alias that is a keyword now is left out and logged; hn stays"
+  remove_folder(dir)
+end
+
+# A file made to hurt, read through the thread that reads and decodes: no crash, nothing
+# unsound kept, and what cannot be used is set aside.
+def check_hostile_file : Nil
+  # Giant strings: a title of 5 MB and an address too long.
+  dir = temp_folder("bm-giant")
+  rows = [] of String
+  rows << node_json("2", "1", 0, "t" * 5_000_000, "https://giant.test/")
+  rows << node_json("3", "1", 1, "long", "https://a.test/" + ("x" * 20000))
+  File.write(File.join(dir, "bookmarks.json"), with_header("{\"next\":4,\"nodes\":[" + rows.join(",") + "]}\n"))
+  r = Rig.new(dir)
+  l = r.start
+  expect(l.source == BookmarkSource::Main && r.bookmarks.count == 1 && title_of(r.bookmarks.get("2")).size == 512, "giant strings: #{l.source}, #{r.bookmarks.count}")
+  # JSON nested 200,000 deep: refused as damaged, no crash on the thread.
+  deep = temp_folder("bm-deep")
+  File.write(File.join(deep, "bookmarks.json"), with_header("{\"nodes\":" + ("[" * 200_000) + ("]" * 200_000) + "}\n"))
+  d = Rig.new(deep)
+  l = d.start
+  expect(l.source == BookmarkSource::None && l.set_aside && d.bookmarks.count == 0 && File.exists?(File.join(deep, "bookmarks.json.bad")), "deep JSON: #{l.source}, aside #{l.set_aside}")
+  # A file over the size limit is not read at all.
+  big = temp_folder("bm-over")
+  File.write(File.join(big, "bookmarks.json"), "x" * (BOOKMARKS_MAX_BYTES + 1))
+  b = Rig.new(big)
+  l = b.start
+  expect(l.source == BookmarkSource::None && l.set_aside && File.exists?(File.join(big, "bookmarks.json.bad")), "a file over the limit: #{l.source}, aside #{l.set_aside}")
+  # Deep nesting of folders and bad rows, through the file.
+  chain = [] of String
+  3000.times { |i| chain << node_json("#{i + 2}", i == 0 ? "1" : "#{i + 1}", 0, "level #{i}", nil) }
+  chain << node_json("5000", "3001", 0, "leaf", "javascript:alert(1)")
+  nest = temp_folder("bm-nest")
+  File.write(File.join(nest, "bookmarks.json"), with_header("{\"next\":2,\"nodes\":[" + chain.join(",") + "]}\n"))
+  n = Rig.new(nest)
+  l = n.start
+  expect(l.source == BookmarkSource::Main && n.bookmarks.count == 3000, "nesting: #{l.source}, #{n.bookmarks.count}")
+  sound(n.bookmarks, "nesting through the file")
+  puts "hostile files through the thread: giant strings, deep JSON, over the limit, deep folders"
+  remove_folder(dir)
+  remove_folder(deep)
+  remove_folder(big)
+  remove_folder(nest)
+end
+
+def main : Int32
+  check_text
+  check_damage_path
+  check_writing
+  check_dated
+  check_hostile
+  check_before_load
+  check_flush
+  check_locked
+  check_no_read_thread
+  check_restore_main
+  check_bad_files
+  check_prune_future
+  check_dropped_alias
+  check_hostile_file
+  puts "bookmark file ok"
+  0
+end
+
+exit main

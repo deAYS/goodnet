@@ -1,0 +1,491 @@
+# The keeper of the session file, on a fake clock and a fake timer with a real file in a
+# temporary folder: one timer however many changes, no write for the same content, one more
+# write for a change during a write, the last write at the end, the retries of a write that
+# cannot work; a title that ticks every second is written once in LIGHT_GAP_MS, and another
+# change during that wait still within DEBOUNCE_MS; clearing the closed list writes the file twice
+# so the backup is clean too, also when the end of the run comes first or has passed, and is not
+# ok for a file left to another goodnet; a change during it is written after it; a session too
+# big to be read back is written with less in it, or not at all. Prints `session keeper ok` and
+# exits 0, or the reason and 1.
+
+module tests/session/session_keeper_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import src/session/session_file::{SessionFile}
+import src/session/session_keeper::{SessionKeeper, DEBOUNCE_MS, RETRY_MS, LIGHT_GAP_MS, TOO_BIG}
+import src/session/session_model::{SessionData, SavedWindow, SavedTab, SavedEntry, SavedClosed, decode, encode}
+import src/tabs/tab_events::{TabEvents, TabEvent, TabEventKind, TabField, WindowEvents, WindowEvent, WindowEventKind, WindowKind}
+import tests/support/session_rig::{temp_folder, remove_folder, small}
+
+def fail(why : String) : NoReturn
+  puts "session keeper FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+# Timers that run when the test says so.
+class Timers
+  getter pending : Array(Tuple(Int64, Int32, Proc(Nil))) = [] of Tuple(Int64, Int32, Proc(Nil))
+  property now : Int64 = 1000_i64
+  getter delays : Array(Int32) = [] of Int32
+
+  def after(ms : Int32, f : Proc(Nil)) : Nil
+    @pending << {@now + ms.to_i64, ms, f}
+    @delays << ms
+  end
+
+  # Runs every timer due within ms, in order, as time passes.
+  def advance(ms : Int32) : Nil
+    target = @now + ms.to_i64
+    while true
+      best = -1
+      @pending.each_with_index do |t, i|
+        best = i if t[0] <= target && (best < 0 || t[0] < @pending[best][0])
+      end
+      break if best < 0
+      t = @pending.delete_at(best)
+      @now = t[0] if t[0] > @now
+      t[2].call
+    end
+    @now = target
+  end
+end
+
+class Rig
+  getter timers : Timers = Timers.new
+  getter keeper : SessionKeeper
+  getter dir : String
+  getter file : SessionFile
+  getter path : String
+  getter logged : Array(String) = [] of String
+  # What the builder makes: the address changes with `n`.
+  property n : Int32 = 0
+  # The fake time of the last snapshot, which is when a write begins.
+  getter built_at : Int64 = 0_i64
+
+  def initialize(folder : String? = nil)
+    @dir = folder || temp_folder("session-keeper")
+    @path = File.join(@dir, "session.json")
+    file = SessionFile.new(@path)
+    @file = file
+    timers = @timers
+    @keeper = SessionKeeper.new(file, ->(ms : Int32, f : Proc(Nil)) { timers.after(ms, f); nil })
+    @keeper.clock = -> { timers.now }
+    @keeper.builder = ->(running : Bool) { @built_at = timers.now; small("https://a.test/#{@n}", running) }
+    logged = @logged
+    @keeper.logger = ->(text : String) { logged << text; nil }
+  end
+
+  # Lets timers and the write's thread run until no write is under way.
+  def settle : Nil
+    n = 0
+    while @keeper.busy?
+      @timers.advance(100)
+      sleep(2)
+      n += 1
+      fail("a write never ended") if n > 2000
+    end
+  end
+
+  def file_data : SessionData
+    text = File.read?(@path)
+    fail("no file at #{@path}") unless text.is_a?(String)
+    d = decode(text).data
+    fail("the file does not decode") if d.nil?
+    d
+  end
+
+  def finish : Nil
+    @keeper.stop
+    remove_folder(@dir)
+  end
+end
+
+def check_debounce : Nil
+  r = Rig.new
+  r.keeper.seed(0_i64)
+  10.times do
+    r.keeper.changed
+    r.timers.advance(200)
+  end
+  expect(r.timers.pending.size == 1 && r.timers.delays == [DEBOUNCE_MS], "ten changes armed #{r.timers.pending.size} timers #{r.timers.delays}")
+  r.timers.advance(DEBOUNCE_MS)
+  expect(r.keeper.writes == 1, "writes #{r.keeper.writes} after the timer")
+  r.settle
+  expect(r.file_data.running, "the file does not say running")
+  expect(r.keeper.writes == 1 && r.keeper.skipped == 0, "writes #{r.keeper.writes}, skipped #{r.keeper.skipped}")
+
+  # The same content again is not written.
+  r.keeper.changed
+  r.timers.advance(DEBOUNCE_MS)
+  r.settle
+  expect(r.keeper.skipped == 1 && r.keeper.writes == 1, "unchanged: skipped #{r.keeper.skipped}, writes #{r.keeper.writes}")
+
+  # A change while a write is under way is one more write after it.
+  r.n = 1
+  r.keeper.changed
+  r.timers.advance(DEBOUNCE_MS)
+  expect(r.keeper.busy? && r.keeper.writes == 2, "no write under way, writes #{r.keeper.writes}")
+  r.n = 2
+  r.keeper.changed
+  r.keeper.changed
+  r.settle
+  r.timers.advance(DEBOUNCE_MS)
+  r.settle
+  expect(r.keeper.writes == 3, "a change during a write gave #{r.keeper.writes} writes")
+  expect(r.file_data.windows[0].tabs[0].url == "https://a.test/2", "the file holds #{r.file_data.windows[0].tabs[0].url}")
+  r.timers.advance(10 * DEBOUNCE_MS)
+  expect(r.keeper.writes == 3 && r.timers.pending.empty?, "an idle keeper kept writing")
+  puts "debounce: one timer, no write for the same content, one more for a change in flight"
+  r.finish
+end
+
+# A page whose title changes every second, for a minute: a write every LIGHT_GAP_MS at
+# most. A change of another kind while the keeper waits is written within DEBOUNCE_MS.
+def check_light : Nil
+  r = Rig.new
+  r.keeper.listen
+  r.keeper.changed
+  r.timers.advance(DEBOUNCE_MS)
+  r.settle
+  expect(r.keeper.writes == 1, "writes #{r.keeper.writes} before the title ticks")
+  60.times do |i|
+    r.n = i + 1
+    TabEvents.emit(TabEvent.new(TabEventKind::Updated, 903, 93, 0, field: TabField::Title))
+    r.timers.advance(1000)
+    r.settle
+  end
+  ticks = r.keeper.writes - 1
+  expect(ticks >= 3 && ticks <= 60 // (LIGHT_GAP_MS // 1000) + 1, "a title ticking for a minute gave #{ticks} writes")
+  # Whether the last second's change was already written depends on how long the write's
+  # thread took (the settle moves the fake clock while it waits), so one more title change
+  # decides what is armed: one timer, however many changes came.
+  r.n = 61
+  TabEvents.emit(TabEvent.new(TabEventKind::Updated, 903, 93, 0, field: TabField::Title))
+  expect(r.timers.pending.size == 1, "#{r.timers.pending.size} timers armed")
+  r.timers.advance(LIGHT_GAP_MS)
+  r.settle
+  expect(r.file_data.windows[0].tabs[0].url == "https://a.test/61", "the last title was not written")
+  before = r.keeper.writes
+  r.n = 200
+  TabEvents.emit(TabEvent.new(TabEventKind::Updated, 903, 93, 0, field: TabField::Title))
+  r.timers.advance(1000)
+  r.settle
+  TabEvents.emit(TabEvent.new(TabEventKind::Moved, 903, 93, 0))
+  r.timers.advance(DEBOUNCE_MS)
+  r.settle
+  expect(r.keeper.writes == before + 1 && r.file_data.windows[0].tabs[0].url == "https://a.test/200", "a tab moved during the wait was not written within #{DEBOUNCE_MS} ms: #{r.keeper.writes - before} writes")
+  # The address alone again waits for the gap.
+  r.n = 201
+  TabEvents.emit(TabEvent.new(TabEventKind::Updated, 903, 93, 0, field: TabField::Url))
+  # How long the write took to settle moves the fake clock, so the wait is counted from when
+  # the last write began: 2 s of the gap are left.
+  left = LIGHT_GAP_MS.to_i64 - (r.timers.now - r.built_at)
+  if left > 2000_i64
+    r.timers.advance((left - 2000_i64).to_i32)
+    r.settle
+  end
+  expect(r.keeper.writes == before + 1, "an address was written with 2 s of the gap left")
+  r.timers.advance(2500)
+  r.settle
+  expect(r.keeper.writes == before + 2 && r.file_data.windows[0].tabs[0].url == "https://a.test/201", "the address was not written after the gap")
+  puts "light: a ticking title is written #{ticks} times a minute, a moved tab within #{DEBOUNCE_MS} ms"
+  r.finish
+end
+
+def check_end : Nil
+  r = Rig.new
+  r.keeper.changed
+  r.timers.advance(DEBOUNCE_MS)
+  r.settle
+  expect(r.file_data.running, "running is false before the end")
+  expect(r.keeper.final_flush, "the final write failed")
+  expect(!r.file_data.running && r.keeper.frozen?, "after the final write running is #{r.file_data.running}, frozen #{r.keeper.frozen?}")
+  r.n = 5
+  r.keeper.changed
+  expect(r.timers.pending.empty?, "a frozen keeper armed a timer")
+  r.timers.advance(5 * DEBOUNCE_MS)
+  expect(r.file_data.windows[0].tabs[0].url == "https://a.test/0", "a frozen keeper wrote")
+  r.keeper.resume
+  expect(!r.keeper.frozen? && r.timers.pending.size == 1, "resume armed #{r.timers.pending.size} timers")
+  r.timers.advance(DEBOUNCE_MS)
+  r.settle
+  expect(r.file_data.running && r.file_data.windows[0].tabs[0].url == "https://a.test/5", "after resume the file is #{r.file_data.running}")
+
+  # A final write while one is under way waits for it.
+  r.n = 6
+  r.keeper.changed
+  r.timers.advance(DEBOUNCE_MS)
+  expect(r.keeper.busy?, "no write under way")
+  expect(r.keeper.final_flush && !r.file_data.running && r.file_data.windows[0].tabs[0].url == "https://a.test/6", "the final write after a write in flight is wrong")
+  puts "end: the last write says running false and nothing follows until resume"
+  r.finish
+end
+
+# The end of a run while a write is stuck: the last write still works and stays the file.
+def check_end_stuck : Nil
+  r = Rig.new
+  r.file.stall_ms = 800
+  r.keeper.flush_wait_ms = 100
+  r.n = 1
+  r.keeper.changed
+  r.timers.advance(DEBOUNCE_MS)
+  expect(r.keeper.busy?, "no write under way")
+  r.file.stall_ms = 0
+  r.n = 2
+  expect(r.keeper.final_flush, "the final write failed while a write was stuck")
+  expect(!r.keeper.busy?, "the stuck write is still counted")
+  sleep(1000)
+  expect(!r.file_data.running && r.file_data.windows[0].tabs[0].url == "https://a.test/2", "the stuck write replaced the last one: #{r.file_data.windows[0].tabs[0].url}")
+  expect(r.logged.empty?, "the given-up write was logged as a failure")
+  Dir.children(r.dir).each { |n| fail("left #{n}") if n.includes?(".tmp") }
+  puts "end with a stuck write: the last write wins"
+  r.finish
+end
+
+def check_hold_and_events : Nil
+  r = Rig.new
+  r.keeper.listen
+  r.keeper.hold(true)
+  r.keeper.changed
+  expect(r.timers.pending.empty?, "a held keeper armed a timer")
+  r.keeper.hold(false)
+  r.keeper.changed
+  expect(r.timers.pending.size == 1, "after hold(false) a change armed #{r.timers.pending.size}")
+  r.timers.advance(DEBOUNCE_MS)
+  r.settle
+
+  # Events: a private one arms nothing, a normal one does, a field that is not kept does not.
+  TabEvents.emit(TabEvent.new(TabEventKind::Created, 900, 90, 0, private: true))
+  TabEvents.emit(TabEvent.new(TabEventKind::Updated, 900, 90, 0, field: TabField::Title, private: true))
+  WindowEvents.emit(WindowEvent.new(WindowEventKind::Created, 90, WindowKind::Private))
+  expect(r.timers.pending.empty?, "a private event armed a timer")
+  TabEvents.emit(TabEvent.new(TabEventKind::Updated, 901, 91, 0, field: TabField::Loading))
+  TabEvents.emit(TabEvent.new(TabEventKind::Updated, 901, 91, 0, field: TabField::Audible))
+  expect(r.timers.pending.empty?, "a field that is not saved armed a timer")
+  TabEvents.emit(TabEvent.new(TabEventKind::Updated, 901, 91, 0, field: TabField::Url))
+  expect(r.timers.pending.size == 1, "a Url event armed #{r.timers.pending.size}")
+  r.timers.advance(DEBOUNCE_MS)
+  r.settle
+  [TabEventKind::Created, TabEventKind::Removed, TabEventKind::Moved, TabEventKind::Activated, TabEventKind::Attached, TabEventKind::Detached].each do |k|
+    TabEvents.emit(TabEvent.new(k, 902, 92, 0))
+    expect(r.timers.pending.size == 1, "#{k} armed #{r.timers.pending.size}")
+    r.timers.advance(DEBOUNCE_MS)
+    r.settle
+  end
+  [TabField::Title, TabField::Pinned, TabField::History].each do |f|
+    TabEvents.emit(TabEvent.new(TabEventKind::Updated, 902, 92, 0, field: f))
+    expect(r.timers.pending.size == 1, "#{f} armed #{r.timers.pending.size}")
+    r.timers.advance(DEBOUNCE_MS)
+    r.settle
+  end
+  WindowEvents.emit(WindowEvent.new(WindowEventKind::Created, 91, WindowKind::Normal))
+  expect(r.timers.pending.size == 1, "a window event armed #{r.timers.pending.size}")
+  r.timers.advance(DEBOUNCE_MS)
+  r.settle
+  puts "events: private and unsaved changes arm nothing"
+  r.finish
+end
+
+def check_failing : Nil
+  base = temp_folder("session-keeper-bad")
+  r = Rig.new(File.join(base, "missing"))
+  r.keeper.changed
+  r.timers.advance(DEBOUNCE_MS)
+  expect(r.keeper.writes == 1, "writes #{r.keeper.writes}")
+  r.settle
+  expect(r.logged.size == 1 && r.logged[0] == "goodnet: the session file could not be written", "logged #{r.logged}")
+  failed_at = r.timers.now
+  # Not before RETRY_MS.
+  r.timers.advance(RETRY_MS - 1000)
+  expect(r.keeper.writes == 1, "a retry came #{RETRY_MS - 1000} ms after the failure")
+  r.timers.advance(1000 + 100)
+  expect(r.keeper.writes == 2, "no retry after RETRY_MS: #{r.keeper.writes}")
+  r.settle
+  r.timers.advance(RETRY_MS + 200)
+  r.settle
+  expect(r.keeper.writes == 3, "the third try: #{r.keeper.writes} writes")
+  expect(r.logged.size == 1, "the failure was logged #{r.logged.size} times")
+  expect(!r.logged[0].includes?("https") && !r.logged[0].includes?("missing") && !r.logged[0].includes?(":\\"), "the log line names an address")
+  # Making the folder lets the next try work and a later failure be said again.
+  Dir.mkdir_p(File.join(base, "missing"))
+  r.timers.advance(RETRY_MS + 200)
+  r.settle
+  expect(r.keeper.writes == 4 && File.info?(File.join(base, "missing", "session.json")) != nil, "the write after the folder was made did not happen")
+  puts "failing: tries no sooner than #{RETRY_MS // 1000} s apart, one log line"
+  r.keeper.stop
+  remove_folder(base)
+end
+
+def check_stamps : Nil
+  r = Rig.new
+  a = r.keeper.next_stamp
+  b = r.keeper.next_stamp
+  expect(b > a, "stamps #{a}, #{b}")
+  r2 = Rig.new
+  r2.keeper.seed(40_i64)
+  expect(r2.keeper.next_stamp == 41_i64 && r2.keeper.seq == 41_i64, "a seeded keeper gave #{r2.keeper.seq}")
+  r2.keeper.seed(10_i64)
+  expect(r2.keeper.next_stamp == 42_i64, "an older seed moved the count back")
+  # No file, no keeper.
+  none = SessionKeeper.new(SessionFile.new(""), ->(ms : Int32, f : Proc(Nil)) { fail("an inert keeper armed a timer") })
+  none.changed
+  none.listen
+  expect(!none.enabled? && none.final_flush, "an inert keeper did something")
+  r.finish
+  r2.finish
+end
+
+# The file and its backup, as text; "" for one that is not there.
+def text_of(path : String) : String
+  t = File.read?(path)
+  t.is_a?(String) ? t : ""
+end
+
+# Clearing the closed list: the builder's address stands for the closed entries, and the dropper
+# changes it, as dropping the entries changes what the builder reads.
+def check_clear_closed : Nil
+  # In a quiet run: two writes, so the backup holds no earlier entry.
+  r = Rig.new
+  r.keeper.closed_dropper = ->(_f : Int64, _t : Int64) { r.n = 7; 3 }
+  r.keeper.changed
+  r.timers.advance(DEBOUNCE_MS)
+  r.settle
+  done = [] of Tuple(Int32, Bool)
+  r.keeper.clear_closed(0_i64, 1000_i64) { |n, ok| done << {n, ok}; nil }
+  r.settle
+  expect(done == [{3, true}], "the clear ended with #{done}")
+  expect(!text_of(r.path).includes?("a.test/0") && !text_of(r.path + ".bak").includes?("a.test/0") && text_of(r.path + ".bak").includes?("a.test/7"), "the file or its backup still holds the entry")
+  r.finish
+
+  # The end of the run comes while the first write is still in flight, an older one: the final
+  # flush ends the clear and writes twice, so the backup is clean.
+  r = Rig.new
+  r.keeper.closed_dropper = ->(_f : Int64, _t : Int64) { r.n = 7; 2 }
+  r.keeper.changed
+  r.timers.advance(DEBOUNCE_MS)
+  r.settle
+  r.file.stall_ms = 300
+  r.n = 1
+  r.keeper.changed
+  r.timers.advance(DEBOUNCE_MS)
+  expect(r.keeper.busy?, "no write under way")
+  done = [] of Tuple(Int32, Bool)
+  r.keeper.clear_closed(0_i64, 1000_i64) { |n, ok| done << {n, ok}; nil }
+  r.file.stall_ms = 0
+  expect(r.keeper.final_flush, "the final write failed")
+  expect(done == [{2, true}], "the clear ended with #{done} at the end of the run")
+  both = text_of(r.path) + text_of(r.path + ".bak")
+  expect(!both.includes?("a.test/0") && !both.includes?("a.test/1") && text_of(r.path + ".bak").includes?("a.test/7"), "the file or its backup holds an entry after the end of the run")
+  r.finish
+
+  # After the end of the run began: both writes are made at once.
+  r = Rig.new
+  r.keeper.closed_dropper = ->(_f : Int64, _t : Int64) { r.n = 7; 1 }
+  r.keeper.changed
+  r.timers.advance(DEBOUNCE_MS)
+  r.settle
+  expect(r.keeper.final_flush && r.keeper.frozen?, "the final write failed")
+  done = [] of Tuple(Int32, Bool)
+  r.keeper.clear_closed(0_i64, 1000_i64) { |n, ok| done << {n, ok}; nil }
+  expect(done == [{1, true}], "the clear after the end ended with #{done}")
+  expect(!text_of(r.path).includes?("a.test/0") && !text_of(r.path + ".bak").includes?("a.test/0"), "a frozen keeper dropped the entries in memory only")
+  r.finish
+
+  # A file left to another goodnet cannot be written: not ok.
+  r = Rig.new
+  r.keeper.closed_dropper = ->(_f : Int64, _t : Int64) { r.n = 7; 1 }
+  r.keeper.off
+  done = [] of Tuple(Int32, Bool)
+  r.keeper.clear_closed(0_i64, 1000_i64) { |n, ok| done << {n, ok}; nil }
+  expect(done == [{1, false}], "a keeper that is off said #{done}")
+  r.finish
+  puts "clearing the closed list writes twice, also at and after the end of the run, and is not ok when the file is another's"
+end
+
+# A change that comes during the second write of a clear, whose text was made before it, is
+# written after the clear.
+def check_change_in_clear : Nil
+  r = Rig.new
+  r.keeper.closed_dropper = ->(_f : Int64, _t : Int64) { r.n = 7; 1 }
+  r.keeper.changed
+  r.timers.advance(DEBOUNCE_MS)
+  r.settle
+  before = r.keeper.writes
+  done = [] of Tuple(Int32, Bool)
+  r.file.stall_ms = 100
+  r.keeper.clear_closed(0_i64, 1000_i64) { |n, ok| done << {n, ok}; nil }
+  tries = 0
+  while r.keeper.writes < before + 2
+    r.timers.advance(100)
+    sleep(2)
+    tries += 1
+    fail("the second write of the clear never began") if tries > 2000
+  end
+  r.n = 8
+  r.keeper.changed
+  r.file.stall_ms = 0
+  r.settle
+  expect(done == [{1, true}] && r.file_data.windows[0].tabs[0].url == "https://a.test/7", "the clear ended with #{done}, the file holds #{r.file_data.windows[0].tabs[0].url}")
+  r.timers.advance(DEBOUNCE_MS)
+  r.settle
+  expect(r.file_data.windows[0].tabs[0].url == "https://a.test/8", "the change during the clear was not written")
+  puts "a change during a clear of the closed list is written after it"
+  r.finish
+end
+
+# `count` tabs with ten places each, in one window.
+def many(count : Int32, running : Bool) : SessionData
+  tabs = [] of SavedTab
+  count.times do |i|
+    places = (0...10).map { |k| SavedEntry.new("https://a.test/#{i}/#{k}", "place #{k}") }
+    tabs << SavedTab.new("https://a.test/#{i}/9", "tab #{i}", i == 0, places, 9)
+  end
+  SessionData.new([SavedWindow.new(nil, nil, tabs, 0)], 0, [] of SavedClosed, 0_i64, running)
+end
+
+# A session over the limit is written with less in it and reads back with every tab; one
+# whose tabs alone are over it leaves the file as it is, also at the end.
+def check_too_big : Nil
+  r = Rig.new
+  count = [20]
+  r.keeper.builder = ->(running : Bool) { many(count[0], running) }
+  r.file.max_bytes = 6000_i64
+  expect(encode(many(20, true)).bytesize > 6000, "twenty tabs are not too big for the test")
+  r.keeper.changed
+  r.timers.advance(DEBOUNCE_MS)
+  r.settle
+  good = text_of(r.path)
+  expect(good.bytesize > 0 && good.bytesize <= 6000, "the file has #{good.bytesize} bytes")
+  tabs = r.file_data.windows[0].tabs
+  expect(tabs.map { |t| {t.url, t.title, t.pinned} } == many(20, true).windows[0].tabs.map { |t| {t.url, t.title, t.pinned} }, "the file holds #{tabs.map { |t| t.url }}")
+  expect(r.logged.empty?, "a session that was cut was logged: #{r.logged}")
+
+  count[0] = 500
+  2.times do
+    r.keeper.changed
+    r.timers.advance(DEBOUNCE_MS)
+    r.settle
+  end
+  expect(text_of(r.path) == good && !File.exists?(r.path + ".bak"), "a session that cannot fit replaced the file")
+  expect(r.logged == [TOO_BIG], "the log says #{r.logged}")
+  expect(!r.keeper.final_flush && text_of(r.path) == good, "the end replaced the file with one that cannot be read")
+  puts "too big: written with less in it, every tab kept; the file stays when even that is too big"
+  r.finish
+end
+
+check_debounce
+check_light
+check_end
+check_end_stuck
+check_hold_and_events
+check_failing
+check_stamps
+check_clear_closed
+check_change_in_clear
+check_too_big
+puts "session keeper ok"

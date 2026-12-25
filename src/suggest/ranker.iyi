@@ -1,0 +1,503 @@
+# Ranking of address suggestions. The history store's shim decides the groups of its rows by
+# the same rules (native/wvshim/store.cpp, `group_of`); tests/suggest/group_agreement_test.iyi
+# checks that the two agree.
+#
+# The rules, on lowercased text (the simple one-to-one case mapping), for a typed text t:
+#   1. An exact alias (decided by the caller; this file only orders it).
+#   2. t, without a leading http:// or https:// (which must be the address's scheme) and
+#      without a leading www., is a prefix of the host of an http or https address, with its
+#      port and without its www.; or t itself is a prefix of the host with its www. A t that
+#      starts with http:// or https:// is also group 2 when it is a prefix of the whole
+#      address, path included.
+#   3. t starts at a word start in the title (words are runs of letters and digits) or in the
+#      address after its scheme (words end at / . ? & = - _).
+#   4. t is anywhere in the address, from 3 characters.
+# Anything else is no match.
+
+module src/suggest/ranker
+
+import std/unicode::{Unicode}
+import src/nav/url_parts::{display_url}
+import src/search/engines::{Engine}
+import src/suggest/address_rules::{Decision, Typed}
+
+pub MAX_ROWS = 8
+pub MAX_TAB_ROWS = 3
+pub TITLE_SHOWN = 100
+pub BOOKMARK_WEIGHT = 1.5
+pub TAB_WEIGHT = 1.25
+pub REFUSED_TEXT = "goodnet does not open this kind of address from the box"
+# Inline completion needs a host visited this often.
+pub COMPLETE_VISITS = 2
+
+pub enum RowKind
+  SwitchTab
+  Bookmark
+  SearchShortcut
+  History
+  Search
+  GoTo
+  Refused
+end
+
+# One suggestion. Before `rank` the score of a SwitchTab, Bookmark or History row is the
+# frecency of its address (0 when unknown); after it, the score the row was ordered by.
+# matched are (start, length) pairs of characters of the title.
+pub struct Row
+  getter kind : RowKind
+  getter title : String
+  getter url : String
+  getter alias : String?
+  getter match_group : Int32
+  getter score : Float64
+  getter matched : Array(Tuple(Int32, Int32))
+  getter tab_id : Int32?
+  getter engine : String?
+  # The visits of every address of the row's host.
+  getter host_visits : Int32
+
+  def initialize(@kind : RowKind, @title : String, @url : String, @alias : String? = nil, @match_group : Int32 = 0, @score : Float64 = 0.0, @matched : Array(Tuple(Int32, Int32)) = [] of Tuple(Int32, Int32), @tab_id : Int32? = nil, @engine : String? = nil, @host_visits : Int32 = 0)
+  end
+
+  # The row as shown: with its plain title and the letters of it that matched.
+  pub def shown_as(title : String, matched : Array(Tuple(Int32, Int32))) : Row
+    Row.new(@kind, title, @url, @alias, @match_group, @score, matched, @tab_id, @engine, @host_visits)
+  end
+
+  pub def with_frecency(value : Float64, host_visits : Int32) : Row
+    Row.new(@kind, @title, @url, @alias, @match_group, value, @matched, @tab_id, @engine, host_visits)
+  end
+end
+
+# ---- Text ----
+
+def ascii?(s : String) : Bool
+  i = 0
+  while i < s.bytesize
+    return false if s.byte_at(i) > 127_u8
+    i += 1
+  end
+  true
+end
+
+# The text in lowercase.
+pub def fold(s : String) : String
+  return s.downcase if ascii?(s)
+  String.build do |io|
+    s.each_char { |c| io << Unicode.downcase(c) }
+  end
+end
+
+def alnum?(c : Char) : Bool
+  return c.alphanumeric? if c.ord < 128
+  Unicode.letter?(c) || Unicode.number?(c)
+end
+
+# The character that ends just before byte i.
+def char_before(s : String, i : Int32) : Char
+  b = i - 1
+  while b > 0 && i - b < 4 && (s.byte_at(b) & 0xC0_u8) == 0x80_u8
+    b -= 1
+  end
+  found = ' '
+  s[b, i - b].each_char { |c| found = c }
+  found
+end
+
+def separator?(b : UInt8) : Bool
+  b == 47_u8 || b == 46_u8 || b == 63_u8 || b == 38_u8 || b == 61_u8 || b == 45_u8 || b == 95_u8
+end
+
+def starts_at?(s : String, at : Int32, prefix : String) : Bool
+  return false if at < 0 || at + prefix.bytesize > s.bytesize
+  k = 0
+  while k < prefix.bytesize
+    return false unless s.byte_at(at + k) == prefix.byte_at(k)
+    k += 1
+  end
+  true
+end
+
+def word_start_in_title?(lt : String, t : String) : Bool
+  at = lt.byte_index(t, 0)
+  while at
+    return true if at == 0 || !alnum?(char_before(lt, at))
+    at = lt.byte_index(t, at + 1)
+  end
+  false
+end
+
+def word_start_in_url?(l : String, from : Int32, t : String) : Bool
+  at = l.byte_index(t, from)
+  while at
+    return true if at == from || (at > 0 && separator?(l.byte_at(at - 1)))
+    at = l.byte_index(t, at + 1)
+  end
+  false
+end
+
+# The scheme's length (7 or 8) of an http or https address, else 0.
+def scheme_end(l : String) : Int32
+  return 7 if starts_at?(l, 0, "http://")
+  return 8 if starts_at?(l, 0, "https://")
+  0
+end
+
+def authority_end(l : String, from : Int32) : Int32
+  i = from
+  while i < l.bytesize
+    c = l.byte_at(i)
+    return i if c == 47_u8 || c == 63_u8 || c == 35_u8
+    i += 1
+  end
+  l.bytesize
+end
+
+# 2, 3, 4 or nil for no match; aliases are group 1 elsewhere.
+pub def group_of(text : String, url : String, title : String) : Int32?
+  group_of_folded(fold(text), fold(url), fold(title))
+end
+
+# The same for text, address and title that are already in lowercase.
+pub def group_of_folded(t : String, l : String, lt : String) : Int32?
+  return nil if t.empty?
+  se = scheme_end(l)
+  if se != 0
+    ae = authority_end(l, se)
+    www = starts_at?(l, se, "www.") && se + 4 <= ae
+    bare_at = se + (www ? 4 : 0)
+    rest = t
+    scheme_ok = true
+    if starts_at?(rest, 0, "http://")
+      rest = rest[7, rest.bytesize - 7]
+      scheme_ok = se == 7
+    elsif starts_at?(rest, 0, "https://")
+      rest = rest[8, rest.bytesize - 8]
+      scheme_ok = se == 8
+    end
+    if scheme_ok && !rest.empty?
+      rest2 = rest
+      rest2 = rest2[4, rest2.bytesize - 4] if starts_at?(rest2, 0, "www.")
+      return 2 if !rest2.empty? && starts_at?(l, bare_at, rest2) && bare_at + rest2.bytesize <= ae
+      return 2 if starts_at?(l, se, rest) && se + rest.bytesize <= ae
+      # A whole address typed with its scheme is compared as a whole.
+      return 2 if rest.bytesize != t.bytesize && starts_at?(l, 0, t)
+    end
+  end
+  return 3 if word_start_in_title?(lt, t)
+  return 3 if word_start_in_url?(l, se, t)
+  return 4 if t.size >= 3 && !l.byte_index(t, 0).nil?
+  nil
+end
+
+# Plain text for a row: control characters removed, at most TITLE_SHOWN characters.
+pub def clean_title(title : String) : String
+  kept = [] of Char
+  title.each_char do |c|
+    o = c.ord
+    next if o < 0x20 || (o >= 0x7F && o <= 0x9F)
+    kept << c if kept.size < TITLE_SHOWN
+  end
+  String.build do |io|
+    kept.each { |c| io << c }
+  end
+end
+
+# (start, length) in characters of title where the typed text is: its first appearance at a
+# word start, else its first appearance.
+pub def matched_ranges(text : String, title : String) : Array(Tuple(Int32, Int32))
+  want = [] of Char
+  fold(text.strip).each_char { |c| want << c }
+  have = [] of Char
+  fold(title).each_char { |c| have << c }
+  found = [] of Tuple(Int32, Int32)
+  return found if want.empty? || want.size > have.size
+  first = -1
+  i = 0
+  while i + want.size <= have.size
+    k = 0
+    while k < want.size && have[i + k] == want[k]
+      k += 1
+    end
+    if k == want.size
+      first = i if first < 0
+      if i == 0 || !alnum?(have[i - 1])
+        found << {i, want.size}
+        return found
+      end
+    end
+    i += 1
+  end
+  found << {first, want.size} if first >= 0
+  found
+end
+
+# ---- Ranking ----
+
+# What the rows of one address say together.
+class Entry
+  property key : String
+  property url : String
+  property order : Int32
+  property band : Int32 = 0
+  property frecency : Float64 = 0.0
+  property host_visits : Int32 = 0
+  property open : Bool = false
+  property tab_id : Int32? = nil
+  property tab_title : String = ""
+  property bookmarked : Bool = false
+  property bookmark_title : String = ""
+  property alias : String? = nil
+  property in_history : Bool = false
+  property history_title : String = ""
+  property shortcut : Row? = nil
+  property score : Float64 = 0.0
+
+  def initialize(@key : String, @url : String, @order : Int32)
+  end
+
+  def tie : Int32
+    return 0 if @bookmarked
+    return 1 if @open
+    2
+  end
+
+  def pick_title : String
+    candidates = if @open
+      [@tab_title, @bookmark_title, @history_title]
+    elsif @bookmarked
+      [@bookmark_title, @history_title, @tab_title]
+    else
+      [@history_title, @bookmark_title, @tab_title]
+    end
+    candidates.each { |t| return t unless t.empty? }
+    display_url(@url)
+  end
+end
+
+# The address without a trailing slash, so https://a.test and https://a.test/ are one.
+pub def key_of(url : String) : String
+  url.ends_with?("/") ? url[0, url.bytesize - 1] : url
+end
+
+def compare(a : Entry, b : Entry) : Int32
+  return a.band - b.band if a.band != b.band
+  return -1 if a.score > b.score
+  return 1 if a.score < b.score
+  return a.tie - b.tie if a.tie != b.tie
+  return a.url.bytesize - b.url.bytesize if a.url.bytesize != b.url.bytesize
+  a.order - b.order
+end
+
+# The rows to show for the typed text: the candidates (SwitchTab, Bookmark, SearchShortcut
+# and History rows, each with its group and, in the score, the frecency of its address) merged
+# by address, ordered, and at most MAX_ROWS long with the row Enter does first.
+pub def rank(text : String, rows : Array(Row), decision : Decision, engine : Engine) : Array(Row)
+  entries = [] of Entry
+  seen = {} of String => Entry
+  rows.each do |r|
+    next if r.match_group <= 0
+    if r.kind == RowKind::SearchShortcut
+      made = Entry.new("shortcut:" + r.url, r.url, entries.size)
+      made.shortcut = r
+      made.band = r.match_group
+      entries << made
+      next
+    end
+    key = key_of(r.url)
+    e = seen[key]?
+    if e.nil?
+      e = Entry.new(key, r.url, entries.size)
+      seen[key] = e
+      entries << e
+    end
+    e.band = r.match_group if e.band == 0 || r.match_group < e.band
+    e.frecency = r.score if r.score > e.frecency
+    e.host_visits = r.host_visits if r.host_visits > e.host_visits
+    case r.kind
+    when RowKind::SwitchTab
+      unless e.open
+        e.open = true
+        e.tab_id = r.tab_id
+        e.tab_title = r.title
+      end
+    when RowKind::Bookmark
+      e.bookmarked = true
+      e.bookmark_title = r.title if e.bookmark_title.empty?
+      e.alias = r.alias if r.alias
+    else
+      e.in_history = true
+      e.history_title = r.title if e.history_title.empty?
+    end
+  end
+  share_host_visits(rows, entries)
+  entries.each do |e|
+    next if e.shortcut
+    w = e.frecency
+    w *= BOOKMARK_WEIGHT if e.bookmarked
+    w *= TAB_WEIGHT if e.open
+    e.score = w
+  end
+  ordered = entries.sorted { |a, b| compare(a, b) }
+  tabs = 0
+  matches = [] of Row
+  ordered.each do |e|
+    if s = e.shortcut
+      matches << s
+      next
+    end
+    if e.open
+      tabs += 1
+      if tabs > MAX_TAB_ROWS
+        e.open = false
+        next unless e.bookmarked || e.in_history
+      end
+    end
+    kind = e.open ? RowKind::SwitchTab : (e.bookmarked ? RowKind::Bookmark : RowKind::History)
+    title = e.pick_title
+    matches << Row.new(kind, title, e.url, e.alias, e.band, e.score, [] of Tuple(Int32, Int32), e.open ? e.tab_id : nil, nil, e.host_visits)
+  end
+  with_first_row(matches, decision, engine)
+end
+
+# A host-prefix row takes the visits of its host from any row of that host, so an open tab
+# whose own address the store has no visit of still counts the visits of its site.
+def share_host_visits(rows : Array(Row), entries : Array(Entry)) : Nil
+  seen = {} of String => Int32
+  rows.each do |r|
+    next if r.host_visits <= 0 || r.url.empty?
+    h = host_of(r.url)
+    next if h.empty?
+    old = seen[h]?
+    seen[h] = r.host_visits if old.nil? || r.host_visits > old
+  end
+  return if seen.empty?
+  entries.each do |e|
+    next if e.shortcut || e.band != 2
+    if v = seen[host_of(e.url)]?
+      e.host_visits = v if v > e.host_visits
+    end
+  end
+end
+
+def with_first_row(matches : Array(Row), decision : Decision, engine : Engine) : Array(Row)
+  shown = [] of Row
+  if decision.kind == Typed::Refused
+    shown << Row.new(RowKind::Refused, decision.note || REFUSED_TEXT, "", nil, 0, 0.0, [] of Tuple(Int32, Int32))
+    matches.first(MAX_ROWS - 1).each { |r| shown << r }
+    return shown
+  end
+  matches = host_root_first(decision.text, matches)
+  entered : Row? = nil
+  if url = (decision.url || decision.page)
+    entered = if decision.kind == Typed::Search
+                Row.new(RowKind::Search, decision.text, url, nil, 0, 0.0, [] of Tuple(Int32, Int32), nil, engine.name)
+              else
+                Row.new(RowKind::GoTo, decision.text, url, nil, 0, 0.0, [] of Tuple(Int32, Int32))
+              end
+  end
+  if entered && decision.kind == Typed::Address
+    same = key_of(entered.url)
+    at = -1
+    matches.each_with_index { |m, i| at = i if at < 0 && key_of(m.url) == same }
+    if at >= 0
+      # The address is already a row (open, bookmarked or visited): that row is what Enter does.
+      matches = [matches[at]] + matches.first(at) + matches[at + 1, matches.size - at - 1]
+      entered = nil
+    end
+  end
+  strong = !matches.empty? && matches[0].match_group <= 2
+  if entered && !strong
+    shown << entered
+    matches.first(MAX_ROWS - 1).each { |r| shown << r }
+  else
+    matches.first(entered ? MAX_ROWS - 1 : MAX_ROWS).each { |r| shown << r }
+    shown << entered if entered
+  end
+  shown
+end
+
+# When the first row is a history address that matched the typed host (group 2), what it
+# opens is the host's own address, as inline completion shows the host: github.com/user/repo
+# visited more than github.com still opens github.com for "git". Text that goes past the
+# host (it has a "/") is left to the ordinary rows. The host's own address, when it is a
+# row already, is that row; else a History row is made for it. The page found stays below.
+def host_root_first(text : String, matches : Array(Row)) : Array(Row)
+  return matches if matches.empty?
+  first = matches[0]
+  return matches unless first.kind == RowKind::History && first.match_group == 2
+  rest = fold(text)
+  if starts_at?(rest, 0, "https://")
+    rest = rest[8, rest.bytesize - 8]
+  elsif starts_at?(rest, 0, "http://")
+    rest = rest[7, rest.bytesize - 7]
+  end
+  return matches if rest.includes?("/")
+  l = fold(first.url)
+  se = scheme_end(l)
+  return matches if se == 0
+  ae = authority_end(l, se)
+  root = l[0, ae] + "/"
+  return matches if key_of(root) == key_of(first.url)
+  want = key_of(root)
+  at = -1
+  matches.each_with_index { |m, i| at = i if at < 0 && key_of(m.url) == want }
+  if at >= 0
+    return [matches[at]] + matches.first(at) + matches[at + 1, matches.size - at - 1]
+  end
+  title = l[se, ae - se]
+  made = Row.new(RowKind::History, title, root, nil, 2, first.score, matched_ranges(text, title), nil, nil, first.host_visits)
+  [made] + matches
+end
+
+# The host of an http or https address, as the group rules read it: lowercase, without www.,
+# without a port and never a user name before it ("" for another kind of address).
+pub def host_of(url : String) : String
+  l = fold(display_url(url))
+  se = scheme_end(l)
+  return "" if se == 0
+  ae = authority_end(l, se)
+  from = se
+  from += 4 if starts_at?(l, se, "www.") && se + 4 <= ae
+  host = l[from, ae - from]
+  if host.starts_with?("[")
+    close = host.byte_index("]", 0)
+    return host[0, close + 1] if close
+    return host
+  end
+  colon = host.byte_index(":", 0)
+  colon ? host[0, colon] : host
+end
+
+# What the box shows once the typed text is filled out to the whole host, or nil. It applies
+# only after a typed character (not a paste or Backspace), when it has not been turned off
+# for this text, and when the first row is a host-prefix match whose host has been visited
+# COMPLETE_VISITS times or more.
+pub def inline_completion(text : String, first : Row?, after_typing : Bool, turned_off : Bool) : String?
+  return nil unless after_typing && !turned_off
+  row = first
+  return nil if row.nil? || row.match_group != 2 || row.host_visits < COMPLETE_VISITS
+  return nil unless row.kind == RowKind::History || row.kind == RowKind::Bookmark || row.kind == RowKind::SwitchTab
+  return nil unless ascii?(text) && !text.empty? && text.strip == text && !text.includes?(" ")
+  rest = text.downcase
+  if starts_at?(rest, 0, "https://")
+    rest = rest[8, rest.bytesize - 8]
+  elsif starts_at?(rest, 0, "http://")
+    rest = rest[7, rest.bytesize - 7]
+  end
+  return nil if rest.empty?
+  l = fold(display_url(row.url))
+  se = scheme_end(l)
+  return nil if se == 0
+  ae = authority_end(l, se)
+  full = l[se, ae - se]
+  from = se
+  from += 4 if starts_at?(l, se, "www.") && se + 4 <= ae
+  bare = l[from, ae - from]
+  [full, bare].each do |h|
+    if starts_at?(h, 0, rest) && h.bytesize > rest.bytesize
+      return text + h[rest.bytesize, h.bytesize - rest.bytesize]
+    end
+  end
+  nil
+end

@@ -1,0 +1,114 @@
+# What the Linux file dialogs are asked and what they answer: the portal's D-Bus calls,
+# and zenity's and kdialog's arguments. Pure; kilim/x11_file_dialog does the talking.
+
+module kilim/linux_dialogs
+
+import kilim/dbus::*
+import kilim/file_dialog::{FileAsk, FileRequest, file_uri_path}
+
+pub PORTAL = "org.freedesktop.portal.Desktop"
+pub PORTAL_PATH = "/org/freedesktop/portal/desktop"
+pub FILE_CHOOSER = "org.freedesktop.portal.FileChooser"
+# The request's name on the bus; one is enough, each dialog has a connection of its own.
+pub TOKEN = "kilim"
+
+# OpenFile or SaveFile, with r in its options.
+pub def portal_call(serial : UInt32, window : UInt64, r : FileRequest) : Array(UInt8)
+  b = DbusWriter.new
+  b.string("x11:#{window.to_s(16)}")
+  b.string(r.title.empty? ? portal_title(r.ask) : r.title)
+  b.array(8) do
+    b.entry("handle_token", "s") { b.string(TOKEN) }
+    b.entry("multiple", "b") { b.u32(1_u32) } if r.ask.open_many?
+    b.entry("directory", "b") { b.u32(1_u32) } if r.ask.folder?
+    unless r.types.empty?
+      b.entry("filters", "a(sa(us))") do
+        b.array(8) do
+          r.types.each do |t|
+            b.align(8)
+            b.string(t.name)
+            b.array(8) do
+              t.any_case_globs.each do |g|
+                b.align(8)
+                b.u32(0_u32) # a pattern, not a MIME type
+                b.string(g)
+              end
+            end
+          end
+        end
+      end
+    end
+    b.entry("current_name", "s") { b.string(r.name) } unless r.name.empty?
+    unless r.folder.empty?
+      b.entry("current_folder", "ay") do
+        b.array(1) { "#{r.folder}\0".bytes.each { |c| b.byte(c) } }
+      end
+    end
+  end
+  dbus_call(serial, PORTAL, PORTAL_PATH, FILE_CHOOSER, r.ask.save? ? "SaveFile" : "OpenFile", "ssa{sv}", b)
+end
+
+# The portal has no title of its own.
+def portal_title(ask : FileAsk) : String
+  case ask
+  when FileAsk::Save   then "Save File"
+  when FileAsk::Folder then "Select Folder"
+  else                      "Open File"
+  end
+end
+
+# A Response's paths, none when the dialog was cancelled, and the name of the type picked.
+pub def portal_answer(b : DbusReader) : Tuple(Array(String), String)
+  paths = [] of String
+  type = ""
+  ok = b.u32 == 0_u32
+  b.each_in_array(8) do
+    b.align(8)
+    key = b.string
+    sig = b.signature
+    if ok && key == "uris" && sig == "as"
+      b.strings.each { |uri| (p = file_uri_path(uri)) && paths << p }
+    elsif key == "current_filter" && sig == "(sa(us))"
+      b.align(8)
+      type = b.string
+      b.skip("a(us)")
+    else
+      b.skip(sig)
+    end
+  end
+  {paths, type}
+end
+
+# --attach does nothing in zenity 4, which has no way to name the window. Given just a
+# folder, zenity 4.0.1 (Ubuntu 24.04) opens the one above it, without the type menu's
+# first type; with a name in it, which need not exist, all versions open the folder. A
+# suggested name 4.0.1 does not show.
+pub def zenity_args(r : FileRequest, window : UInt64) : Array(String)
+  a = ["zenity", "--file-selection", "--modal", "--attach=#{window}", "--separator=\n"]
+  a << "--multiple" if r.ask.open_many?
+  a << "--directory" if r.ask.folder?
+  a << "--save" << "--confirm-overwrite" if r.ask.save?
+  a << "--title=#{r.title}" unless r.title.empty?
+  name = r.ask.save? || r.ask.folder? ? r.name : "-"
+  start = r.folder.empty? ? r.name : "#{r.folder}/#{name}"
+  a << "--filename=#{start}" unless start.empty?
+  r.types.each { |t| a << "--file-filter=#{no_bar(t.name)} | #{t.any_case_globs.join(" ")}" }
+  a
+end
+
+# home: where a suggested name goes without a folder; a bare one would be read as a URL.
+pub def kdialog_args(r : FileRequest, window : UInt64, home : String) : Array(String)
+  a = ["kdialog", "--attach", window.to_s]
+  a << "--title" << r.title unless r.title.empty?
+  a << "--multiple" << "--separate-output" if r.ask.open_many?
+  a << (r.ask.save? ? "--getsavefilename" : r.ask.folder? ? "--getexistingdirectory" : "--getopenfilename")
+  folder = r.folder.empty? && !r.name.empty? ? home : r.folder
+  a << (folder.empty? ? "" : "#{folder}/#{r.name}")
+  a << r.types.to_a.map { |t| "#{no_bar(t.name)} (#{t.globs})" }.join("|") unless r.types.empty?
+  a
+end
+
+# Both programs end a type's name, or the type, at a |.
+def no_bar(name : String) : String
+  name.split('|').join("/")
+end

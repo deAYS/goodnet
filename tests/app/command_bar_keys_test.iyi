@@ -1,0 +1,257 @@
+# The command bar in a real window with pages from https://gn.test/, a store with visits and no
+# real input (window messages, the shim's accelerator path and kilim's own events only):
+# - Ctrl+Shift+K is in the accelerator table, so a focused page never gets it, and the page's
+#   own accelerator opens the bar; Ctrl+K is in the table too, but not in a page's accelerators
+#   (the page takes that press first);
+# - Ctrl+K and Ctrl+Shift+K with the frame focused open the bar, "Command bar" in the ⋯ menu
+#   opens it, Ctrl+K again closes it and focus goes back where it was (the address box, or the
+#   page);
+# - Escape, a click outside, the page taking the focus and the window losing activation close it
+#   (the way back is kept for the activation that follows);
+# - Ctrl+H opens History mode with the newest visit first, and on the open bar it switches to
+#   History (a second Ctrl+H closes it);
+# - Ctrl+L closes the bar and focuses the address box;
+# - text that matches nothing and Enter searches with the chosen engine;
+# - a private window does not offer Import;
+# - the first open prints its time (asserted under 500 ms) and a second open (under 160 ms).
+# Prints `command_bar_keys ok` and exits 0, or the reason and 1.
+
+@[Unsafe("sends window messages to the test window and reads the keyboard focus")]
+module tests/app/command_bar_keys_test
+
+import std/time::{Time}
+import github.com/tuntii/kilim/kilim/event::*
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import github.com/tuntii/kilim/kilim/popup::{Popup}
+import github.com/tuntii/kilim/kilim/win32::*
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/app/commands::{BarMode}
+import src/app/native::{tick_ms}
+import src/app/shortcuts::{Command, Shortcut, shortcuts, page_shortcuts, find_shortcut, VK_K, VK_H, VK_L}
+import src/frame/command_bar::{CommandBar, Section}
+import src/frame/main_menu::{MainMenu, MenuRow}
+import src/suggest/ranker::{Row}
+import src/search/engines::{ENGINES, search_url}
+import src/store/history_store::{Transition}
+import src/tabs/tab::{Tab, TabFocus}
+import src/web/shim::{WV_MOD_CTRL, WV_MOD_SHIFT}
+import src/web/web_view::{WebView}
+import tests/support/private_rig::{Rig}
+import tests/support/record_rig::{HOST, Folders, make_app, arrived}
+
+@[Link("user32")]
+lib LibBarKeys
+  fun GetFocus : Void*
+end
+
+WM_KEYDOWN_T = 0x0100_u32
+WM_ACTIVATE_T = 0x0006_u32
+WM_LBUTTONDOWN_T = 0x0201_u32
+VK_ESCAPE_T = 0x1B
+VK_RETURN_T = 0x0D
+VK_SHIFT_T = 0x10
+VK_CONTROL_T = 0x11
+
+def expect(ok : Bool, what : String) : Nil
+  Rig.expect(ok, what)
+end
+
+def press(bw : BrowserWindow, vk : Int32, shift : Bool = false, ctrl : Bool = false) : Nil
+  held = [] of Int32
+  held << VK_SHIFT_T if shift
+  held << VK_CONTROL_T if ctrl
+  HeldKeys.fake = held
+  LibWin.SendMessageW(bw.window.handle, WM_KEYDOWN_T, vk.to_u64, 1_i64)
+  HeldKeys.fake = [] of Int32
+end
+
+def command_of(list : Array(Shortcut), vk : Int32, held : Int32) : Command?
+  if s = find_shortcut(list, vk, held)
+    return s.command
+  end
+  nil
+end
+
+def bar_of(what : String) : CommandBar
+  b = CommandBar.shown
+  Rig.fail("no bar #{what}") if b.nil?
+  b.as(CommandBar)
+end
+
+def gone(bw : BrowserWindow, what : String) : Nil
+  Rig.pump(bw, what, 3000) { CommandBar.shown.nil? && !bw.command_bar_open? }
+end
+
+def make_pages(f : Folders) : Nil
+  f.page("a.html", "<!doctype html><title>Alpha page</title>")
+  f.page("b.html", "<!doctype html><title>Bee page</title>")
+end
+
+def main : Int32
+  Rig.name = "command_bar_keys"
+  f = Folders.new("command-bar-keys")
+  make_pages(f)
+  app = make_app(f)
+  bw = app.open(HOST + "a.html")
+  t = bw.active_tab
+  Rig.pump(bw, "the first page", 30000) { !t.page.nil? && !t.loading && t.last_nav_ok == true && app.store.open? }
+  now = Time.utc.to_unix_ms
+  app.store.visit("https://hist-old.test/", "History old", now + 10000_i64, Transition::Link)
+  app.store.visit("https://hist-mid.test/", "History mid", now + 20000_i64, Transition::Link)
+  app.store.visit("https://hist-new.test/", "History new", now + 30000_i64, Transition::Link)
+  Rig.settle(bw, 200)
+
+  # The table: Ctrl+K and Ctrl+Shift+K are in it, and Ctrl+Shift+K is the page's accelerator too
+  # (Handled, so it never reaches the page); Ctrl+K is not a page's accelerator, the page
+  # takes that press first.
+  list = shortcuts(false)
+  expect(command_of(list, VK_K, WV_MOD_CTRL | WV_MOD_SHIFT) == Command::CommandBar, "Ctrl+Shift+K is not the command bar's accelerator")
+  expect(command_of(list, VK_K, WV_MOD_CTRL) == Command::CommandBar, "Ctrl+K is not in the shortcut table")
+  expect(command_of(page_shortcuts(false), VK_K, WV_MOD_CTRL).nil?, "Ctrl+K is a page's accelerator")
+  expect(command_of(page_shortcuts(false), VK_K, WV_MOD_CTRL | WV_MOD_SHIFT) == Command::CommandBar, "Ctrl+Shift+K is not a page's accelerator")
+  expect(command_of(list, VK_H, WV_MOD_CTRL) == Command::History, "Ctrl+H is not History")
+  puts "Ctrl+K is in the table; the pages' accelerators leave it out, Ctrl+Shift+K and Ctrl+H stay"
+
+  # The page's accelerator opens the bar; the first open's time.
+  bw.page_focus(true, t)
+  expect(bw.page_focused, "the page does not hold the focus")
+  focus = LibBarKeys.GetFocus
+  t0 = tick_ms
+  bw.page_command(Command::CommandBar.value)
+  first_ms = tick_ms - t0
+  bar = bar_of("after Ctrl+Shift+K from the page")
+  expect(bw.command_bar_open? && bw.bar_back == TabFocus::Page, "the bar did not open from the page (back #{bw.bar_back})")
+  expect(LibBarKeys.GetFocus != bar.popup.as(Popup).window.handle, "the bar took the focus")
+  puts "first open: #{first_ms} ms"
+  expect(first_ms < 500_i64, "the first open took #{first_ms} ms")
+
+  # Ctrl+K from the frame closes it; focus goes back to the page.
+  press(bw, VK_K, ctrl: true)
+  gone(bw, "the bar after Ctrl+K")
+  expect(bw.bar_back == TabFocus::Nothing, "the bar kept its way back")
+  puts "Ctrl+K again closes the bar that Ctrl+Shift+K opened"
+
+  # Frame focus: Ctrl+K opens (the second open's time), Ctrl+K closes and the address box has the focus again.
+  bw.window.ui.focus(bw.address_box)
+  expect(bw.address_box.focused, "the address box does not have the focus")
+  t0 = tick_ms
+  press(bw, VK_K, ctrl: true)
+  second_ms = tick_ms - t0
+  bar = bar_of("after Ctrl+K")
+  expect(bw.bar_back == TabFocus::Address && !bw.address_box.focused, "Ctrl+K left the address box focused or lost the way back")
+  puts "second open: #{second_ms} ms"
+  expect(second_ms < 160_i64, "the second open took #{second_ms} ms")
+  press(bw, VK_K, ctrl: true)
+  gone(bw, "the bar after the second Ctrl+K")
+  expect(bw.address_box.focused, "the focus did not go back to the address box")
+  press(bw, VK_K, shift: true, ctrl: true)
+  bar_of("after Ctrl+Shift+K in the frame")
+  press(bw, VK_K, shift: true, ctrl: true)
+  gone(bw, "the bar after Ctrl+Shift+K again")
+  puts "Ctrl+K and Ctrl+Shift+K open and close it with the frame focused; focus returns to the address box"
+
+  # The menu's row.
+  bw.window.ui.focus(nil)
+  MainMenu.open(bw)
+  MainMenu.shown.as(MainMenu).row("Command bar").as(MenuRow).choose
+  Rig.pump(bw, "the bar from the menu", 3000) { !CommandBar.shown.nil? }
+  bar_of("from the menu")
+  press(bw, VK_ESCAPE_T)
+  gone(bw, "the bar after Escape")
+  puts "\"Command bar\" in the ⋯ menu opens it; Escape closes it"
+
+  # A click outside, the page taking the focus and losing activation close it.
+  bw.window.ui.focus(bw.address_box)
+  bw.open_command_bar
+  bar_of("for the click")
+  LibWin.SendMessageW(bw.window.handle, WM_LBUTTONDOWN_T, 1_u64, 0x00050005_i64)
+  gone(bw, "the bar after a click outside")
+  bw.open_command_bar
+  bar_of("for the page's focus")
+  bw.window.ui.focus(nil)
+  bw.page_focus(true, t)
+  gone(bw, "the bar after the page took the focus")
+  bw.window.ui.focus(bw.address_box)
+  bw.open_command_bar
+  bar_of("for the deactivation")
+  LibWin.SendMessageW(bw.window.handle, WM_ACTIVATE_T, 0_u64, 0_i64)
+  gone(bw, "the bar after the window lost activation")
+  LibWin.SendMessageW(bw.window.handle, WM_ACTIVATE_T, 1_u64, 0_i64)
+  puts "a click outside, the page's focus and deactivation close it"
+
+  # Ctrl+L: the address box takes the focus and the bar closes.
+  bw.window.ui.focus(nil)
+  bw.open_command_bar
+  bar_of("for Ctrl+L")
+  press(bw, VK_L, ctrl: true)
+  gone(bw, "the bar after Ctrl+L")
+  expect(bw.address_box.focused, "Ctrl+L did not focus the address box")
+  puts "Ctrl+L closes the bar and focuses the address box"
+
+  # Search history (the bar's history mode): history only, newest first.
+  bw.command(Command::SearchHistory)
+  bar = bar_of("after Search history")
+  expect(bar.mode == BarMode::History, "Search history opened #{bar.mode}")
+  Rig.pump(bw, "the history rows", 5000) { bar.rows.size >= 3 }
+  expect(bar.rows.all? { |r| r.section == Section::History }, "History mode shows #{bar.headings}")
+  urls = bar.rows.map { |r| r.row.as(Row).url }
+  expect(urls[0] == "https://hist-new.test/" && urls[1] == "https://hist-mid.test/", "history is not newest first: #{urls}")
+  press(bw, VK_ESCAPE_T)
+  gone(bw, "the bar after Escape in History mode")
+  puts "Search history: history only, newest first (#{urls[0, 3].join(", ")})"
+
+  # Search history on the open bar (All) switches it to History.
+  bw.open_command_bar
+  bar = bar_of("for the mode switch")
+  expect(bar.mode == BarMode::All, "the bar opened in #{bar.mode}")
+  bw.command(Command::SearchHistory)
+  bar = bar_of("after Search history on the open bar")
+  expect(bar.mode == BarMode::History && bw.command_bar_open?, "Search history on the open bar gave #{bar.mode} or closed it")
+  press(bw, VK_ESCAPE_T)
+  gone(bw, "the bar after Escape in the switched History mode")
+  puts "Search history on the open bar switches it to History"
+
+  # Ctrl+H opens the history page in a tab, and leaves the bar closed.
+  press(bw, VK_H, ctrl: true)
+  gone(bw, "the bar after Ctrl+H")
+  expect(bw.active_tab.url.starts_with?("goodnet://history"), "Ctrl+H did not open the history page: #{bw.active_tab.url}")
+  bw.command(Command::CloseTab)
+  puts "Ctrl+H opens the history page"
+
+  # Text that matches nothing searches with the chosen engine.
+  seen = [] of String
+  WebView.navigator = ->(_v : WebView, url : String) { seen << url; nil }
+  bw.open_command_bar
+  bar = bar_of("for a search")
+  bar.text("zqxjv nothing")
+  expect(bar.row_count == 0, "gibberish matched #{bar.headings}")
+  press(bw, VK_RETURN_T)
+  expect(seen.last? == search_url(ENGINES[0], "zqxjv nothing"), "Enter opened #{seen.last?.inspect}")
+  gone(bw, "the bar after Enter")
+  WebView.navigator = nil
+  puts "text that matches nothing opens the search of the chosen engine"
+
+  # A private window offers no Import.
+  priv = app.open_private(HOST + "a.html")
+  expect(!priv.nil?, "no private window")
+  pw = priv.as(BrowserWindow)
+  Rig.pump(pw, "the private page", 30000) { pw.active_tab.title == "Alpha page" && !pw.active_tab.loading && pw.window.visible? }
+  pw.open_command_bar
+  pbar = bar_of("in the private window")
+  pbar.text("import")
+  expect(!pbar.rows.any? { |r| r.command == Command::ImportBookmarks }, "a private window's bar offers Import")
+  press(pw, VK_ESCAPE_T)
+  puts "a private window's bar has no Import"
+
+  pw.close_window
+  Rig.pump(bw, "the private window to go", 10000) { app.live.size == 1 }
+  app.quit
+  bw.window.after(10000) { Rig.fail("the window did not close"); nil }
+  app.run
+  Rig.remove(f.root)
+  puts "command_bar_keys ok"
+  0
+end
+
+exit main

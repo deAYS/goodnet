@@ -1,0 +1,163 @@
+# The CRX3 check of a Chrome Web Store package, in the shim (native/wvshim/crx.cpp). The check
+# reads only the bytes it is given and writes nothing; it touches no WebView2 object, so it runs
+# on any thread that runs iyi code.
+@[Unsafe("binds wv_crx_verify of wvshim, which reads the raw bytes it is given")]
+module src/web/extension_shim
+
+import std/file::{File}
+import github.com/tuntii/kilim/kilim/win32::{wide, from_wide}
+import src/extensions/download_policy::{FetchOutcome, outcome_of}
+
+@[Link("wvshim")]
+lib ::LibCrx
+  fun wv_crx_verify(bytes : UInt8*, length : UInt64, expected_id : UInt16*, reason : Int32*, id : UInt16*, key_base64 : UInt16*, archive_offset : UInt64*) : Int32
+  fun wv_crx_fetch(id : UInt16*, runtime : UInt16*, staging_file : UInt16*, cancel : Int32*, percent : Int32*, result : Int32*, status : Int32*, bytes : UInt64*) : Int32
+  fun wv_crx_check(id : UInt16*, installed : UInt16*, runtime : UInt16*, out : UInt8*, capacity : UInt64, length : UInt64*, result : Int32*, status : Int32*) : Int32
+  fun wv_crx_fetch_blob(url : UInt16*, runtime : UInt16*, staging_file : UInt16*, cancel : Int32*, result : Int32*, status : Int32*, bytes : UInt64*) : Int32
+end
+
+# The most an update answer may be (the shim's cap).
+pub CHECK_MAX_BYTES = 65536
+
+# What an update check gave: its outcome, and the answer's text when the outcome is Ok.
+pub class CheckReply
+  getter outcome : FetchOutcome
+  getter body : String
+
+  def initialize(@outcome : FetchOutcome, @body : String)
+  end
+end
+
+# Asks the Store's update service whether extension id has a version newer than installed. The
+# answer's text comes back as it is; the update rules read it (src/extensions/update_check). Runs on any
+# thread: it makes one request and touches no file.
+pub def crx_check(id : String, installed : String, runtime : String) : CheckReply
+  buf = Array(UInt8).new(CHECK_MAX_BYTES, 0_u8)
+  length : UInt64 = 0_u64
+  result : Int32 = -1
+  status : Int32 = 0
+  hr = LibCrx.wv_crx_check(wide(id).to_unsafe, wide(installed).to_unsafe, wide(runtime).to_unsafe, buf.to_unsafe,
+    CHECK_MAX_BYTES.to_u64, pointerof(length), pointerof(result), pointerof(status))
+  return CheckReply.new(FetchOutcome::Failed, "") unless hr == 0
+  outcome = outcome_of(result)
+  return CheckReply.new(outcome, "") unless outcome == FetchOutcome::Ok
+  CheckReply.new(outcome, bytes_text(buf, length.to_i32))
+end
+
+# The first n bytes of buf as text.
+def bytes_text(buf : Array(UInt8), n : Int32) : String
+  part = Array(UInt8).new(n, 0_u8)
+  i = 0
+  while i < n
+    part[i] = buf[i]
+    i += 1
+  end
+  String.new(part)
+end
+
+# Downloads the package at url, the codebase address of an update answer, into staging_file (which must
+# not exist). The address must be on the Store's package host; the rules are the shim's (crx_fetch). The
+# file is removed unless the download succeeds. flag is the cancel flag, as in crx_fetch.
+pub def crx_fetch_blob(url : String, runtime : String, staging_file : String, flag : Array(Int32)) : FetchOutcome
+  result : Int32 = -1
+  status : Int32 = 0
+  bytes : UInt64 = 0_u64
+  hr = LibCrx.wv_crx_fetch_blob(wide(url).to_unsafe, wide(runtime).to_unsafe, wide(staging_file).to_unsafe, flag.to_unsafe,
+    pointerof(result), pointerof(status), pointerof(bytes))
+  return FetchOutcome::Failed unless hr == 0
+  outcome_of(result)
+end
+
+# Downloads the package of extension id (its update service request, one redirect, the Store's hosts
+# only) into staging_file, which must not exist. runtime is the WebView2 runtime's version. flag is the
+# cancel flag (element 0): the shim reads it between chunks, and a non-zero value stops the download. The
+# file is removed unless the download succeeds. percent, when given, has in its element 0 how much of the package is
+# here while it runs. Runs on any thread; it is the transport, not a check, so
+# the package is verified after it.
+pub def crx_fetch(id : String, runtime : String, staging_file : String, flag : Array(Int32), percent : Array(Int32)? = nil) : FetchOutcome
+  result : Int32 = -1
+  status : Int32 = 0
+  bytes : UInt64 = 0_u64
+  hr = LibCrx.wv_crx_fetch(wide(id).to_unsafe, wide(runtime).to_unsafe, wide(staging_file).to_unsafe, flag.to_unsafe, percent.nil? ? Pointer(Int32).new(0_u64) : percent.to_unsafe,
+    pointerof(result), pointerof(status), pointerof(bytes))
+  return FetchOutcome::Failed unless hr == 0
+  outcome_of(result)
+end
+
+# Why a package is refused. Unreadable is a file that could not be read, or one over the size cap.
+pub enum CrxRefusal
+  NotCrx
+  Changed
+  OtherExtension
+  NotSigned
+  Unreadable
+end
+
+# The largest package a file may be: 100 MB.
+pub MAX_PACKAGE_BYTES = 104_857_600
+
+# A verified package: its ID, the developer key (base64 of its SPKI, the manifest's "key"), the
+# offset of the zip in its bytes, and the bytes themselves. The store unpacks and keeps these bytes
+# and no others. The constructor is private: CrxPackage.verify is the only way to make one.
+pub struct CrxPackage
+  getter id : String
+  getter key : String
+  getter archive_offset : Int64
+  getter bytes : String
+
+  private def initialize(@id : String, @key : String, @archive_offset : Int64, @bytes : String)
+  end
+
+  # The verdict on the bytes of a package for the ID asked for (letters a to p).
+  pub def self.verify(bytes : String, expected_id : String) : CrxPackage | CrxRefusal
+    return CrxRefusal::Unreadable if bytes.bytesize > MAX_PACKAGE_BYTES
+    reason : Int32 = 0
+    offset : UInt64 = 0_u64
+    id = Array(UInt16).new(33, 0_u16)
+    key = Array(UInt16).new(1024, 0_u16)
+    expected = wide(expected_id)
+    hr = LibCrx.wv_crx_verify(bytes.to_unsafe, bytes.bytesize.to_u64, expected.to_unsafe,
+      pointerof(reason), id.to_unsafe, key.to_unsafe, pointerof(offset))
+    return CrxRefusal::NotCrx unless hr == 0
+    return new(from_wide(id.to_unsafe), from_wide(key.to_unsafe), offset.to_i64, bytes) if reason == 0
+    return CrxRefusal::Changed if reason == 2
+    return CrxRefusal::OtherExtension if reason == 3
+    return CrxRefusal::NotSigned if reason == 4
+    CrxRefusal::NotCrx
+  end
+end
+
+# The one plain sentence the user sees for a refusal.
+pub def refusal_text(refusal : CrxRefusal) : String
+  case refusal
+  when CrxRefusal::NotCrx
+    "This is not a Chrome Web Store package."
+  when CrxRefusal::Changed
+    "The file was changed after it was signed."
+  when CrxRefusal::OtherExtension
+    "This package is for another extension."
+  when CrxRefusal::NotSigned
+    "The Web Store did not sign this package."
+  else
+    "This file could not be read."
+  end
+end
+
+# The verdict on the bytes of a package for the ID asked for (see CrxPackage.verify).
+pub def verify_bytes(bytes : String, expected_id : String) : CrxPackage | CrxRefusal
+  CrxPackage.verify(bytes, expected_id)
+end
+
+# The same for a file. It is read through its handle, at most MAX_PACKAGE_BYTES + 1 bytes, so a file
+# over the cap is never read whole. A file that cannot be opened or read is Unreadable; one over the
+# cap is refused by CrxPackage.verify like any other over-long package.
+pub def verify_package(path : String, expected_id : String) : CrxPackage | CrxRefusal
+  handle = File.open?(path)
+  return CrxRefusal::Unreadable if handle.is_a?(Std::File::IOError)
+  io = handle.as(Std::File::FileIO)
+  text = io.read_all(MAX_PACKAGE_BYTES.to_i64 + 1_i64)
+  refused = io.read_error
+  io.close
+  return CrxRefusal::Unreadable unless refused.nil?
+  verify_bytes(text, expected_id)
+end

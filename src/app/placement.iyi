@@ -1,0 +1,442 @@
+# Where windows go: the rules that keep a remembered window place on a screen that may
+# have changed, the step from one new window to the next, and the file that remembers a
+# place for each monitor. Nothing here touches a window.
+
+@[Unsafe("replaces the state file in one step with MoveFileExW")]
+module src/app/placement
+
+import std/file::{File}
+import std/json::{JSON, Any}
+import github.com/tuntii/kilim/kilim/win32::{wide}
+import src/settings/file_swap::{FileSwap}
+
+@[Link("kernel32")]
+lib LibPlace
+  fun DeleteFileW(name : UInt16*) : Int32
+end
+
+MOVEFILE_REPLACE_EXISTING = 1_u32
+MOVEFILE_WRITE_THROUGH    = 8_u32
+
+# How far a new window sits from the last one, in logical pixels.
+pub CASCADE_STEP = 30
+# The most first-run notes the state file remembers, and the longest name of one.
+NOTES_MAX = 16
+NOTE_NAME_MAX = 32
+# The most places the state file keeps (one per monitor and dpi), and the smallest window
+# a loaded place gives, in logical pixels.
+PLACES_MAX = 32
+MIN_LOADED_W = 320
+MIN_LOADED_H = 240
+# A place may reach this far (logical pixels) past the work area: Windows counts the
+# invisible resize border in a window's outer rect.
+BORDER_SLACK = 8
+# The title row that always stays on screen, in logical pixels.
+pub TITLE_ROW = 42
+# The key of a monitor is its device name, an at sign and its dpi.
+KEY_JOIN = "@"
+
+# A monitor as the placement rules see it: the work area (the monitor without the
+# taskbar) in screen pixels.
+pub struct Monitor
+  getter device : String
+  getter dpi : Int32
+  getter work_x : Int32
+  getter work_y : Int32
+  getter work_w : Int32
+  getter work_h : Int32
+  getter primary : Bool
+
+  def initialize(@device : String, @dpi : Int32, @work_x : Int32, @work_y : Int32, @work_w : Int32, @work_h : Int32, @primary : Bool = false)
+  end
+
+  pub def key : String
+    "#{@device}#{KEY_JOIN}#{@dpi}"
+  end
+end
+
+# The outer rect of a window as it is restored, in pixels, and whether it is maximized.
+pub struct Place
+  getter x : Int32
+  getter y : Int32
+  getter w : Int32
+  getter h : Int32
+  getter maximized : Bool
+
+  def initialize(@x : Int32, @y : Int32, @w : Int32, @h : Int32, @maximized : Bool = false)
+  end
+
+  pub def ==(o : Place) : Bool
+    @x == o.x && @y == o.y && @w == o.w && @h == o.h && @maximized == o.maximized
+  end
+end
+
+# Whether a window may be so far from the screen's corner, in pixels. (No abs: the smallest
+# number has none.)
+pub def on_a_desk?(v : Int32) : Bool
+  v >= -1_000_000 && v <= 1_000_000
+end
+
+def clamp(v : Int32, low : Int32, high : Int32) : Int32
+  return low if high < low
+  return low if v < low
+  return high if v > high
+  v
+end
+
+# Logical pixels to physical ones at dpi, rounded.
+def scaled(logical : Int32, dpi : Int32) : Int32
+  ((logical.to_i64 * dpi.to_i64 + 48_i64) // 96_i64).to_i32
+end
+
+def inside?(p : Place, m : Monitor) : Bool
+  slack = scaled(BORDER_SLACK, m.dpi)
+  p.x >= m.work_x - slack && p.y >= m.work_y &&
+    p.x + p.w <= m.work_x + m.work_w + slack && p.y + p.h <= m.work_y + m.work_h + slack
+end
+
+def distance(p : Place, m : Monitor) : Int64
+  dx = (p.x + p.w // 2).to_i64 - (m.work_x + m.work_w // 2).to_i64
+  dy = (p.y + p.h // 2).to_i64 - (m.work_y + m.work_h // 2).to_i64
+  dx * dx + dy * dy
+end
+
+def nearest(p : Place, monitors : Array(Monitor)) : Monitor
+  best = monitors[0]
+  least = distance(p, best)
+  monitors.each do |m|
+    d = distance(p, m)
+    if d < least
+      best = m
+      least = d
+    end
+  end
+  best
+end
+
+# The monitor a place is mostly on: the one nearest its centre.
+pub def monitor_at(p : Place, monitors : Array(Monitor)) : Monitor
+  nearest(p, monitors)
+end
+
+# The place pulled onto the monitor nearest its centre: a place that is on a monitor is
+# left alone; otherwise it shrinks to that monitor's work area and moves in, so the title
+# row is always on screen. No monitors leave it as it is.
+pub def fit(p : Place, monitors : Array(Monitor)) : Place
+  return p if monitors.empty?
+  return p if monitors.any? { |m| inside?(p, m) }
+  m = nearest(p, monitors)
+  w = p.w < m.work_w ? p.w : m.work_w
+  h = p.h < m.work_h ? p.h : m.work_h
+  x = clamp(p.x, m.work_x, m.work_x + m.work_w - w)
+  y = clamp(p.y, m.work_y, m.work_y + m.work_h - h)
+  Place.new(x, y, w, h, p.maximized)
+end
+
+# The place of a window opened after prev: one step down and to the right, scaled by the
+# monitor's density; past the work area's right or bottom edge it wraps to the work
+# area's origin plus one step.
+pub def cascade(prev : Place, monitor : Monitor) : Place
+  step = scaled(CASCADE_STEP, monitor.dpi)
+  x = prev.x + step
+  y = prev.y + step
+  right = monitor.work_x + monitor.work_w
+  bottom = monitor.work_y + monitor.work_h
+  if x + prev.w > right || y + prev.h > bottom
+    x = monitor.work_x + step
+    y = monitor.work_y + step
+  end
+  w = prev.w < monitor.work_w ? prev.w : monitor.work_w
+  h = prev.h < monitor.work_h ? prev.h : monitor.work_h
+  Place.new(clamp(x, monitor.work_x, right - w), clamp(y, monitor.work_y, bottom - h), w, h, prev.maximized)
+end
+
+def device_of(key : String) : String
+  i = key.index('@')
+  i ? key[0, i] : key
+end
+
+def dpi_of(key : String) : Int32
+  i = key.index('@')
+  return 96 unless i
+  (key[i + 1, key.size - i - 1].to_i? || 96).clamp(48, 960)
+end
+
+def json_text(s : String) : String
+  String.build do |b|
+    b << '"'
+    s.each_char do |c|
+      if c == '"' || c == '\\'
+        b << '\\' << c
+      elsif c.ord < 32
+        b << ' '
+      else
+        b << c
+      end
+    end
+    b << '"'
+  end
+end
+
+# The window place remembered for each monitor, and which monitor was used last. A
+# state file, not a setting: it holds what the user did, never what they chose.
+pub class PlacementStore
+  @places : Hash(String, Place) = {} of String => Place
+  @last : String? = nil
+  @notes : Array(String) = [] of String
+  # Where the user last put the small window with a video (picture in picture).
+  property picture : Place? = nil
+  # The file is there but could not be read: it is left as it is, not written over.
+  @read_failed : Bool = false
+
+  # An empty path keeps the places in memory only.
+  def initialize(@path : String)
+  end
+
+  # Reads the file. A missing or damaged file leaves the store empty; one that is there
+  # but cannot be read does too, and is not written over by `save`. At most PLACES_MAX
+  # places are kept, none smaller than MIN_LOADED_W by MIN_LOADED_H logical pixels.
+  pub def load : Nil
+    @places = {} of String => Place
+    @last = nil
+    @notes = [] of String
+    @picture = nil
+    @read_failed = false
+    return if @path.empty?
+    text = FileSwap.read_text(@path)
+    unless text.is_a?(String)
+      @read_failed = !File.info?(@path).nil?
+      return
+    end
+    doc = JSON.parse?(text)
+    return if doc.nil?
+    root = doc.as_h?
+    return if root.nil?
+    read_notes(root)
+    if v = root["picture"]?
+      @picture = read_place(v)
+    end
+    list = root["places"]?
+    return if list.nil?
+    h = list.as_h?
+    return if h.nil?
+    found = {} of String => Place
+    h.each do |key, v|
+      next if found.size >= PLACES_MAX
+      p = read_place(v)
+      found[key] = at_least(p, key) if p
+    end
+    @places = found
+    if l = root["last"]?
+      s = l.as_s?
+      @last = s if s && found.has_key?(s)
+    end
+    nil
+  end
+
+  # The place at the smallest size a loaded window may have on the monitor of key.
+  def at_least(p : Place, key : String) : Place
+    dpi = dpi_of(key)
+    min_w = rescale(MIN_LOADED_W, dpi, 96)
+    min_h = rescale(MIN_LOADED_H, dpi, 96)
+    w = p.w < min_w ? min_w : p.w
+    h = p.h < min_h ? min_h : p.h
+    Place.new(p.x, p.y, w, h, p.maximized)
+  end
+
+  pub def read_failed? : Bool
+    @read_failed
+  end
+
+  # The names of the first-run notes the user has dismissed.
+  def read_notes(root : Hash(String, Any)) : Nil
+    list = root["notes_seen"]?
+    return if list.nil?
+    items = list.as_a?
+    return if items.nil?
+    items.each do |v|
+      s = v.as_s?
+      @notes << s if s && !s.empty? && s.size <= NOTE_NAME_MAX && !@notes.includes?(s) && @notes.size < NOTES_MAX
+    end
+  end
+
+  pub def notes_seen : Array(String)
+    @notes
+  end
+
+  # Notes a first-run note as seen; it is written with the next save.
+  pub def note_seen(name : String) : Nil
+    @notes << name unless @notes.includes?(name) || @notes.size >= NOTES_MAX
+  end
+
+  def read_place(v : Any) : Place?
+    h = v.as_h?
+    return nil if h.nil?
+    x = int_field(h, "x")
+    y = int_field(h, "y")
+    w = int_field(h, "w")
+    ht = int_field(h, "h")
+    return nil if x.nil? || y.nil? || w.nil? || ht.nil?
+    return nil if w < 1 || ht < 1 || w > 100_000 || ht > 100_000
+    return nil unless on_a_desk?(x) && on_a_desk?(y)
+    max = false
+    if m = h["max"]?
+      max = m.as_bool? == true
+    end
+    Place.new(x, y, w, ht, max)
+  end
+
+  def int_field(h : Hash(String, Any), name : String) : Int32?
+    v = h[name]?
+    v ? v.as_i? : nil
+  end
+
+  # The place to open a window on: that of the monitor key names when it is there (the
+  # same device at another dpi keeps its place, scaled), else that of the monitor used
+  # last, always pulled onto a monitor that exists. nil when nothing is remembered.
+  pub def place_for(monitors : Array(Monitor), key : String?) : Place?
+    if k = key
+      if p = resolve(monitors, k)
+        return p
+      end
+    end
+    last = @last
+    return nil if last.nil?
+    if p = resolve(monitors, last)
+      return p
+    end
+    raw = @places[last]?
+    return nil if raw.nil?
+    fit(raw, monitors)
+  end
+
+  def resolve(monitors : Array(Monitor), key : String) : Place?
+    if m = monitors.find { |x| x.key == key }
+      if p = @places[key]?
+        return fit(p, monitors)
+      end
+    end
+    device = device_of(key)
+    monitors.each do |m|
+      next unless m.device == device
+      from = @places.keys.find { |k| device_of(k) == device }
+      next if from.nil?
+      p = @places[from]
+      old = dpi_of(from)
+      if old != m.dpi
+        p = Place.new(p.x, p.y, rescale(p.w, m.dpi, old), rescale(p.h, m.dpi, old), p.maximized)
+      end
+      return fit(p, monitors)
+    end
+    nil
+  end
+
+  # A saved place on the monitors that exist now. key names the monitor it was saved on
+  # (nil or one that is gone: the place is only pulled onto the nearest monitor); the same
+  # device at another dpi keeps the place with its size scaled by the ratio. The result is
+  # always on a monitor, and keeps `maximized`.
+  pub def adapt(monitors : Array(Monitor), key : String?, p : Place) : Place
+    return p if monitors.empty?
+    placed = p
+    if k = key
+      if monitors.none? { |m| m.key == k }
+        device = device_of(k)
+        if m = monitors.find { |x| x.device == device }
+          old = dpi_of(k)
+          if old != m.dpi
+            placed = Place.new(p.x, p.y, rescale(p.w, m.dpi, old), rescale(p.h, m.dpi, old), p.maximized)
+          end
+        end
+      end
+    end
+    fit(placed, monitors)
+  end
+
+  def rescale(v : Int32, to : Int32, from : Int32) : Int32
+    ((v.to_i64 * to.to_i64 + from.to_i64 // 2_i64) // from.to_i64).to_i32
+  end
+
+  pub def remember(m : Monitor, p : Place) : Nil
+    @places[m.key] = p
+    @last = m.key
+    nil
+  end
+
+  pub def last_key : String?
+    @last
+  end
+
+  # Writes the file through a temporary one in the same folder and moves it into place.
+  # False when that failed, or when the file could not be read at load (nothing is written
+  # then); the temporary file is never left behind.
+  pub def save : Bool
+    return true if @path.empty?
+    return false if @read_failed
+    tmp = @path + ".tmp"
+    wrote = File.write?(tmp, to_json)
+    unless wrote.nil?
+      LibPlace.DeleteFileW(wide(tmp).to_unsafe)
+      return false
+    end
+    moved = FileSwap.rename(tmp, @path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
+    LibPlace.DeleteFileW(wide(tmp).to_unsafe) unless moved
+    moved
+  end
+
+  def to_json : String
+    String.build do |b|
+      b << "{\"last\":"
+      if l = @last
+        b << json_text(l)
+      else
+        b << "null"
+      end
+      b << ",\"places\":{"
+      first = true
+      @places.each do |key, p|
+        b << ',' unless first
+        first = false
+        b << json_text(key) << ':'
+        write_place(b, p)
+      end
+      b << "}"
+      if p = @picture
+        b << ",\"picture\":"
+        write_place(b, p)
+      end
+      unless @notes.empty?
+        b << ",\"notes_seen\":["
+        @notes.each_with_index do |n, i|
+          b << ',' if i > 0
+          b << json_text(n)
+        end
+        b << ']'
+      end
+      b << "}\n"
+    end
+  end
+
+  def write_place(b : String::Builder, p : Place) : Nil
+    b << "{\"x\":" << p.x << ",\"y\":" << p.y << ",\"w\":" << p.w << ",\"h\":" << p.h << ",\"max\":" << p.maximized << '}'
+  end
+end
+
+# The first-run notes the user has seen, kept in the state file next to the places. Reading
+# and writing go through the store's own file; a note is written once, when the user
+# dismisses it.
+pub class NotesStore
+  def initialize(@store : PlacementStore, @load : Proc(Nil), @save : Proc(Bool))
+  end
+
+  pub def seen?(name : String) : Bool
+    @load.call
+    @store.notes_seen.includes?(name)
+  end
+
+  # Marks the note seen and writes the state file. False when it could not be written.
+  pub def mark(name : String) : Bool
+    @load.call
+    @store.note_seen(name)
+    @save.call
+  end
+end

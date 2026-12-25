@@ -1,0 +1,1051 @@
+# One tab: its process-wide id, its window and its page, with the page's state as the
+# frame shows it. Each change of what others see is told to on_change once.
+
+module src/tabs/tab
+
+import github.com/tuntii/kilim/kilim/canvas::{Image}
+import src/nav/url_parts::{host_of, origin_of, split_url, display_url, source_title?, VIEW_SOURCE}
+import src/session/url_filter::{session_url}
+import src/permissions/decisions::{DISMISS_MAX}
+import src/permissions/kinds::{card_of}
+import src/permissions/request::{PagePermission}
+import src/extensions/store_link::{STORE_ROOT}
+import src/store/hidden_parts::{hide_site}
+import src/store/history_store::{Transition}
+import src/tabs/page_dialogs::{PageDialog}
+import src/tabs/tab_news::{TabNews}
+import src/tabs/page_place::{PageLook}
+import src/tabs/secrets::{Secrets}
+import src/tabs/load_error::{LoadError}
+import src/tabs/tab_events::{TabField, TabIds}
+import src/tabs/tab_volume::{VolumeStop, VOLUME_AS_IS, volume_site, volume_most, percent_text}
+import src/tabs/tab_history::{TabHistory}
+import src/web/web_view::{WebEnv, WebView, NavKind}
+
+# Where the keyboard focus was in a tab's window. PageBox is the search box of a new tab.
+pub enum TabFocus
+  Page
+  Address
+  PageBox
+  Nothing
+end
+
+# Page-supplied text is cut to these many characters by the setters.
+pub URL_CAP = 8192
+pub TITLE_CAP = 1024
+# What an untitled tab is called, shown and spoken.
+pub NEW_TAB_TITLE = "New tab"
+# A tab remembers at most this many blocked new-window requests, the latest.
+pub BLOCKED_CAP = 20
+
+def capped(s : String, cap : Int32) : String
+  s.size > cap ? s[0, cap] : s
+end
+
+# Why a page's new window was blocked: no click asked for it, or the page (or the
+# window's pages together) opened too many at once.
+pub enum BlockReason
+  NoClick
+  TooMany
+end
+
+# A page's new window that was blocked: its URL, cut to URL_CAP, and why. origin is the
+# origin of the page that asked when it was a popup window of the tab ("" for one without
+# an origin); nil for the tab's own page.
+pub struct BlockedWindow
+  getter url : String
+  getter reason : BlockReason
+  getter origin : String?
+
+  def initialize(url : String, @reason : BlockReason, @origin : String? = nil)
+    @url = capped(url, URL_CAP)
+  end
+end
+
+# Why a tab is muted.
+pub enum MutedReason
+  User
+  Capture
+  Extension
+  # An agent's tab starts muted: nobody asked for its sound.
+  Agent
+  # By "Mute other tabs", which brings it back (src/tabs/hush).
+  Hush
+end
+
+# How far the page of a tab that slept, made for a look at its text, is.
+pub enum Woken
+  Loading
+  Ready
+  Gone
+end
+
+# An AI agent session as a tab knows it: the session's id and the name shown for it.
+pub class AgentTag
+  getter session : Int32
+  getter name : String
+
+  def initialize(@session : Int32, @name : String)
+  end
+end
+
+# The longest title the history log is given.
+pub HISTORY_TITLE_CAP = 512
+
+# Whether both addresses are pages of one extension.
+def same_extension?(a : String, b : String) : Bool
+  x = split_url(a)
+  y = split_url(b)
+  return false if x.nil? || y.nil?
+  x[0] == "chrome-extension" && y[0] == x[0] && !x[1].nil? && x[1] == y[1]
+end
+
+# Whether two addresses differ in nothing but a trailing slash.
+pub def same_but_slash?(a : String, b : String) : Bool
+  a.chomp('/') == b.chomp('/')
+end
+
+# One place a normal tab went to, as the history log is told of it. Only Visit.of (which
+# Tab#visit_for_history calls) makes one, and it checks the tab and the address itself, so a
+# visit always comes from a tab that passed the check; Visit#with_from only changes where it
+# came from. The recorder asks the tab again when it writes.
+pub struct Visit
+  getter url : String
+  getter title : String
+  getter how : Transition
+  getter at_ms : Int64
+  # The address the visit came from through a redirect; nil for none.
+  getter from : String?
+  @tab : Tab
+
+  private def initialize(@tab : Tab, @url : String, @title : String, @how : Transition, @at_ms : Int64, @from : String?)
+  end
+
+  # The visit of the tab's page at url, or nil when the tab is private or an agent's, the page
+  # was reached by a form, or the address is not one the session file keeps. Addresses lose
+  # their # part and sign-in codes; a from that is the address itself, or differs from it by a
+  # trailing slash only, is none.
+  pub def self.of(tab : Tab, url : String, at_ms : Int64, from : String?, title : String = "") : Visit?
+    return nil unless tab.recordable?
+    return nil if tab.posted
+    kept = session_url(url)
+    return nil if kept.nil?
+    origin = from ? session_url(from) : nil
+    origin = nil if origin && same_but_slash?(origin, kept)
+    new(tab, kept, capped(title, HISTORY_TITLE_CAP), tab.arrived_by, at_ms, origin)
+  end
+
+  pub def tab : Tab
+    @tab
+  end
+
+  pub def tab_id : Int32
+    @tab.id
+  end
+
+  protected def come_from(origin : String?) : Nil
+    @from = origin
+  end
+
+  # The same visit, said to come from another address.
+  pub def with_from(origin : String?) : Visit
+    copy = self
+    copy.come_from(origin)
+    copy
+  end
+end
+
+# What one navigation was when it started: its kind, whether the user started it, and the
+# first address it asked for (a redirect starts it again with another).
+pub class NavNote
+  getter kind : NavKind
+  getter user : Bool
+  getter first : String
+
+  def initialize(@kind : NavKind, @user : Bool, @first : String)
+  end
+end
+
+# A tab remembers the notes of this many navigations.
+NAV_NOTES = 16
+
+# The bits of Tab#busy, as the shim's BUSY event has them: a device (HID, USB, serial, Bluetooth), a
+# camera, a microphone or a shared screen, a WebRTC connection, a field the user changed, a download,
+# a field changed in a frame of the page, which goodnet cannot look at, and files the user gave the page.
+pub BUSY_DEVICE = 1 | 2 | 4 | 8
+pub BUSY_MEDIA = 16
+pub BUSY_CALL = 32
+pub BUSY_EDITED = 64
+pub BUSY_DOWNLOAD = 128
+pub BUSY_FRAME_EDITED = 512
+pub BUSY_FILES = 1024
+# A camera or a microphone that records now; BUSY_MEDIA is there while the page only asks for one, too.
+pub BUSY_CAMERA = 2048
+pub BUSY_MICROPHONE = 4096
+
+# The picture in picture bit: a picture of the page is out in the engine's own window.
+pub BUSY_PIP = 256
+
+# The page works for the user while its tab is hidden.
+pub BUSY_LIVE = BUSY_MEDIA | BUSY_CALL | BUSY_PIP
+
+# Two tabs that stand in one place of the strip and are shown side by side. Only the window's tab list makes and ends one
+# (TabList#pair, #part), and keeps its tabs next to each other, the left one first.
+pub class TabPair
+  # The least of the width a half gets, whatever a file says; the frame keeps to its own least width too.
+  LEAST = 0.05_f32
+
+  getter left : Tab
+  getter right : Tab
+  # The left half's part of the width the two share.
+  getter share : Float32 = 0.5_f32
+  # The half used last, whose title the strip shows.
+  property front : Tab
+
+  def initialize(@left : Tab, @right : Tab, @front : Tab, share : Float32 = 0.5_f32)
+    @share = share.clamp(LEAST, 1_f32 - LEAST)
+  end
+
+  pub def share=(v : Float32) : Nil
+    @share = v.clamp(LEAST, 1_f32 - LEAST)
+  end
+
+  pub def other(t : Tab) : Tab
+    t == @left ? @right : @left
+  end
+end
+
+pub class Tab
+  getter id : Int32
+  getter window_id : Int32
+  # The address as the address box shows it when nothing is being typed there.
+  getter url : String
+  getter title : String = ""
+  getter loading : Bool = false
+  getter can_back : Bool = false
+  getter can_forward : Bool = false
+  getter zoom_percent : Int32 = 100
+  getter audible : Bool = false
+  # What the page is seen to use that an unloaded tab would lose: a set of bits of the shim's
+  # BUSY event, 0 for nothing. Cleared with the page.
+  getter busy : Int32 = 0
+  # When (the pages' clock) the user last gave the page a file: nobody tells whether it is still uploaded.
+  property files_at : Int64 = 0_i64
+  # The picture in picture window of this page was started by goodnet, when the user switched
+  # away from the tab (tab_pages' pip_away). goodnet leaves it when the user comes back; one the
+  # user started, or that is gone, is never touched.
+  property pip_by_us : Bool = false
+  # The page was asked to take its picture back and has not answered.
+  property pip_leaving : Bool = false
+  # The isolated world the picture in picture scripts run in (tab_pages' pip_run): its execution
+  # context id, and the loader id of the document it was made for. A new document (a navigation)
+  # has another loader id, so the world is made again; 0 when none is made.
+  property pip_world : Int32 = 0
+  property pip_world_loader : String = ""
+  # Something in the page is full screen, and the user has left it: the page no longer counts then, until it is out.
+  @page_full : Bool = false
+  @full_left : Bool = false
+  getter muted : MutedReason? = nil
+  # The volume the page shown was given, in percent (100: as it is), and why it is not at the one the user wants, if it cannot be
+  # (src/tabs/tab_volume). A mute is apart from it.
+  getter volume : Int32 = VOLUME_AS_IS
+  getter volume_stop : VolumeStop = VolumeStop::None
+  # What the user set in this tab, by site, and whether they did so for the page shown.
+  property volumes : Hash(String, Int32) = {} of String => Int32
+  property volume_set : Bool = false
+  getter pinned : Bool = false
+  getter attention : Bool = false
+  getter crashed : Bool = false
+  # The tab's view was closed to give its memory back; it is made again when the tab is
+  # shown.
+  getter asleep : Bool = false
+  # The agent that opened the tab: it lives in that agent's own environment (`env`), never
+  # sleeps and is closed with the session.
+  getter opened_by : AgentTag? = nil
+  # The agent the user shared the tab with; the tab keeps its own profile. Ends with the
+  # session.
+  getter shared_with : AgentTag? = nil
+  # What an agent that can see the tab is not told of its pages; nil while none can see it.
+  getter secrets : Secrets? = nil
+  # The environment an agent's tab has its view made in; nil for any other tab.
+  property env : WebEnv? = nil
+  # The folder an agent's tab saves its downloads in; "" for the default one.
+  property downloads : String = ""
+  # Whether an agent's tab may go to this machine and its network (its session's choice).
+  property allow_local : Bool = false
+  # The last address an agent's tab was refused, "" when none.
+  property refused_url : String = ""
+  # An agent's tab whose view sits on the agent stage (the user is not looking at it), not in
+  # the window's page frame.
+  property staged : Bool = false
+  # Its staged view is hidden to the engine after a minute with no tool call on it, and shown
+  # again at the next one.
+  property dormant : Bool = false
+  # When (tick_ms) a tool last worked on it, or it was last made visible.
+  property touched : Int64 = 0_i64
+  # The user chose to mute or unmute it: the agent default does not apply again.
+  property sound_chosen : Bool = false
+  # Its page was made only for a look at its text ("Find in all tabs") and the user has not been there since: it is
+  # silent and no visit. look_plays: it would sound.
+  property looked_in : Bool = false
+  property look_plays : Bool = false
+  # "Mute other tabs" left it sounding, or the user unmuted it since (src/tabs/hush).
+  property spared : Bool = false
+  # Counts the documents the tab's page committed (a new page, not a change within one), for
+  # what an agent keeps about a page: its element references and console messages.
+  property documents : Int32 = 0
+  # When (the pages' clock) the tab stopped being the active one; nil while it is.
+  property hidden_at : Int64? = nil
+  # How often the user went back to it, which counts less as time goes by, and when that was last counted.
+  property returns : Float64 = 0.0
+  property returned_at : Int64 = 0_i64
+  # Where the page stood when its view was closed, and its address: the page made again goes there.
+  property place : Tuple(String, PageLook)? = nil
+
+  # Site data is cleared: what the unloaded page kept for the tab goes too.
+  pub def forget_kept : Nil
+    if p = @place
+      @place = {p[0], p[1].without_kept}
+    end
+  end
+
+  # The engine's name for the script that gives the page made again what it kept for the tab.
+  property kept_script : String? = nil
+
+  # The colour at the top edge of the page (0xRRGGBB), as its page told last; it stays while the tab sleeps. nil for one
+  # that never told, and after a goodnet page.
+  getter site_colour : UInt32? = nil
+
+  # The page's icon, or nil (the strip then draws its neutral square).
+  getter favicon : Image? = nil
+  # The origin of the page the icon belongs to.
+  getter favicon_origin : String = ""
+  # Counts the new documents the tab's page committed, so an icon asked for before one
+  # that arrives after it is dropped; the one the last request was made in.
+  property favicon_epoch : Int32 = 0
+  property favicon_asked : Int32 = 0
+  # When (tick_ms) the icon was last asked for, nil before; the timer that asks again, or -1.
+  property favicon_at : Int64? = nil
+  property favicon_timer : Int32 = -1
+
+  # The two it is one of, shown side by side; nil for a tab that stands alone.
+  getter pair : TabPair? = nil
+
+  # Said by the tab list alone, to both before either is told (tell_pair).
+  pub def pair=(p : TabPair?) : Nil
+    @pair = p
+  end
+
+  pub def tell_pair : Nil
+    changed(TabField::Pair)
+  end
+
+  # The other half of its pair.
+  pub def mate : Tab?
+    p = @pair
+    p ? p.other(self) : nil
+  end
+
+  property opener_id : Int32?
+  # The tab to show when this one closes: its opener, while no other tab has been shown
+  # since it opened active.
+  property return_to : Int32? = nil
+  property page : WebView? = nil
+  # The view being made, until it is ready.
+  property creating : WebView? = nil
+  # A new tab the frame draws: it has no view until the user goes somewhere (the first address
+  # given to it makes the view).
+  property new_page : Bool = false
+  # The URL typed (or the start URL) until its navigation commits a page or ends, or
+  # back, forward or reload is pressed; page sources do not replace it meanwhile. "" for
+  # a tab opened by a page: no address until its page commits.
+  property typed_url : String? = nil
+  # The user stopped the tab's first address before anything of it came: it stays the tab's, for Enter and Reload.
+  property stopped : Bool = false
+  # Navigations with an id up to this one started before the typed URL was opened; -1:
+  # only the page's first navigation did.
+  property typed_after : Int32 = 0
+  # Whether the typed URL was given to a new tab: a navigation that ends as a download with nothing
+  # committed returns the tab to the new tab page.
+  property typed_blank : Bool = false
+  # The tab was opened by a page and its title is goodnet's "Loading <host>", not the page's.
+  property loading_title : Bool = false
+  # The id of the typed URL's navigation once it started; 0 before.
+  property typed_id : Int32 = 0
+  # The address of the page last committed; "" before the first.
+  property committed : String = ""
+  # What was committed is the browser's error page for that address, which did not load.
+  property error_page : Bool = false
+  # Why it did not, for the window's card over that page; nil where the page is the site's, or the engine's stays.
+  getter load_error : LoadError? = nil
+  # The places the tab has been, kept for the session file.
+  property history : TabHistory = TabHistory.new
+  # The page shown was reached by sending a form: it is not saved.
+  property posted : Bool = false
+  # How the next page the tab commits was reached, as the history log names it; back to Link
+  # at each commit.
+  property arrived_by : Transition = Transition::Link
+  # What each navigation that started is, by the engine's id, until one of that id or a later
+  # one commits.
+  getter navs : Hash(Int32, NavNote) = {} of Int32 => NavNote
+  # Whether the navigation under way has committed its page.
+  property nav_committed : Bool = false
+  # The last source reported by a navigation before it committed.
+  property seen_source : String = ""
+  # A URL submitted before the view exists; the view opens it instead of the start URL.
+  # It is cleared once the view is ready.
+  property pending : String? = nil
+  # An extension's options page: the address its navigation is allowed, and the name the address box
+  # shows instead of the address (never the chrome-extension:// address) while the tab is on that
+  # extension's pages (shown_label).
+  property extension_url : String? = nil
+  property label : String? = nil
+  # Text the user typed into the address box and did not submit, kept while the tab is
+  # not active; dropped when the tab's address changes or its page commits.
+  property draft : String? = nil
+  # The browser engine restarted and the page made again has not committed yet.
+  property restarted : Bool = false
+  # The id of the navigation to that page's address once it ended with nothing committed, until
+  # another address the tab was given ends; 0 when there is none.
+  property own_ended : Int32 = 0
+  # The address the tab had when its view was made again to open it (after sleep or an
+  # engine restart), until that navigation ends: while the tab still has it, text the user
+  # left in the address box is not replaced by the page reporting the same address.
+  property waking : String? = nil
+  # The address an agent left the tab on when it was handed to the user: the page that opens
+  # it again is not a visit of the user's. Cleared by the next page the tab commits.
+  property left_by_agent : String? = nil
+  # The page without a start URL is loading its plain placeholder; its events are not
+  # the user's navigation.
+  property settling : Bool = false
+  # Whether the last navigation succeeded; nil before the first one ends.
+  property last_nav_ok : Bool? = nil
+  # Where the keyboard focus is in the window while the tab is active; it stays what it
+  # was when the tab is left.
+  property focus : TabFocus = TabFocus::Nothing
+  # When (tick_ms) the tab was last activated.
+  property last_used : Int64 = 0_i64
+  # Where the tab's view was last placed, in physical pixels of the window's client area.
+  property placed : Tuple(Int32, Int32, Int32, Int32)? = nil
+  # When (tick_ms) the tab's page last had new windows let through.
+  getter opened_at : Array(Int64) = [] of Int64
+  # How many sign-in tabs the tab's page has opened while the tab is open (SIGN_IN_TABS_MAX).
+  property sign_in_tabs : Int32 = 0
+  # The page's new windows that were blocked, oldest first.
+  getter blocked : Array(BlockedWindow) = [] of BlockedWindow
+  # Blocked windows were added since the last Blocked update.
+  @blocked_untold : Bool = false
+  # The page's dialogs waiting for their answer, oldest first; the first is the one shown.
+  getter dialogs : Array(PageDialog) = [] of PageDialog
+  getter permissions : Array(PagePermission) = [] of PagePermission
+  # How often a card was dismissed, by its kind and the origin that asked.
+  @dismissed : Hash(String, Int32) = {} of String => Int32
+  # The dialogs of an agent's page waiting for the agent, oldest first. They are never shown to
+  # the user: the agent answers them (handle_dialog).
+  getter held : Array(PageDialog) = [] of PageDialog
+  # The tab is closing: its page is being asked whether it may be left.
+  property leaving : Bool = false
+  # The page let go when asked: it did not object and need not be asked again.
+  property let_go : Bool = false
+  # The timer that ends the asking, or -1.
+  property ask_timer : Int32 = -1
+  # A navigation's leave dialog that was up when the tab was asked: its answer is that of
+  # the ask (TabPages#ask).
+  property awaited : PageDialog? = nil
+  # The page is asked whether it may sleep: its leave dialog is answered Stay at once and
+  # shown to nobody.
+  property probing : Bool = false
+  # When (tick_ms) the page raised its latest dialogs, within DIALOG_BURST_MS.
+  getter dialog_times : Array(Int64) = [] of Int64
+  # The user stopped the page from asking more dialogs; the next navigation ends it.
+  property dialogs_stopped : Bool = false
+  # Of the Web Store item its page shows: the item's ID, and whether goodnet's button stands on the page. nil: not known yet.
+  property store_place : Tuple(String, Bool)? = nil
+  property on_change : Proc(Tab, TabField, Nil)? = nil
+
+  # url is goodnet's own (typed or given at start) and is what the view opens, so it is
+  # kept whole; the setters cut what pages report.
+  # private_tab: the tab belongs to a private window; it is decided when the tab is made and
+  # never changes.
+  def initialize(@window_id : Int32, @url : String = "", @opener_id : Int32? = nil, private_tab : Bool = false)
+    @id = TabIds.next_tab
+    @private = private_tab
+  end
+
+  # A navigation of this id started. A redirect starts it again: its first address and its
+  # kind stay, a user's start stays a user's.
+  pub def note_nav(id : Int32, kind : NavKind, user : Bool, url : String) : Nil
+    if first = @navs[id]?
+      @navs[id] = NavNote.new(first.kind, first.user || user, first.first)
+    else
+      @navs[id] = NavNote.new(kind, user, url)
+    end
+    if @navs.size > NAV_NOTES
+      @navs.delete(@navs.keys.min)
+    end
+  end
+
+  # The page of this navigation committed: its note and those of earlier ones are done.
+  pub def nav_committed_by(id : Int32) : NavNote?
+    note = @navs[id]?
+    @navs.keys.each { |k| @navs.delete(k) if k <= id }
+    note
+  end
+
+  # Whether the tab's page is one the history log may be told of: a normal user tab, whose
+  # page was not reached by a form and whose address passes the session file's filter.
+  pub def visit_for_history(url : String, at_ms : Int64, from : String?, title : String = "") : Visit?
+    Visit.of(self, url, at_ms, from, title)
+  end
+
+  # Whether the tab is a private window's: its page lives in the private engine and nothing
+  # about it is recorded.
+  getter private : Bool
+
+  # A download is going on in the page.
+  pub def downloading? : Bool
+    @busy & BUSY_DOWNLOAD != 0
+  end
+
+  # The user changed a field of the page since it opened, in the page itself or in a frame of it.
+  pub def edited? : Bool
+    @busy & (BUSY_EDITED | BUSY_FRAME_EDITED) != 0
+  end
+
+  # A picture of the page is out in its own window: the tab keeps its view and its window.
+  pub def pip? : Bool
+    @busy & BUSY_PIP != 0
+  end
+
+  pub def private? : Bool
+    @private
+  end
+
+  # Whether anything about the tab may be written down (history, a session, icons, reports,
+  # permissions, the log): not for a private tab, nor for an agent's.
+  pub def recordable? : Bool
+    !@private && !agent_tab?
+  end
+
+  # The address and title of the first page of a tab that has committed none: the one it is
+  # loading, or will load when it is shown. nil when there is none to keep: a new tab, a page
+  # reached by sending a form, and a navigation that ended with no page (a download, a stop).
+  pub def first_load : Tuple(String, String)?
+    return nil if @new_page || !@committed.empty?
+    id = @typed_id
+    title = @title
+    address = ""
+    typed = @typed_url
+    if typed && !typed.empty?
+      address = typed
+    elsif @loading && !@navs.empty?
+      # A page opened the tab, which shows no address until its own page commits.
+      id = @navs.keys.max
+      if note = @navs[id]?
+        address = note.first
+      end
+      # Its title only says that it loads.
+      title = host_of(address) unless typed.nil?
+    elsif @page.nil? && @navs.empty?
+      address = @pending || @url
+    end
+    return nil if address.empty? || address == "about:blank" || @history.posted?(id)
+    {address, title}
+  end
+
+  # The profile the tab's page lives in.
+  pub def profile : String
+    @private ? "private" : "default"
+  end
+
+  # Makes the tab as a slept one is: at an address with a title, no page, and made again
+  # when it is shown. A restored tab is made this way.
+  pub def asleep_from(url : String, title : String, pinned : Bool, history : TabHistory? = nil) : Nil
+    self.url = url
+    @committed = @url
+    self.title = title
+    self.pinned = pinned
+    @restarted = true
+    self.asleep = true
+    if history
+      @history = history
+      @can_back = history.can_back?
+      @can_forward = history.can_forward?
+    end
+    nil
+  end
+
+  # The tab now belongs to the window; only a tab list that took it in says so.
+  pub def move_to(window_id : Int32) : Nil
+    @window_id = window_id
+  end
+
+  pub def url=(s : String) : Nil
+    v = capped(s, URL_CAP)
+    return if v == @url
+    @url = v
+    @draft = nil
+    changed(TabField::Url)
+  end
+
+  pub def title=(s : String) : Nil
+    v = capped(s, TITLE_CAP)
+    return if v == @title
+    @title = v
+    changed(TabField::Title)
+  end
+
+  pub def loading=(on : Bool) : Nil
+    return if on == @loading
+    @loading = on
+    changed(TabField::Loading)
+  end
+
+  pub def set_history(back : Bool, forward : Bool) : Nil
+    return if back == @can_back && forward == @can_forward
+    @can_back = back
+    @can_forward = forward
+    changed(TabField::History)
+  end
+
+  # The list of places changed: the flags of Back and Forward follow it, and the change is
+  # told every time, as a saved list must be written again.
+  pub def refresh_history : Nil
+    @can_back = @history.can_back?
+    @can_forward = @history.can_forward?
+    changed(TabField::History)
+  end
+
+  pub def zoom_percent=(percent : Int32) : Nil
+    return if percent == @zoom_percent
+    @zoom_percent = percent
+    changed(TabField::Zoom)
+  end
+
+  # Whether the page wants the whole window.
+  pub def page_full? : Bool
+    @page_full && !@full_left
+  end
+
+  pub def page_full=(on : Bool) : Nil
+    was = page_full?
+    @page_full = on
+    @full_left = false unless on
+    changed(TabField::FullScreen) unless was == page_full?
+  end
+
+  # The user left the page's full screen; the page is told by its view.
+  pub def leave_page_full : Nil
+    return unless page_full?
+    @full_left = true
+    if p = @page
+      p.leave_full_screen
+    end
+    changed(TabField::FullScreen)
+  end
+
+  pub def audible=(on : Bool) : Nil
+    return if on == @audible
+    @audible = on
+    changed(TabField::Audible)
+  end
+
+  pub def busy=(bits : Int32) : Nil
+    was = captures
+    @busy = bits
+    changed(TabField::Captures) unless was == captures
+  end
+
+  # BUSY_CAMERA and BUSY_MICROPHONE, as the page uses them now, or one that is peeked at over it, whose use has no other mark.
+  pub def captures : Int32
+    (@busy | @peek_busy) & (BUSY_CAMERA | BUSY_MICROPHONE)
+  end
+
+  @peek_busy : Int32 = 0
+
+  pub def peek_busy=(bits : Int32) : Nil
+    was = captures
+    @peek_busy = bits
+    changed(TabField::Captures) unless was == captures
+  end
+
+  # The same in words: "Using the camera and the microphone", or "".
+  pub def captures_note : String
+    case captures
+    when BUSY_CAMERA     then "Using the camera"
+    when BUSY_MICROPHONE then "Using the microphone"
+    when 0               then ""
+    else                      "Using the camera and the microphone"
+    end
+  end
+
+  pub def site_colour=(rgb : UInt32?) : Nil
+    return if rgb == @site_colour
+    @site_colour = rgb
+    changed(TabField::SiteColour)
+  end
+
+  # Nil: not muted.
+  pub def muted=(r : MutedReason?) : Nil
+    return if r == @muted
+    @muted = r
+    changed(TabField::Muted)
+  end
+
+  pub def volume=(percent : Int32) : Nil
+    return if percent == @volume
+    @volume = percent
+    changed(TabField::Volume)
+  end
+
+  pub def volume_stop=(s : VolumeStop) : Nil
+    return if s == @volume_stop
+    @volume_stop = s
+    changed(TabField::Volume)
+  end
+
+  # The volume the page is heard at: one that was asked for in vain counts as 100 %.
+  pub def heard_volume : Int32
+    most = volume_most(@volume_stop)
+    @volume > most ? most : @volume
+  end
+
+  # The parts of the page shown that are hidden now, by their ids in the window's HiddenParts.
+  getter hides : Array(Int32) = [] of Int32
+
+  # The count of the tab's documents when its page last said so.
+  property hides_told : Int32 = -1
+
+  pub def hides=(ids : Array(Int32)) : Nil
+    return if ids == @hides
+    @hides = ids
+    changed(TabField::Hides)
+  end
+
+  # What is new on its page, nil for one the user has not marked.
+  getter news : TabNews? = nil
+
+  pub def news=(n : TabNews?) : Nil
+    return if n.nil? && @news.nil?
+    @news = n
+    changed(TabField::News)
+  end
+
+  # What is new is another than before.
+  pub def news_changed : Nil
+    changed(TabField::News)
+  end
+
+  # Whether parts of its page can be hidden: a page of the web, not goodnet's own, the Web Store's or an agent's.
+  pub def hideable? : Bool
+    !agent_tab? && !internal? && !@crashed && @load_error.nil? && !@page.nil? && !hide_site(@committed).nil? && !@committed.starts_with?(STORE_ROOT)
+  end
+
+  # The volume the user asked for: the one heard, or for a page that has another only after a reload the one it has then.
+  pub def asked_volume : Int32
+    return heard_volume unless @volume_stop.reload?
+    site = page_site
+    (site ? @volumes[site]? : nil) || @volume
+  end
+
+  # The user asked for another volume that the page does not have yet.
+  pub def volume_asked : Nil
+    changed(TabField::Volume)
+  end
+
+  # Whether the tab can have a volume: a page of the web or a file, not goodnet's own and no agent's.
+  pub def volumed? : Bool
+    !agent_tab? && !internal? && !page_site.nil?
+  end
+
+  # volume_site of the page shown, worked out once for each address: a strip asks all its tabs as one of them comes or goes.
+  def page_site : String?
+    unless @site_of == @committed
+      @site_of = @committed
+      @site = volume_site(@committed)
+    end
+    @site
+  end
+
+  @site_of : String = ""
+  @site : String? = nil
+
+  # Whether its place of the strip has a speaker for it: it plays, is muted, or is turned down to nothing.
+  pub def speaker? : Bool
+    @audible || !@muted.nil? || heard_volume == 0
+  end
+
+  # The half of its pair that the one speaker of the two is for: the one that is heard, and of two that are the one used last.
+  # Its own for a tab that stands alone.
+  pub def speaker_half : Tab
+    p = @pair
+    return self if p.nil?
+    two = [p.front, p.other(p.front)]
+    two.find { |t| t.audible && t.muted.nil? } || two.find { |t| t.speaker? } || p.front
+  end
+
+  # Sets the icon, which belongs to the page of origin; nil removes it.
+  pub def set_favicon(img : Image?, origin : String = "") : Nil
+    return if img.nil? && @favicon.nil?
+    @favicon = img
+    @favicon_origin = img ? origin : ""
+    changed(TabField::Favicon)
+  end
+
+  pub def opened_by=(a : AgentTag?) : Nil
+    return if a == @opened_by
+    @opened_by = a
+    seen_by_agent
+    changed(TabField::Agent)
+  end
+
+  pub def shared_with=(a : AgentTag?) : Nil
+    return if a == @shared_with
+    @shared_with = a
+    seen_by_agent
+    changed(TabField::Agent)
+  end
+
+  # From when an agent can see the tab until none can, goodnet keeps what its password fields hold, and its next documents
+  # get the script that tells it.
+  def seen_by_agent : Nil
+    seen = agent_tab? || !@shared_with.nil?
+    if seen
+      @secrets ||= Secrets.new
+    else
+      @secrets = nil
+    end
+    if p = @page
+      p.watched = seen
+    end
+  end
+
+  # Whether the tab belongs to an agent session or was shared with it.
+  pub def agent_visible?(session : Int32) : Bool
+    return false if @private || internal?
+    opened_by?(session) || shared_with?(session)
+  end
+
+  # Whether the tab shows, is going to, or has committed a goodnet:// page. An internal tab is
+  # never an agent's and is never shared with one. The committed address counts too: a tab whose
+  # address was changed while its page is goodnet:// is still one.
+  pub def internal? : Bool
+    @url.downcase.starts_with?("goodnet:") || @committed.downcase.starts_with?("goodnet:")
+  end
+
+  # Whether the session opened the tab.
+  pub def opened_by?(session : Int32) : Bool
+    o = @opened_by
+    o.nil? ? false : o.session == session
+  end
+
+  # Whether the tab is shared with the session.
+  pub def shared_with?(session : Int32) : Bool
+    s = @shared_with
+    s.nil? ? false : s.session == session
+  end
+
+  # Whether an agent opened the tab (whichever one).
+  pub def agent_tab? : Bool
+    !@opened_by.nil?
+  end
+
+  # "Opened by <agent>" or "Shared with <agent>", the strip's tooltip and part of the spoken
+  # name; "" for a tab no agent has to do with.
+  pub def agent_note : String
+    if o = @opened_by
+      return "Opened by #{o.name}"
+    end
+    if s = @shared_with
+      return "Shared with #{s.name}"
+    end
+    ""
+  end
+
+  pub def pinned=(on : Bool) : Nil
+    return if on == @pinned
+    @pinned = on
+    changed(TabField::Pinned)
+  end
+
+  pub def attention=(on : Bool) : Nil
+    return if on == @attention
+    @attention = on
+    changed(TabField::Attention)
+  end
+
+  # A dialog of the page waits for its answer.
+  pub def add_dialog(d : PageDialog) : Nil
+    @dialogs << d
+    changed(TabField::Dialogs)
+  end
+
+  # The dialog was answered, or its page left it behind.
+  pub def remove_dialog(d : PageDialog) : Nil
+    return unless @dialogs.delete(d)
+    changed(TabField::Dialogs)
+  end
+
+  # A permission request of the page waits for its card, oldest first.
+  pub def add_permission(p : PagePermission) : Nil
+    @permissions << p
+    changed(TabField::Permissions)
+  end
+
+  # The requests of one card were answered: they go at once, with one change for the card to see.
+  pub def remove_permissions(group : Array(PagePermission)) : Nil
+    gone = false
+    group.each do |p|
+      gone = true if @permissions.delete(p)
+    end
+    changed(TabField::Permissions) if gone
+  end
+
+  # The request of this id is over with no answer: its frame is gone.
+  pub def drop_permission(id : Int32) : Nil
+    remove_permissions(@permissions.select { |p| p.id == id })
+  end
+
+  # The page navigated, stopped working or closed: its requests are answered by the engine, and forgotten here.
+  pub def clear_permissions : Nil
+    return if @permissions.empty?
+    @permissions.clear
+    changed(TabField::Permissions)
+  end
+
+  # A dialog of an agent's page waits for the agent.
+  pub def hold(d : PageDialog) : Nil
+    @held << d
+  end
+
+  # The agent answered the dialog, or its page left it behind.
+  pub def release(d : PageDialog) : Nil
+    @held.delete(d)
+  end
+
+  pub def asleep=(on : Bool) : Nil
+    return if on == @asleep
+    @asleep = on
+    changed(TabField::Asleep)
+  end
+
+  pub def crashed=(on : Bool) : Nil
+    return if on == @crashed
+    @crashed = on
+    changed(TabField::Crashed)
+  end
+
+  # Told each time more of it is known.
+  pub def load_error=(e : LoadError?) : Nil
+    return if e.nil? && @load_error.nil?
+    @load_error = e
+    changed(TabField::LoadError)
+  end
+
+  # The card of the origin's request for this kind was dismissed: counted for the tab.
+  pub def note_dismissed(origin : String, kind : Int32) : Nil
+    key = "#{card_of(kind)} #{origin}"
+    @dismissed[key] = (@dismissed[key]? || 0) + 1
+  end
+
+  # The origin may not ask for this kind again in this tab until the user comes to the page anew.
+  pub def note_refused(origin : String, kind : Int32) : Nil
+    @dismissed["#{card_of(kind)} #{origin}"] = DISMISS_MAX
+  end
+
+  # Whether the origin was dismissed too often to ask for this kind again (see DISMISS_MAX).
+  pub def nagged?(origin : String, kind : Int32) : Bool
+    (@dismissed["#{card_of(kind)} #{origin}"]? || 0) >= DISMISS_MAX
+  end
+
+  # The user came to the page again: it may ask as if for the first time.
+  pub def forget_dismissed : Nil
+    @dismissed.clear
+  end
+
+  # Remembers a blocked window; past BLOCKED_CAP the oldest goes. The update is told by
+  # tell_blocked, so a page blocked in a loop sends few.
+  pub def add_blocked(url : String, reason : BlockReason, origin : String? = nil) : Nil
+    @blocked << BlockedWindow.new(url, reason, origin)
+    @blocked.shift if @blocked.size > BLOCKED_CAP
+    @blocked_untold = true
+  end
+
+  # The origin the latest blocked window is held against: the popup window's that asked
+  # for it, else the tab's own page's.
+  pub def blocked_origin : String
+    if b = @blocked.last?
+      if o = b.origin
+        return o
+      end
+    end
+    origin_of(@committed)
+  end
+
+  # Forgets the blocked windows, with a Blocked update at once if there were any.
+  pub def clear_blocked : Nil
+    return if @blocked.empty?
+    @blocked.clear
+    @blocked_untold = false
+    changed(TabField::Blocked)
+  end
+
+  # One Blocked update for the windows blocked since the last; none if there are none.
+  pub def tell_blocked : Nil
+    return unless @blocked_untold
+    @blocked_untold = false
+    changed(TabField::Blocked)
+  end
+
+  pub def status : String
+    @loading ? "loading" : "complete"
+  end
+
+  # The tab shows the source of the page at its address.
+  pub def source? : Bool
+    @url == @committed && source_title?(@title, @committed)
+  end
+
+  # The address that opens again what the tab shows.
+  pub def open_address : String
+    source? ? VIEW_SOURCE + @committed : @committed
+  end
+
+  # What the address box shows instead of the address: "view-source:" before it for the source of a page, and the name
+  # of an extension only while the address is one of that extension's own pages, and so is the page committed (or none
+  # is yet).
+  pub def shown_label : String?
+    return VIEW_SOURCE + display_url(@url) if source?
+    own = @extension_url
+    return nil if own.nil? || !same_extension?(own, @url)
+    return nil unless @committed.empty? || same_extension?(own, @committed)
+    @label
+  end
+
+  # What a screen reader says for the tab: the title, given or its own, or "New
+  # tab", then its sound, whether it is pinned, waiting for the user, or crashed. half: of the second of two in one place,
+  # which is pinned as the first is.
+  pub def spoken_name(title : String = @title, half : Bool = false) : String
+    s = title.empty? ? NEW_TAB_TITLE : title
+    if @muted
+      s += ", muted"
+    elsif @audible
+      s += ", playing audio"
+    end
+    s += ", volume #{percent_text(heard_volume)}" if heard_volume != VOLUME_AS_IS && (@muted || @audible || heard_volume == 0)
+    s += ", #{captures_note.downcase}" unless captures == 0
+    s += ", pinned" if @pinned && !half
+    s += ", needs attention" if @attention
+    s += ", stopped working" if @crashed
+    s += ", unloaded" if @asleep
+    note = agent_note
+    s += ", #{note}" unless note.empty?
+    s
+  end
+
+  def changed(f : TabField) : Nil
+    if fn = @on_change
+      fn.call(self, f)
+    end
+  end
+end

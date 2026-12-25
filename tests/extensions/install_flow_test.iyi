@@ -1,0 +1,206 @@
+# The install flow up to the verified package (src/extensions/install_flow, on the scripted download):
+# a new package is verified and held, and nothing is written; the same or a newer installed version is
+# reported as Installed and nothing changes; a package that fails verification, a redirect to another
+# host, and a stopped download each give their one line and leave the extensions folder as it was; a
+# second start while one runs is refused. No socket is opened. Prints `install flow ok` and exits 0,
+# or the reason and 1.
+
+module tests/extensions/install_flow_test
+
+import std/dir::{Dir}
+import std/random::{Random}
+import std/time::{Time}
+import src/extensions/files::{ExtFiles}
+import src/extensions/index::{ExtRecord}
+import src/extensions/store::{ExtensionStore}
+import src/extensions/install_flow::{InstallFlow, BUSY_LINE, INSTALLED_LINE, CHECKED_LINE}
+import src/extensions/install_note::{InstallNote, InstallPhase}
+import src/extensions/download_policy::{REFUSED_LINE}
+import src/web/extension_shim::{CrxPackage}
+import src/extensions/manifest::{ManifestInfo}
+import tests/support/crx_fixture::{key_spki, id_of, use_publisher, build, flipped}
+import tests/support/zip_writer::{zip_part, zip_of, ZipPart}
+import tests/support/fetch_seams::{reset_fetch, answer_redirect, answer_body, answer_filled, cancel_after}
+
+RUNTIME = "159.0.4402.55"
+HOST = "https://clients2.googleusercontent.com/crx/blobs/tok/pkg.crx"
+STOPPED_LINE = "The download was stopped."
+CHANGED_LINE = "The file was changed after it was signed."
+
+def fail(why : String) : NoReturn
+  puts "install flow FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def manifest_text(version : String) : String
+  "{\"manifest_version\":3,\"name\":\"Flow\",\"version\":\"#{version}\",\"key\":\"not-the-key\",\"permissions\":[\"storage\"],\"host_permissions\":[\"https://example.test/*\"]}"
+end
+
+# A package of the given version, signed by test developer key 0 and test publisher key 1.
+def package_of(version : String) : String
+  parts = [zip_part("manifest.json", manifest_text(version)), zip_part("background.js", "console.log(1)")]
+  build(zip_of(parts), 0, 1)
+end
+
+# What the extensions folder holds: its entries, the packages, and the staging folder, in one line.
+def snapshot(root : String) : String
+  names = Dir.children(root).sorted
+  [names.join(","), Dir.children(root + "\\packages").sorted.join(","), Dir.children(root + "\\staging").sorted.join(",")].join("|")
+end
+
+def fresh_store(base : String) : ExtensionStore
+  ExtensionStore.new(base + "\\" + Random.hex(6) + "\\extensions")
+end
+
+# Runs the message loop's steps the flow asked for until the install is over, within 15 s.
+def drive(flow : InstallFlow, queue : Array(Proc(Nil))) : Nil
+  started = Time.utc.to_unix_ms
+  while flow.busy?
+    fail("the install still runs after 15 s") if Time.utc.to_unix_ms - started > 15000_i64
+    batch = queue.dup
+    queue.clear
+    batch.each { |f| f.call }
+    sleep(5) if batch.empty?
+  end
+  nil
+end
+
+# One install of package for id into store, from a fresh flow: the notes it reported, and the flow.
+def run_install(store : ExtensionStore, id : String, notes : Array(InstallNote), queue : Array(Proc(Nil))) : InstallFlow
+  flow = InstallFlow.new(->(ms : Int32, fn : Proc(Nil)) { queue << fn; nil })
+  report = ->(n : InstallNote) { notes << n; nil }
+  line = flow.start(store, id, RUNTIME, report)
+  expect(line.nil?, "the install did not start: #{line}")
+  drive(flow, queue)
+  flow
+end
+
+def main : Int32
+  expect(use_publisher(1), "the test publisher key 1 is not made")
+  id = id_of(key_spki(0, 0))
+  base = Dir.tempdir + "\\goodnet-test-flow-" + Random.hex(6)
+  Dir.mkdir_p(base)
+  queue = [] of Proc(Nil)
+
+  # A new package: downloaded, verified and held; nothing is written.
+  store = fresh_store(base)
+  before = snapshot(store.root)
+  reset_fetch
+  answer_redirect(HOST)
+  answer_body(package_of("1.0.0"))
+  notes = [] of InstallNote
+  flow = run_install(store, id, notes, queue)
+  expect(notes.size >= 2 && notes[0].phase == InstallPhase::Downloading, "the first step is not Downloading")
+  expect(notes.last.phase == InstallPhase::Checked && notes.last.text == CHECKED_LINE, "the last step is #{notes.last.text}")
+  held = flow.held
+  expect(!held.nil? && held.as(CrxPackage).id == id, "the verified package is not held")
+  expect(snapshot(store.root) == before, "a new package wrote to the extensions folder")
+  expect(store.list.size == 0, "a new package was installed")
+
+  # The permission card's name comes from the package's _locales, never the raw __MSG_ key.
+  store = fresh_store(base)
+  reset_fetch
+  answer_redirect(HOST)
+  named = "{\"manifest_version\":3,\"name\":\"__MSG_extName__\",\"version\":\"1.0.0\",\"key\":\"not-the-key\",\"default_locale\":\"en\",\"permissions\":[\"storage\"]}"
+  answer_body(build(zip_of([zip_part("manifest.json", named), zip_part("_locales/en/messages.json", "{\"extName\":{\"message\":\"SBlock YouTube\"}}")]), 0, 1))
+  notes = [] of InstallNote
+  flow = run_install(store, id, notes, queue)
+  card = flow.package_manifest(flow.held.as(CrxPackage), store)
+  expect(!card.nil? && card.as(ManifestInfo).name == "SBlock YouTube", "the card names it #{card.nil? ? "nothing" : card.as(ManifestInfo).name}")
+
+  # The same version installed: Installed, nothing held, nothing changes.
+  store = fresh_store(base)
+  expect(store.install_bytes(package_of("1.0.0"), id).is_a?(ExtRecord), "the first install is refused")
+  before = snapshot(store.root)
+  reset_fetch
+  answer_redirect(HOST)
+  answer_body(package_of("1.0.0"))
+  notes = [] of InstallNote
+  flow = run_install(store, id, notes, queue)
+  expect(notes.last.phase == InstallPhase::Installed && notes.last.text == INSTALLED_LINE, "the same version is #{notes.last.text}")
+  expect(flow.held.nil?, "the same version is held")
+  expect(snapshot(store.root) == before, "the same version changed the folder")
+
+  # A newer version installed than the package: Installed too.
+  store = fresh_store(base)
+  expect(store.install_bytes(package_of("2.0.0"), id).is_a?(ExtRecord), "the 2.0.0 install is refused")
+  before = snapshot(store.root)
+  reset_fetch
+  answer_redirect(HOST)
+  answer_body(package_of("1.0.0"))
+  notes = [] of InstallNote
+  flow = run_install(store, id, notes, queue)
+  expect(notes.last.phase == InstallPhase::Installed, "an older package is #{notes.last.text}")
+  expect(flow.held.nil? && snapshot(store.root) == before, "an older package changed something")
+
+  # A newer package than the installed one: it is verified and held.
+  store = fresh_store(base)
+  expect(store.install_bytes(package_of("1.0.0"), id).is_a?(ExtRecord), "the 1.0.0 install is refused")
+  reset_fetch
+  answer_redirect(HOST)
+  answer_body(package_of("2.0.0"))
+  notes = [] of InstallNote
+  flow = run_install(store, id, notes, queue)
+  expect(notes.last.phase == InstallPhase::Checked && !flow.held.nil?, "a newer package is #{notes.last.text}")
+
+  # A package whose bytes were changed: refused with the line, nothing written.
+  store = fresh_store(base)
+  before = snapshot(store.root)
+  pkg = package_of("1.0.0")
+  bad = flipped(pkg, pkg.bytesize - 20, 1_u8)
+  reset_fetch
+  answer_redirect(HOST)
+  answer_body(bad)
+  notes = [] of InstallNote
+  flow = run_install(store, id, notes, queue)
+  expect(notes.last.phase == InstallPhase::Failed && notes.last.text == CHANGED_LINE, "a changed package says #{notes.last.text}")
+  expect(flow.held.nil? && snapshot(store.root) == before, "a changed package left something behind")
+
+  # A redirect to another host: refused, nothing asked for past it.
+  store = fresh_store(base)
+  before = snapshot(store.root)
+  reset_fetch
+  answer_redirect("https://evil.test/a.crx")
+  answer_body(package_of("1.0.0"))
+  notes = [] of InstallNote
+  flow = run_install(store, id, notes, queue)
+  expect(notes.last.phase == InstallPhase::Failed && notes.last.text == REFUSED_LINE, "a refused host says #{notes.last.text}")
+  expect(snapshot(store.root) == before, "a refused download left something behind")
+
+  # A download stopped half way: its line, and no partial file.
+  store = fresh_store(base)
+  before = snapshot(store.root)
+  reset_fetch
+  answer_redirect(HOST)
+  answer_filled(1048576_u64, 66_u8)
+  cancel_after(524288_i64)
+  notes = [] of InstallNote
+  flow = run_install(store, id, notes, queue)
+  cancel_after(-1_i64)
+  expect(notes.last.phase == InstallPhase::Failed && notes.last.text == STOPPED_LINE, "a stopped download says #{notes.last.text}")
+  expect(snapshot(store.root) == before, "a stopped download left a file")
+
+  # A second start while one runs is refused, and the first still finishes.
+  store = fresh_store(base)
+  reset_fetch
+  answer_redirect(HOST)
+  answer_body(package_of("1.0.0"))
+  notes = [] of InstallNote
+  first = InstallFlow.new(->(ms : Int32, fn : Proc(Nil)) { queue << fn; nil })
+  report = ->(n : InstallNote) { notes << n; nil }
+  expect(first.start(store, id, RUNTIME, report).nil?, "the first start is refused")
+  again = first.start(store, id, RUNTIME, report)
+  expect(!again.nil? && again.as(String) == BUSY_LINE, "a second start is not refused")
+  drive(first, queue)
+  expect(notes.last.phase == InstallPhase::Checked, "the first install did not finish: #{notes.last.text}")
+
+  ExtFiles.remove_tree(base)
+  puts "install flow ok"
+  0
+end
+
+exit main

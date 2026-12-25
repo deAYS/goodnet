@@ -1,0 +1,156 @@
+# One goodnet per user: the first start takes the mutex, a second start in the same
+# process finds the message-only window and hands the address over with a real
+# WM_COPYDATA. The receiver takes a message only from a sender window of the program's
+# own class in a process running the trusted executable, and only with the right first
+# word, version, size, UTF-8 and address; the rest never reach the handler. A mutex with
+# no window ends in Unreachable after the wait, and becomes Handed when the window
+# appears in time. After stop a new start is first again. The test sends to its own
+# window and never to the user's goodnet (names carry a suffix). Prints
+# `single instance ok` and exits 0, or the reason and 1.
+
+@[Unsafe("makes a window of another class to check the receiver's refusal")]
+module tests/app/single_instance_test
+
+import std/process::{Process}
+import std/time::{Time}
+import github.com/tuntii/kilim/kilim/win_window::{WinApp}
+import github.com/tuntii/kilim/kilim/win32::{wide}
+import src/app/launch::{Forward, LaunchRequest, MAGIC, FLAG_FRONT, MESSAGE_CAP, encode}
+import src/app/single_instance::{SingleInstance, Outcome}
+
+@[Link("user32")]
+lib LibShell
+  fun GetShellWindow : Void*
+end
+
+def fail(why : String) : NoReturn
+  puts "single instance FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def pump(times : Int32 = 4) : Nil
+  times.times do
+    WinApp.step
+    sleep(5)
+  end
+end
+
+def main : Int32
+  suffix = "t#{Process.pid}"
+  req = LaunchRequest.new("https://a.test/one")
+
+  first = SingleInstance.new(suffix)
+  expect(first.begin(req, false, 100) == Outcome::First, "the first start was not first")
+
+  # The mutex is held and nobody serves yet.
+  second = SingleInstance.new(suffix)
+  t0 = Time.monotonic
+  expect(second.begin(req, false, 150) == Outcome::Unreachable, "a start with no window to reach was not Unreachable")
+  spent = (Time.monotonic - t0).total_milliseconds
+  expect(spent >= 140.0 && spent < 700.0, "the wait took #{spent.round(0)} ms for 150")
+
+  got = [] of Forward
+  drops = 0
+  expect(first.serve(-> { drops += 1; nil }) { |f| got << f; nil }, "the window could not be made")
+  expect(second.begin(req, false, 1000) == Outcome::Handed, "a second start was not handed over")
+  expect(got.empty?, "the handler ran inside the message")
+  pump
+  expect(got.size == 1 && got[0].text == "https://a.test/one" && !got[0].may_front, "the handler got #{got.map { |f| f.text.inspect }.join(",")}")
+  second.begin(LaunchRequest.new(nil), true, 1000)
+  pump
+  expect(got.size == 2 && got[1].text.nil?, "an empty request was not handed over")
+  puts "handed over: the url reached the handler after the message returned"
+
+  # The flag comes through the first word.
+  word, bytes = encode("https://a.test/front", true)
+  expect(second.send_raw(word, bytes) == 1_i64, "a good message was refused")
+  pump
+  expect(got.size == 3 && got[2].may_front && got[2].text == "https://a.test/front", "the front flag did not arrive")
+
+  # What must never reach the handler.
+  before = got.size
+  _, good = encode("https://a.test/x", false)
+  expect(second.send_raw(0x474E0000_u64, good) == 0_i64, "a wrong first word was taken")
+  expect(second.send_raw(0x474E0002_u64, good) == 0_i64, "version 2 was taken")
+  expect(second.send_raw(MAGIC, Array(UInt8).new(MESSAGE_CAP + 1, 65_u8)) == 0_i64, "4097 bytes were taken")
+  expect(second.send_raw(MAGIC, [0x68_u8, 0xFF_u8]) == 0_i64, "invalid UTF-8 was taken")
+  expect(second.send_raw(MAGIC, "javascript:alert(1)".bytes) == 0_i64, "javascript: was taken")
+  expect(second.send_raw(MAGIC, "https://a.test/\u0000".bytes) == 0_i64, "a NUL was taken")
+  pump
+  expect(got.size == before, "a refused message reached the handler")
+  puts "refused: first word, version, size, UTF-8, scheme, NUL"
+
+  # The sender is checked: a window of another class, none, another program's window.
+  shell = LibShell.GetShellWindow.address
+  expect(second.send_raw(MAGIC, good, shell) == 0_i64, "a message from the shell's window was taken")
+  expect(second.send_raw(MAGIC, good, 0_u64) == 0_i64, "a message from no window was taken")
+  expect(second.send_raw(MAGIC, good, 0x1234_u64) == 0_i64, "a message from a made-up window was taken")
+  puts "sender: other class, no window and made-up window refused"
+
+  # Five good messages in ten seconds count, the three taken above among them; the rest are
+  # dropped, and the handler is told once that some were.
+  8.times { second.send_raw(MAGIC, good) }
+  pump
+  expect(got.size == 5, "#{got.size} good messages were taken, want 5 in all")
+  expect(drops == 1, "the drop notice came #{drops} times, want once")
+  puts "rate: 5 in all, the rest dropped with one notice"
+
+  first.stop
+  after = got.size
+
+  # A trusted path that is not the sender's executable refuses an otherwise good message.
+  other = SingleInstance.new(suffix + "p")
+  other.trusted_path = "C:\\not\\goodnet.exe"
+  expect(other.begin(req, false, 100) == Outcome::First, "the other instance was not first")
+  other.serve { |f| got << f; nil }
+  expect(other.send_raw(MAGIC, good) == 0_i64, "a message from another executable was taken")
+  pump
+  expect(got.size == after, "a message from a refused sender reached a handler")
+  # A second start that meets it is told it was refused, at once.
+  visitor = SingleInstance.new(suffix + "p")
+  t2 = Time.monotonic
+  expect(visitor.begin(req, false, 3000) == Outcome::Refused, "a refused start was not Refused")
+  expect((Time.monotonic - t2).total_milliseconds < 1500.0, "a refused start waited")
+  other.stop
+  puts "sender: another executable refused"
+
+  # A mutex with no window: Unreachable after the wait, Handed when the window comes in time.
+  held = SingleInstance.new(suffix + "w")
+  expect(held.begin(req, false, 100) == Outcome::First, "the waiting instance was not first")
+  late = SingleInstance.new(suffix + "w")
+  t1 = Time.monotonic
+  r = late.forward(Forward.new("https://a.test/late"), 200)
+  spent = (Time.monotonic - t1).total_milliseconds
+  expect(r == Outcome::Unreachable && spent >= 190.0 && spent < 600.0, "forward to nothing: #{r} after #{spent.round(0)} ms")
+  late_got = [] of Forward
+  served = false
+  start = Time.monotonic
+  late.waiter = ->(ms : Int32) do
+    sleep(ms)
+    if !served && (Time.monotonic - start).total_milliseconds >= 100.0
+      served = true
+      held.serve { |f| late_got << f; nil }
+    end
+    nil
+  end
+  expect(late.forward(Forward.new("https://a.test/late"), 2000) == Outcome::Handed, "forward did not reach a window made 100 ms into the wait")
+  pump
+  expect(late_got.size == 1 && late_got[0].text == "https://a.test/late", "the late window's handler did not get the address")
+  held.stop
+  puts "wait: Unreachable at the limit, Handed when the window came in time"
+
+  # After stop and the handle closed, a new start is first.
+  again = SingleInstance.new(suffix)
+  expect(again.begin(req, false, 100) == Outcome::First, "a start after stop was not first")
+  again.stop
+  puts "stop: the next start is first"
+
+  puts "single instance ok"
+  0
+end
+
+exit main

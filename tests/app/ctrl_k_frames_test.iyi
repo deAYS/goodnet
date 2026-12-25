@@ -1,0 +1,290 @@
+# The key script's secrets and what a page can do to it, in a real window with local pages
+# (https://gn.test/ and https://gn2.test/, no network, no real input):
+# - a parent page that poisons its fresh child frames (about:blank, one made with srcdoc, one
+#   written with document.open, one that loads a page of its own site, one that has its
+#   srcdoc set first) the moment each exists; the shim's script was there before that first
+#   line (chrome.webview is gone from the window), and the parent wraps bind, call, apply, Reflect.apply,
+#   toLowerCase, setTimeout, addEventListener. A press in each
+#   child gives the right letter, and no function the page put there was ever called with
+#   anything of the shim's (no "goodnet" text, so no nonce): nothing to capture or replay;
+# - no window of the page has a way to send a letter it made up, and a key letter that carries
+#   the nonce of the click and device scripts is refused: the key script
+#   has its own, and the press ends at the deadline;
+# - the same poison put on the top page after it loaded changes nothing: the letter is right;
+# - a script-made keydown (isTrusted false) is ignored, whatever it says;
+# - a frame inside a frame (same site, and another site between) answers for its page;
+# - a frame removed while a press waits, and one that goes right after it handled the key,
+#   open the bar at most once and leave the next press working;
+# - the cost of the script: a local page's load time with it and without it, 20 loads each.
+# Prints `ctrl_k_frames ok` and exits 0, or the reason and 1.
+
+module tests/app/ctrl_k_frames_test
+
+import src/app/browser_window::{BrowserWindow}
+import src/app/native::{tick_ms}
+import src/tabs/tab::{Tab}
+import src/web/web_view::{WebView}
+import tests/support/key_rig::{Seen, watch, bar_open?, shut, press, go, focus_page, js, letter_of}
+import tests/support/private_rig::{Rig}
+import tests/support/record_rig::{HOST, Folders, make_app, arrived}
+import tests/support/view_seams::{test_key}
+
+HOST2 = "https://gn2.test/"
+
+def expect(ok : Bool, what : String) : Nil
+  Rig.expect(ok, what)
+end
+
+# Wrappers the parent page puts on a child window's functions: each notes how often it ran and,
+# when it is handed anything with "goodnet" in it (its arguments or its this), what it saw.
+POISON = "const RA = Reflect.apply; window.leak = []; window.calls = 0; window.kinds = 0; window.ran = [];" \
+  "const bad = v => { try { return String(v).indexOf('goodnet') >= 0 } catch (e) { return false } };" \
+  "function wrap(owner, name, label) { const orig = owner[name]; if (typeof orig !== 'function') return;" \
+  " const f = function (...a) { window.calls++; try { if (bad(this) || a.some(bad)) window.leak.push(label + ':' + String(a)) } catch (e) {} return RA(orig, this, a) };" \
+  " try { owner[name] = f; window.kinds++ } catch (e) {} }" \
+  "function poison(cw) { try { window.ran.push(!(cw.chrome && cw.chrome.webview));" \
+  " const F = cw.Function.prototype, R = cw.Reflect, S = cw.String.prototype, A = cw.Array.prototype;" \
+  " wrap(F, 'bind', 'bind'); wrap(F, 'call', 'call'); wrap(F, 'apply', 'apply'); wrap(R, 'apply', 'Reflect.apply'); wrap(R, 'construct', 'construct');" \
+  " wrap(S, 'toLowerCase', 'toLowerCase'); wrap(S, 'concat', 'concat'); wrap(A, 'concat', 'Array.concat'); wrap(A, 'join', 'join'); wrap(A, 'push', 'push');" \
+  " wrap(cw, 'setTimeout', 'setTimeout'); wrap(cw, 'addEventListener', 'addEventListener'); wrap(cw.Object, 'defineProperty', 'defineProperty');" \
+  " for (const k of ['ctrlKey', 'shiftKey', 'altKey', 'metaKey', 'repeat', 'key']) { try { cw.Object.defineProperty(cw.KeyboardEvent.prototype, k, { get() { window.calls++; return k === 'key' ? 'x' : false }, configurable: true }) } catch (e) {} }" \
+  " try { cw.Object.defineProperty(cw.Event.prototype, 'defaultPrevented', { get() { window.calls++; return true }, configurable: true }) } catch (e) {}" \
+  " return true } catch (e) { window.err = String(e); return false } }"
+
+def make_pages(f : Folders) : Nil
+  f.page("plain.html", "<!doctype html><title>plain</title><body><input id=i>")
+  f.page("cost.html", "<!doctype html><title>cost</title><body><p>a page</p>")
+  f.page("inner-plain.html", "<!doctype html><title>inner</title><body><input id=i>")
+  f.page("inner-prevent.html", "<!doctype html><title>inner</title><body><input id=i><script>document.addEventListener('keydown',e=>{if(e.ctrlKey&&e.key==='k')e.preventDefault()})</script>")
+  f.page("inner-gone.html", "<!doctype html><title>inner</title><body><input id=i><script>document.addEventListener('keydown',e=>{if(e.ctrlKey&&e.key==='k'){e.preventDefault();parent.postMessage('gone','*')}})</script>")
+  # The poisoned children: the parent's script runs the moment each child exists.
+  f.page("poison-parent.html", "<!doctype html><title>poison</title><body><input id=i><script>#{POISON}\n" \
+    "const made = {};" \
+    "const blank = document.createElement('iframe'); document.body.appendChild(blank); made.blank = poison(blank.contentWindow);" \
+    "const sd = document.createElement('iframe'); document.body.appendChild(sd); made.sd = poison(sd.contentWindow); sd.srcdoc = '<!doctype html><title>s</title><body><input>';" \
+    "const wr = document.createElement('iframe'); document.body.appendChild(wr); made.wr = poison(wr.contentWindow); wr.contentWindow.document.open(); wr.contentWindow.document.write('<!doctype html><body><input>'); wr.contentWindow.document.close();" \
+    "const first = document.createElement('iframe'); first.srcdoc = '<!doctype html><title>d</title><body><input>'; document.body.appendChild(first); made.first = poison(first.contentWindow);" \
+    "const own = document.createElement('iframe'); own.src = 'inner-plain.html'; document.body.appendChild(own); made.own = poison(own.contentWindow);" \
+    "window.made = made; window.kids = [blank, sd, wr, first, own];</script>")
+  # Frames in frames: the same site all through, and another site between.
+  f.page("nest-same-outer.html", "<!doctype html><title>outer</title><body><iframe id=f src='nest-same-mid.html'></iframe>")
+  f.page("nest-same-mid.html", "<!doctype html><title>mid</title><body><iframe id=f src='inner-plain.html'></iframe>")
+  f.page("nest-far-outer.html", "<!doctype html><title>outer</title><body><iframe id=f src='#{HOST2}nest-far-mid.html'></iframe>")
+  f.page("nest-far-mid.html", "<!doctype html><title>mid</title><body><iframe id=f src='#{HOST}inner-plain.html'></iframe><script>onmessage=e=>{if(e.data==='focus')f.contentWindow.focus()}</script>")
+  f.page("nest-far-prevent-outer.html", "<!doctype html><title>outer</title><body><iframe id=f src='#{HOST2}nest-far-prevent-mid.html'></iframe>")
+  f.page("nest-far-prevent-mid.html", "<!doctype html><title>mid</title><body><iframe id=f src='#{HOST}inner-prevent.html'></iframe><script>onmessage=e=>{if(e.data==='focus')f.contentWindow.focus()}</script>")
+  f.page("gone.html", "<!doctype html><title>gone</title><body><input id=i><iframe id=f src='#{HOST2}inner-plain.html'></iframe><script>onmessage=e=>{if(e.data==='gone')f.remove()}</script>")
+  f.page("gone-handler.html", "<!doctype html><title>gone</title><body><input id=i><iframe id=f src='#{HOST2}inner-gone.html'></iframe><script>onmessage=e=>{if(e.data==='gone')f.remove()}</script>")
+end
+
+# One press with the key sent to wherever the focus is (the page, or a frame the test focused),
+# waited for until a letter came or the deadline's bar opened; the bar is shut. The letter, or
+# a space when none came.
+def press_once(bw : BrowserWindow, t : Tab, seen : Seen, what : String) : Char
+  n = seen.letters.size
+  press(Rig.page_of(t))
+  start = tick_ms
+  Rig.pump(bw, "#{what}: a letter or the bar", 5000) { seen.letters.size > n || bar_open?(bw) || tick_ms - start > 1500 }
+  Rig.settle(bw, 250)
+  l = seen.letters.size > n ? seen.letters[n] : ' '
+  shut(bw) if bar_open?(bw)
+  Rig.settle(bw, 100)
+  expect(seen.letters.size <= n + 1, "#{what}: #{seen.letters.size - n} letters for one press")
+  l
+end
+
+# A press waited for with no key sent (the shim sees it, the page does not): ends at the deadline.
+def lone_press(bw : BrowserWindow, t : Tab, seen : Seen) : Nil
+  n = seen.presses.size
+  press(Rig.page_of(t), 0, false)
+  Rig.pump(bw, "the press to reach the window", 3000) { seen.presses.size == n + 1 }
+end
+
+# The deadline opens the bar once, and nothing else came in.
+def ends_at_deadline(bw : BrowserWindow, seen : Seen, what : String) : Nil
+  Rig.pump(bw, "#{what}: the deadline's bar", 3000) { bar_open?(bw) }
+  Rig.settle(bw, 300)
+  expect(bar_open?(bw), "#{what}: the bar closed again")
+  expect(seen.letters.empty?, "#{what}: a letter was taken: #{seen.letters}")
+  shut(bw)
+  Rig.settle(bw, 200)
+  expect(!bar_open?(bw), "#{what}: the bar opened a second time")
+end
+
+def leaks(bw : BrowserWindow, t : Tab) : String
+  js(bw, t, "JSON.stringify(window.leak)")
+end
+
+def median(list : Array(Float64)) : Float64
+  s = list.sorted
+  s[s.size // 2]
+end
+
+def load_ms(bw : BrowserWindow, t : Tab, name : String, n : Int32) : Float64
+  url = "#{HOST}#{name}?n=#{n}"
+  Rig.page_of(t).run_script("location.href = '#{url}'") { |_r| nil }
+  arrived(bw, t, url, "the load #{n}")
+  Rig.settle(bw, 20)
+  js(bw, t, "performance.getEntriesByType('navigation')[0].duration").to_f
+end
+
+def main : Int32
+  Rig.name = "ctrl_k_frames"
+  f = Folders.new("ctrl-k-frames")
+  make_pages(f)
+  app = make_app(f)
+  WebView.map_host("gn2.test", f.pages)
+  bw = app.open(HOST + "poison-parent.html")
+  t = bw.active_tab
+  Rig.pump(bw, "the first page", 30000) { !t.page.nil? && t.committed == HOST + "poison-parent.html" && !t.loading && t.last_nav_ok == true }
+  seen = Seen.new
+  watch(bw, t, seen)
+  v = Rig.page_of(t)
+  focus_page(bw, t)
+  Rig.settle(bw, 600)
+
+  # The children were made and poisoned before any script of theirs ran, and the wrappers work.
+  ran = js(bw, t, "JSON.stringify(window.ran)")
+  expect(ran == "\"[true,true,true,true,true]\"", "every fresh child had the shim's script before the parent's first line: #{ran}")
+  made = js(bw, t, "JSON.stringify(window.made)")
+  expect(made == "\"{\\\"blank\\\":true,\\\"sd\\\":true,\\\"wr\\\":true,\\\"first\\\":true,\\\"own\\\":true}\"", "a fresh child could not be poisoned: #{made}")
+  expect(js(bw, t, "window.kinds").to_i > 40, "the wrappers were not all put on: #{js(bw, t, "window.kinds")}")
+  expect(js(bw, t, "kids[0].contentWindow.eval(\"'goodnet-x'.toLowerCase(); (function(){}).bind(1); 1\")") == "1", "the control script did not run")
+  expect(leaks(bw, t) != "\"[]\"" && js(bw, t, "window.calls").to_i > 0, "the wrappers did not catch a control string: #{leaks(bw, t)}")
+  js(bw, t, "window.leak.length = 0; window.calls = 0; 1")
+  puts "five fresh children: the shim's script was there before the parent's first line; the wrappers are in and catch a control string"
+
+  # A press in each child. A child whose first, empty document was replaced (document.open,
+  # a srcdoc or a src set before it was added) is in a window that already ran the script,
+  # which the engine does not run again there: it answers U or not at all (the deadline), and
+  # nothing a page changed in that window can reach the script or its secret.
+  kids = ["blank", "srcdoc", "document.open", "own site's page", "srcdoc set first"]
+  letters = [] of Char
+  [0, 1, 2, 4, 3].each do |i|
+    # The key must reach this child (the page's own listener says so), not another one.
+    focus_page(bw, t)
+    js(bw, t, "window.got = []; (() => { const kw = kids[#{i}].contentWindow; kw.addEventListener('keydown', e => window.got.push(#{i}), true); i.focus(); kw.focus() })(); 1")
+    Rig.settle(bw, 100)
+    l = press_once(bw, t, seen, "child #{i}")
+    expect(js(bw, t, "JSON.stringify(window.got)") == "\"[#{i}]\"", "the key did not reach child #{i} alone: #{js(bw, t, "JSON.stringify(window.got)")}")
+    # On a slow machine a plain child's letter can come after the deadline; it gets two more presses.
+    tries = 0
+    while l == ' ' && i <= 1 && tries < 2
+      tries += 1
+      focus_page(bw, t)
+      js(bw, t, "(() => { const kw = kids[#{i}].contentWindow; i.focus(); kw.focus() })(); 1")
+      Rig.settle(bw, 100)
+      l = press_once(bw, t, seen, "child #{i} again")
+    end
+    letters << l
+    puts "  press in the #{kids[i]} child: #{l == ' ' ? "no letter (the deadline)" : l.to_s}"
+    expect(l == 'U' || l == ' ', "child #{i} (#{kids[i]}): the letter was #{l}")
+  end
+  expect(leaks(bw, t) == "\"[]\"", "the parent's functions were called with the shim's text: #{leaks(bw, t)}")
+  expect(letters[0] == 'U' && letters[1] == 'U', "the plain fresh children did not answer: #{letters}")
+  puts "a press in each poisoned child: no function of the parent saw anything of the shim's (#{js(bw, t, "window.calls")} calls of theirs, none with a secret)"
+
+  # A page has no way to send a letter; one with the wrong nonce is refused while a press waits.
+  js(bw, t, "document.activeElement.blur(); 1")
+  focus_page(bw, t)
+  seen.letters.clear
+  lone_press(bw, t, seen)
+  ways = js(bw, t, "[window, ...kids.map(k => k.contentWindow)].filter(w => w.chrome && w.chrome.webview).length")
+  expect(ways == "0", "#{ways} windows of the page can send to goodnet")
+  ends_at_deadline(bw, seen, "a press nothing answers")
+  puts "the page and its children cannot send a letter, and the deadline decides"
+
+  focus_page(bw, t)
+  lone_press(bw, t, seen)
+  expect(test_key(v, 3, 'U'.ord) == 0 && test_key(v, 3, 'H'.ord) == 0, "the seam did not run")
+  Rig.settle(bw, 20)
+  ends_at_deadline(bw, seen, "a letter with the other scripts' nonce")
+  puts "a key letter with the nonce of the click and device scripts: refused"
+
+  # A page that poisons after it loaded (the script took what it needs before that).
+  go(bw, t, seen, "plain.html")
+  js(bw, t, "i.focus(); 1")
+  expect(js(bw, t, POISON + "poison(window); window.kinds") != "0", "the page could not be poisoned")
+  l = letter_of(bw, t, seen, "the poisoned page")
+  expect(l == 'U', "the poisoned page gave #{l}")
+  expect(leaks(bw, t) == "\"[]\"", "the poisoned top page saw a secret: #{leaks(bw, t)}")
+  puts "Event, KeyboardEvent getters, toLowerCase and addEventListener poisoned after load: U, nothing leaked (#{js(bw, t, "window.calls")} calls of the poison)"
+
+  # A keydown the page makes itself is not the user's.
+  go(bw, t, seen, "plain.html")
+  lone_press(bw, t, seen)
+  js(bw, t, "const o = { key: 'k', ctrlKey: true, bubbles: true, cancelable: true }; document.dispatchEvent(new KeyboardEvent('keydown', o)); window.dispatchEvent(new KeyboardEvent('keydown', o)); i.dispatchEvent(new KeyboardEvent('keydown', o)); 1")
+  ends_at_deadline(bw, seen, "a script-made keydown")
+  puts "dispatchEvent of a keydown (isTrusted false): ignored, the deadline decided"
+
+  # Frames inside frames.
+  go(bw, t, seen, "nest-same-outer.html")
+  Rig.settle(bw, 500)
+  js(bw, t, "frames[0].frames[0].focus(); 1")
+  l = letter_of(bw, t, seen, "a same-site frame in a frame")
+  expect(l == 'U', "nested same-site frame: #{l}")
+  go(bw, t, seen, "nest-far-outer.html")
+  Rig.settle(bw, 600)
+  js(bw, t, "frames[0].postMessage('focus', '*'); 1")
+  Rig.settle(bw, 300)
+  l = letter_of(bw, t, seen, "a frame in another site's frame")
+  expect(l == 'U', "nested frame under another site's frame: #{l}")
+  go(bw, t, seen, "nest-far-prevent-outer.html")
+  Rig.settle(bw, 600)
+  js(bw, t, "frames[0].postMessage('focus', '*'); 1")
+  Rig.settle(bw, 300)
+  l = letter_of(bw, t, seen, "a handling frame in another site's frame")
+  expect(l == 'H', "nested frame that prevents the key: #{l}")
+  puts "a frame in a frame (same site; under another site; one that handles the key): U, U, H"
+
+  # A frame removed while a press waits.
+  go(bw, t, seen, "gone.html")
+  Rig.settle(bw, 500)
+  js(bw, t, "frames[0].focus(); 1")
+  Rig.settle(bw, 100)
+  lone_press(bw, t, seen)
+  js(bw, t, "f.remove(); 1")
+  ends_at_deadline(bw, seen, "the focused frame removed")
+  l = letter_of(bw, t, seen, "the page after its frame went")
+  expect(l == 'U', "after the frame went: #{l}")
+  puts "a focused frame removed while a press waits: the deadline opens the bar once, the next press works"
+
+  # A frame that handles the key and goes at once: a letter (H) or the deadline, never two bars.
+  go(bw, t, seen, "gone-handler.html")
+  Rig.settle(bw, 500)
+  js(bw, t, "frames[0].focus(); 1")
+  Rig.settle(bw, 100)
+  l = press_once(bw, t, seen, "a frame that handles the key and goes")
+  expect(l == 'H' || l == ' ', "the frame that went gave #{l}")
+  Rig.settle(bw, 300)
+  expect(!bar_open?(bw), "the bar opened again after the frame went")
+  puts "a frame that handles the key and goes right after: #{l == ' ' ? "no letter, the deadline's bar" : "H"}, once"
+  go(bw, t, seen, "plain.html")
+  l = letter_of(bw, t, seen, "the page after the frame that went")
+  expect(l == 'U', "after the frame that went: #{l}")
+
+  # The cost of the script: a page's load time with and without it.
+  expect(test_key(v, 4, 2) == 1, "the key script is not known to the engine")
+  with_ms = [] of Float64
+  without_ms = [] of Float64
+  load_ms(bw, t, "cost.html", 0)
+  20.times { |n| with_ms << load_ms(bw, t, "cost.html", n + 1) }
+  expect(test_key(v, 4, 0) == 0, "the key script could not be taken off")
+  load_ms(bw, t, "cost.html", 100)
+  20.times { |n| without_ms << load_ms(bw, t, "cost.html", n + 101) }
+  test_key(v, 4, 1)
+  Rig.pump(bw, "the key script back on", 5000) { test_key(v, 4, 2) == 1 }
+  a = median(with_ms)
+  b = median(without_ms)
+  puts "script cost per page: median load #{a.round(2)} ms with it, #{b.round(2)} ms without, over 20 loads each (worst #{with_ms.max.round(2)} / #{without_ms.max.round(2)})"
+  expect(a < b * 10 + 5, "the page loads #{a} ms with the script and #{b} ms without it")
+
+  app.quit
+  bw.window.after(10000) { Rig.fail("the window did not close"); nil }
+  app.run
+  Rig.remove(f.root)
+  puts "ctrl_k_frames ok"
+  0
+end
+
+exit main

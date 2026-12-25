@@ -1,0 +1,411 @@
+# What goodnet keeps about one agent page while the agent works on it: the DevTools layer of
+# its view, the names it gave the page's elements, and the console messages seen. It is made
+# when a tool first reaches the page and goes with the view.
+
+module src/agent/page_driver
+
+import std/json::{JSON, Any}
+import src/agent/access::{json_string}
+import src/agent/devtools::{DevTools, DevResult, FrameSession}
+import src/agent/page_guard::{ARM_JS}
+import src/agent/page_scripts::{HOLD_PICKERS, PICKER_SAID}
+import src/agent/page_sends::{PageSends, SendKind}
+import src/agent/program::{first_chars}
+import src/agent/refs::{RefTable, RefTarget}
+import src/app/native::{tick_ms}
+import src/tabs/tab::{Tab}
+import src/web/web_view::{WebView}
+
+# The console messages kept per page, and the longest one kept (characters).
+pub CONSOLE_KEEP = 500
+pub CONSOLE_LINE = 500
+# What more of a line is kept, so that a password that stands across the cut is found and hidden whole.
+CONSOLE_MORE = 512
+# The time a script run in a page may take (milliseconds).
+pub SCRIPT_MS = 2500
+# Events of this kind seen before are not kept again (the engine tells again what it kept when
+# the console is turned on after DevTools was idle).
+SEEN_CAP = 1000
+# How long after an action of the agent the page may show no file dialog: a page can bring one up for about 5 s after a
+# click or a key.
+pub FILES_HOLD_MS = 6000
+# A press of the user's own this soon after the hold began does not end it: what the agent does may not have come to the
+# page yet.
+pub FILES_OWN_MS = 1000
+
+# The answer of a script run in the page.
+pub class EvalResult
+  getter ok : Bool
+  getter error : String
+  getter value : Any?
+
+  def initialize(@ok : Bool, @error : String, @value : Any?)
+  end
+
+  # The value when it is a string, else "".
+  pub def text : String
+    v = @value
+    s = v ? v.as_s? : nil
+    s || ""
+  end
+
+  pub def self.of(r : DevResult) : EvalResult
+    return EvalResult.new(false, r.failure.empty? ? "the page did not answer" : r.failure, nil) unless r.ok?
+    doc = r.parse
+    h = doc ? doc.as_h? : nil
+    return EvalResult.new(false, "the page's answer could not be read", nil) unless h
+    if h["exceptionDetails"]?
+      return EvalResult.new(false, "the script in the page failed", nil)
+    end
+    res = h["result"]?
+    rh = res ? res.as_h? : nil
+    return EvalResult.new(false, "the page's answer could not be read", nil) unless rh
+    EvalResult.new(true, "", rh["value"]?)
+  end
+end
+
+pub class ConsoleLine
+  getter seq : Int32
+  getter level : String
+  getter text : String
+
+  def initialize(@seq : Int32, @level : String, @text : String)
+  end
+end
+
+pub class PageDriver
+  getter tab : Tab
+  getter view : WebView
+  getter dev : DevTools
+  getter refs : RefTable
+  @console : Array(ConsoleLine) = [] of ConsoleLine
+  @seq : Int32 = 0
+  @seen : Hash(String, Bool) = {} of String => Bool
+  # The document the names belong to.
+  @document : Int32
+  # The console is on, and tells of every document from its first script on.
+  @listening : Bool = false
+  # DevTools was just turned on (or turned on again after it was idle): the frames of other
+  # sites get their sessions a moment later, so the first tool waits for them.
+  property cold : Bool = true
+  # The file dialogs the page asked for on the agent's actions, none of which was shown.
+  getter files_refused : Int32 = 0
+  # Until when file dialogs are kept from the screen (tick_ms), and the frames' sessions they are kept back in.
+  @files_until : Int64 = 0_i64
+  @files_in : Array(String) = [] of String
+  # The engine's name of what keeps the page's own file pickers (HOLD_PICKERS); "" for none.
+  @pickers : String = ""
+  # When the agent last began to do something in the page (tick_ms).
+  @acted_at : Int64 = 0_i64
+  # What the page sends while the agent acts.
+  getter sends : PageSends
+
+  def initialize(@tab : Tab, @view : WebView)
+    @dev = DevTools.new(@view)
+    @refs = RefTable.new(@tab.documents)
+    @document = @tab.documents
+    @sends = PageSends.new(@dev, @view, @tab)
+    @sends.look = ->(done : Proc(Nil)) { arm { |_ok| done.call; nil }; nil }
+    @dev.on_idle { @cold = true; @listening = false; sends.forget; nil }
+    # The page's next document begins here: what it logs while it loads comes after this, and before any tool looks at it.
+    @dev.subscribe("Runtime.executionContextsCleared") { |session, _json| forget_console if session.empty?; nil }
+    @dev.subscribe("Runtime.consoleAPICalled") { |_session, json| console_called(json); nil }
+    @dev.subscribe("Runtime.exceptionThrown") { |_session, json| exception_thrown(json); nil }
+    @dev.subscribe("Page.fileChooserOpened") { |_session, _json| @files_refused += 1; nil }
+  end
+
+  # The page is the one this driver was made for, and still there.
+  pub def current?(page : WebView) : Bool
+    @view == page && !page.closed?
+  end
+
+  # Reads what the password fields of the page and its frames hold now, for the tab's secrets; the block runs with whether the
+  # page answered.
+  pub def arm(&done : Bool -> Nil) : Nil
+    told = [] of String
+    eval_all(ARM_JS, false, ->(_s : String, res : EvalResult) { told << res.text if res.ok; nil }) do |ok|
+      if s = @tab.secrets
+        s.take(told)
+      end
+      done.call(ok)
+      nil
+    end
+  end
+
+  # The agent is about to do something in the page: what the page sends for it with a password in it waits for the user
+  # (src/agent/page_sends). The block runs once that is so, with whether it worked.
+  pub def hold_sends(asked : Bool, form : Bool, later : Proc(Int32, Proc(Nil), Bool), ask : Proc(SendKind, Proc(Bool, Nil), Nil), &done : Bool -> Nil) : Nil
+    @acted_at = tick_ms
+    sends.hold(asked, form, later, ask) do |ok|
+      await_own_press if sends.holding?
+      done.call(ok)
+      nil
+    end
+  end
+
+  # What belongs to the document is dropped when the page committed a new one.
+  pub def sync : Nil
+    return if @document == @tab.documents
+    @document = @tab.documents
+    @refs.reset(@document)
+    # With the console off nothing was heard of the new document, and turning it on brings what it logged.
+    forget_console unless @listening
+  end
+
+  def forget_console : Nil
+    @console.clear
+    @seen.clear
+  end
+
+  # The element a name stands for, or nil. A name in a cross-site frame follows the frame to
+  # its new session when DevTools was idle and attached it again (the frame's target id is the
+  # same); nil when the frame is gone.
+  pub def target(ref : String) : RefTarget?
+    sync
+    rt = @refs.find(ref)
+    return nil unless rt
+    return rt if rt.session.empty? || rt.target.empty?
+    sessions = @dev.frame_sessions
+    return rt if sessions.any? { |f| f.id == rt.session }
+    if now = sessions.find { |f| f.target == rt.target }
+      @refs.remap(rt.session, now.id)
+      return rt
+    end
+    nil
+  end
+
+  # Turns the console on (a page keeps nothing for a console nobody listens to); the block
+  # runs when it is, with whether it worked.
+  pub def ready(&done : Bool -> Nil) : Nil
+    sync
+    @dev.enable("Runtime") { |r| @listening = r.ok?; done.call(r.ok?); nil }
+  end
+
+  # The agent is about to click or press a key in the page or a frame's session: the page may bring up no file dialog
+  # for it, as that would stand on the user's screen. The block runs once that is so, with whether it worked. later
+  # runs a block after some milliseconds; the page may ask for files again once the action's time is over.
+  pub def hold_files(session : String, later : Proc(Int32, Proc(Nil), Bool), &done : Bool -> Nil) : Nil
+    # Set first, so a hold that ends just now does not end this one.
+    @acted_at = tick_ms
+    @files_until = @acted_at + FILES_HOLD_MS
+    await_own_press
+    # A click in a frame lets every page round it ask for files too.
+    round = [session]
+    frames = session.empty? ? [] of FrameSession : @dev.frame_sessions
+    while f = frames.find { |x| x.id == round.last }
+      break if round.includes?(f.parent)
+      round << f.parent
+    end
+    round << "" unless round.includes?("")
+    hold_each(round, later, ->(ok : Bool) { ok ? hold_pickers(done) : done.call(false); nil })
+  end
+
+  # The same for the pickers a script calls (showOpenFilePicker and its kin), which the engine's switch for file dialogs
+  # is not known to cover. A tab the user shared has them, the agent's own pages do not.
+  def hold_pickers(done : Proc(Bool, Nil)) : Nil
+    if @pickers.empty?
+      new_pickers(done)
+      return
+    end
+    @dev.call("Runtime.callFunctionOn", on_pickers("more")) do |r|
+      # Those of a document that is gone are gone with it.
+      r.ok? ? done.call(true) : new_pickers(done)
+      nil
+    end
+  end
+
+  def new_pickers(done : Proc(Bool, Nil)) : Nil
+    @dev.call("Runtime.evaluate", "{\"expression\":#{json_string(HOLD_PICKERS)},\"timeout\":#{SCRIPT_MS}}") do |r|
+      doc = r.ok? ? r.parse : nil
+      h = doc ? doc.as_h? : nil
+      res = h && !h["exceptionDetails"]? ? h["result"]? : nil
+      rh = res ? res.as_h? : nil
+      idv = rh ? rh["objectId"]? : nil
+      id = idv ? idv.as_s? : nil
+      @pickers = id || ""
+      done.call(!id.nil?)
+      nil
+    end
+  end
+
+  def on_pickers(name : String) : String
+    "{\"objectId\":#{json_string(@pickers)},\"functionDeclaration\":\"function(){this.#{name}()}\"}"
+  end
+
+  def hold_each(sessions : Array(String), later : Proc(Int32, Proc(Nil), Bool), done : Proc(Bool, Nil)) : Nil
+    session = sessions.shift?
+    if session.nil?
+      done.call(true)
+      return
+    end
+    hold_one(session, later) { |ok| ok ? hold_each(sessions, later, done) : done.call(false); nil }
+  end
+
+  def hold_one(session : String, later : Proc(Int32, Proc(Nil), Bool), &done : Bool -> Nil) : Nil
+    @dev.enable("Page", session) do |on|
+      if on.ok?
+        @dev.call("Page.setInterceptFileChooserDialog", "{\"enabled\":true}", session) do |r|
+          if r.ok?
+            unless @files_in.includes?(session)
+              @files_in << session
+              release_files_later(session, FILES_HOLD_MS, later)
+            end
+          end
+          done.call(r.ok?)
+          nil
+        end
+      else
+        done.call(false)
+      end
+      nil
+    end
+  end
+
+  # Whether file dialogs are kept back now.
+  pub def holds_files? : Bool
+    !@files_in.empty?
+  end
+
+  # The same for the page ("") or one frame's session.
+  pub def holds_files?(session : String) : Bool
+    @files_in.includes?(session)
+  end
+
+  def release_files_later(session : String, ms : Int32, later : Proc(Int32, Proc(Nil), Bool)) : Nil
+    later.call(ms, -> {
+      left = @files_until - tick_ms
+      if left > 0_i64
+        release_files_later(session, left.to_i32, later)
+      else
+        give_files_back(session)
+      end
+      nil
+    })
+    nil
+  end
+
+  def give_files_back(session : String) : Nil
+    @files_in.delete(session)
+    if session.empty? && !@pickers.empty?
+      @view.dev_call("Runtime.callFunctionOn", on_pickers("back"), "") { |_hr, _json| nil }
+      @pickers = ""
+    end
+    # Asked of the view itself: the agent may be gone by now, and the page must not stay without file dialogs.
+    @view.dev_call("Page.setInterceptFileChooserDialog", "{\"enabled\":false}", session) { |_hr, _json| nil }
+    nil
+  end
+
+  # The user pressed something in the page, so a file the page asks for from here is for the user, and what it sends is
+  # theirs: an upload button of a shared tab works at once.
+  def await_own_press : Nil
+    @view.on_own_press do
+      if tick_ms - @acted_at < FILES_OWN_MS
+        await_own_press
+      else
+        @files_until = 0_i64
+        @files_in.dup.each { |session| give_files_back(session) }
+        sends.own_press
+      end
+      nil
+    end
+  end
+
+  # Runs an expression in the page (or a cross-site frame's session) and gives its value; wait: that of its promise.
+  pub def eval(js : String, session : String = "", wait : Bool = false, &done : EvalResult -> Nil) : Nil
+    params = "{\"expression\":#{json_string(js)},\"returnByValue\":true#{wait ? ",\"awaitPromise\":true" : ""},\"timeout\":#{SCRIPT_MS}}"
+    @dev.call("Runtime.evaluate", params, session) { |r| done.call(EvalResult.of(r)); nil }
+  end
+
+  def console_called(json : String) : Nil
+    doc = JSON.parse?(json)
+    h = doc ? doc.as_h? : nil
+    return unless h
+    level = (v = h["type"]?) ? (v.as_s? || "log") : "log"
+    parts = [] of String
+    if args = h["args"]?
+      if list = args.as_a?
+        list.each { |a| parts << arg_text(a) }
+      end
+    end
+    text = parts.join(" ")
+    if text == PICKER_SAID
+      @files_refused += 1
+      return
+    end
+    keep(h, level, text)
+  end
+
+  def arg_text(a : Any) : String
+    h = a.as_h?
+    return "" unless h
+    if v = h["value"]?
+      s = v.as_s?
+      return s if s
+      return v.to_json
+    end
+    if d = h["description"]?
+      s = d.as_s?
+      return s if s
+    end
+    (t = h["type"]?) ? (t.as_s? || "") : ""
+  end
+
+  def exception_thrown(json : String) : Nil
+    doc = JSON.parse?(json)
+    h = doc ? doc.as_h? : nil
+    return unless h
+    d = h["exceptionDetails"]?
+    dh = d ? d.as_h? : nil
+    return unless dh
+    text = (t = dh["text"]?) ? (t.as_s? || "") : ""
+    if e = dh["exception"]?
+      if eh = e.as_h?
+        if desc = eh["description"]?
+          s = desc.as_s?
+          text = s if s
+        end
+      end
+    end
+    keep(h, "error", text.empty? ? "an uncaught error" : text)
+  end
+
+  def keep(h : Hash(String, Any), level : String, text : String) : Nil
+    stamp = (t = h["timestamp"]?) ? t.to_json : ""
+    key = "#{stamp}|#{level}|#{text}"
+    return if @seen.has_key?(key)
+    @seen.clear if @seen.size >= SEEN_CAP
+    @seen[key] = true
+    one_line = text.gsub('\n', ' ').gsub('\r', ' ')
+    one_line = first_chars(one_line, CONSOLE_LINE + CONSOLE_MORE)
+    @seq += 1
+    @console << ConsoleLine.new(@seq, level, one_line)
+    @console.shift if @console.size > CONSOLE_KEEP
+  end
+
+  # Runs an expression in the page and in every cross-site frame's session, one after the other, and gives each answer
+  # with its session; then the block with whether the page itself answered.
+  pub def eval_all(js : String, wait : Bool, each : Proc(String, EvalResult, Nil), &done : Bool -> Nil) : Nil
+    sessions = [""] + @dev.frame_sessions.select { |f| f.type == "iframe" }.map { |f| f.id }
+    left = [sessions.size]
+    main = [false]
+    sessions.each do |s|
+      eval(js, s, wait) do |res|
+        main[0] = res.ok if s.empty?
+        each.call(s, res)
+        left[0] -= 1
+        done.call(main[0]) if left[0] == 0
+        nil
+      end
+    end
+  end
+
+  # The messages after number `since` (0 for all), oldest first.
+  pub def console_since(since : Int32) : Array(ConsoleLine)
+    @console.select { |l| l.seq > since }
+  end
+
+  # The number of the last message seen.
+  pub def console_last : Int32
+    @seq
+  end
+end

@@ -1,0 +1,572 @@
+# Dragging tabs to reorder them, in browser windows without a page engine, on a fake
+# clock, driven by injected kilim events only:
+# - a press that moves under 4 units and is released is a click: it switches, nothing moves;
+# - past 4 units the tab follows the pointer (its grab point stays under it), is drawn
+#   over the others, which slide out of the way over 180 ms (at once under Off, while the
+#   dragged tab still follows); the release drops it at its new index and it slides in;
+# - Escape and a lost mouse capture put it back and the release after them is no click;
+# - a drag start makes the dragged tab active; a move under 4 units does not;
+# - the close button never starts a drag;
+# - a pinned tab stays among the pinned ones while the pointer is on them, another after them
+#   while it is not (what happens past that line: tab_pin_drag_test);
+# - a drag held at the strip's end scrolls the strip; its timer runs only while the pointer
+#   is in an end zone, and every way a drag ends (a drop, Escape, a lost capture, the
+#   window made inactive, a cancelled mouse mode, Ctrl+W on the dragged tab) stops it;
+# - a dragged tab trades places with a neighbour once its leading edge passes that
+#   neighbour's middle, with 2 tabs and many, both ways, scrolled, and within a pinned run;
+# - a release well below the strip puts the tab back.
+# After each motion the window's frame loop goes idle.
+# Prints `tab_drag ok` and exits 0, or the reason and 1.
+
+module tests/frame/tab_drag_test
+
+import github.com/tuntii/kilim/kilim/geom::{Rect}
+import github.com/tuntii/kilim/kilim/event::*
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import github.com/tuntii/kilim/kilim/testing::{RecordCanvas}
+import github.com/tuntii/kilim/kilim/clock::{Clock}
+import github.com/tuntii/kilim/kilim/animation::{Motion, MotionLevel}
+import src/app/browser_window::{BrowserWindow}
+import src/frame/strip_layout::*
+import src/frame/tab_strip::{TabStrip, StripTab, tile_in}
+
+PERIOD = 10.0
+WIDE = 804_f32
+HIGH = 600_f32
+VK_ESCAPE = 0x1B
+WM_CAPTURECHANGED = 0x0215_u32
+WM_CANCELMODE = 0x001F_u32
+WM_ACTIVATE = 0x0006_u32
+WM_KEYDOWN = 0x0100_u32
+WM_MOUSEMOVE = 0x0200_u32
+PAGE_FOCUS = 0x7001_u64
+VK_W = 0x57
+
+def fail(why : String) : NoReturn
+  puts "tab_drag FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+class Fake
+  @@now = 1000.0
+
+  def self.start : Nil
+    Clock.fake = @@now
+    Clock.fake_period = PERIOD
+  end
+
+  def self.run(bw : BrowserWindow, ms : Float64) : Nil
+    t = 0.0
+    while t < ms - 0.001
+      t += PERIOD
+      @@now += PERIOD
+      Clock.fake = @@now
+      bw.window.step
+    end
+  end
+end
+
+def open(count : Int32, active : Int32 = 0) : BrowserWindow
+  level = Motion.level
+  Motion.level = MotionLevel::Off
+  bw = BrowserWindow.new(nil)
+  bw.show(false)
+  bw.window.inject Resize.new(WIDE, HIGH)
+  (count - 1).times { bw.new_tab(active: false) }
+  bw.activate(bw.tabs.tabs[active].id)
+  bw.window.step
+  Motion.level = level
+  expect(bw.window.animatable?, "the test window cannot animate")
+  bw
+end
+
+def strip(bw : BrowserWindow) : TabStrip
+  bw.title_bar.tabs
+end
+
+def ids(bw : BrowserWindow) : Array(Int32)
+  bw.tabs.tabs.map { |t| t.id }
+end
+
+def final(bw : BrowserWindow, id : Int32) : Rect
+  r = strip(bw).final_rect(id)
+  fail("tab #{id} has no place") unless r
+  r
+end
+
+def drawn(bw : BrowserWindow, id : Int32) : Rect
+  r = strip(bw).drawn_rect(id)
+  fail("tab #{id} is not drawn") unless r
+  r
+end
+
+def mid(r : Rect) : Tuple(Float32, Float32)
+  {r.x + r.w / 2, r.y + r.h / 2}
+end
+
+def idle(bw : BrowserWindow, what : String) : Nil
+  Fake.run(bw, 600.0)
+  expect(!strip(bw).moving?, "#{what}: the strip still moves")
+  expect(!bw.window.animating?, "#{what}: the frame loop is not idle")
+  expect(!strip(bw).dragging?, "#{what}: a drag is still on")
+end
+
+def at_rest(bw : BrowserWindow, what : String) : Nil
+  bw.tabs.tabs.each do |t|
+    expect(final(bw, t.id) == drawn(bw, t.id), "#{what}: tab #{t.id} is not at its place")
+  end
+end
+
+def press_move(bw : BrowserWindow, id : Int32, to_x : Float32) : Tuple(Float32, Float32)
+  x, y = mid(final(bw, id))
+  bw.window.inject MouseMove.new(x, y)
+  bw.window.inject MouseDown.new(x, y, MouseButton::Left)
+  bw.window.inject MouseMove.new(x + to_x, y)
+  {x, y}
+end
+
+def check_click : Nil
+  bw = open(5, 0)
+  before = ids(bw)
+  second = before[2]
+  x, y = mid(final(bw, second))
+  bw.window.inject MouseMove.new(x, y)
+  bw.window.inject MouseDown.new(x, y, MouseButton::Left)
+  bw.window.inject MouseMove.new(x + 3, y)
+  expect(!strip(bw).dragging?, "3 units of movement began a drag")
+  bw.window.inject MouseUp.new(x + 3, y, MouseButton::Left)
+  expect(bw.active_tab.id == second, "a press moved 3 units did not click")
+  expect(ids(bw) == before, "a click reordered the tabs")
+  idle(bw, "click")
+  puts "click: under 4 units is a click"
+  bw.window.close
+end
+
+def check_activate : Nil
+  bw = open(5, 0)
+  before = ids(bw)
+  b = before[3]
+  expect(bw.active_tab.id == before[0], "the first tab is not active")
+  press_move(bw, b, 2_f32)
+  expect(!strip(bw).dragging? && bw.active_tab.id == before[0], "2 units of movement activated a tab")
+  bw.window.inject MouseMove.new(final(bw, b).x + 40, mid(final(bw, b)).last)
+  expect(strip(bw).dragging_id == b, "no drag")
+  expect(bw.active_tab.id == b, "a drag start did not activate the dragged tab")
+  bw.window.inject MouseUp.new(final(bw, b).x + 40, mid(final(bw, b)).last, MouseButton::Left)
+  expect(bw.active_tab.id == b, "the drop changed the active tab")
+  idle(bw, "activate")
+  puts "activate: a drag start makes the dragged tab active"
+  bw.window.close
+end
+
+# The strip's drawing, mid-drag or mid-slide: the raised tab's tile is the last tile, and
+# nothing after it is another tab's content.
+def check_solid(bw : BrowserWindow, id : Int32, what : String) : Nil
+  s = strip(bw)
+  c = RecordCanvas.new
+  s.draw(c)
+  r = tile_in(drawn(bw, id))
+  head = "fill_round #{r.x},#{r.y},#{r.w},#{r.h},"
+  at = -1
+  c.calls.each_with_index { |op, i| at = i if op.starts_with?(head) }
+  expect(at >= 0, "#{what}: no tile at the tab's rect #{r.x},#{r.y},#{r.w},#{r.h}")
+  d = drawn(bw, id)
+  texts = 0
+  c.calls.each_with_index do |op, i|
+    next unless i > at && op.starts_with?("text ")
+    texts += 1
+    x = op[5, op.size - 5].split(",")[0].to_f.to_f32
+    expect(x >= d.x && x <= d.x + d.w, "#{what}: a text at #{x} is drawn after the tile of #{d.x},#{d.w}")
+  end
+  expect(texts >= 1, "#{what}: the tab's title is not drawn after its tile")
+end
+
+def check_drag : Nil
+  bw = open(5, 0)
+  s = strip(bw)
+  before = ids(bw)
+  a = before[0]
+  x, y = press_move(bw, a, 0_f32)
+  start = drawn(bw, a).x
+  w = final(bw, a).w
+  bw.window.inject MouseMove.new(x + 6, y)
+  expect(s.dragging_id == a, "no drag after 6 units")
+  expect(bw.active_tab.id == a, "the dragged tab was not made active")
+  # The tab follows: its grab point stays under the pointer, and it is drawn last.
+  bw.window.inject MouseMove.new(x + 100, y)
+  expect(drawn(bw, a).x == start + 100, "the dragged tab is at #{drawn(bw, a).x}, want #{start + 100}")
+  expect(ids(bw) == before, "the list changed before the drop")
+  # Past the middle of the next tab's neighbour: the others slide, over 180 ms.
+  step = final(bw, before[1]).w
+  bw.window.inject MouseMove.new(x + step + 10, y)
+  second = before[1]
+  from = drawn(bw, second).x
+  Fake.run(bw, 90.0)
+  mid_x = drawn(bw, second).x
+  expect(mid_x < from && mid_x > from - step, "90 ms: the next tab is at #{mid_x}, from #{from}")
+  Fake.run(bw, 200.0)
+  expect(drawn(bw, second).x == from - step, "the next tab did not slide to #{from - step}: #{drawn(bw, second).x}")
+  expect(drawn(bw, a).x == start + step + 10, "the dragged tab lagged: #{drawn(bw, a).x}")
+  check_solid(bw, a, "mid-drag")
+  bw.window.inject MouseMove.new(x + 2 * step + 20, y)
+  Fake.run(bw, 200.0)
+  bw.window.inject MouseUp.new(x + 2 * step + 20, y, MouseButton::Left)
+  expect(ids(bw) == [before[1], before[2], a, before[3], before[4]], "after the drop the order is #{ids(bw)}")
+  expect(bw.active_tab.id == a, "the drop changed the active tab")
+  Fake.run(bw, 90.0)
+  expect(drawn(bw, a).x != final(bw, a).x, "the dropped tab did not slide in")
+  check_solid(bw, a, "sliding")
+  idle(bw, "drop")
+  at_rest(bw, "drop")
+  puts "drag: follows the pointer, the others slide, the drop reorders, the loop idles"
+  bw.window.close
+end
+
+def check_cancel : Nil
+  bw = open(5, 0)
+  s = strip(bw)
+  before = ids(bw)
+  a = before[1]
+  x, y = press_move(bw, a, 150_f32)
+  expect(s.dragging?, "no drag")
+  r = bw.key_down(VK_ESCAPE, false)
+  expect(!r.nil? && !s.dragging?, "Escape did not end the drag")
+  bw.window.inject MouseMove.new(x + 200, y)
+  bw.window.inject MouseUp.new(x + 200, y, MouseButton::Left)
+  expect(ids(bw) == before, "Escape left the order #{ids(bw)}")
+  expect(bw.active_tab.id == a, "the dragged tab stopped being active after Escape")
+  idle(bw, "escape")
+  at_rest(bw, "escape")
+
+  x, y = press_move(bw, a, 150_f32)
+  expect(s.dragging?, "no second drag")
+  bw.message(WM_CAPTURECHANGED, 0_u64, 0_i64)
+  expect(!s.dragging?, "a lost capture did not end the drag")
+  bw.window.inject MouseMove.new(x + 300, y)
+  expect(!s.dragging?, "a move after a lost capture began a drag")
+  idle(bw, "lost capture")
+  expect(ids(bw) == before, "a lost capture left the order #{ids(bw)}")
+
+  # Released well below the strip: back.
+  x, y = press_move(bw, a, 150_f32)
+  bw.window.inject MouseMove.new(x + 150, y + 200)
+  bw.window.inject MouseUp.new(x + 150, y + 200, MouseButton::Left)
+  expect(ids(bw) == before, "a release below the strip reordered: #{ids(bw)}")
+  idle(bw, "release below")
+  puts "cancel: Escape, a lost capture and a release below the strip put the tab back"
+  bw.window.close
+end
+
+# A page had the keyboard focus. The drag takes it to the frame, so the Escape that ends the drag
+# reaches the frame (Windows sends it to the focused window); the focus goes back to the page.
+def check_escape_focus : Nil
+  bw = open(5, 0)
+  s = strip(bw)
+  before = ids(bw)
+  a = before[1]
+  focus = PAGE_FOCUS
+  held = false
+  frame = bw.frame_address
+  bw.input_seam(->{ focus }, ->(addr : UInt64) { focus = addr; nil }, ->{ held })
+  x, y = press_move(bw, a, 150_f32)
+  expect(s.dragging? && focus == frame, "the drag did not take the focus from the page: #{focus}")
+  bw.window.inject MouseMove.new(x + 120, y)
+  expect(focus == frame, "a move gave the focus back to the page")
+  # The key goes to the focused window: the frame.
+  expect(focus == frame, "Escape would go to the page")
+  r = bw.message(WM_KEYDOWN, VK_ESCAPE.to_u64, 0_i64)
+  expect(!r.nil? && !s.dragging?, "Escape did not end the drag")
+  expect(focus == PAGE_FOCUS, "Escape did not give the focus back to the page: #{focus}")
+  bw.window.inject MouseUp.new(x + 120, y, MouseButton::Left)
+  expect(ids(bw) == before, "Escape left the order #{ids(bw)}")
+  idle(bw, "escape with the page focused")
+
+  # Escape held through the drag, with no key message: the frame's timer ends it.
+  x, y = press_move(bw, a, 150_f32)
+  expect(s.dragging? && focus == frame, "no second drag or no focus")
+  held = true
+  # The frame's timers run on the real clock: wait for one to watch the held key.
+  n = 0
+  while s.dragging? && n < 300
+    bw.window.step
+    sleep(10)
+    n += 1
+  end
+  expect(!s.dragging? && focus == PAGE_FOCUS, "a held Escape did not end the drag (focus #{focus})")
+  held = false
+  bw.window.inject MouseUp.new(x + 120, y, MouseButton::Left)
+  idle(bw, "held Escape")
+
+  # Escape held at a mouse move: the move ends the drag.
+  x, y = press_move(bw, a, 150_f32)
+  expect(s.dragging?, "no third drag")
+  held = true
+  bw.message(WM_MOUSEMOVE, 0_u64, 0_i64)
+  expect(!s.dragging? && focus == PAGE_FOCUS, "a move with Escape held did not end the drag")
+  held = false
+  bw.window.inject MouseUp.new(x + 120, y, MouseButton::Left)
+  expect(ids(bw) == before, "the held Escape left the order #{ids(bw)}")
+  idle(bw, "move with Escape held")
+  puts "escape focus: the drag holds the focus, Escape ends it through the frame and returns the focus to the page"
+  bw.window.close
+end
+
+def check_close : Nil
+  bw = open(3, 0)
+  s = strip(bw)
+  before = ids(bw)
+  t = s.tab
+  x, y = mid(t.close_button.bounds)
+  bw.window.inject MouseMove.new(x, y)
+  bw.window.inject MouseDown.new(x, y, MouseButton::Left)
+  bw.window.inject MouseMove.new(x + 60, y)
+  expect(!s.dragging?, "the close button began a drag")
+  bw.window.inject MouseUp.new(x + 60, y, MouseButton::Left)
+  expect(bw.tabs.size == 3, "a press on the close button released elsewhere closed a tab")
+  puts "close: the close button never drags"
+  bw.window.close
+end
+
+def check_pinned : Nil
+  bw = open(6, 0)
+  s = strip(bw)
+  bw.tabs.tabs[0].pinned = true
+  bw.tabs.tabs[1].pinned = true
+  bw.window.step
+  idle(bw, "pin")
+  before = ids(bw)
+  # An unpinned tab dragged left up to the pinned ones stays after them.
+  last = before[3]
+  x, y = press_move(bw, last, -5_f32)
+  bw.window.step
+  ends = final(bw, before[1]).x + final(bw, before[1]).w
+  bw.window.inject MouseMove.new(ends + 6, y)
+  expect(drawn(bw, last).x >= ends - 0.5, "the unpinned tab is drawn over the pinned ones: #{drawn(bw, last).x}")
+  bw.window.inject MouseUp.new(ends + 6, y, MouseButton::Left)
+  got = ids(bw)
+  expect(got == [before[0], before[1], last, before[2], before[4], before[5]], "an unpinned tab dragged left: #{got}")
+  expect(!bw.active_tab.pinned, "a tab dropped beside the pinned ones was pinned")
+  idle(bw, "unpinned left")
+  # A pinned tab dragged right to their end stays among the pinned ones.
+  first = ids(bw)[0]
+  p = ids(bw)
+  x, y = press_move(bw, first, 5_f32)
+  bw.window.step
+  ends = final(bw, p[1]).x + final(bw, p[1]).w
+  bw.window.inject MouseMove.new(ends + 6, y)
+  expect(drawn(bw, first).x + drawn(bw, first).w <= strip(bw).viewport.x + 0.5, "the pinned tab left its cells: #{drawn(bw, first).x}")
+  bw.window.inject MouseUp.new(ends + 6, y, MouseButton::Left)
+  got = ids(bw)
+  expect(got == [p[1], p[0], p[2], p[3], p[4], p[5]], "a pinned tab dragged right: #{got}")
+  expect(bw.active_tab.pinned, "a tab dropped among the pinned ones was unpinned")
+  idle(bw, "pinned right")
+  puts "pinned: each tab stays in its run short of its end"
+  bw.window.close
+end
+
+def check_edge : Nil
+  bw = open(30, 0)
+  s = strip(bw)
+  vp = s.viewport
+  expect(s.max_scroll > 0, "30 tabs fit")
+  first = ids(bw)[0]
+  x, y = press_move(bw, first, 10_f32)
+  bw.window.inject MouseMove.new(vp.x + vp.w - 5, y)
+  # The strip's timer runs on the real clock.
+  n = 0
+  while s.scroll <= 100 && n < 300
+    bw.window.step
+    sleep(10)
+    n += 1
+  end
+  expect(s.scroll > 100, "held at the end the strip scrolled #{s.scroll}")
+  bw.window.inject MouseUp.new(vp.x + vp.w - 5, y, MouseButton::Left)
+  expect(ids(bw)[0] != first, "the tab was not dropped further along")
+  idle(bw, "edge")
+  expect(bw.tabs.size == 30, "tabs were lost")
+  puts "edge: held at the end the strip scrolls"
+  bw.window.close
+end
+
+# Real time passes, as the strip's timer runs on the real clock.
+def wait_real(bw : BrowserWindow, ms : Int32) : Nil
+  n = 0
+  while n * 10 < ms
+    bw.window.step
+    sleep(10)
+    n += 1
+  end
+end
+
+def check_edge_ends : Nil
+  ends = ["a drop", "Escape", "a lost capture", "the window made inactive", "a cancelled mouse mode", "Ctrl+W on the dragged tab"]
+  ends.each do |how|
+    bw = open(30, 0)
+    s = strip(bw)
+    vp = s.viewport
+    first = ids(bw)[0]
+    x, y = press_move(bw, first, 10_f32)
+    expect(s.dragging? && s.edge_timer < 0, "#{how}: the edge timer runs with the pointer in the middle")
+    bw.window.inject MouseMove.new(vp.x + vp.w - 5, y)
+    expect(s.edge_timer >= 0, "#{how}: the edge timer does not run in the end zone")
+    bw.window.inject MouseMove.new(vp.x + vp.w / 2, y)
+    expect(s.edge_timer < 0, "#{how}: the edge timer still runs after the pointer left the zone")
+    bw.window.inject MouseMove.new(vp.x + vp.w - 5, y)
+    case how
+    when "a drop"
+      bw.window.inject MouseUp.new(vp.x + vp.w - 5, y, MouseButton::Left)
+    when "Escape"
+      bw.key_down(VK_ESCAPE, false)
+    when "a lost capture"
+      bw.message(WM_CAPTURECHANGED, 0_u64, 0_i64)
+    when "the window made inactive"
+      bw.message(WM_ACTIVATE, 0_u64, 0_i64)
+    when "a cancelled mouse mode"
+      bw.message(WM_CANCELMODE, 0_u64, 0_i64)
+    else
+      HeldKeys.fake = [0x11, 0xA2]
+      bw.key_down(VK_W, false)
+      HeldKeys.fake = [] of Int32
+      expect(bw.tabs.size == 29, "#{how}: the tab was not closed")
+    end
+    expect(!s.dragging?, "#{how}: the drag is still on")
+    expect(s.edge_timer == -1, "#{how}: the edge timer is #{s.edge_timer}")
+    # The tab in use comes whole into view, once.
+    bw.window.step
+    at = s.scroll
+    wait_real(bw, 300)
+    expect(s.scroll == at, "#{how}: the strip scrolled on after the drag ended")
+    expect(s.edge_timer == -1, "#{how}: the edge timer came back")
+    bw.window.close
+  end
+  puts "edge ends: every way a drag ends stops the scroll and the timer"
+end
+
+def check_off : Nil
+  level = Motion.level
+  bw = open(5, 0)
+  Motion.level = MotionLevel::Off
+  s = strip(bw)
+  before = ids(bw)
+  a = before[0]
+  x, y = press_move(bw, a, 0_f32)
+  step = final(bw, before[1]).w
+  bw.window.inject MouseMove.new(x + step + 10, y)
+  expect(drawn(bw, before[1]).x == final(bw, before[1]).x, "Off: the next tab did not jump")
+  expect(drawn(bw, a).x == x + step + 10 - (x - final(bw, a).x), "Off: the dragged tab is at #{drawn(bw, a).x}")
+  bw.window.inject MouseUp.new(x + step + 10, y, MouseButton::Left)
+  expect(ids(bw)[1] == a, "Off: the drop gave #{ids(bw)}")
+  idle(bw, "off")
+  Motion.level = level
+  puts "off: the others jump, the dragged tab follows"
+  bw.window.close
+end
+
+# Drags tab id by dx from its middle, drops it, and returns its index in the list.
+def drop_by(bw : BrowserWindow, id : Int32, dx : Float32) : Int32
+  x, y = press_move(bw, id, 0_f32)
+  bw.window.inject MouseMove.new(x + (dx < 0 ? -6_f32 : 6_f32), y)
+  bw.window.inject MouseMove.new(x + dx, y)
+  bw.window.inject MouseUp.new(x + dx, y, MouseButton::Left)
+  idle(bw, "drop_by")
+  ids(bw).index(id) || -1
+end
+
+def check_halfway : Nil
+  # Two tabs: the leading edge passes the neighbour's middle at half a tab.
+  [{0, 0.6, 1}, {0, 0.3, 0}, {1, -0.6, 0}, {1, -0.3, 1}].each do |row|
+    bw = open(2, 0)
+    id = ids(bw)[row[0]]
+    w = final(bw, id).w
+    got = drop_by(bw, id, (row[1] * w).to_f32)
+    expect(got == row[2], "2 tabs: tab #{row[0]} dragged #{row[1]} of its width went to #{got}, want #{row[2]}")
+    bw.window.close
+  end
+  # Six tabs, the widths unequal (the active one is wider): across three neighbours
+  # and back the other way.
+  bw = open(6, 0)
+  list = ids(bw)
+  ws = list.map { |i| final(bw, i).w }
+  first = list[0]
+  dx = ws[1] + ws[2] + ws[3] + 0.3_f32 * ws[4]
+  got = drop_by(bw, first, dx)
+  expect(got == 3, "6 tabs: dragged across 3 neighbours went to #{got}")
+  bw.window.close
+  bw = open(6, 5)
+  list = ids(bw)
+  ws = list.map { |i| final(bw, i).w }
+  dx = -(0.7_f32 * ws[2] + ws[3] + ws[4])
+  got = drop_by(bw, list[5], dx)
+  expect(got == 2, "6 tabs: the last tab dragged across 3 neighbours to the left went to #{got}")
+  bw.window.close
+  # A strip scrolled: the active tab, a dragged tab becomes active and keeps its width.
+  bw = open(30, 0)
+  s = strip(bw)
+  bw.activate(ids(bw)[4])
+  Fake.run(bw, 400.0)
+  bw.window.inject Wheel.new(s.viewport.x + 100, s.viewport.y + 16, -1_f32)
+  Fake.run(bw, 400.0)
+  vp = s.viewport
+  expect(s.scroll > 0, "the strip is not scrolled")
+  all = ids(bw)
+  pick = bw.active_tab.id
+  expect(drawn(bw, pick).x > vp.x + FADE_W + 20 && drawn(bw, pick).x + drawn(bw, pick).w < vp.x + vp.w - FADE_W - 150, "the active tab is not in view: #{drawn(bw, pick).x},#{drawn(bw, pick).w} vp #{vp.x},#{vp.w} scroll #{s.scroll}")
+  at = all.index(pick) || 0
+  # The dragged (active, wide) tab passes a neighbour's middle by the neighbour's width.
+  nw = final(bw, all[at + 1]).w
+  got = drop_by(bw, pick, (0.3 * nw).to_f32)
+  expect(got == at, "scrolled: 0.3 of the neighbour moved it to #{got} from #{at}")
+  got = drop_by(bw, pick, (0.6 * nw).to_f32)
+  expect(got == at + 1, "scrolled: 0.6 of the neighbour moved it to #{got}, want #{at + 1}")
+  nw = final(bw, ids(bw)[at]).w
+  got = drop_by(bw, pick, (-0.3 * nw).to_f32)
+  expect(got == at + 1, "scrolled: 0.3 left moved it to #{got}, want #{at + 1}")
+  got = drop_by(bw, pick, (-0.6 * nw).to_f32)
+  expect(got == at, "scrolled: dragged left went to #{got}, want #{at}")
+  bw.window.close
+  # The pinned boundary.
+  bw = open(6, 0)
+  bw.tabs.tabs[0].pinned = true
+  bw.tabs.tabs[1].pinned = true
+  bw.window.step
+  idle(bw, "pin")
+  list = ids(bw)
+  w = final(bw, list[2]).w
+  got = drop_by(bw, list[2], (-0.4 * w).to_f32)
+  expect(got == 2, "the first unpinned tab crossed the pinned boundary: #{got}")
+  got = drop_by(bw, list[3], (-0.6 * w).to_f32)
+  expect(got == 2, "an unpinned tab dragged left over half a tab went to #{got}, want 2")
+  got = drop_by(bw, list[1], (-0.6 * final(bw, list[0]).w).to_f32)
+  expect(got == 0, "a pinned tab dragged left over half a tab went to #{got}")
+  puts "halfway: a dragged tab swaps once its leading edge passes a neighbour's middle"
+  bw.window.close
+end
+
+def main : Int32
+  before = Motion.level
+  Motion.level = MotionLevel::Full
+  HeldKeys.fake = [] of Int32
+  Fake.start
+  check_click
+  check_activate
+  check_drag
+  check_cancel
+  check_escape_focus
+  check_close
+  check_pinned
+  check_halfway
+  check_edge
+  check_edge_ends
+  check_off
+  Motion.level = before
+  Clock.fake = nil
+  Clock.fake_period = nil
+  puts "tab_drag ok"
+  0
+end
+
+exit main

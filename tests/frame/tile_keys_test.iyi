@@ -1,0 +1,505 @@
+# The new tab's tiles with the keyboard, in an app of its own, with key messages sent to its window:
+# - Tab goes from the search box to the first tile, to the Background button and on, and Shift+Tab back; the tiles are
+#   one stop, their ring shows while they have the focus and a press of the mouse takes it away;
+# - the arrows, Home and End go over the tiles that show and the Add tile, by row and column;
+# - Enter and Space open a folder, the Add tile's card and a shortcut, Ctrl+Enter opens behind, a held key opens nothing
+#   more, and Delete removes nothing;
+# - in an open folder the same keys go over its items, F2 asks for its name, Escape closes it with the focus on its tile,
+#   and Tab goes past the search box under it; in a low page the items scroll to the focus;
+# - the menu key and Shift+F10 open the menu of the tile or item with its first row lit;
+# - the Space that opens a card is no text in it, and a card that is up has the keys;
+# - Ctrl+Shift+Left and Right move the tile or item, the focus goes with it, and it goes to a neighbour when the tile is
+#   gone;
+# - another new tab starts in its search box; a private window has the same keys.
+# Prints `tile keys ok` and exits 0, or the reason and 1.
+
+@[Unsafe("sends key messages to its own window through the Win32 API")]
+module tests/frame/tile_keys_test
+
+import github.com/tuntii/kilim/kilim/animation::{Motion, MotionLevel}
+import github.com/tuntii/kilim/kilim/event::*
+import github.com/tuntii/kilim/kilim/geom::{Rect}
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import github.com/tuntii/kilim/kilim/popup::{Popup}
+import github.com/tuntii/kilim/kilim/testing::{RecordCanvas}
+import github.com/tuntii/kilim/kilim/win32::{WM_KEYDOWN, WM_CHAR, VK_CONTROL, VK_SHIFT, VK_MENU}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/frame/background_card::{BackgroundCard}
+import src/frame/card_keys::{VK_TAB, VK_RETURN, VK_ESCAPE, VK_SPACE, VK_END, VK_HOME, VK_LEFT, VK_UP, VK_RIGHT, VK_DOWN, VK_DELETE}
+import src/frame/new_tab::{NewTabPage}
+import src/frame/shortcut_card::*
+import src/suggest/shortcuts::{Tile}
+import tests/support/private_rig::{Rig}
+import tests/support/record_rig::{Folders, make_app}
+
+VK_APPS_T = 0x5D
+VK_F2_T = 0x71
+VK_F10_T = 0x79
+VK_Q_T = 0x51
+# lParam bit 30: the key was already down (an auto-repeat).
+REPEAT_BIT = 1_i64 << 30
+P_URL = "https://gn.test/p.html"
+
+def expect(ok : Bool, what : String) : Nil
+  Rig.expect(ok, what)
+end
+
+def tile(name : String) : Tile
+  Tile.new(name, "https://#{name}.test/")
+end
+
+def folder(name : String, items : String) : Tile
+  Tile.new(name, "", items.split(' ').map { |n| tile(n) })
+end
+
+# The tiles of a window: a name a slot, "-" for an empty one, "W(a,b)" for a folder.
+def show(bw : BrowserWindow) : String
+  words = [] of String
+  8.times do |i|
+    t = bw.tile_at(i)
+    if t.nil?
+      words << "-"
+    elsif list = t.items
+      words << "#{t.name}(#{list.map { |s| s.name }.join(",")})"
+    else
+      words << t.name
+    end
+  end
+  while words.size > 1 && words[words.size - 1] == "-"
+    words.pop
+  end
+  words.join(" ")
+end
+
+def fill(bw : BrowserWindow, tiles : Array(Tile)) : Nil
+  8.times { |i| bw.set_shortcut(i, i < tiles.size ? tiles[i] : nil) }
+  bw.window.step
+end
+
+def names(list : String) : Array(Tile)
+  list.split(' ').map { |n| tile(n) }
+end
+
+# A key message to the window with exactly these keys held; no input is sent.
+def key(bw : BrowserWindow, vk : Int32, held : Array(Int32) = [] of Int32, repeat : Bool = false) : Nil
+  HeldKeys.fake = held
+  LibWin.SendMessageW(bw.window.handle, WM_KEYDOWN, vk.to_u64, repeat ? REPEAT_BIT | 1_i64 : 1_i64)
+  HeldKeys.fake = [] of Int32
+  bw.window.step
+end
+
+# The character that follows a key message.
+def char(bw : BrowserWindow, unit : Char, held : Array(Int32) = [] of Int32) : Nil
+  HeldKeys.fake = held
+  LibWin.SendMessageW(bw.window.handle, WM_CHAR, unit.ord.to_u64, 1_i64)
+  HeldKeys.fake = [] of Int32
+  bw.window.step
+end
+
+def ctrl_shift : Array(Int32)
+  [VK_CONTROL, VK_SHIFT]
+end
+
+def mid(r : Rect) : Tuple(Float32, Float32)
+  {r.x + r.w / 2_f32, r.y + r.h / 2_f32}
+end
+
+def click(bw : BrowserWindow, at : Tuple(Float32, Float32)) : Nil
+  bw.window.inject MouseMove.new(at[0], at[1])
+  bw.window.inject MouseDown.new(at[0], at[1], MouseButton::Left)
+  bw.window.inject MouseUp.new(at[0], at[1], MouseButton::Left)
+  bw.window.step
+end
+
+# Whether the page draws the inner line of a focus ring round r.
+def ring?(c : RecordCanvas, r : Rect, radius : String) : Bool
+  q = r.inset(1_f32)
+  c.calls.any? do |l|
+    next false unless l.starts_with?("stroke_round ") && l.ends_with?("," + radius)
+    v = l.split(" ")[1].split(",")
+    near?(v[0], q.x) && near?(v[1], q.y) && near?(v[2], q.w) && near?(v[3], q.h)
+  end
+end
+
+def near?(drawn : String, want : Float32) : Bool
+  ((drawn.to_f? || 0.0).to_f32 - want).abs < 0.4_f32
+end
+
+# The places drawn with a focus ring: slots of the page, or items of the open folder.
+def ringed(page : NewTabPage) : Array(Int32)
+  c = RecordCanvas.new
+  page.draw(c)
+  found = [] of Int32
+  n = page.open_slot >= 0 ? 16 : page.capacity
+  n.times do |i|
+    found << i if ring?(c, page.open_slot >= 0 ? page.item_rect(i) : page.rect_of(i), "9.0")
+  end
+  found
+end
+
+def at(bw : BrowserWindow, spot : Int32, what : String) : Nil
+  page = bw.new_tab_page
+  expect(page.focused_spot == spot, "#{what}: the focus is on #{page.focused_spot}, not #{spot}")
+  drawn = ringed(page)
+  expect(drawn == [spot], "#{what}: the ring is drawn on #{drawn}, not on #{spot} alone")
+end
+
+# Tab from the search box to the first tile.
+def to_tiles(bw : BrowserWindow) : Nil
+  bw.window.ui.focus(bw.new_tab_page.search)
+  key(bw, VK_TAB)
+  expect(bw.window.ui.focused == bw.new_tab_page.tile_stop, "Tab from the search box went to #{bw.window.ui.focused}, not to the tiles")
+end
+
+def check_order(bw : BrowserWindow) : Nil
+  page = bw.new_tab_page
+  ui = bw.window.ui
+  fill(bw, names("a b c d"))
+  expect(ringed(page).empty?, "a tile has a ring with the focus in the search box")
+  to_tiles(bw)
+  at(bw, 0, "Tab from the search box")
+  key(bw, VK_RIGHT)
+  key(bw, VK_TAB)
+  expect(ui.focused == page.button_stop, "Tab from the tiles went to #{ui.focused}, not to the Background button")
+  c = RecordCanvas.new
+  page.draw(c)
+  expect(ring?(c, page.button_rect, "17.0") && ringed(page).empty?, "the ring is not on the Background button alone")
+  key(bw, VK_TAB)
+  expect(ui.focused == bw.title_bar.app_button, "Tab from the Background button went to #{ui.focused}, not on to the frame's first control")
+  key(bw, VK_TAB, [VK_SHIFT])
+  expect(ui.focused == page.button_stop, "Shift+Tab went to #{ui.focused}, not back to the Background button")
+  key(bw, VK_RETURN)
+  card = BackgroundCard.shown
+  expect(!card.nil?, "Enter on the Background button opened no panel")
+  key(bw, VK_ESCAPE)
+  expect(BackgroundCard.shown.nil? && ui.focused == page.button_stop, "Escape did not close the panel and leave the focus on its button")
+  key(bw, VK_TAB, [VK_SHIFT])
+  at(bw, 0, "Shift+Tab from the Background button")
+  key(bw, VK_TAB, [VK_SHIFT])
+  expect(ui.focused == page.search, "Shift+Tab from the tiles went to #{ui.focused}, not to the search box")
+
+  # The pointer lights its own tile, and a press takes the ring away.
+  to_tiles(bw)
+  key(bw, VK_RIGHT)
+  over = mid(page.rect_of(3))
+  bw.window.inject MouseMove.new(over[0], over[1])
+  bw.window.step
+  expect(page.hovered_slot == 3, "the tile under the pointer is not lit")
+  at(bw, 1, "with the pointer over another tile")
+  click(bw, {page.bounds.x + 6_f32, page.bounds.y + 6_f32})
+  expect(ui.focused.nil? && page.focused_spot == -1 && ringed(page).empty?, "a press on the page left the ring")
+  puts "Tab: the search box, the tiles, the Background button and on; Shift+Tab back; a press takes the ring away"
+end
+
+# A shortcut whose address has a password: its card does not show it, and a new name keeps it.
+def check_password(bw : BrowserWindow) : Nil
+  whole = "https://me:secret@box.test/in"
+  fill(bw, [Tile.new("box", whole)])
+  card = ShortcutCard.open(bw, 0, bw.tile_at(0), bw.new_tab_page.rect_of(0)).as(ShortcutCard)
+  expect(card.address.text == "https://box.test/in", "the shortcut's card shows #{card.address.text}")
+  card.name.select_all
+  card.text("Box")
+  key(bw, VK_RETURN)
+  t = bw.tile_at(0).as(Tile)
+  expect(t.name == "Box" && t.address == whole, "a new name made the shortcut #{t.name} at #{t.address}")
+  puts "a password in a shortcut's address is not shown, and kept"
+end
+
+def check_arrows(bw : BrowserWindow) : Nil
+  fill(bw, names("a b c d e f"))
+  to_tiles(bw)
+  [{VK_RIGHT, 1, "Right"}, {VK_DOWN, 5, "Down"}, {VK_RIGHT, 6, "Right to the Add tile"}, {VK_RIGHT, 6, "Right at the end"},
+   {VK_UP, 2, "Up"}, {VK_UP, 2, "Up in the first row"}, {VK_RIGHT, 3, "Right"}, {VK_DOWN, 6, "Down to a shorter row"},
+   {VK_HOME, 0, "Home"}, {VK_LEFT, 0, "Left at the start"}, {VK_END, 6, "End"}, {VK_LEFT, 5, "Left"},
+   {VK_LEFT, 4, "Left"}, {VK_LEFT, 3, "Left to the row over it"}].each do |s|
+    key(bw, s[0])
+    at(bw, s[1], s[2])
+  end
+  key(bw, VK_LEFT, [] of Int32, true)
+  at(bw, 2, "a held Left")
+  # An empty slot after the Add tile shows nothing.
+  fill(bw, names("a b c d"))
+  bw.set_shortcut(1, nil)
+  bw.set_shortcut(2, nil)
+  bw.window.step
+  to_tiles(bw)
+  key(bw, VK_RIGHT)
+  at(bw, 1, "Right to the Add tile in a gap")
+  key(bw, VK_RIGHT)
+  at(bw, 3, "Right over an empty slot")
+  before = show(bw)
+  key(bw, VK_DELETE)
+  expect(show(bw) == before, "Delete changed the tiles to #{show(bw)}")
+  puts "the arrows, Home and End go by row and column over what shows"
+end
+
+def check_folder(bw : BrowserWindow) : Nil
+  page = bw.new_tab_page
+  ui = bw.window.ui
+  fill(bw, [tile("a"), folder("W", "x y z"), tile("b")])
+  to_tiles(bw)
+  key(bw, VK_RIGHT)
+  key(bw, VK_SPACE, [VK_SPACE, VK_MENU])
+  expect(page.open_slot == -1, "Alt+Space opened the folder")
+  key(bw, VK_RETURN, [] of Int32, true)
+  expect(page.open_slot == -1, "a held Enter opened the folder")
+  key(bw, VK_RETURN)
+  expect(page.open_slot == 1, "Enter did not open the folder")
+  at(bw, 0, "the folder open")
+  key(bw, VK_RETURN, [] of Int32, true)
+  expect(bw.active_tab.new_page && page.open_slot == 1, "the Enter that opened the folder, held, opened its first item")
+  key(bw, VK_RIGHT)
+  key(bw, VK_DOWN)
+  at(bw, 1, "Down in a folder of one row")
+  key(bw, VK_END)
+  at(bw, 3, "End in the folder")
+
+  # The place that adds one, and the name.
+  key(bw, VK_RETURN)
+  card = ShortcutCard.shown
+  expect(!card.nil? && card.as(ShortcutCard).slot == 1 && card.as(ShortcutCard).item == 3, "Enter on the place that adds one did not open its card")
+  key(bw, VK_UP)
+  key(bw, VK_F2_T)
+  expect(ShortcutCard.shown == card, "F2 under a card opened another")
+  key(bw, VK_ESCAPE)
+  expect(ShortcutCard.shown.nil? && page.open_slot == 1, "Escape in the card did not close it alone")
+  at(bw, 3, "after the card")
+  key(bw, VK_F2_T)
+  card = ShortcutCard.shown
+  expect(!card.nil? && card.as(ShortcutCard).children.size == 3, "F2 does not ask for the folder's name")
+  card.as(ShortcutCard).cancel
+
+  # Tab past the search box, and Escape.
+  key(bw, VK_TAB, [VK_SHIFT])
+  expect(ui.focused != page.search && ui.focused != page.tile_stop, "Shift+Tab from an open folder went to #{ui.focused}")
+  key(bw, VK_TAB)
+  expect(ui.focused == page.tile_stop, "Tab did not come back into the folder, but to #{ui.focused}")
+  key(bw, VK_TAB)
+  expect(ui.focused != page.button_stop && ui.focused != page.search, "Tab from an open folder went to #{ui.focused}")
+  key(bw, VK_TAB, [VK_SHIFT])
+  at(bw, 0, "back in the folder")
+  key(bw, VK_ESCAPE)
+  expect(page.open_slot == -1, "Escape did not close the folder")
+  at(bw, 1, "after Escape")
+  key(bw, VK_F2_T)
+  expect(ShortcutCard.shown.nil?, "F2 opened a card with no folder open")
+
+  # A folder opened by the mouse.
+  click(bw, mid(page.rect_of(1)))
+  expect(page.open_slot == 1 && ui.focused.nil? && ringed(page).empty?, "a click on the folder shows a ring")
+  key(bw, VK_TAB)
+  at(bw, 0, "Tab into a folder opened by the mouse")
+  key(bw, VK_ESCAPE)
+  at(bw, 1, "after Escape from it")
+  puts "in a folder: the arrows, the card that adds one, F2 and Escape, and Tab past what is under it"
+end
+
+# A page too low for the folder: the items scroll to the focus.
+def check_low(bw : BrowserWindow) : Nil
+  page = bw.new_tab_page
+  size = bw.window.ui.surface
+  bw.window.inject Resize.new(size.w, size.h - page.bounds.h + 360_f32)
+  Rig.pump(bw, "the page 360 high") { (page.bounds.h - 360_f32).abs < 1_f32 }
+  fill(bw, [folder("W", "a b c d e f g h i j k l m n o p"), tile("z")])
+  to_tiles(bw)
+  key(bw, VK_RETURN)
+  at(bw, 0, "the low folder open")
+  s = page.sheet
+  r = page.item_rect(15)
+  expect(r.y + r.h > s.y + s.h, "the last item is in the sheet before it scrolls")
+  key(bw, VK_END)
+  at(bw, 15, "End in the low folder")
+  r = page.item_rect(15)
+  expect(page.scroll > 0_f32 && r.y > s.y && r.y + r.h <= s.y + s.h, "End did not scroll the last item into the sheet: #{r.y} to #{r.y + r.h} in #{s.y} to #{s.y + s.h}")
+  key(bw, VK_HOME)
+  at(bw, 0, "Home in the low folder")
+  expect(page.scroll == 0_f32, "Home left the items scrolled by #{page.scroll}")
+  key(bw, VK_ESCAPE)
+  bw.window.inject Resize.new(size.w, size.h)
+  Rig.pump(bw, "the page at its own height") { (bw.window.ui.surface.h - size.h).abs < 1_f32 && page.bounds.h > 361_f32 }
+  puts "in a low page the items scroll to the focus"
+end
+
+# The menu that is open: its rows, the first of them lit.
+def lit_menu(what : String) : Array(String)
+  menu = ShortcutMenu.shown
+  expect(!menu.nil?, "#{what} opened no menu")
+  m = menu.as(ShortcutMenu)
+  expect(m.popup.as(Popup).highlighted == m.rows[0], "#{what} opened a menu whose first row is not lit")
+  m.labels
+end
+
+def check_menu(bw : BrowserWindow) : Nil
+  fill(bw, [tile("a"), folder("W", "x y z")])
+  to_tiles(bw)
+  key(bw, VK_APPS_T)
+  rows = lit_menu("the menu key")
+  expect(rows == [EDIT_LABEL, REMOVE_LABEL], "the menu key on a shortcut shows #{rows}")
+  key(bw, VK_ESCAPE)
+  expect(ShortcutMenu.shown.nil?, "Escape did not close the menu")
+  at(bw, 0, "after the menu")
+
+  # Edit shortcut chosen with Space, whose character comes after the card.
+  key(bw, VK_APPS_T)
+  key(bw, VK_SPACE, [VK_SPACE])
+  char(bw, ' ', [VK_SPACE])
+  card = ShortcutCard.shown
+  expect(!card.nil? && card.as(ShortcutCard).name.text == "a", "Space on Edit shortcut gave #{card.nil? ? "no card" : card.as(ShortcutCard).name.text.inspect}")
+  key(bw, VK_ESCAPE)
+
+  key(bw, VK_RIGHT)
+  key(bw, VK_F10_T, [VK_SHIFT])
+  rows = lit_menu("Shift+F10")
+  expect(rows == [OPEN_ALL_LABEL, RENAME_LABEL, UNGROUP_LABEL, REMOVE_FOLDER_LABEL], "Shift+F10 on a folder shows #{rows}")
+  key(bw, VK_ESCAPE)
+  key(bw, VK_RETURN)
+  key(bw, VK_RIGHT)
+  key(bw, VK_APPS_T)
+  rows = lit_menu("the menu key in a folder")
+  expect(rows == [EDIT_LABEL, TAKE_OUT_LABEL, REMOVE_LABEL], "the menu key on an item shows #{rows}")
+  key(bw, VK_ESCAPE)
+  expect(bw.new_tab_page.open_slot == 1, "Escape in the menu closed the folder too")
+  at(bw, 1, "after an item's menu")
+  key(bw, VK_ESCAPE)
+
+  # The Add tile has no menu; Space opens its card with nothing typed.
+  key(bw, VK_END)
+  key(bw, VK_APPS_T)
+  expect(ShortcutMenu.shown.nil?, "the Add tile has a menu")
+  key(bw, VK_SPACE, [VK_SPACE])
+  char(bw, ' ', [VK_SPACE])
+  card = ShortcutCard.shown
+  expect(!card.nil? && card.as(ShortcutCard).slot == 2, "Space on the Add tile opened no card")
+  expect(card.as(ShortcutCard).name.text.empty?, "the Space that opened the card is typed in it")
+  key(bw, VK_Q_T)
+  char(bw, 'q')
+  key(bw, VK_SPACE, [VK_SPACE])
+  char(bw, ' ', [VK_SPACE])
+  expect(card.as(ShortcutCard).name.text == "q ", "q and a space typed gave #{card.as(ShortcutCard).name.text.inspect}")
+  key(bw, VK_ESCAPE)
+  puts "the menu key and Shift+F10 open the menu with a row lit, and the Space that opens a card is no text"
+end
+
+def check_move(bw : BrowserWindow) : Nil
+  page = bw.new_tab_page
+  fill(bw, names("a b c d"))
+  to_tiles(bw)
+  key(bw, VK_RIGHT)
+  [{VK_RIGHT, "a c b d", 2}, {VK_RIGHT, "a c d b", 3}, {VK_RIGHT, "a c d b", 3}, {VK_LEFT, "a c b d", 2}].each do |s|
+    key(bw, s[0], ctrl_shift)
+    expect(show(bw) == s[1], "a move gave #{show(bw)}, want #{s[1]}")
+    at(bw, s[2], "after the move to #{s[1]}")
+  end
+  # Another tile moves, and the focus stays on its own.
+  page.actions.move.call(0, 3)
+  bw.window.step
+  expect(show(bw) == "c b d a", "the move of another tile gave #{show(bw)}")
+  at(bw, 1, "after the move of another tile")
+  bw.set_shortcut(1, nil)
+  at(bw, 2, "with its tile gone")
+  bw.set_shortcut(3, nil)
+  bw.set_shortcut(2, nil)
+  at(bw, 0, "with no tile after it")
+  bw.set_shortcut(0, tile("e"))
+  at(bw, 0, "with its tile edited")
+
+  fill(bw, [tile("a"), folder("W", "x y z")])
+  to_tiles(bw)
+  key(bw, VK_RIGHT)
+  key(bw, VK_RETURN)
+  key(bw, VK_RIGHT, ctrl_shift)
+  expect(show(bw) == "a W(y,x,z)", "a move in the folder gave #{show(bw)}")
+  at(bw, 1, "after a move in the folder")
+  key(bw, VK_LEFT, ctrl_shift)
+  key(bw, VK_LEFT, ctrl_shift)
+  expect(show(bw) == "a W(x,y,z)", "two moves back in the folder gave #{show(bw)}")
+  key(bw, VK_RIGHT)
+  key(bw, VK_RIGHT)
+  bw.set_folder_item(1, 2, nil)
+  at(bw, 1, "with the last item gone")
+  bw.set_folder_item(1, 0, nil)
+  expect(show(bw) == "a y" && page.open_slot == -1, "a folder of one gave #{show(bw)}")
+  at(bw, 1, "with the folder gone")
+  puts "Ctrl+Shift with an arrow moves a tile and an item; the focus goes with it, and to a neighbour when it is gone"
+end
+
+def check_tabs(bw : BrowserWindow) : Nil
+  page = bw.new_tab_page
+  first = bw.active_tab
+  to_tiles(bw)
+  bw.new_tab(nil)
+  expect(page.search.focused && ringed(page).empty?, "another new tab does not start in its search box")
+  to_tiles(bw)
+  bw.activate(first.id)
+  expect(page.search.focused && ringed(page).empty?, "the first new tab again is not in its search box")
+  puts "a new tab starts in its search box"
+end
+
+def check_private(app : GoodnetApp) : Nil
+  opened = app.open_private(nil)
+  expect(!opened.nil?, "the private window did not open")
+  bw = opened.as(BrowserWindow)
+  bw.new_tab(nil)
+  Rig.settle(bw, 200)
+  page = bw.new_tab_page
+  fill(bw, [tile("a"), folder("W", "x y")])
+  to_tiles(bw)
+  at(bw, 0, "in a private window")
+  key(bw, VK_TAB)
+  expect(bw.window.ui.focused == bw.title_bar.app_button, "Tab from the tiles of a private window went to #{bw.window.ui.focused}")
+  to_tiles(bw)
+  key(bw, VK_RIGHT)
+  key(bw, VK_RETURN)
+  expect(page.open_slot == 1, "Enter did not open the folder in a private window")
+  key(bw, VK_ESCAPE)
+  at(bw, 1, "after Escape in a private window")
+  puts "a private window has the same keys"
+end
+
+def check_open(bw : BrowserWindow) : Nil
+  page = bw.new_tab_page
+  tab = bw.active_tab
+  fill(bw, [Tile.new("P", P_URL), folder("W", "x y")])
+  to_tiles(bw)
+  count = bw.tabs.size
+  key(bw, VK_RETURN, [VK_CONTROL])
+  expect(bw.tabs.size == count + 1 && bw.active_tab == tab && tab.new_page, "Ctrl+Enter did not open the shortcut behind")
+  at(bw, 0, "after Ctrl+Enter")
+  key(bw, VK_RIGHT)
+  key(bw, VK_RETURN, [VK_CONTROL])
+  expect(bw.tabs.size == count + 3 && bw.active_tab == tab && page.open_slot == -1, "Ctrl+Enter on a folder did not open its two shortcuts behind")
+  key(bw, VK_LEFT)
+  key(bw, VK_RETURN)
+  expect(bw.active_tab == tab && !tab.new_page && tab.url == P_URL, "Enter opened #{tab.url.inspect}")
+  expect(!page.stop_focused?, "the tiles keep the focus under the page")
+  puts "Enter opens a shortcut, and Ctrl+Enter opens it, or all of a folder, behind"
+end
+
+def main : Int32
+  Rig.name = "tile keys"
+  f = Folders.new("tile-keys")
+  f.page("p.html", "<!doctype html><title>p</title>")
+  app = make_app(f)
+  bw = app.open
+  Rig.pump(bw, "the first tab's view") { !bw.active_tab.page.nil? }
+  bw.new_tab(nil)
+  Rig.settle(bw, 300)
+  Motion.level = MotionLevel::Off
+  page = bw.new_tab_page
+  expect(page.bounds.w > 700_f32, "the page is #{page.bounds.w} wide, too narrow for this test")
+  check_order(bw)
+  check_password(bw)
+  check_arrows(bw)
+  check_folder(bw)
+  check_low(bw)
+  check_menu(bw)
+  check_move(bw)
+  check_tabs(bw)
+  check_private(app)
+  check_open(bw)
+  puts "tile keys ok"
+  exit 0
+end
+
+exit main

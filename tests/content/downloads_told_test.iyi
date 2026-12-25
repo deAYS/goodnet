@@ -1,0 +1,142 @@
+# What the downloads page tells of a press: Copy link says that the link was copied; a file that was deleted meanwhile is
+# said to be gone and its row says so too; a refusal names what could not be done; Clear list says when there was nothing
+# to clear and offers no Undo for it; a row whose warning shows has no Open that would do nothing; Retry says that it
+# tries, takes the line away when the download comes, and says so when none came; a long line has the width of the
+# window. Runs off the screen over a list of its own; nothing is opened, copied or downloaded. Prints `downloads told ok`
+# and exits 0, or the reason and 1.
+
+module tests/content/downloads_told_test
+
+import std/file::{File}
+import std/time::{Time}
+import src/app/browser_window::{BrowserWindow}
+import src/app/native::{delete_file}
+import src/content/downloads_page::{DownloadsPage}
+import src/downloads/download_actions::{DownloadActions}
+import src/downloads/download_list::{DownloadList, DlState, ShimRow}
+import src/tabs/tab::{Tab}
+import tests/support/private_rig::{Rig}
+import tests/support/record_rig::{Folders, make_app}
+
+# Waits until the script gives the text wanted; fails with what it gave.
+def gives(bw : BrowserWindow, t : Tab, want : String, js : String, what : String) : Nil
+  last = ""
+  tries = 0
+  while tries < 80
+    last = Rig.ask(bw, t, js, what)
+    return if last == want
+    Rig.settle(bw, 50)
+    tries += 1
+  end
+  Rig.fail("#{what}: #{last}, want #{want}")
+end
+
+def row_js(name : String) : String
+  "[...document.querySelectorAll('.drow')].find((r) => r.getAttribute('aria-label') === '#{name}')"
+end
+
+# Presses an action of a row: a button in it, or an item of its menu.
+def press(bw : BrowserWindow, t : Tab, name : String, action : String, in_menu : Bool = false) : Nil
+  into = in_menu ? "r.querySelector('.more').click(); const b = document.querySelector('.mpop.point [data-act=#{action}]');" : "const b = r.querySelector('.da > [data-act=#{action}]');"
+  got = Rig.ask(bw, t, "(() => { const r = #{row_js(name)}; #{into} if (!b) return 'none'; b.click(); return 'sent'; })()", action)
+  Rig.expect(got == "\"sent\"", "#{action} of #{name} is not there")
+end
+
+NOTE = "(document.getElementById('note').hidden ? '' : document.getElementById('note-text').textContent + (document.getElementById('undo').hidden ? '' : ' Undo'))"
+HIDE = "document.getElementById('note').hidden = true"
+
+def main : Int32
+  Rig.name = "downloads told"
+  f = Folders.new("downloads-told")
+  File.write(f.settings, "{\"first_run.done\":true}")
+  app = make_app(f)
+  bw = app.open("goodnet://settings/about")
+  Rig.pump(bw, "settings") { !bw.active_tab.loading && bw.active_tab.last_nav_ok == true }
+
+  now = Time.utc.to_unix_ms
+  list = DownloadList.new
+  put = ->(handle : Int32, name : String, state : DlState) do
+    list.apply(handle, ShimRow.new(now - 1000_i64 + handle.to_i64, state == DlState::Complete ? now : 0_i64, 10_i64, 10_i64, state, 0, "https://site.test/#{name}", "", File.join(f.temp, name), "application/octet-stream", 0_i64))
+    nil
+  end
+  ["a.zip", "gone.zip", "setup.exe"].each_with_index do |name, i|
+    File.write(File.join(f.temp, name), "x")
+    put.call(i + 1, name, DlState::Complete)
+  end
+  put.call(4, "failed.zip", DlState::Failed)
+  copied = [] of String
+  retried = [] of String
+  actions = DownloadActions.new
+  actions.copy_link = ->(url : String, _private : Bool) { copied << url; true }
+  list.retrier = ->(url : String, _from : String) { retried << url; true }
+  DownloadsPage.attach(list, actions, ->(ms : Int64, fn : Proc(Nil)) { bw.window.after(ms.to_i32) { fn.call; nil }; nil })
+  list.on_list_change { DownloadsPage.changed; nil }
+  list.on_change { |_d| DownloadsPage.changed; nil }
+  t = bw.new_tab("goodnet://downloads")
+  Rig.pump(bw, "the page") { t.committed.starts_with?("goodnet://downloads") && !t.loading }
+  gives(bw, t, "4", "document.querySelectorAll('.drow').length", "the rows")
+
+  press(bw, t, "a.zip", "copy_link", true)
+  Rig.pump(bw, "the copy") { copied == ["https://site.test/a.zip"] }
+  gives(bw, t, "\"Link copied.\"", NOTE, "the line after Copy link")
+  puts "Copy link says that it copied"
+
+  # A row whose warning shows: Open would only show that warning.
+  gives(bw, t, "\"show,run_anyway\"", "[...#{row_js("setup.exe")}.querySelectorAll('.da > .btn')].map((b) => b.dataset.act).join()", "the buttons of a risky file")
+  Rig.ask(bw, t, "#{row_js("setup.exe")}.querySelector('.more').click()", "its menu")
+  gives(bw, t, "\"show,copy_file,copy_link,recycle,remove\"", "[...document.querySelectorAll('.mpop.point button')].map((b) => b.dataset.act).join()", "the menu of a risky file")
+  Rig.ask(bw, t, "document.body.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }))", "the menu away")
+  puts "a row with a warning has no Open that does nothing"
+
+  # The file went away since the page drew its row.
+  Rig.expect(delete_file(File.join(f.temp, "gone.zip")), "the file could not be deleted")
+  press(bw, t, "gone.zip", "open")
+  gives(bw, t, "\"That file is not there any more.\"", NOTE, "the line about a file that is gone")
+  gives(bw, t, "\"File moved or deleted\"", "#{row_js("gone.zip")}.querySelector('.dmeta').textContent.split(' \\u00b7 ')[0]", "the row of a file that is gone")
+  # A file that is there and does not open, as these actions open nothing.
+  press(bw, t, "a.zip", "open")
+  gives(bw, t, "\"That file could not be opened.\"", NOTE, "the line about a file that does not open")
+  press(bw, t, "a.zip", "show")
+  gives(bw, t, "\"Its folder could not be opened.\"", NOTE, "the line about a folder that does not open")
+  puts "a file that is gone and one that does not open are told apart"
+
+  # Retry: the page's waits of seconds are cut short here.
+  Rig.ask(bw, t, "(() => { const wait = window.setTimeout; window.setTimeout = (f, ms) => wait(f, ms > 10000 && ms <= 20000 ? 1500 : ms); return 1; })()", "the page's clock")
+  press(bw, t, "failed.zip", "retry")
+  Rig.pump(bw, "the retry") { retried.size == 1 }
+  gives(bw, t, "\"Trying again…\"", NOTE, "the line after Retry")
+  put.call(5, "again.zip", DlState::InProgress)
+  gives(bw, t, "\"\"", NOTE, "the line once the download came")
+  Rig.settle(bw, 1800)
+  gives(bw, t, "\"\"", NOTE, "the line some time after it came")
+  gives(bw, t, "true", "#{row_js("failed.zip")} === undefined", "the failed row, whose place the new one took")
+  put.call(6, "lost.zip", DlState::Failed)
+  gives(bw, t, "true", "#{row_js("lost.zip")} !== undefined", "the next row that failed")
+  press(bw, t, "lost.zip", "retry")
+  gives(bw, t, "\"Trying again…\"", NOTE, "the line after the second Retry")
+  gives(bw, t, "\"Nothing came. The file may be gone from there, or there is no connection.\"", NOTE, "the line when no download came")
+  puts "Retry says what came of it"
+
+  # Clear list: what goes on stays, and with nothing else there is nothing to undo.
+  Rig.ask(bw, t, "document.getElementById('clear').click()", "Clear list")
+  gives(bw, t, "\"Downloads list cleared Undo\"", NOTE, "the line after Clear list")
+  gives(bw, t, "1", "document.querySelectorAll('.drow').length", "the rows after Clear list")
+  Rig.ask(bw, t, "(() => { #{HIDE}; document.getElementById('clear').click(); return 1; })()", "Clear list again")
+  gives(bw, t, "\"Only downloads that are not finished are left. They stay.\"", NOTE, "the line about downloads that go on")
+  put.call(5, "again.zip", DlState::Failed)
+  Rig.settle(bw, 400)
+  Rig.ask(bw, t, "document.getElementById('clear').click()", "Clear list")
+  gives(bw, t, "0", "document.querySelectorAll('.drow').length", "the rows after the last Clear list")
+  Rig.ask(bw, t, "(() => { #{HIDE}; document.getElementById('clear').click(); return 1; })()", "Clear list on an empty list")
+  gives(bw, t, "\"The list is empty already.\"", NOTE, "the line about an empty list")
+  puts "Clear list says when there was nothing to clear"
+
+  # A long line uses the room there is, and does not wrap in half the window.
+  wide = Rig.ask(bw, t, "(() => { document.getElementById('note-text').textContent = 'word '.repeat(80); const n = document.getElementById('note'); n.hidden = false; return n.getBoundingClientRect().width > innerWidth * 0.9 || n.getBoundingClientRect().width + ' of ' + innerWidth; })()", "a long line")
+  Rig.expect(wide == "true", "a long line is #{wide} wide")
+
+  puts "downloads told ok"
+  exit 0
+end
+
+exit main

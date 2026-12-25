@@ -1,0 +1,189 @@
+# The text an agent reads to see a page's structure: its accessibility tree cut down to the
+# nodes an agent can use (the controls, the headings, the landmarks, named images, frames),
+# one line each with a short name ("e7") it can use to point at the element again, the ones
+# inside the viewport first. This module only turns trees (already read as JSON) into
+# lines; fetching them is up to the tools.
+
+module src/agent/snapshot
+
+import std/json::{JSON, Any}
+import src/agent/program::{clean, first_chars}
+import src/agent/refs::{RefTable}
+
+# The most nodes one snapshot lists.
+pub NODE_CAP = 2000
+# The longest name or value shown (characters).
+pub TEXT_CAP = 120
+TEXT_MORE = 512
+
+# Roles of things an agent can act on.
+INTERACTIVE = ["button", "link", "textbox", "searchbox", "combobox", "listbox", "checkbox", "radio", "switch", "slider",
+               "spinbutton", "menuitem", "menuitemcheckbox", "menuitemradio", "tab", "treeitem", "disclosuretriangle",
+               "popupbutton", "colorwell", "date", "datetime", "datetimelocal", "time", "week", "month", "textfield"]
+# Roles that outline the page (kept when they carry a name, or always for the first group).
+LANDMARKS = ["main", "navigation", "banner", "contentinfo", "complementary", "search", "dialog", "alertdialog", "alert", "status"]
+NAMED_ONLY = ["heading", "image", "img", "region", "form", "table"]
+
+# Between the nodes in the viewport and the rest.
+pub OUTSIDE = "-- not in the viewport --"
+
+# One node an agent may be told about.
+pub class SnapNode
+  getter session : String
+  getter frame : String
+  getter backend : Int64
+  getter role : String
+  property name : String
+  # Told as it is, unless the caller blanks it (a password, or what else a field keeps to itself).
+  property value : String
+  getter checked : String
+  getter disabled : Bool
+  # Whether its box is inside the page's viewport; set by the caller once it knows.
+  property in_view : Bool = false
+  # The target id of the cross-site frame it is in, "" for the page; set by the caller.
+  property target : String = ""
+
+  def initialize(@session : String, @frame : String, @backend : Int64, @role : String, @name : String,
+                 @value : String, @checked : String, @disabled : Bool)
+  end
+end
+
+def str_of(v : Any?) : String
+  return "" unless v
+  s = v.as_s?
+  return s if s
+  return "" if v.raw.nil?
+  v.to_json
+end
+
+# Whether a node of this role is worth listing.
+pub def keep_role?(role : String, name : String, focusable : Bool) : Bool
+  r = role.downcase
+  return true if INTERACTIVE.includes?(r)
+  return true if LANDMARKS.includes?(r)
+  return !name.empty? if NAMED_ONLY.includes?(r)
+  return true if r == "iframe"
+  focusable && !name.empty? && r == "generic"
+end
+
+# The nodes of one accessibility tree (the shim's cut-down form) worth listing, in the order of
+# the page, each with the session it belongs to and the frame's address ("" for the page).
+pub def collect(nodes : Array(Any), session : String, frame : String) : Array(SnapNode)
+  acc = [] of SnapNode
+  by_id = {} of String => Hash(String, Any)
+  nodes.each do |n|
+    h = n.as_h?
+    next unless h
+    id = str_of(h["nodeId"]?)
+    by_id[id] = h unless id.empty?
+  end
+  first = nodes.first?
+  root = first ? first.as_h? : nil
+  return acc unless root
+  seen = {} of String => Bool
+  stack = [str_of(root["nodeId"]?)]
+  until stack.empty?
+    id = stack.pop
+    next if id.empty? || seen.has_key?(id)
+    seen[id] = true
+    h = by_id[id]?
+    next unless h
+    # Children go on the stack last first, so they come out in the page's order.
+    if kids = h["childIds"]?
+      if list = kids.as_a?
+        list.reversed.each { |k| stack << str_of(k) }
+      end
+    end
+    ig = h["ignored"]?
+    next if ig && ig.as_bool? == true
+    backend = (b = h["backendDOMNodeId"]?) ? b.as_i64? : nil
+    next unless backend
+    role = str_of(h["role"]?)
+    # Longer than it is shown (describe), so that a password across that end is found whole.
+    name = clean(str_of(h["name"]?), TEXT_CAP + TEXT_MORE)
+    focusable = false
+    checked = ""
+    disabled = false
+    if props = h["properties"]?
+      if list = props.as_a?
+        list.each do |p|
+          ph = p.as_h?
+          next unless ph
+          pn = str_of(ph["name"]?)
+          pv = ph["value"]?
+          if pn == "focusable"
+            focusable = pv ? pv.as_bool? == true : false
+          elsif pn == "checked"
+            checked = str_of(pv)
+          elsif pn == "disabled"
+            disabled = pv ? pv.as_bool? == true : false
+          end
+        end
+      end
+    end
+    next unless keep_role?(role, name, focusable)
+    value = clean(str_of(h["value"]?), TEXT_CAP + TEXT_MORE)
+    acc << SnapNode.new(session, frame, backend, role, name, value, checked, disabled)
+  end
+  acc
+end
+
+# Whether a box model answer ({"model":{"content":[x1,y1,...]}}, in viewport pixels) shows
+# anywhere in a viewport of w x h.
+pub def box_in_view?(answer : Any?, w : Float64, h : Float64) : Bool
+  return false unless answer
+  outer = answer.as_h?
+  return false unless outer
+  m = outer["model"]?
+  mh = m ? m.as_h? : nil
+  return false unless mh
+  c = mh["content"]?
+  quad = c ? c.as_a? : nil
+  return false unless quad && quad.size >= 8
+  xs = [] of Float64
+  ys = [] of Float64
+  4.times do |i|
+    x = quad[2 * i].as_f?
+    y = quad[2 * i + 1].as_f?
+    return false unless x && y
+    xs << x
+    ys << y
+  end
+  x0 = xs.min
+  x1 = xs.max
+  y0 = ys.min
+  y1 = ys.max
+  return false if x1 - x0 <= 0.0 || y1 - y0 <= 0.0
+  x1 > 0.0 && y1 > 0.0 && x0 < w && y0 < h
+end
+
+# One line for a node.
+pub def describe(n : SnapNode, ref : String) : String
+  s = String.build do |b|
+    b << ref << ' ' << n.role
+    b << ' ' << '"' << first_chars(n.name, TEXT_CAP).gsub('"', '\'') << '"' unless n.name.empty? && !n.role.downcase.starts_with?("text")
+    b << " value=\"" << first_chars(n.value, TEXT_CAP).gsub('"', '\'') << '"' unless n.value.empty?
+    b << " checked=" << n.checked unless n.checked.empty?
+    b << " disabled" if n.disabled
+    b << " (in frame " << n.frame << ')' unless n.frame.empty?
+  end
+  s
+end
+
+# The lines of a snapshot: the nodes inside the viewport first, then the others, each in the
+# page's order, up to `cap`; the refs table names them. Returns the lines and how many nodes
+# there were in all.
+pub def lines(nodes : Array(SnapNode), refs : RefTable, cap : Int32 = NODE_CAP) : Tuple(Array(String), Int32)
+  seen = nodes.select { |n| n.in_view }
+  rest = nodes.reject { |n| n.in_view }
+  acc = [] of String
+  shown = 0
+  (seen + rest).each_with_index do |n, i|
+    break if shown >= cap
+    acc << OUTSIDE if i == seen.size && !seen.empty?
+    ref = refs.name_for(n.session, n.backend, n.role, n.name, n.target)
+    acc << describe(n, ref)
+    shown += 1
+  end
+  {acc, nodes.size}
+end

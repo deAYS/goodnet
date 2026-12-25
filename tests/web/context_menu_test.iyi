@@ -1,0 +1,183 @@
+# A right click on a page through WebView2 and the shim: four menus, one for a link, an image, a selected
+# text and an editable field, each comes to the host once with what is under the pointer and WebView2's
+# default items. The link's copy command runs when answered with its id; the others are answered with
+# none. Each right click is sent again until its menu comes, and each wait is a page event or a
+# deadline. Prints `context_menu ok` and exits 0, or the reason and 1.
+
+@[Unsafe("closes the test window with WM_CLOSE through kilim's win32 binding, as the web view test does")]
+module tests/web/context_menu_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/process::{Process}
+import std/random::{Random}
+import github.com/tuntii/kilim
+import github.com/tuntii/kilim/kilim/win32::*
+import src/web/page_context::{PageContext}
+import src/web/web_view::{WebEnv, WebView}
+import src/web/shim::{hwnd_of}
+
+LINK = "https://link.test/target"
+PICTURE = "https://menu.test/pic.svg"
+PICTURE_TEXT = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"40\" height=\"40\"><rect width=\"40\" height=\"40\" fill=\"red\"/></svg>"
+PAGE = "<!doctype html><title>ready</title><body style=\"margin:0\">" +
+  "<a href=\"#{LINK}\" style=\"position:absolute;left:0;top:0;display:block;width:200px;height:40px\">go</a>" +
+  "<img src=\"#{PICTURE}\" style=\"position:absolute;left:0;top:50px;width:40px;height:40px\">" +
+  "<p style=\"position:absolute;left:0;top:100px;margin:0;font-size:20px\">Selected words</p>" +
+  "<input style=\"position:absolute;left:0;top:150px;width:200px;height:24px\">" +
+  "<script>var r = document.createRange(); r.selectNodeContents(document.querySelector('p')); getSelection().addRange(r);</script>" +
+  "</body>"
+# The pointer's place for each menu, in the order the menus are asked.
+SPOT_X = [10, 10, 10, 10, 250]
+SPOT_Y = [10, 60, 110, 160, 180]
+# The items WebView2 gives each menu, by stage: a link, an image, a selected text, an editable field, the bare page.
+NEEDED = [["openLinkInNewWindow", "copyLinkLocation"], ["saveImageAs", "copyImage", "copyImageLocation"], ["copy", "print"], ["cut", "copy", "paste", "pasteAndMatchStyle", "selectAll"], ["back", "forward", "reload", "saveAs", "print", "inspectElement"]]
+DEADLINE_MS = 30000
+CLICK_EVERY_MS = 500
+
+def fail(why : String) : NoReturn
+  puts "context_menu FAIL: #{why}"
+  exit 1
+end
+
+class ContextMenuTest
+  @env : WebEnv?
+  @view : WebView?
+  @timer : Int32
+  @stage : Int32
+  @dir : String
+  @win : Kilim::Window::Window
+  # Right clicks are sent until a menu comes: the engine drops a press sent before its devtools
+  # session is ready, so each round is a new one (gen) and an old round stops once it is out of date.
+  @wanted : Bool
+  @gen : Int32
+
+  def initialize(@win : Kilim::Window::Window, @dir : String)
+    @env = nil
+    @view = nil
+    @stage = 0
+    @timer = -1
+    @wanted = false
+    @gen = 0
+  end
+
+  def start : Nil
+    @timer = @win.after(DEADLINE_MS) { fail("the menu steps did not finish within #{DEADLINE_MS // 1000} s (stage #{@stage})"); nil }
+    WebEnv.create(@dir) do |env, err|
+      fail("WebEnv.create failed: #{err}") unless env
+      @env = env
+      WebView.create(env, hwnd_of(@win)) do |v|
+        fail("WebView.create gave no view") unless v
+        @view = v
+        v.place(0, 0, 300, 200)
+        v.on_context_menu { |ctx, answer| asked(ctx, answer); nil }
+        v.on_title { |t| title_seen(t); nil }
+        @stage = 0
+        v.navigate("https://menu.test/index.html")
+        nil
+      end
+      nil
+    end
+  end
+
+  def view : WebView
+    v = @view
+    fail("no view") unless v
+    v
+  end
+
+  # The page's title says it loaded; the right clicks start once it is ready.
+  def title_seen(t : String) : Nil
+    return unless t == "ready" && @stage == 0
+    start_clicks
+  end
+
+  def start_clicks : Nil
+    @gen += 1
+    @wanted = true
+    click_round(@gen)
+  end
+
+  def click_round(gen : Int32) : Nil
+    return unless @wanted && gen == @gen
+
+    v = view
+    v.devtools("Input.dispatchMouseEvent", "{\"type\":\"mouseMoved\",\"x\":#{SPOT_X[@stage]},\"y\":#{SPOT_Y[@stage]}}")
+    v.devtools("Input.dispatchMouseEvent", "{\"type\":\"mousePressed\",\"x\":#{SPOT_X[@stage]},\"y\":#{SPOT_Y[@stage]},\"button\":\"right\",\"buttons\":2,\"clickCount\":1}")
+    v.devtools("Input.dispatchMouseEvent", "{\"type\":\"mouseReleased\",\"x\":#{SPOT_X[@stage]},\"y\":#{SPOT_Y[@stage]},\"button\":\"right\",\"buttons\":0,\"clickCount\":1}")
+    @win.after(CLICK_EVERY_MS) { click_round(gen); nil }
+  end
+
+  # The menu of the stage's spot: what is under the pointer must be what the spot holds. A menu of
+  # another spot (a late duplicate) is answered with none and waited past.
+  def asked(ctx : PageContext, answer : Proc(Int32, Nil)) : Nil
+    return answer.call(0) unless @wanted && fits(ctx)
+    @wanted = false
+    NEEDED[@stage].each do |name|
+      fail("menu #{@stage} has no #{name} item") unless ctx.item(name)
+    end
+    if @stage == 0
+      copy = ctx.item("copyLinkLocation")
+      fail("the copy item has no command id") unless copy
+      fail("the copy item has no command id") unless copy.id > 0
+      answer.call(copy.id)
+    else
+      answer.call(0)
+    end
+    @stage += 1
+    if @stage < SPOT_X.size
+      start_clicks
+    else
+      finish
+    end
+  end
+
+  # Whether the menu is the one the stage's spot should give.
+  def fits(ctx : PageContext) : Bool
+    sel = ctx.selection
+    if @stage == 0
+      ctx.link == LINK
+    elsif @stage == 1
+      !ctx.source.nil?
+    elsif @stage == 2
+      sel ? sel.includes?("Selected") : false
+    elsif @stage == 3
+      ctx.editable
+    else
+      ctx.link.nil? && !ctx.editable && sel.nil?
+    end
+  end
+
+  def finish : Nil
+    @win.cancel_timer(@timer)
+    view.close
+    @env.as(WebEnv).release
+    remove_dir(0)
+  end
+
+  def remove_dir(tries : Int32) : Nil
+    Process.run("cmd.exe", ["/c", "rd", "/s", "/q", @dir])
+    if !Dir.exists?(@dir) || tries > 20
+      puts "temp folder left behind: #{@dir}" if Dir.exists?(@dir)
+      puts "context_menu ok"
+      LibWin.PostMessageW(@win.handle, WM_CLOSE, 0_u64, 0_i64)
+      return
+    end
+    @win.after(250) { remove_dir(tries + 1); nil }
+  end
+end
+
+def main : Int32
+  dir = File.join(Dir.tempdir, "goodnet-test-#{Random.rand(1_000_000_000)}")
+  pages = File.join(dir, "pages")
+  Dir.mkdir_p(pages)
+  File.write(File.join(pages, "index.html"), PAGE)
+  File.write(File.join(pages, "pic.svg"), PICTURE_TEXT)
+  WebView.map_host("menu.test", pages)
+  win = Kilim.window("context_menu_test", 300, 200, Kilim.column)
+  ContextMenuTest.new(win, dir).start
+  win.run
+  0
+end
+
+exit main

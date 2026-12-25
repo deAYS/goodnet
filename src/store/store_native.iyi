@@ -1,0 +1,254 @@
+# The history log in the shim (native/wvshim/store.cpp, wvshim.h): the calls, with the shim's
+# answers copied into iyi memory. This is the only module that touches the store's raw
+# pointers; history_store.iyi is the iyi face of it and never holds anything the shim owns.
+
+@[Unsafe("binds the wvshim store API, reads the packed rows the shim keeps and hands a boxed callback to C")]
+module src/store/store_native
+
+import std/box::{Box}
+import github.com/tuntii/kilim/kilim/win32::{wide, from_wide, null}
+
+@[Link("wvshim")]
+lib ::LibStore
+  fun wv_store_open(folder : UInt16*, cb : (Void*, Int32, Int32, Int32 -> Nil), user : Void*) : Int32
+  fun wv_store_visit(url : UInt16*, title : UInt16*, time_ms : Int64, transition : Int32, source : Int32, from_url : UInt16*) : Int32
+  fun wv_store_title(url : UInt16*, title : UInt16*) : Int32
+  fun wv_search_form(text : UInt16*, dest : UInt16*, capacity : Int32) : Int32
+  fun wv_store_query(request : Int32, text : UInt16*, mode : Int32, now_ms : Int64, extra_urls : UInt16*) : Int32
+  fun wv_store_rows(request : Int32, data : Void**, length : Int32*) : Int32
+  fun wv_store_free(request : Int32) : Nil
+  fun wv_store_remove(request : Int32, url : UInt16*) : Int32
+  fun wv_store_visits(request : Int32, has_cursor : Int32, cursor_sec : Int64, cursor_offset : Int64, limit : Int32) : Int32
+  fun wv_store_remove_visit(request : Int32, visit : Int64, url : UInt16*, time_sec : Int64, epoch : Int32) : Int32
+  fun wv_store_compact(request : Int32, keep_after_ms : Int64, clear_from_ms : Int64, clear_to_ms : Int64, what : Int32, max_visits : Int32) : Int32
+  fun wv_store_download(id : Int32, row : UInt8*, length : Int32, flush : Int32) : Int32
+  fun wv_store_downloads(request : Int32) : Int32
+  fun wv_store_import(url : UInt16*, title : UInt16*, time_ms : Int64, transition : Int32, label : UInt16*, key_text : UInt16*) : Int32
+  fun wv_store_import_end(request : Int32) : Int32
+  fun wv_store_import_counts(request : Int32, added : Int32*, skipped : Int32*) : Int32
+  fun wv_store_clear_counts(request : Int32, visits : Int32*, addresses : Int32*, downloads : Int32*) : Int32
+  fun wv_store_idle(idle : Int32) : Nil
+  fun wv_store_keep(days : Int32) : Nil
+  fun wv_store_close(wait_ms : Int32) : Nil
+  fun wv_store_stats_read(out : WvStoreStats*) : Int32
+
+  struct WvStoreStats
+    urls : Int32
+    visits : Int32
+    downloads : Int32
+    compactions : Int32
+    file_bytes : Int64
+    private_bytes : Int64
+    store_bytes : Int64
+    last_open_us : Int32
+    last_compaction_us : Int32
+    open_read_us : Int32
+    open_replay_us : Int32
+    open_table_us : Int32
+    open_index_us : Int32
+    stopped_queries : Int32
+    index_builds : Int32
+  end
+end
+
+pub EVENT_OPENED = 1
+pub EVENT_ROWS   = 2
+pub EVENT_DONE   = 3
+pub EVENT_NOTE   = 4
+pub EVENT_DOWNLOADS = 5
+pub EVENT_VISITS = 6
+
+# The bits of `what` for compact.
+pub COMPACT_TRIM = 1
+pub COMPACT_DROP_ADDRESSES = 2
+pub COMPACT_CLEAR = 4
+pub COMPACT_CLEAN = 8
+pub COMPACT_CLEAR_DOWNLOADS = 16
+
+# C keeps only a pointer, which the GC does not see; the list holds the boxed callback while
+# the store is open.
+class StoreUsers
+  @@kept = [] of Void*
+
+  def self.keep(fn : Proc(Int32, Int32, Int32, Nil)) : Void*
+    p = Box(Proc(Int32, Int32, Int32, Nil)).box(fn)
+    @@kept << p
+    p
+  end
+
+  def self.drop_all : Nil
+    @@kept.clear
+  end
+end
+
+# Opens the store; 0, or the HRESULT of a refusal. The events (kind, request, value) come
+# later from the message loop of this thread.
+pub def store_open(folder : String, &events : Int32, Int32, Int32 -> Nil) : Int32
+  cb = ->(u : Void*, kind : Int32, request : Int32, value : Int32) do
+    fn = Box(Proc(Int32, Int32, Int32, Nil)).unbox(u)
+    fn.call(kind, request, value)
+    nil
+  end
+  StoreUsers.drop_all
+  user = StoreUsers.keep(events)
+  hr = LibStore.wv_store_open(wide(folder).to_unsafe, cb, user)
+  StoreUsers.drop_all unless hr == 0
+  hr
+end
+
+def no_text : UInt16*
+  Pointer(UInt16).new(0_u64)
+end
+
+pub def store_visit(url : String, title : String, time_ms : Int64, transition : Int32, source : Int32, from : String?) : Int32
+  if f = from
+    LibStore.wv_store_visit(wide(url).to_unsafe, wide(title).to_unsafe, time_ms, transition, source, wide(f).to_unsafe)
+  else
+    LibStore.wv_store_visit(wide(url).to_unsafe, wide(title).to_unsafe, time_ms, transition, source, no_text)
+  end
+end
+
+pub def store_title(url : String, title : String) : Int32
+  LibStore.wv_store_title(wide(url).to_unsafe, wide(title).to_unsafe)
+end
+
+# A text in the form in which searches compare (wv_search_form): lower case, without the marks of the letters, and every
+# Turkish i as i. A word of the search and the text it is looked for in are both given this form.
+pub def search_form(text : String) : String
+  return text.downcase if text.size == text.bytesize
+  units = wide(text)
+  room = Array(UInt16).new(units.size * 4 + 16, 0_u16)
+  n = LibStore.wv_search_form(units.to_unsafe, room.to_unsafe, room.size)
+  n < 0 ? text.downcase : from_wide(room.to_unsafe, n)
+end
+
+pub def store_query(request : Int32, text : String, mode : Int32, now_ms : Int64, extra : String) : Int32
+  LibStore.wv_store_query(request, wide(text).to_unsafe, mode, now_ms, wide(extra).to_unsafe)
+end
+
+# The packed answer of a request, copied; the shim's copy is let go. Nil when there is none.
+pub def store_take(request : Int32) : Array(UInt8)?
+  data = null
+  len = 0
+  return nil unless LibStore.wv_store_rows(request, pointerof(data), pointerof(len)) == 0
+  bytes = Array(UInt8).new(len, 0_u8)
+  src = data.as(UInt8*)
+  i = 0
+  while i < len
+    bytes[i] = src[i]
+    i += 1
+  end
+  LibStore.wv_store_free(request)
+  bytes
+end
+
+pub def store_forget(request : Int32) : Nil
+  LibStore.wv_store_free(request)
+end
+
+pub def store_remove(request : Int32, url : String) : Int32
+  LibStore.wv_store_remove(request, wide(url).to_unsafe)
+end
+
+# A page of visits below the cursor (when has_cursor), at most `limit`; VISITS follows.
+pub def store_visits(request : Int32, has_cursor : Bool, cursor_sec : Int64, cursor_offset : Int64, limit : Int32) : Int32
+  LibStore.wv_store_visits(request, has_cursor ? 1 : 0, cursor_sec, cursor_offset, limit)
+end
+
+# Removes the visit whose place is visit, when it is a visit of url at time_sec and epoch is the
+# file's epoch the place came from (0: not checked). DONE says 2 when that epoch is stale.
+pub def store_remove_visit(request : Int32, visit : Int64, url : String, time_sec : Int64, epoch : Int32) : Int32
+  LibStore.wv_store_remove_visit(request, visit, wide(url).to_unsafe, time_sec, epoch)
+end
+
+pub def store_compact(request : Int32, keep_after_ms : Int64, clear_from_ms : Int64, clear_to_ms : Int64, what : Int32, max_visits : Int32) : Int32
+  LibStore.wv_store_compact(request, keep_after_ms, clear_from_ms, clear_to_ms, what, max_visits)
+end
+
+pub def store_download(id : Int32, row : Array(UInt8), flush : Bool = false) : Int32
+  LibStore.wv_store_download(id, row.to_unsafe, row.size, flush ? 1 : 0)
+end
+
+# Asks for every download row; EVENT_DOWNLOADS follows and store_take reads it.
+pub def store_downloads(request : Int32) : Int32
+  LibStore.wv_store_downloads(request)
+end
+
+pub def store_idle(idle : Bool) : Nil
+  LibStore.wv_store_idle(idle ? 1 : 0)
+end
+
+pub def store_keep(days : Int32) : Nil
+  LibStore.wv_store_keep(days)
+end
+
+pub def store_close(wait_ms : Int32) : Nil
+  LibStore.wv_store_close(wait_ms)
+  StoreUsers.drop_all
+end
+
+# urls, visits, downloads, compactions, file bytes, private bytes, store bytes, last open us,
+# last compaction us, the open's read, replay, table and index us, stopped queries, index
+# builds.
+pub def store_stats : Array(Int64)
+  s = LibStore::WvStoreStats.new
+  LibStore.wv_store_stats_read(pointerof(s))
+  [s.urls.to_i64, s.visits.to_i64, s.downloads.to_i64, s.compactions.to_i64, s.file_bytes, s.private_bytes, s.store_bytes,
+   s.last_open_us.to_i64, s.last_compaction_us.to_i64, s.open_read_us.to_i64, s.open_replay_us.to_i64,
+   s.open_table_us.to_i64, s.open_index_us.to_i64, s.stopped_queries.to_i64, s.index_builds.to_i64]
+end
+
+# What the clear with this request removed (visits, addresses, download rows); nil when the shim has
+# no answer for it.
+pub def store_clear_counts(request : Int32) : Array(Int32)?
+  visits = 0
+  addresses = 0
+  downloads = 0
+  return nil unless LibStore.wv_store_clear_counts(request, pointerof(visits), pointerof(addresses), pointerof(downloads)) == 0
+  [visits, addresses, downloads]
+end
+
+# Queues one imported visit; its batch ends with store_import_end. key_text names the visit in its source.
+pub def store_import(url : String, title : String, time_ms : Int64, transition : Int32, label : String, key_text : String) : Int32
+  LibStore.wv_store_import(wide(url).to_unsafe, wide(title).to_unsafe, time_ms, transition, wide(label).to_unsafe, wide(key_text).to_unsafe)
+end
+
+pub def store_import_end(request : Int32) : Int32
+  LibStore.wv_store_import_end(request)
+end
+
+# What the batch of request added and skipped, once its DONE came; nil when it did not.
+pub def store_import_counts(request : Int32) : Array(Int32)?
+  added = 0
+  skipped = 0
+  return nil unless LibStore.wv_store_import_counts(request, pointerof(added), pointerof(skipped)) == 0
+  [added, skipped]
+end
+
+pub def peek_u16(bytes : Array(UInt8), at : Int32) : Int32
+  (bytes.to_unsafe + at).as(UInt16*).value.to_i32
+end
+
+pub def peek_u32(bytes : Array(UInt8), at : Int32) : UInt32
+  (bytes.to_unsafe + at).as(UInt32*).value
+end
+
+pub def peek_i64(bytes : Array(UInt8), at : Int32) : Int64
+  (bytes.to_unsafe + at).as(Int64*).value
+end
+
+pub def peek_f64(bytes : Array(UInt8), at : Int32) : Float64
+  (bytes.to_unsafe + at).as(Float64*).value
+end
+
+# `units` UTF-16 units at `at`, as a string.
+pub def peek_text(bytes : Array(UInt8), at : Int32, units : Int32) : String
+  w = Array(UInt16).new(units + 1, 0_u16)
+  src = (bytes.to_unsafe + at).as(UInt16*)
+  i = 0
+  while i < units
+    w[i] = src[i]
+    i += 1
+  end
+  from_wide(w.to_unsafe)
+end

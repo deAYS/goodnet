@@ -1,0 +1,182 @@
+# Window numbers, window events and where windows are put. Window ids count from 1 and
+# are never reused; every window makes one Created and one Removed event (a second
+# shut_down adds none) and an Activated event when it is activated. A new window asks
+# for the remembered place (the first) or a step of 30 logical pixels from the last
+# one, scaled by the density of its monitor, and maximized after a maximized one. A
+# quiet-mode window is never really moved. A moved window's place is written once,
+# 400 ms after the last change (a fake clock); a private window writes nothing. The
+# application id reads back, and the window lists split by kind. Prints `window ids ok`
+# and exits 0, or the reason and 1.
+
+@[Unsafe("sends WM_CLOSE to the test windows")]
+module tests/app/window_ids_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/process::{Process}
+import std/random::{Random}
+import github.com/tuntii/kilim/kilim/win32::{WM_CLOSE, WM_ACTIVATE}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow, PLACE_SETTLE_MS}
+import src/app/native::{window_rect, delete_file, set_app_user_model_id, app_user_model_id, apply_place}
+import src/app/placement::{Monitor, Place, PlacementStore}
+import src/frame/palette::{ThemeChoice}
+import src/tabs/tab_events::{WindowEvents, WindowEvent, WindowEventKind, WindowKind}
+
+def fail(why : String) : NoReturn
+  puts "window ids FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def show(p : Place) : String
+  "#{p.x},#{p.y} #{p.w}x#{p.h}#{p.maximized ? " max" : ""}"
+end
+
+def now_ms : Int64
+  LibWin.GetTickCount64.unsafe_to_i64
+end
+
+def pump(bw : BrowserWindow, what : String, &cond : -> Bool) : Nil
+  start = now_ms
+  until cond.call
+    fail("still waiting for #{what} after 30 s") if now_ms - start > 30000
+    bw.window.step
+    sleep(10)
+  end
+end
+
+def counts(events : Array(WindowEvent), kind : WindowEventKind, id : Int32) : Int32
+  events.count { |e| e.kind == kind && e.window_id == id }
+end
+
+def main : Int32
+  dir = File.join(Dir.tempdir, "goodnet-window-ids-#{Random.rand(1_000_000_000)}")
+  Dir.mkdir_p(dir)
+  state = File.join(dir, "state.json")
+  m96 = Monitor.new("\\\\.\\DISPLAY1", 96, 0, 0, 1920, 1040, true)
+  m144 = Monitor.new("\\\\.\\DISPLAY1", 144, 0, 0, 2880, 1560, true)
+  current = [m96]
+
+  seed = PlacementStore.new(state)
+  seed.remember(m96, Place.new(200, 150, 1100, 750))
+  expect(seed.save, "could not write the seed state")
+
+  app = GoodnetApp.new(File.join(dir, "data"), ThemeChoice::Light, -> { false }, state_path: state)
+  app.monitor_source = -> { current }
+  app.pointer_source = ->(_l : Array(Monitor)) { m96.key.as(String?) }
+  asked = [] of Tuple(Int32, Place)
+  where = {} of Int32 => Place
+  app.place_applier = ->(bw : BrowserWindow, p : Place) { asked << {bw.id, p}; where[bw.id] = p; nil }
+  app.place_reader = ->(bw : BrowserWindow) { where[bw.id]? || Place.new(0, 0, 800, 600) }
+
+  events = [] of WindowEvent
+  listener = WindowEvents.listen { |e| events << e; nil }
+
+  # ids and events
+  one = app.open
+  two = app.open
+  three = app.open
+  expect(one.id == 1 && two.id == 2 && three.id == 3, "ids are #{one.id}, #{two.id}, #{three.id}, want 1, 2, 3")
+  expect(counts(events, WindowEventKind::Created, 1) == 1 && counts(events, WindowEventKind::Created, 3) == 1, "one Created event per window")
+  LibWin.SendMessageW(two.window.handle, WM_CLOSE, 0_u64, 0_i64)
+  pump(one, "the second window to close") { two.window.closed? }
+  app.live
+  four = app.open
+  expect(four.id == 4, "the window after closing 2 has id #{four.id}, want 4")
+  expect(counts(events, WindowEventKind::Removed, 2) == 1, "closing a window made #{counts(events, WindowEventKind::Removed, 2)} Removed events, want 1")
+  two.shut_down
+  expect(counts(events, WindowEventKind::Removed, 2) == 1, "a second shut_down made another Removed event")
+  expect(counts(events, WindowEventKind::Activated, 3) == 0, "an Activated event came before any activation")
+  three.message(WM_ACTIVATE, 1_u64, 0_i64)
+  expect(counts(events, WindowEventKind::Activated, 3) == 1, "activation made #{counts(events, WindowEventKind::Activated, 3)} Activated events, want 1")
+  expect(app.last_active == three, "last_active is not the activated window")
+  puts "ids and events: 1, 2, 3, then 4; Created and Removed once each, Activated on activation"
+
+  # places: the first window gets the remembered place, later ones step from the last
+  expect(asked.size == 4, "#{asked.size} place requests for 4 windows")
+  expect(asked[0][1] == Place.new(200, 150, 1100, 750), "the first window asked for #{show(asked[0][1])}, want the remembered place")
+  expect(asked[1][1] == Place.new(230, 180, 1100, 750), "the second asked for #{show(asked[1][1])}, want 230,180")
+  expect(asked[2][1] == Place.new(260, 210, 1100, 750), "the third asked for #{show(asked[2][1])}, want 260,210")
+  current[0] = m144
+  five = app.open
+  expect(asked[4][1] == Place.new(where[four.id].x + 45, where[four.id].y + 45, 1100, 750), "at 144 dpi the step was not 45: #{show(asked[4][1])}")
+  where[five.id] = Place.new(300, 300, 900, 700, true)
+  six = app.open
+  expect(asked[5][1].maximized && asked[5][1].x == 345, "a window after a maximized one asked for #{show(asked[5][1])}")
+  current[0] = m96
+  puts "places: remembered, +30, +45 at 144 dpi, maximized follows"
+
+  # a quiet window is never moved for real
+  before = window_rect(six.window)
+  apply_place(six.window, Place.new(40, 40, 700, 500))
+  apply_place(six.window, Place.new(40, 40, 700, 500, true))
+  expect(window_rect(six.window) == before, "apply_place moved a quiet window")
+  puts "quiet: the real rect is unchanged"
+
+  # the lists
+  priv = app.open(nil, WindowKind::Private)
+  expect(priv.private? && priv.kind == WindowKind::Private, "a private window is not private")
+  expect(app.private_windows == [priv], "private_windows is #{app.private_windows.size} windows")
+  expect(app.normal_windows.size == app.live.size - 1 && !app.normal_windows.includes?(priv), "normal_windows holds a private window or misses one")
+  puts "lists: normal and private split"
+
+  # the place is saved once, 400 ms after the last change
+  delete_file(state)
+  clock = [10_000_i64]
+  where[one.id] = Place.new(320, 220, 1000, 700)
+  one.place_clock = -> { clock[0] }
+  one.place_changed
+  clock[0] = 10_100_i64
+  one.place_changed
+  clock[0] = 10_100_i64 + PLACE_SETTLE_MS - 1
+  one.place_tick
+  expect(!File.exists?(state), "the place was written before the settle time")
+  clock[0] = 10_100_i64 + PLACE_SETTLE_MS
+  one.place_tick
+  expect(File.exists?(state), "the place was not written after the settle time")
+  delete_file(state)
+  clock[0] += 5000
+  one.place_tick
+  expect(!File.exists?(state), "a tick with no change wrote the place again")
+  read = PlacementStore.new(state)
+  read.load
+  expect(read.last_key.nil?, "the removed file was read back")
+  puts "save: once, 400 ms after the last of two moves"
+
+  # a private window never writes
+  secret = BrowserWindow.new(nil, WindowKind::Private)
+  reported = [0]
+  secret.on_place_settled { |_w| reported[0] += 1; nil }
+  secret.place_clock = -> { clock[0] }
+  secret.place_changed
+  clock[0] += 5000
+  secret.place_tick
+  expect(reported[0] == 0, "a private window reported its place")
+  expect(!File.exists?(state), "a private window wrote the state file")
+  secret.shut_down
+  secret.window.close
+  puts "private: nothing reported"
+
+  # the application id
+  expect(set_app_user_model_id("goodnet.browser"), "the application id was refused")
+  expect(app_user_model_id == "goodnet.browser", "the application id reads #{app_user_model_id.inspect}")
+  puts "application id: goodnet.browser"
+
+  WindowEvents.unlisten(listener)
+  app.live.each { |w| w.window.close }
+  tries = 0
+  while Dir.exists?(dir) && tries < 40
+    Process.run("cmd.exe", ["/c", "rd", "/s", "/q", dir])
+    sleep(250) if Dir.exists?(dir)
+    tries += 1
+  end
+  puts "temp folder left behind: #{dir}" if Dir.exists?(dir)
+  puts "window ids ok"
+  0
+end
+
+exit main

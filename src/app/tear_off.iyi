@@ -1,0 +1,372 @@
+# A tab pulled off a strip: while the pointer is away from the strip, a new window follows
+# it with the tab already in it; over another window's strip of the same kind the new window
+# steps aside, the strip makes room where the tab would land, and a release lands it there.
+# Escape, a lost mouse or a refusing strip puts the tab back where it came from. The window
+# the drag began in keeps the mouse, so its messages are what feed this.
+
+module src/app/tear_off
+
+import src/frame/ui_size::{UiSize}
+import github.com/tuntii/kilim/kilim/win32::{WM_MOUSEMOVE, WM_LBUTTONUP, WM_CAPTURECHANGED}
+import src/app/browser_window::{BrowserWindow}
+import src/app/native::{client_to_screen, release_mouse, window_id}
+import src/frame/tab_strip::{TEAR_DISTANCE}
+import src/frame/title_bar::{TABS_X}
+import src/tabs/tab::{Tab}
+
+# How far below its rectangle a strip still takes a tab, in units.
+STRIP_REACH = 8_f32
+
+# What a tear needs of the program: the pointer, the windows, and the moves that touch them.
+pub abstract class TearHost
+  # The pointer's place on the screen, in pixels.
+  pub abstract def pointer_now : Tuple(Int32, Int32)
+  # The window in front at the screen point, leaving out the given windows' handles.
+  pub abstract def window_at(x : Int32, y : Int32, ours : Array(UInt64)) : UInt64?
+  pub abstract def windows : Array(BrowserWindow)
+  pub abstract def show_torn(w : BrowserWindow, on : Bool) : Nil
+  pub abstract def move_torn(w : BrowserWindow, x : Int32, y : Int32) : Nil
+  pub abstract def move_tab(tab : Tab, from : BrowserWindow, to : BrowserWindow, at : Int32) : Bool
+  # The same, beside the page in view in that window.
+  pub abstract def move_beside(tab : Tab, from : BrowserWindow, to : BrowserWindow, right : Bool) : Bool
+  # The new window for a tab torn off `from`, at the pointer; nil when refused.
+  pub abstract def tear_window(from : BrowserWindow, tab : Tab, screen : Tuple(Int32, Int32)?) : BrowserWindow?
+  # A tab landed in the window: it comes to the front and the page has the keyboard.
+  pub abstract def landed(w : BrowserWindow) : Nil
+  pub abstract def remember_place(w : BrowserWindow) : Nil
+  pub abstract def tear_ended(t : TearOff) : Nil
+end
+
+pub enum TearPhase
+  Idle
+  # A new window follows the pointer.
+  Floating
+  # The pointer is over another window's strip.
+  Targeting
+end
+
+pub class TearOff
+  getter phase : TearPhase
+  getter tab : Tab
+  getter source : BrowserWindow
+  getter floating : BrowserWindow?
+  getter target : BrowserWindow?
+  # The place in the target's list the tab would land at while targeting; -1 otherwise.
+  getter gap_index : Int32 = -1
+  # Over a page in place of a strip: the side of it the tab would go to, true for the right one.
+  getter side : Bool? = nil
+  # Whether it would land among the pinned tabs there.
+  getter gap_pinned : Bool = false
+  getter done : Bool = false
+  @origin_index : Int32
+  # The tab's width in the strip it came from.
+  @width : Float32
+  # The pointer is over a strip that does not take the tab: a release there puts it back.
+  @refused : Bool = false
+
+  def initialize(@host : TearHost, @source : BrowserWindow, @tab : Tab, @origin_index : Int32)
+    @phase = TearPhase::Idle
+    @floating = nil
+    @target = nil
+    w = @source.title_bar.tabs.final_rect(@tab.id)
+    @width = w ? w.w : 160_f32
+    hook(@source)
+  end
+
+  # Routes the window's mouse and Escape here.
+  def hook(w : BrowserWindow) : Nil
+    w.tear_input = ->(msg : UInt32, wp : UInt64, lp : Int64) { input(msg, wp) }
+  end
+
+  def input(msg : UInt32, wp : UInt64) : Bool
+    return false if @done
+    case msg
+    when WM_MOUSEMOVE
+      move(@host.pointer_now)
+      true
+    when WM_LBUTTONUP
+      drop
+      true
+    when WM_CAPTURECHANGED
+      cancel
+      false
+    else
+      cancel
+      true
+    end
+  end
+
+  # The window that has the tab now: the new window, or the one it came from.
+  pub def holder : BrowserWindow?
+    [@floating, @source].each do |w|
+      if w && !w.window.closed? && w.has_tab?(@tab)
+        return w
+      end
+    end
+    nil
+  end
+
+  # The pointer moved to the screen position.
+  pub def move(screen : Tuple(Int32, Int32)) : Nil
+    return if @done
+    here = holder
+    return finish unless here
+    found = strip_at(screen, here)
+    if found
+      target, x, y = found
+      if target.accepts?(@tab)
+        aim(target, x, y)
+        return
+      end
+      @refused = true
+      leave_target
+    elsif (beside = page_at(screen, here))
+      return aim_side(beside[0], beside[1])
+    else
+      @refused = false
+      leave_target
+    end
+    follow(screen)
+  end
+
+  # The pointer is over the strip or the sidebar of the window at (x, y), in its units: room is kept there.
+  def aim(target : BrowserWindow, x : Float32, y : Float32) : Nil
+    @refused = false
+    if (old = @target) && (old != target || !@side.nil?)
+      clear(old)
+    end
+    if @phase != TearPhase::Targeting
+      if f = @floating
+        @host.show_torn(f, false)
+      end
+    end
+    @target = target
+    @phase = TearPhase::Targeting
+    @gap_pinned = target.drop_pins?(x, @tab.pinned)
+    @gap_index = target.drop_index(x, y, @gap_pinned)
+    target.drop_gap(@gap_index, @gap_pinned, @width)
+    target.drop_ghost(@tab, x)
+  end
+
+  # The window whose page has the pointer at its side, and which side.
+  def page_at(screen : Tuple(Int32, Int32), here : BrowserWindow) : Tuple(BrowserWindow, Bool)?
+    ours = [] of UInt64
+    if f = @floating
+      ours << window_id(f.window)
+    end
+    h = @host.window_at(screen[0], screen[1], ours)
+    w = h ? @host.windows.find { |x| window_id(x.window) == h } : nil
+    return nil if w.nil? || w == here || w.minimized?
+    d = w.window.density
+    origin = client_to_screen(w.window, 0, 0)
+    s = w.side_at((screen[0] - origin[0]).to_f32 / d, (screen[1] - origin[1]).to_f32 / d, @tab)
+    s.nil? ? nil : {w, s == true}
+  end
+
+  # The pointer is over the side of that window's page, which makes room there.
+  def aim_side(target : BrowserWindow, right : Bool) : Nil
+    @refused = false
+    if (old = @target) && (old != target || @side.nil?)
+      clear(old)
+    end
+    if @phase != TearPhase::Targeting && (f = @floating)
+      @host.show_torn(f, false)
+    end
+    @target = target
+    @phase = TearPhase::Targeting
+    @gap_index = -1
+    @side = right
+    target.hold_side(@tab, right)
+  end
+
+  # The pointer left a strip it was over: the room goes and the new window shows again.
+  def leave_target : Nil
+    return unless @phase == TearPhase::Targeting
+    if t = @target
+      clear(t)
+    end
+    @target = nil
+    @gap_index = -1
+    if f = @floating
+      @phase = TearPhase::Floating
+      @host.show_torn(f, true)
+    else
+      @phase = TearPhase::Idle
+    end
+  end
+
+  def clear(w : BrowserWindow) : Nil
+    unless @side.nil?
+      @side = nil
+      w.hold_side(nil, false) unless w.window.closed?
+      return
+    end
+    return if w.window.closed?
+    w.drop_gap(nil, false, 0_f32)
+    w.drop_ghost(nil, 0_f32)
+  end
+
+  # The new window is at the pointer: made when the pointer first is away from every strip.
+  def follow(screen : Tuple(Int32, Int32)) : Nil
+    if f = @floating
+      place(f, screen)
+      return
+    end
+    return unless @source.tabs.place_count > 1 && !@refused
+    f = @host.tear_window(@source, @tab, screen)
+    return unless f
+    @floating = f
+    @phase = TearPhase::Floating
+    f.place_held = true
+    hook(f)
+    place(f, screen)
+  end
+
+  # Puts the window so the tab sits under the pointer: the pointer less the strip's start,
+  # half the tab and half the title row, in pixels.
+  def place(w : BrowserWindow, screen : Tuple(Int32, Int32)) : Nil
+    d = w.window.density
+    x = screen[0] - ((TABS_X + @width / 2) * d).round.to_i
+    y = screen[1] - (UiSize.title_h() / 2 * d).round.to_i
+    @host.move_torn(w, x, y)
+  end
+
+  # The window whose strip holds the screen position, found from the top of the stack: with
+  # the pointer in the strip's units. The new window and the window the tab is in are not
+  # asked.
+  def strip_at(screen : Tuple(Int32, Int32), here : BrowserWindow) : Tuple(BrowserWindow, Float32, Float32)?
+    ours = [] of UInt64
+    if f = @floating
+      ours << window_id(f.window)
+    end
+    h = @host.window_at(screen[0], screen[1], ours)
+    return nil unless h
+    w = @host.windows.find { |x| window_id(x.window) == h }
+    return nil unless w && w != here && !w.minimized?
+    b = w.drop_bounds
+    d = w.window.density
+    origin = client_to_screen(w.window, (b.x * d).round.to_i, (b.y * d).round.to_i)
+    px = (screen[0] - origin[0]).to_f32 / d
+    py = (screen[1] - origin[1]).to_f32 / d
+    return nil unless px >= 0 && px < b.w && py >= 0 && py < b.h + STRIP_REACH
+    {w, b.x + px, b.y + py}
+  end
+
+  # The button was let go.
+  pub def drop : Nil
+    return if @done
+    here = holder
+    return finish unless here
+    target = @target
+    if @phase == TearPhase::Targeting && target && !target.window.closed?
+      unless (right = @side).nil?
+        @side = nil
+        if @host.move_beside(@tab, here, target, right == true)
+          @host.landed(target)
+          return finish
+        end
+        return put_back
+      end
+      at = target.tabs.index_at(@gap_index)
+      was = @tab.pinned
+      clear(target)
+      @tab.pinned = @gap_pinned
+      if @host.move_tab(@tab, here, target, at)
+        @host.landed(target)
+        return finish
+      end
+      @tab.pinned = was
+      here.tabs.move(@tab.id, @origin_index) if here == @source
+      return put_back
+    end
+    return put_back if @refused
+    if f = @floating
+      keep(f)
+    end
+    finish
+  end
+
+  # The tab stays in its new window, which is kept from now on.
+  def keep(f : BrowserWindow) : Nil
+    f.place_held = false
+    @host.show_torn(f, true)
+    @host.remember_place(f)
+    @host.landed(f)
+  end
+
+  # Escape, a lost mouse, or an end the drag cannot go on from: the tab goes back.
+  pub def cancel : Nil
+    return if @done
+    put_back
+  end
+
+  # The tab returns to its place in the window it came from, when that is still there;
+  # otherwise it stays in the window it is in.
+  def put_back : Nil
+    if t = @target
+      clear(t)
+    end
+    here = holder
+    return finish unless here
+    if (f = @floating) && here == f
+      if alive?(@source) && @source.accepts?(@tab) && @host.move_tab(@tab, f, @source, @origin_index)
+        return finish
+      end
+      keep(f)
+    end
+    finish
+  end
+
+  def alive?(w : BrowserWindow) : Bool
+    !w.window.closed? && !w.closing?
+  end
+
+  # A window was destroyed: a target that goes just stops being aimed at; the new window
+  # going means the tab went with it.
+  pub def window_gone(w : BrowserWindow) : Nil
+    return if @done
+    if w == @target
+      @target = nil
+      @side = nil
+      @gap_index = -1
+      if f = @floating
+        @phase = TearPhase::Floating
+        @host.show_torn(f, true) unless f.window.closed?
+      else
+        @phase = TearPhase::Idle
+      end
+    end
+    # The window the drag began in goes while the tab floats: the tear is over and the
+    # floating window keeps the tab.
+    if w == @source && @floating
+      cancel
+      return
+    end
+    finish if w == @floating || w == @source
+  end
+
+  # A new window that got a tab of its own meanwhile (its page opened one, a link came from
+  # another program) stays as any window, wherever the dragged tab went.
+  def finish : Nil
+    return if @done
+    @done = true
+    if t = @target
+      clear(t)
+    end
+    @target = nil
+    @gap_index = -1
+    @phase = TearPhase::Idle
+    [@source, @floating].each do |w|
+      if w && !w.window.closed?
+        w.tear_input = nil
+      end
+    end
+    if (f = @floating) && alive?(f) && f.place_held && f.tabs.size > 0
+      f.place_held = false
+      @host.show_torn(f, true)
+      @host.remember_place(f)
+    end
+    release_mouse(@source.window)
+    @host.tear_ended(self)
+  end
+end

@@ -1,0 +1,127 @@
+# A connection to the session bus, over which Linux apps reach xdg-desktop-portal, or to
+# the accessibility bus: the log-in, calls out, messages in. The window's loop polls fd; nothing here waits.
+
+@[Unsafe("talks to a Unix socket through libc")]
+module kilim/x11_bus
+
+import std/static_array
+import kilim/x11::*
+import kilim/dbus::*
+
+pub BUS = "org.freedesktop.DBus"
+
+POLLIN = 1_i16
+AF_UNIX = 1
+SOCK_STREAM = 1
+SOCK_CLOEXEC = 0x80000
+MSG_NOSIGNAL = 0x4000
+
+pub class SessionBus
+  # What the loop polls; -1 when there is no connection.
+  getter fd : Int32 = -1
+  # The bus hung up, or said something kilim cannot read.
+  getter lost : Bool = false
+
+  # calls: sent as soon as the bus lets kilim in, after its Hello (serial 1).
+  def initialize(@calls : Array(UInt8))
+    @in = [] of UInt8
+    @logged_in = false
+  end
+
+  # Starts to log in, to the session bus unless given another; false when there is no bus.
+  pub def open(address : String? = ENV["DBUS_SESSION_BUS_ADDRESS"]?) : Bool
+    if address.nil? || address.empty?
+      dir = ENV["XDG_RUNTIME_DIR"]?
+      address = dir ? "unix:path=#{dir}/bus" : ""
+    end
+    bus_sockets(address).each do |name|
+      @fd = connect(name)
+      next if @fd < 0
+      # The user id's digits, as hex.
+      hex = String.build { |s| LibX11.getuid.to_s.each_char { |c| s << '3' << c } }
+      return true if say("\0AUTH EXTERNAL #{hex}\r\n".bytes)
+      close
+    end
+    false
+  end
+
+  def connect(name : String) : Int32
+    return -1 if name.bytesize > 107
+    # sockaddr_un: the family, then the path with its NUL, or an abstract name without one.
+    addr = StaticArray(UInt8, 110).new(0_u8)
+    addr[0] = AF_UNIX.to_u8
+    name.bytesize.times { |i| addr[2 + i] = name.byte_at(i) }
+    len = 2 + name.bytesize + (name.starts_with?("\0") ? 0 : 1)
+    fd = LibX11.socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0)
+    return fd if fd < 0 || LibX11.connect(fd, pointerof(addr).as(Void*), len.to_u32) == 0
+    LibX11.close(fd)
+    -1
+  end
+
+  pub def close : Nil
+    LibX11.close(@fd) if @fd >= 0
+    @fd = -1
+    @in.clear
+  end
+
+  pub def say(b : Array(UInt8)) : Bool
+    LibX11.send(@fd, b.to_unsafe.as(Void*), b.size.to_u64, MSG_NOSIGNAL) == b.size
+  end
+
+  # Takes what has arrived; next_message has it.
+  pub def read : Nil
+    @lost = true if read_ready(@fd, @in)
+    return if @logged_in
+    line = String.new(@in)
+    return unless line.ends_with?("\r\n")
+    @in.clear
+    hello = "BEGIN\r\n".bytes
+    hello.concat(dbus_call(1_u32, BUS, "/org/freedesktop/DBus", BUS, "Hello", "", DbusWriter.new))
+    @logged_in = line.starts_with?("OK ") && say(hello.concat(@calls))
+    @lost = true unless @logged_in
+  end
+
+  # The next message read, nil when no whole one is left.
+  pub def next_message : DbusMessage?
+    return nil unless @logged_in
+    n = message_size(@in)
+    @lost = true if n < 0
+    return nil if n <= 0
+    m = DbusMessage.new(@in[0, n])
+    @in = @in[n, @in.size]
+    m
+  end
+
+  @calls : Array(UInt8)
+  # Read and not handled yet.
+  @in : Array(UInt8)
+  @logged_in : Bool
+end
+
+# The call that asks the bus for the signals rule names.
+pub def match_call(serial : UInt32, rule : String) : Array(UInt8)
+  b = DbusWriter.new
+  b.string(rule)
+  dbus_call(serial, BUS, "/org/freedesktop/DBus", BUS, "AddMatch", "s", b)
+end
+
+# Adds what fd has to into, without waiting; true at its end.
+pub def read_ready(fd : Int32, into : Array(UInt8)) : Bool
+  over = false
+  buf = uninitialized StaticArray(UInt8, 4096)
+  while !over && readable?(fd)
+    n = LibX11.read(fd, pointerof(buf).as(UInt8*), 4096_u64)
+    n.to_i.times { |i| into << buf[i] }
+    over = n == 0
+  end
+  over
+end
+
+# Waits ms for fd to have something.
+pub def readable?(fd : Int32, ms : Int32 = 0) : Bool
+  p = LibX11::Pollfd.new
+  p.fd = fd
+  p.events = POLLIN
+  p.revents = 0_i16
+  LibX11.poll(pointerof(p), 1_u64, ms) > 0
+end

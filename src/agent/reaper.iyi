@@ -1,0 +1,180 @@
+# Deletes a folder tree on a thread of its own, so the window never waits for the disk
+# (a browser profile is hundreds of small files, and a virus scanner looks at each delete).
+#
+# The thread is a plain Windows thread that makes its own Win32 calls and touches nothing
+# of iyi's: no object, no allocation, no I/O. Everything it uses is one block of memory the
+# caller made before it started (the path, the scratch space for the listings and the
+# answer), which the caller keeps until the answer is there. The caller polls `done?` from
+# its loop (a short timer while a delete is going) and never waits.
+
+@[Unsafe("a Windows thread, raw file calls and a block of memory shared with it (kernel32)")]
+module src/agent/reaper
+
+import github.com/tuntii/kilim/kilim/win32::{wide}
+
+@[Link("kernel32")]
+lib LibReap
+  fun CreateThread(attributes : Void*, stack : UInt64, start : Void*, parameter : Void*, flags : Int32, id : Int32*) : Void*
+  fun CloseHandle(handle : Void*) : Int32
+  fun FindFirstFileW(name : UInt16*, data : Void*) : Void*
+  fun FindNextFileW(handle : Void*, data : Void*) : Int32
+  fun FindClose(handle : Void*) : Int32
+  fun DeleteFileW(name : UInt16*) : Int32
+  fun RemoveDirectoryW(name : UInt16*) : Int32
+  fun SetFileAttributesW(name : UInt16*, attributes : Int32) : Int32
+  fun GetFileAttributesW(name : UInt16*) : Int32
+end
+
+# The longest path (UTF-16 units, with the end mark) and the deepest folder it works on.
+PATH_UNITS = 1024
+DEPTH_MAX = 32
+# One WIN32_FIND_DATAW is 592 bytes.
+FIND_BYTES = 600
+# The block: the answer, the path's length, the path, then one listing per depth.
+OFFSET_PATH = 16
+OFFSET_FIND = OFFSET_PATH + PATH_UNITS * 2
+BLOCK_BYTES = OFFSET_FIND + DEPTH_MAX * FIND_BYTES
+
+ATTR_READONLY  = 0x1
+ATTR_DIRECTORY = 0x10
+ATTR_NORMAL    = 0x80
+ATTR_REPARSE   = 0x400
+# The listing's file name begins here in a WIN32_FIND_DATAW.
+NAME_AT = 44
+INVALID = 0xFFFFFFFFFFFFFFFF_u64
+
+# How the work ended: still going, the tree is gone, something is left.
+pub enum Outcome
+  Going
+  Gone
+  Left
+end
+
+pub class Reaper
+  @block : Pointer(UInt8)
+  @thread : UInt64
+
+  def initialize(@block : Pointer(UInt8), @thread : UInt64)
+  end
+
+  # Starts the thread on the folder. Nil when the path is too long for it or the thread
+  # could not be made; the caller then deletes the folder itself.
+  pub def self.start(folder : String) : Reaper?
+    w = wide(folder)
+    return nil if w.size >= PATH_UNITS - 4
+    block = Pointer(UInt8).malloc(BLOCK_BYTES.to_u64)
+    i = 0
+    while i < BLOCK_BYTES
+      block[i] = 0_u8
+      i += 1
+    end
+    (block + 8).as(UInt64*).value = (w.size - 1).to_u64
+    path = (block + OFFSET_PATH).as(UInt16*)
+    w.each_with_index { |u, k| path[k] = u }
+    entry = ->(argument : UInt64) { Reaper.work(argument) }
+    id = Pointer(Int32).new(0_u64)
+    thread = LibReap.CreateThread(Pointer(Void).new(0_u64), 0_u64, Pointer(Void).new(Pointer(UInt64).new(pointerof(entry).address).value),
+      Pointer(Void).new(block.address), 0, id)
+    return nil if thread.address == 0_u64
+    LibReap.CloseHandle(thread)
+    Reaper.new(block, thread.address)
+  end
+
+  # What the thread has found so far.
+  pub def outcome : Outcome
+    case @block.as(UInt64*).value
+    when 1_u64 then Outcome::Gone
+    when 2_u64 then Outcome::Left
+    else            Outcome::Going
+    end
+  end
+
+  pub def done? : Bool
+    !outcome.going?
+  end
+
+  # The thread's whole life: touches no iyi object and allocates nothing.
+  def self.work(argument : UInt64) : Nil
+    block = Pointer(UInt8).new(argument)
+    path = (block + OFFSET_PATH).as(UInt16*)
+    len = (block + 8).as(UInt64*).value.to_i32
+    attrs = LibReap.GetFileAttributesW(path)
+    if attrs == -1
+      block.as(UInt64*).value = 1_u64
+      return nil
+    end
+    ok = false
+    if attrs & ATTR_REPARSE != 0
+      ok = LibReap.RemoveDirectoryW(path) != 0 || LibReap.DeleteFileW(path) != 0
+    elsif attrs & ATTR_DIRECTORY != 0
+      ok = purge(block, path, len, 0)
+    else
+      ok = remove_file(path, attrs)
+    end
+    block.as(UInt64*).value = ok ? 1_u64 : 2_u64
+    nil
+  end
+
+  def self.remove_file(path : UInt16*, attrs : Int32) : Bool
+    return true if LibReap.DeleteFileW(path) != 0
+    LibReap.SetFileAttributesW(path, ATTR_NORMAL)
+    LibReap.DeleteFileW(path) != 0
+  end
+
+  # Empties the folder in path (len units) and removes it; false when anything is left.
+  def self.purge(block : Pointer(UInt8), path : UInt16*, len : Int32, depth : Int32) : Bool
+    return false if depth >= DEPTH_MAX
+    data = block + (OFFSET_FIND + depth * FIND_BYTES)
+    ok = true
+    path[len] = '\\'.ord.to_u16
+    path[len + 1] = '*'.ord.to_u16
+    path[len + 2] = 0_u16
+    h = LibReap.FindFirstFileW(path, data.as(Void*))
+    if h.address != INVALID
+      more = true
+      while more
+        name = (data + NAME_AT).as(UInt16*)
+        unless dots?(name)
+          n = 0
+          while name[n] != 0_u16
+            n += 1
+          end
+          if len + 1 + n + 3 >= PATH_UNITS
+            ok = false
+          else
+            k = 0
+            while k < n
+              path[len + 1 + k] = name[k]
+              k += 1
+            end
+            path[len + 1 + n] = 0_u16
+            ok = false unless remove_entry(block, path, len + 1 + n, data.as(UInt32*).value.to_i32, depth)
+          end
+        end
+        more = LibReap.FindNextFileW(h, data.as(Void*)) != 0
+      end
+      LibReap.FindClose(h)
+    end
+    path[len] = 0_u16
+    ok = false if LibReap.RemoveDirectoryW(path) == 0 && LibReap.GetFileAttributesW(path) != -1
+    ok
+  end
+
+  # One entry of a listing: a link goes by itself, never followed.
+  def self.remove_entry(block : Pointer(UInt8), path : UInt16*, len : Int32, attrs : Int32, depth : Int32) : Bool
+    if attrs & ATTR_REPARSE != 0
+      return true if attrs & ATTR_DIRECTORY != 0 && LibReap.RemoveDirectoryW(path) != 0
+      return remove_file(path, attrs)
+    end
+    if attrs & ATTR_DIRECTORY != 0
+      return purge(block, path, len, depth + 1)
+    end
+    remove_file(path, attrs)
+  end
+
+  def self.dots?(name : UInt16*) : Bool
+    return false if name[0] != 46_u16
+    return true if name[1] == 0_u16
+    name[1] == 46_u16 && name[2] == 0_u16
+  end
+end

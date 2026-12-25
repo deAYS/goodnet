@@ -1,0 +1,148 @@
+# The visits the history page reads from the log: a page asks for at most 100 rows (more is refused);
+# a walk by cursor over 100,000 visits gives each once, in order, before and after a compaction; an
+# address's removal takes its visits and no other; one visit's removal takes that visit only, and a
+# named visit that is not there takes nothing. Prints `history page query ok` and exits 0, or the
+# reason and 1.
+
+module tests/store/history_page_query_test
+
+import std/time::{Time}
+import src/store/history_store::{HistoryStore, VisitRow, Transition, VISIT_PAGE_MAX}
+import tests/support/session_rig::{temp_folder, remove_folder}
+import tests/support/store_rig::{NOW, expect, wait, open_in, seeded}
+
+# The rows of one page, waited for; the cursor's visits below the last row when given.
+def page(store : HistoryStore, after : VisitRow?) : Array(VisitRow)
+  got = [] of Array(VisitRow)
+  asked = if last = after
+    store.visits_after(last.time, last.offset, VISIT_PAGE_MAX) { |rows| got << rows; nil }
+  else
+    store.visits(VISIT_PAGE_MAX) { |rows| got << rows; nil }
+  end
+  expect(asked, "the store refused a page of #{VISIT_PAGE_MAX}")
+  expect(wait(60000) { !got.empty? }, "no page of visits came back")
+  got[0]
+end
+
+# Every visit of the store, a page at a time, checking that each page continues the order.
+def walk(store : HistoryStore) : Array(VisitRow)
+  all = [] of VisitRow
+  seen = {} of Int64 => Bool
+  last : VisitRow? = nil
+  loop do
+    rows = page(store, last)
+    rows.each do |r|
+      expect(!seen[r.offset]?, "the visit at #{r.offset} came twice")
+      seen[r.offset] = true
+      if prev = all.last?
+        expect(r.time < prev.time || (r.time == prev.time && r.offset < prev.offset), "the visits are out of order at #{r.offset}")
+      end
+      all << r
+    end
+    break if rows.size < VISIT_PAGE_MAX
+    last = rows.last
+  end
+  all
+end
+
+def check_refusal(store : HistoryStore) : Nil
+  big = store.visits(VISIT_PAGE_MAX + 1) { |rows| nil }
+  none = store.visits(0) { |rows| nil }
+  cursor = store.visits_after(NOW // 1000, 0_i64, VISIT_PAGE_MAX + 1) { |rows| nil }
+  expect(!big, "a page of 101 rows was not refused")
+  expect(!none, "a page of 0 rows was not refused")
+  expect(!cursor, "a cursor page of 101 rows was not refused")
+  puts "a page of 101 rows is refused"
+end
+
+def check_walk : Nil
+  dir = seeded("visit-walk", 5000, 100000)
+  store = HistoryStore.new(dir)
+  open_in(store)
+  expect(store.stats.visits == 100000, "the seeded store holds #{store.stats.visits} visits")
+  started = Time.monotonic
+  all = walk(store)
+  took = (Time.monotonic - started).total_milliseconds
+  expect(all.size == 100000, "the walk gave #{all.size} visits, not 100,000")
+  puts "cursor walk of 100,000 visits: #{all.size} rows in #{took.to_i} ms"
+
+  # A compaction keeps every visit; the walk gives the same visits again, in the same order.
+  done = [] of Bool
+  store.compact(0_i64, 0_i64, 0_i64, false, false, false, 0) { |ok| done << ok; nil }
+  expect(wait(120000) { !done.empty? }, "the compaction did not end")
+  expect(done[0], "the compaction failed")
+  again = walk(store)
+  expect(again.size == all.size, "after a compaction the walk gave #{again.size} visits")
+  expect(again.map { |r| r.time } == all.map { |r| r.time }, "after a compaction the visits' times differ")
+  puts "after a compaction the walk gives the same #{again.size} visits"
+  store.close
+  remove_folder(dir)
+end
+
+def check_removals : Nil
+  dir = temp_folder("visit-removal")
+  store = HistoryStore.new(dir)
+  open_in(store)
+  store.visit("https://a.test/", "A", NOW - 4000_i64, Transition::Link)
+  store.visit("https://b.test/", "B", NOW - 3000_i64, Transition::Link)
+  store.visit("https://a.test/", "A again", NOW - 2000_i64, Transition::Link)
+  store.visit("https://b.test/", "B again", NOW - 1000_i64, Transition::Link)
+  store.visit("https://c.test/", "C", NOW, Transition::Link)
+  top = page(store, nil)
+  expect(top.size == 5, "the store shows #{top.size} visits, not 5")
+  expect(top[0].url == "https://c.test/" && top[4].url == "https://a.test/", "the newest visit is not first")
+
+  # One visit of b.test goes; the other visits stay.
+  b_old = top[3]
+  expect(b_old.url == "https://b.test/", "the fourth visit is #{b_old.url}")
+  removed = [] of Bool
+  store.remove_visit(b_old.offset, b_old.url, b_old.time) { |ok| removed << ok; nil }
+  expect(wait { !removed.empty? }, "the visit was not removed")
+  expect(removed[0], "the visit named by the page was not removed")
+  left = page(store, nil)
+  expect(left.size == 4, "after one removal the store shows #{left.size} visits")
+  expect(left.none? { |r| r.offset == b_old.offset }, "the removed visit is still there")
+  expect(left.count { |r| r.url == "https://b.test/" } == 1, "the other visit of b.test is gone")
+  expect(left.count { |r| r.url == "https://a.test/" } == 2, "a.test lost a visit")
+  puts "one visit removed; the other visits of its address stay"
+
+  # A visit that is not where the page says (or is another address's) takes nothing.
+  refused = [] of Bool
+  store.remove_visit(b_old.offset, "https://c.test/", b_old.time) { |ok| refused << ok; nil }
+  expect(wait { !refused.empty? }, "the refused removal did not end")
+  expect(!refused[0], "a visit named with another address was removed")
+  expect(page(store, nil).size == 4, "a refused removal changed the store")
+
+  # Every visit of an address goes with the address, and no other visit.
+  gone = [] of Bool
+  store.remove("https://a.test/") { |ok| gone << ok; nil }
+  expect(wait { !gone.empty? }, "the address was not removed")
+  expect(gone[0], "the address was not removed")
+  rest = page(store, nil)
+  expect(rest.size == 2 && rest.all? { |r| r.url != "https://a.test/" }, "the address's removal left #{rest.size} visits")
+  expect(rest.count { |r| r.url == "https://c.test/" } == 1, "c.test's visit went with a.test")
+  puts "an address's removal takes its visits, and no other"
+
+  # The removals hold after a reopen.
+  store.close
+  reopened = HistoryStore.new(dir)
+  open_in(reopened)
+  expect(page(reopened, nil).size == 2, "the removals did not hold after a reopen")
+  reopened.close
+  remove_folder(dir)
+end
+
+def main : Int32
+  dir = seeded("visit-refusal", 10, 50)
+  store = HistoryStore.new(dir)
+  open_in(store)
+  check_refusal(store)
+  store.close
+  remove_folder(dir)
+  check_walk
+  check_removals
+  puts "history page query ok"
+  0
+end
+
+exit main

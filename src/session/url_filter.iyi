@@ -1,0 +1,151 @@
+# Which addresses a session file may hold, and in what form: only plain web addresses,
+# without a fragment and without the parameters sign-in and reset links, and sent forms, carry a secret in. The names of
+# those parameters are in this one place, also for history, Rewind, the suggestions and what an agent is told.
+
+module src/session/url_filter
+
+import src/nav/url_parts::{split_url, userinfo?, web_url?, decoded, VIEW_SOURCE}
+
+# Query parameters that are never saved, matched by name in any letter case: what sign-in and reset links carry (the names, and
+# parts of a name), and what a form sent by GET has from its fields (password_name? too).
+pub STRIPPED_PARAMS = ["code", "state", "reset", "key", "jwt", "apikey", "api_key", "cvc", "cvv"]
+STRIPPED_PARTS = ["token", "secret"]
+# The name of a password: one that has a word of the first list in it, and one that is, or ends with, one of the second
+# ("user_pass", "card-pin", "login[pw]", "userPin", but not "compass").
+PASSWORD_PARTS = ["password", "passwd", "passwort", "passphrase", "passcode", "kennwort", "pwd"]
+PASSWORD_ENDS = ["pass", "pw", "psw", "pin", "otp", "totp"]
+# The longest address saved, in bytes.
+pub MAX_URL = 8192
+
+# Whether a parameter, or a field, is named as one of a password, as it stands in an address.
+pub def password_name?(raw : String) : Bool
+  name = decoded(raw, true)
+  low = name.downcase
+  return true if PASSWORD_PARTS.any? { |p| low.includes?(p) }
+  size = low.ends_with?("]") ? low.bytesize - 1 : low.bytesize
+  PASSWORD_ENDS.any? do |p|
+    at = size - p.bytesize
+    # A word of its own: at the start, behind a mark or a digit, or with a capital of its own.
+    at >= 0 && low[at, p.bytesize] == p && (at == 0 || !letter?(low.byte_at(at - 1)) || (name.byte_at(at) != low.byte_at(at) && name.byte_at(at - 1) == low.byte_at(at - 1)))
+  end
+end
+
+def letter?(c : UInt8) : Bool
+  c >= 97_u8 && c <= 122_u8
+end
+
+# Whether the value of a parameter is a secret, by its name.
+def stripped?(pair : String) : Bool
+  eq = pair.index('=')
+  raw = eq ? pair[0, eq] : pair
+  low = decoded(raw, true).downcase
+  STRIPPED_PARAMS.includes?(low) || STRIPPED_PARTS.any? { |p| low.includes?(p) } || password_name?(raw)
+end
+
+# The parameters without those; nil when there is none of them.
+def kept_pairs(query : String) : String?
+  pairs = query.split('&')
+  kept = pairs.reject { |p| stripped?(p) }
+  kept.size == pairs.size ? nil : kept.join("&")
+end
+
+# An address as goodnet names it where it does not keep it but shows it (a suggestion, a tab with no title): whole but for the
+# parameters that are a secret, before the "#" and behind it.
+pub def without_secrets(url : String) : String
+  hash = url.index('#')
+  head = hash ? url[0, hash] : url
+  if q = head.index('?')
+    if kept = kept_pairs(head[q + 1, head.bytesize - q - 1])
+      head = kept.empty? ? head[0, q] : head[0, q + 1] + kept
+    end
+  end
+  return head if hash.nil?
+  tail = url[hash + 1, url.bytesize - hash - 1]
+  # "#/route?a=b" too.
+  q = tail.index('?')
+  start = q ? q + 1 : 0
+  left = tail.includes?("=") ? kept_pairs(tail[start, tail.bytesize - start]) : nil
+  return head + "#" + tail if left.nil?
+  rest = left.empty? && q ? tail[0, q] : tail[0, start] + left
+  rest.empty? ? head : head + "#" + rest
+end
+
+# The title of a page as it is shown and kept. The engine gives a page with no title its address as one, which then has what
+# the address has; every other title stays as the page wrote it.
+pub def title_without_secrets(title : String) : String
+  n = title.starts_with?(VIEW_SOURCE) ? VIEW_SOURCE.bytesize : 0
+  said = title[n, title.bytesize - n]
+  n += 8 if said.starts_with?("https://")
+  n += 7 if said.starts_with?("http://")
+  said = title[n, title.bytesize - n]
+  slash = said.index('/')
+  return title if slash.nil?
+  site = said[0, slash]
+  return title if site.includes?(" ") || !(site.includes?(".") || site.includes?(":") || site == "localhost")
+  title[0, n] + without_secrets(said)
+end
+
+# goodnet's own pages a session file keeps: the settings page (with a section), history, bookmarks
+# and downloads. History and the shortcuts keep to web addresses (session_url), so these are only
+# a session's.
+pub GOODNET_PAGES = ["goodnet://settings", "goodnet://history", "goodnet://bookmarks", "goodnet://downloads", "goodnet://practice"]
+SETTINGS_SECTION = "goodnet://settings/"
+# The longest settings section name kept.
+SECTION_KEPT = 30
+
+# The address as a session file keeps it: session_url's, or one of goodnet's own pages without the
+# slash WebView2 adds at its end. A web address too long to keep is cut to its page without the query,
+# or to its site, so that its tab is not lost. nil when it is not kept.
+pub def session_page_url(url : String) : String?
+  return session_url(url) || shortened(url) unless url.starts_with?("goodnet://")
+  page = url.ends_with?("/") ? url[0, url.bytesize - 1] : url
+  return page if GOODNET_PAGES.includes?(page)
+  return nil unless page.starts_with?(SETTINGS_SECTION)
+  section = page[SETTINGS_SECTION.bytesize, page.bytesize - SETTINGS_SECTION.bytesize]
+  return nil if section.empty? || section.bytesize > SECTION_KEPT
+  section.each_char { |c| return nil unless (c >= 'a' && c <= 'z') || c == '-' }
+  page
+end
+
+# What is kept of an address that is longer than MAX_URL even without its fragment: the page without
+# the query, else the site alone. nil for any other address, and for one not kept at any length.
+def shortened(url : String) : String?
+  return nil if (url.index('#') || url.bytesize) <= MAX_URL || userinfo?(url)
+  parts = split_url(url)
+  return nil if parts.nil?
+  scheme, authority, _rest = parts
+  return nil if authority.nil?
+  q = url.index('?')
+  if q && q <= MAX_URL
+    page = session_url(url[0, q])
+    return page if page
+  end
+  session_url("#{scheme}://#{authority}/")
+end
+
+# The address as a session file keeps it: no fragment and no parameter that is a secret (stripped?).
+# nil when it is not kept at all: not http or https, with a user name or password, with a
+# control character, or longer than MAX_URL without its fragment.
+pub def session_url(address : String) : String?
+  cut = address.index('#')
+  url = cut ? address[0, cut] : address
+  return nil if url.empty? || url.bytesize > MAX_URL
+  i = 0
+  while i < url.bytesize
+    b = url.byte_at(i)
+    return nil if b < 32_u8 || b == 127_u8
+    i += 1
+  end
+  parts = split_url(url)
+  return nil if parts.nil?
+  scheme, _authority, _rest = parts
+  return nil unless scheme == "http" || scheme == "https"
+  return nil unless web_url?(url)
+  return nil if userinfo?(url)
+  q = url.index('?')
+  return url if q.nil?
+  path = url[0, q]
+  kept = kept_pairs(url[q + 1, url.bytesize - q - 1])
+  return url if kept.nil?
+  kept.empty? ? path : path + "?" + kept
+end

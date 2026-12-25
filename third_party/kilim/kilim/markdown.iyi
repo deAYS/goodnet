@@ -1,0 +1,1033 @@
+# Markdown read into blocks and spans, for kilim/markdown_view: headings, bold, italic,
+# code, lists, task boxes, quotes, links and rules, as in a comment on GitHub (a line break
+# stays one). Tables, images and HTML are text and stay as they were typed. Pure, and in
+# time linear in the text's length whatever the text is.
+
+module kilim/markdown
+
+import std/text
+
+# Quotes and lists in one another; the marker of a deeper one is text.
+pub MAX_DEPTH = 16
+
+# What a span is set in; one can be several.
+pub BOLD   = 1_u8
+pub ITALIC = 2_u8
+pub CODE   = 4_u8
+
+pub enum BlockKind
+  Text
+  Heading
+  Code
+  Rule
+end
+
+# A quote or a list a block is in. Blocks of the same one have the same id here.
+pub struct Nest
+  getter id : Int32
+
+  def initialize(@id : Int32, @quote : Bool)
+  end
+
+  pub def quote? : Bool
+    @quote
+  end
+
+  @quote : Bool
+end
+
+# What stands before the first block of a list item: its number (-1: a bullet) and its
+# task box (nil: none).
+pub struct Item
+  getter number : Int32
+  getter done : Bool?
+
+  def initialize(@number : Int32, @done : Bool?)
+  end
+
+  pub def marker : String
+    @number < 0 ? "•" : "#{@number}."
+  end
+end
+
+# A paragraph, a heading, a code block or a rule: characters [start, stop) of the document.
+pub struct Block
+  getter kind : BlockKind
+  # A heading's, 1 to 6.
+  getter level : Int32
+  getter start : Int32
+  getter stop : Int32
+  # Outermost first.
+  getter nest : Array(Nest)
+  # Of the innermost list in nest.
+  getter item : Item?
+  # An item with no empty line before it.
+  getter tight : Bool
+
+  def initialize(@kind : BlockKind, @level : Int32, @start : Int32, @stop : Int32, @nest : Array(Nest), @item : Item?, @tight : Bool)
+  end
+end
+
+# Characters that are not plain text. They are in order and do not overlap.
+pub struct Span
+  getter start : Int32
+  getter stop : Int32
+  getter flags : UInt8
+  # Its address in Document#links; -1: none.
+  getter link : Int32
+
+  def initialize(@start : Int32, @stop : Int32, @flags : UInt8, @link : Int32)
+  end
+end
+
+pub class Document
+  # What a copy gives: the blocks' text without its marks, and between the blocks the line
+  # breaks and list markers.
+  getter chars : Array(Char) = [] of Char
+  getter blocks : Array(Block) = [] of Block
+  getter spans : Array(Span) = [] of Span
+  getter links : Array(String) = [] of String
+end
+
+pub def parse_markdown(text : String) : Document
+  Reader.new(text).read
+end
+
+# An http or https address and nothing more: what a link may open.
+pub def web_address?(s : String) : Bool
+  t = [] of Char
+  s.each_char { |ch| t << ch }
+  web_scheme(t, 0) > 0 && t.all? { |ch| ch.ord > 0x20 && ch.ord != 0x7f && !ch.whitespace? }
+end
+
+# The length of "http://" or "https://" at i with a host after it, else 0: nothing else
+# becomes a link, so none can start a program or run a script.
+pub def web_scheme(t : Array(Char), i : Int32) : Int32
+  k = 0
+  "http".each_char do |ch|
+    return 0 unless i + k < t.size && t[i + k].downcase == ch
+    k += 1
+  end
+  k += 1 if i + k < t.size && t[i + k].downcase == 's'
+  j = i + k
+  return 0 unless j + 3 < t.size && t[j] == ':' && t[j + 1] == '/' && t[j + 2] == '/'
+  h = t[j + 3]
+  h.alphanumeric? || h.ord >= 0xc0 ? k + 3 : 0
+end
+
+NO_NEST = [] of Nest
+
+# The block whose lines are being read.
+enum Leaf
+  None
+  Text
+  Fence
+  Indented
+end
+
+# A quote or list item whose next lines may still come.
+class Container
+  getter nest : Array(Nest)
+  # The columns an item's further lines are indented by; 0: a quote.
+  getter indent : Int32
+  # The list's bullet, or what follows its numbers.
+  getter kind : Char
+  getter number : Int32
+  # Until its first block takes it.
+  property item : Item?
+  # The columns its marker is indented by in a copy.
+  getter pad : Int32
+
+  def initialize(@nest : Array(Nest), @indent : Int32 = 0, @kind : Char = '>', @number : Int32 = -1, @item : Item? = nil, @pad : Int32 = 0)
+  end
+
+  def quote? : Bool
+    @indent == 0
+  end
+end
+
+# A run of * or _ that may open or close bold and italic; size: its length as typed.
+struct Delim
+  getter at : Int32
+  getter count : Int32
+  getter size : Int32
+  getter star : Bool
+  getter opens : Bool
+  getter closes : Bool
+
+  def initialize(@at : Int32, @count : Int32, @size : Int32, @star : Bool, @opens : Bool, @closes : Bool)
+  end
+end
+
+# A "[" that may start a link: its place in the output and the delimiters before it.
+struct Bracket
+  getter at : Int32
+  getter delims : Int32
+  getter image : Bool
+
+  def initialize(@at : Int32, @delims : Int32, @image : Bool)
+  end
+end
+
+struct Link
+  getter start : Int32
+  getter stop : Int32
+  getter url : String
+
+  def initialize(@start : Int32, @stop : Int32, @url : String)
+  end
+end
+
+# Marks beside each character of a paragraph read, with CODE.
+BOLD_ON    =   8_u8
+BOLD_OFF   =  16_u8
+ITALIC_ON  =  32_u8
+ITALIC_OFF =  64_u8
+DROP       = 128_u8
+
+class Reader
+  def initialize(text : String)
+    @src = [] of Char
+    cr = false
+    text.each_char do |ch|
+      # "\r\n" and "\r" end a line too.
+      @src << (ch == '\r' ? '\n' : ch) unless cr && ch == '\n'
+      cr = ch == '\r'
+    end
+  end
+
+  def read : Document
+    s = 0
+    while s < @src.size
+      e = s
+      while e < @src.size && @src[e] != '\n'
+        e += 1
+      end
+      line(s, e)
+      s = e + 1
+    end
+    close_to(0)
+    @doc
+  end
+
+  # --- Blocks ---
+
+  def line(from : Int32, upto : Int32) : Nil
+    @i = from
+    @end = upto
+    @col = 0
+    @gap = 0
+    k = 0
+    while k < @open.size && goes_on?(@open[k])
+      k += 1
+    end
+    all = k == @open.size
+    return if all && code_line?
+    while true
+      ind = indent
+      break if @next == @end
+      ch = @src[@next]
+      if ind >= 4
+        break if @leaf.text?
+        close_to(k)
+        start_block
+        @leaf = Leaf::Indented
+        @held = 0
+        @lines = 0
+        put_code_line(4)
+        return
+      elsif ch == '>' && k < MAX_DEPTH
+        close_to(k)
+        pass_quote(ind)
+        nest = k == 0 ? NO_NEST : @open[k - 1].nest
+        @open << Container.new(nest + [Nest.new(@ids += 1, true)], pad: inner_pad)
+        k += 1
+      elsif ch == '#' && (level = heading_level) > 0
+        close_to(k)
+        heading(level)
+        return
+      elsif (ch == '`' || ch == '~') && (n = fence_length(ch)) > 0
+        close_to(k)
+        start_block
+        @leaf = Leaf::Fence
+        @fence = ch
+        @fence_length = n
+        @fence_indent = ind
+        @lines = 0
+        return
+      elsif all && @leaf.text? && (ch == '=' || ch == '-') && underline?(ch)
+        put_text(BlockKind::Heading, ch == '=' ? 1 : 2)
+        return
+      elsif rule?(ch)
+        close_to(k)
+        start_block
+        3.times { @doc.chars << '-' }
+        end_block(BlockKind::Rule)
+        return
+      elsif k < MAX_DEPTH && marker?(all && @leaf.text?)
+        open_item(k, ind)
+        k += 1
+      else
+        break
+      end
+    end
+    if @next == @end
+      close_to(k)
+      @blank = true
+      return
+    end
+    # The next line of an open paragraph belongs to it, quoted and indented or not.
+    unless @leaf.text?
+      close_to(k)
+      @leaf = Leaf::Text
+    end
+    @buf << '\n' unless @buf.empty?
+    stop = trimmed(@next, @end)
+    (@next...stop).each { |i| @buf << @src[i] }
+  end
+
+  # Whether the line goes on inside c; moves past what says so.
+  def goes_on?(c : Container) : Bool
+    ind = indent
+    if c.quote?
+      return false unless ind < 4 && @next < @end && @src[@next] == '>'
+      pass_quote(ind)
+    else
+      return false if ind < c.indent && @next < @end
+      skip(c.indent)
+    end
+    true
+  end
+
+  def pass_quote(ind : Int32) : Nil
+    skip(ind)
+    @i += 1
+    @col += 1
+    skip(1)
+  end
+
+  # The columns of white space before the next character, whose index goes to @next.
+  def indent : Int32
+    n = @gap
+    i = @i
+    while i < @end
+      ch = @src[i]
+      if ch == ' '
+        n += 1
+      elsif ch == '\t'
+        n += 4 - (@col + n) % 4
+      else
+        break
+      end
+      i += 1
+    end
+    @next = i
+    n
+  end
+
+  # Moves past at most n columns of white space; what is left of a tab goes to @gap.
+  def skip(n : Int32) : Nil
+    while n > 0
+      if @gap > 0
+        @gap -= 1
+      elsif @i < @end && @src[@i] == ' '
+        @i += 1
+      elsif @i < @end && @src[@i] == '\t'
+        @gap = 3 - @col % 4
+        @i += 1
+      else
+        return
+      end
+      @col += 1
+      n -= 1
+    end
+  end
+
+  def trimmed(from : Int32, stop : Int32) : Int32
+    while stop > from && blank?(@src[stop - 1])
+      stop -= 1
+    end
+    stop
+  end
+
+  def blank?(ch : Char) : Bool
+    ch == ' ' || ch == '\t'
+  end
+
+  # The end of the run of ch at i.
+  def run_end(t : Array(Char), i : Int32, stop : Int32) : Int32
+    ch = t[i]
+    while i < stop && t[i] == ch
+      i += 1
+    end
+    i
+  end
+
+  def heading_level : Int32
+    e = run_end(@src, @next, @end)
+    n = e - @next
+    n <= 6 && (e == @end || blank?(@src[e])) ? n : 0
+  end
+
+  def heading(level : Int32) : Nil
+    s = @next + level
+    while s < @end && blank?(@src[s])
+      s += 1
+    end
+    e = trimmed(s, @end)
+    # The # signs that may close it.
+    h = e
+    while h > s && @src[h - 1] == '#'
+      h -= 1
+    end
+    e = trimmed(s, h) if h == s || blank?(@src[h - 1])
+    (s...e).each { |i| @buf << @src[i] }
+    put_text(BlockKind::Heading, level)
+  end
+
+  # The length of the fence that starts a code block at @next, 0 if none does.
+  def fence_length(ch : Char) : Int32
+    e = run_end(@src, @next, @end)
+    return 0 if e - @next < 3
+    # After back-ticks another one makes it code in a line.
+    if ch == '`'
+      (e...@end).each { |i| return 0 if @src[i] == '`' }
+    end
+    e - @next
+  end
+
+  def underline?(ch : Char) : Bool
+    run_end(@src, @next, @end) == trimmed(@next, @end)
+  end
+
+  def rule?(ch : Char) : Bool
+    return false unless ch == '-' || ch == '*' || ch == '_'
+    n = 0
+    (@next...@end).each do |i|
+      if @src[i] == ch
+        n += 1
+      elsif !blank?(@src[i])
+        return false
+      end
+    end
+    n >= 3
+  end
+
+  # Whether a list item starts at @next. In a paragraph only one with text does, numbered 1
+  # if it has a number: "in\n1986." is no list.
+  def marker?(in_text : Bool) : Bool
+    i = @next
+    ch = @src[i]
+    @number = -1
+    if ch == '-' || ch == '*' || ch == '+'
+      i += 1
+    elsif ch.ascii_number?
+      n = 0
+      while i < @end && i < @next + 9 && @src[i].ascii_number?
+        n = n * 10 + (@src[i].ord - 48)
+        i += 1
+      end
+      return false unless i < @end && (@src[i] == '.' || @src[i] == ')')
+      @number = n
+      i += 1
+    else
+      return false
+    end
+    return false unless i == @end || blank?(@src[i])
+    return false if in_text && (@number > 1 || @number == 0 || trimmed(i, @end) == i)
+    @marker_end = i
+    true
+  end
+
+  def open_item(k : Int32, ind : Int32) : Nil
+    kind = @src[@marker_end - 1]
+    before = k < @open.size ? @open[k] : nil
+    close_to(k)
+    # A list that starts an item leaves that item's own line empty.
+    empty_item(0)
+    skip(ind)
+    width = @marker_end - @i
+    @i = @marker_end
+    @col += width
+    after = indent
+    after = 1 if after > 4 || @next == @end
+    skip(after)
+    if before && !before.quote? && before.kind == kind
+      nest = before.nest
+      number = @number < 0 ? -1 : before.number + 1
+      pad = before.pad
+    else
+      nest = (k == 0 ? NO_NEST : @open[k - 1].nest) + [Nest.new(@ids += 1, false)]
+      number = @number
+      pad = inner_pad
+    end
+    @open << Container.new(nest, ind + width + after, kind, number, Item.new(number, task_box), pad)
+  end
+
+  # The columns a list inside the last container is indented by in a copy.
+  def inner_pad : Int32
+    return 0 if @open.empty?
+    c = @open.last
+    return c.pad if c.quote?
+    c.pad + (c.number < 0 ? 2 : c.number.to_s.size + 2)
+  end
+
+  # Reads "[ ] " or "[x] " after a list marker.
+  def task_box : Bool?
+    i = @i
+    return nil unless @gap == 0 && i + 2 < @end && @src[i] == '[' && @src[i + 2] == ']'
+    return nil unless i + 3 == @end || blank?(@src[i + 3])
+    ch = @src[i + 1]
+    return nil unless ch == ' ' || ch == 'x' || ch == 'X'
+    @i += 3
+    @col += 3
+    ch != ' '
+  end
+
+  # Takes the line if it is one of the open code block's.
+  def code_line? : Bool
+    if @leaf.fence?
+      ind = indent
+      if ind < 4 && @next < @end && @src[@next] == @fence
+        e = run_end(@src, @next, @end)
+        if e - @next >= @fence_length && trimmed(e, @end) == e
+          close_leaf
+          return true
+        end
+      end
+      put_code_line(@fence_indent)
+      return true
+    end
+    return false unless @leaf.indented?
+    ind = indent
+    if @next == @end
+      # It is the block's only if more code follows.
+      @held += 1
+      return true
+    end
+    return false if ind < 4
+    put_code_line(4)
+    true
+  end
+
+  # The rest of the line without its first cols columns of white space.
+  def put_code_line(cols : Int32) : Nil
+    out = @doc.chars
+    skip(cols)
+    (@held + 1).times { out << '\n' } if @lines > 0
+    @held = 0
+    @lines += 1
+    @gap.times { out << ' ' }
+    col = @col + @gap
+    # shortcut: tabs become spaces, no canvas has tab stops; a copy has spaces too.
+    (@i...@end).each do |i|
+      ch = @src[i]
+      if ch == '\t'
+        n = 4 - col % 4
+        n.times { out << ' ' }
+        col += n
+      else
+        out << ch
+        col += 1
+      end
+    end
+  end
+
+  # Ends the open block and the quotes and items from the k-th on, if there are any.
+  def close_to(k : Int32) : Nil
+    close_leaf
+    empty_item(k)
+    while @open.size > k
+      @open.pop
+    end
+  end
+
+  def close_leaf : Nil
+    case @leaf
+    when Leaf::Text then put_text(BlockKind::Text, 0)
+    when Leaf::Fence, Leaf::Indented
+      end_block(BlockKind::Code)
+      @blank = true if @held > 0
+      @held = 0
+      @leaf = Leaf::None
+    end
+  end
+
+  # An item that has no block yet, among the open ones from the k-th on, gets an empty
+  # paragraph.
+  def empty_item(k : Int32) : Nil
+    return if @open[k, @open.size - k].all? { |c| c.item.nil? }
+    start_block
+    end_block(BlockKind::Text)
+  end
+
+  def put_text(kind : BlockKind, level : Int32) : Nil
+    start_block
+    inline
+    end_block(kind, level)
+    @buf.clear
+    @leaf = Leaf::None
+  end
+
+  # What separates the next block from the last one, and its item's marker.
+  def start_block : Nil
+    out = @doc.chars
+    @nest = @open.empty? ? NO_NEST : @open.last.nest
+    @item = nil
+    pad = 0
+    k = @open.size - 1
+    while k >= 0
+      c = @open[k]
+      unless c.quote?
+        if it = c.item
+          @item = it
+          c.item = nil
+          pad = c.pad
+        end
+        break
+      end
+      k -= 1
+    end
+    @tight = !@item.nil? && !@blank && !@doc.blocks.empty? && same_list?(@doc.blocks.last.nest, @nest)
+    @blank = false
+    unless @doc.blocks.empty?
+      out << '\n'
+      out << '\n' unless @tight
+    end
+    if it = @item
+      pad.times { out << ' ' }
+      (it.number < 0 ? "- " : "#{it.number}. ").each_char { |ch| out << ch }
+      done = it.done
+      (done ? "[x] " : "[ ] ").each_char { |ch| out << ch } unless done.nil?
+    end
+    @start = out.size
+  end
+
+  def end_block(kind : BlockKind, level : Int32 = 0) : Nil
+    @doc.blocks << Block.new(kind, level, @start, @doc.chars.size, @nest, @item, @tight)
+  end
+
+  def same_list?(a : Array(Nest), b : Array(Nest)) : Bool
+    i = 0
+    while i < a.size && i < b.size && a[i].id == b[i].id
+      return true unless a[i].quote?
+      i += 1
+    end
+    false
+  end
+
+  # --- The text of a paragraph or heading ---
+
+  # Reads @buf to the document.
+  def inline : Nil
+    t = @buf
+    n = t.size
+    @out.clear
+    @marks.clear
+    @delims.clear
+    @brackets.clear
+    @found.clear
+    @ticks_known = false
+    image = -1
+    i = 0
+    while i < n
+      ch = t[i]
+      case ch
+      when '\\'
+        if i + 1 < n && (ascii_punctuation?(t[i + 1]) || t[i + 1] == '\n')
+          put(t[i + 1])
+          i += 2
+          next
+        end
+      when '`'
+        e = run_end(t, i, n)
+        if (s = closing_ticks(e, e - i)) > 0
+          put_code(e, s)
+          i = s + e - i
+        else
+          (e - i).times { put('`') }
+          i = e
+        end
+        next
+      when '*', '_'
+        e = run_end(t, i, n)
+        delimiter(i, e)
+        (e - i).times { put(ch) }
+        i = e
+        next
+      when '!'
+        image = i + 1
+      when '['
+        @brackets << Bracket.new(@out.size, @delims.size, image == i)
+      when ']'
+        if (b = @brackets.pop?) && !b.image && (e = link_end(i + 1)) > 0 && text_after?(b.at + 1)
+          emphasis(b.delims)
+          @marks[b.at] = DROP
+          # An address in the text is part of this link.
+          while !@found.empty? && @found.last.start > b.at
+            @found.pop
+          end
+          @found << Link.new(b.at + 1, @out.size, @url)
+          # No link holds another.
+          @brackets.clear
+          i = e
+          next
+        end
+      when '<'
+        if web_scheme(t, i + 1) > 0
+          e = url_end(i + 1)
+          if e < n && t[e] == '>'
+            put_url(i + 1, e)
+            i = e + 1
+            next
+          end
+        end
+      when 'h', 'H'
+        if (i == 0 || !t[i - 1].alphanumeric?) && web_scheme(t, i) > 0
+          e = bare_end(i, url_end(i))
+          put_url(i, e)
+          i = e
+          next
+        end
+      when '\t'
+        ch = ' '
+      end
+      put(ch)
+      i += 1
+    end
+    emphasis(0)
+    write_spans
+  end
+
+  def put(ch : Char, mark : UInt8 = 0_u8) : Nil
+    @out << ch
+    @marks << mark
+  end
+
+  # Where the back-ticks that close a run of len are, looking from i on; 0: nowhere.
+  def closing_ticks(i : Int32, len : Int32) : Int32
+    t = @buf
+    unless @ticks_known
+      @ticks_known = true
+      @ticks.clear
+      j = 0
+      while j < t.size
+        if t[j] == '`'
+          e = run_end(t, j, t.size)
+          @ticks[e - j] = j
+          j = e
+        else
+          j += 1
+        end
+      end
+    end
+    # The last run of that length; without this each run would search the whole text.
+    return 0 if (@ticks[len]? || 0) < i
+    while i < t.size
+      if t[i] == '`'
+        e = run_end(t, i, t.size)
+        return i if e - i == len
+        i = e
+      else
+        i += 1
+      end
+    end
+    0
+  end
+
+  def put_code(s : Int32, e : Int32) : Nil
+    t = @buf
+    # One space on each side is there to part the code's own back-ticks from the marks.
+    if gap?(t[s]) && gap?(t[e - 1]) && past_gaps(s) < e
+      s += 1
+      e -= 1
+    end
+    (s...e).each { |i| put(gap?(t[i]) ? ' ' : t[i], CODE) }
+  end
+
+  def gap?(ch : Char) : Bool
+    ch == ' ' || ch == '\n' || ch == '\t'
+  end
+
+  def put_url(s : Int32, e : Int32) : Nil
+    from = @out.size
+    (s...e).each { |i| put(@buf[i]) }
+    @found << Link.new(from, @out.size, String.build { |o| (s...e).each { |i| o << @buf[i] } })
+  end
+
+  # Where the address at i ends, before what no address holds.
+  def url_end(i : Int32) : Int32
+    t = @buf
+    while i < t.size
+      ch = t[i]
+      break if space?(ch) || ch.ord < 0x20 || ch == '<' || ch == '>' || ch == '"' || ch == '`' || ch == ']'
+      i += 1
+    end
+    i
+  end
+
+  # The end of an address in running text without the punctuation after it, or the ")"
+  # around it.
+  def bare_end(s : Int32, e : Int32) : Int32
+    t = @buf
+    depth = 0
+    (s...e).each do |i|
+      depth += 1 if t[i] == '('
+      depth -= 1 if t[i] == ')'
+    end
+    while e > s
+      ch = t[e - 1]
+      if ch == ')'
+        break if depth >= 0
+        depth += 1
+      else
+        break unless "?!.,:;*_~'".includes?(ch.to_s)
+      end
+      e -= 1
+    end
+    e
+  end
+
+  # The end of "(address)" or "(address "title")" at i, its address in @url; 0 if there is
+  # none or it is not http or https.
+  def link_end(i : Int32) : Int32
+    t = @buf
+    n = t.size
+    return 0 unless i < n && t[i] == '('
+    i = past_gaps(i + 1)
+    angle = i < n && t[i] == '<'
+    i += 1 if angle
+    return 0 if web_scheme(t, i) == 0
+    s = i
+    depth = 0
+    while i < n
+      ch = t[i]
+      break if ch.ord < 0x20 || (angle ? ch == '>' || ch == '<' : space?(ch))
+      if ch == '\\' && i + 1 < n && ascii_punctuation?(t[i + 1])
+        i += 1
+      elsif !angle && ch == '('
+        depth += 1
+        # As deep as CommonMark's reader goes; without an end each "(" would read on to the text's.
+        return 0 if depth > 32
+      elsif !angle && ch == ')'
+        break if depth == 0
+        depth -= 1
+      end
+      i += 1
+    end
+    e = i
+    if angle
+      return 0 unless i < n && t[i] == '>'
+      i += 1
+    end
+    i = past_gaps(i)
+    if i < n && (t[i] == '"' || t[i] == '\'')
+      q = t[i]
+      i += 1
+      while i < n && t[i] != q
+        i += t[i] == '\\' ? 2 : 1
+      end
+      i = past_gaps(i + 1)
+    end
+    return 0 unless i < n && t[i] == ')'
+    @url = String.build do |o|
+      k = s
+      while k < e
+        k += 1 if t[k] == '\\' && k + 1 < e && ascii_punctuation?(t[k + 1])
+        o << t[k]
+        k += 1
+      end
+    end
+    i + 1
+  end
+
+  def past_gaps(i : Int32) : Int32
+    while i < @buf.size && gap?(@buf[i])
+      i += 1
+    end
+    i
+  end
+
+  def text_after?(i : Int32) : Bool
+    while i < @out.size
+      return true unless space?(@out[i])
+      i += 1
+    end
+    false
+  end
+
+  # A run of * or _ at [s, e): it opens before a word and closes after one, and _ not
+  # inside one (CommonMark's flanking rules).
+  def delimiter(s : Int32, e : Int32) : Nil
+    t = @buf
+    before = s == 0 ? ' ' : t[s - 1]
+    after = e == t.size ? ' ' : t[e]
+    before_punct = punctuation?(before)
+    after_punct = punctuation?(after)
+    left = !space?(after) && (!after_punct || space?(before) || before_punct)
+    right = !space?(before) && (!before_punct || space?(after) || after_punct)
+    star = t[s] == '*'
+    opens = left && (star || !right || before_punct)
+    closes = right && (star || !left || after_punct)
+    @delims << Delim.new(@out.size, e - s, e - s, star, opens, closes) if opens || closes
+  end
+
+  # Pairs the delimiters from the k-th on and forgets them (CommonMark's "process emphasis").
+  def emphasis(k : Int32) : Nil
+    first = k
+    @stack.clear
+    # For each kind of closer, the place before which there is no opener for it.
+    floor = Array(Int32).new(12) { 0 }
+    while k < @delims.size
+      d = @delims[k]
+      k += 1
+      at = d.at
+      count = d.count
+      kind = (d.star ? 6 : 0) + (d.opens ? 3 : 0) + d.size % 3
+      while d.closes && count > 0
+        j = @stack.size - 1
+        while j >= 0 && @stack[j].at >= floor[kind] && !pair?(@stack[j], d)
+          j -= 1
+        end
+        if j < 0 || @stack[j].at < floor[kind]
+          floor[kind] = at
+          break
+        end
+        o = @stack[j]
+        used = o.count >= 2 && count >= 2 ? 2 : 1
+        open_at = o.at + o.count - used
+        @marks[open_at] = DROP | (used == 2 ? BOLD_ON : ITALIC_ON)
+        @marks[at] = DROP | (used == 2 ? BOLD_OFF : ITALIC_OFF)
+        if used == 2
+          @marks[open_at + 1] = DROP
+          @marks[at + 1] = DROP
+        end
+        at += used
+        count -= used
+        while @stack.size > j
+          @stack.pop
+        end
+        @stack << Delim.new(o.at, o.count - used, o.size, o.star, o.opens, o.closes) if o.count > used
+      end
+      @stack << Delim.new(at, count, d.size, d.star, d.opens, d.closes) if d.opens && count > 0
+    end
+    while @delims.size > first
+      @delims.pop
+    end
+  end
+
+  def pair?(o : Delim, d : Delim) : Bool
+    return false unless o.star == d.star
+    !((d.opens || o.closes) && d.size % 3 != 0 && (o.size + d.size) % 3 == 0)
+  end
+
+  # Moves @out to the document without the marks that styled it.
+  def write_spans : Nil
+    chars = @doc.chars
+    bold = 0
+    italic = 0
+    flags = 0_u8
+    link = -1
+    from = chars.size
+    # The next link, or the one i is in.
+    l = 0
+    i = 0
+    while i < @out.size
+      m = @marks[i]
+      if m & DROP != 0
+        bold += 1 if m & BOLD_ON != 0
+        bold -= 1 if m & BOLD_OFF != 0
+        italic += 1 if m & ITALIC_ON != 0
+        italic -= 1 if m & ITALIC_OFF != 0
+        i += 1
+        next
+      end
+      while l < @found.size && i >= @found[l].stop
+        l += 1
+      end
+      f = m & CODE
+      f |= BOLD if bold > 0
+      f |= ITALIC if italic > 0
+      in_link = l < @found.size && i >= @found[l].start
+      # A link's number is the one its address gets below.
+      k = in_link ? @base + l : -1
+      if f != flags || k != link
+        span(from, flags, link)
+        from = chars.size
+        flags = f
+        link = k
+      end
+      chars << @out[i]
+      i += 1
+    end
+    span(from, flags, link)
+    @found.each { |x| @doc.links << x.url }
+    @base = @doc.links.size
+  end
+
+  def span(from : Int32, flags : UInt8, link : Int32) : Nil
+    return if (flags == 0 && link < 0) || from == @doc.chars.size
+    @doc.spans << Span.new(from, @doc.chars.size, flags, link)
+  end
+
+  def space?(ch : Char) : Bool
+    ch.whitespace? || ch.ord == 0xa0
+  end
+
+  def ascii_punctuation?(ch : Char) : Bool
+    o = ch.ord
+    (o >= 33 && o <= 47) || (o >= 58 && o <= 64) || (o >= 91 && o <= 96) || (o >= 123 && o <= 126)
+  end
+
+  # shortcut: the usual blocks of punctuation, not every character Unicode calls one;
+  # iyi has no test for that.
+  def punctuation?(ch : Char) : Bool
+    o = ch.ord
+    return ascii_punctuation?(ch) if o < 0x80
+    (o >= 0xa1 && o <= 0xbf) || (o >= 0x2010 && o <= 0x205e) || (o >= 0x3001 && o <= 0x303f) || (o >= 0xff01 && o <= 0xff0f)
+  end
+
+  @doc : Document = Document.new
+  @src : Array(Char)
+  # The line being read: the next character, its end, its column, the columns left of a tab
+  # a container's indent cut, and the first character after white space (indent sets it).
+  @i : Int32 = 0
+  @end : Int32 = 0
+  @col : Int32 = 0
+  @gap : Int32 = 0
+  @next : Int32 = 0
+  @open : Array(Container) = [] of Container
+  @ids : Int32 = 0
+  @leaf : Leaf = Leaf::None
+  @fence : Char = '`'
+  @fence_length : Int32 = 0
+  @fence_indent : Int32 = 0
+  # Lines of the open code block written, and empty ones that wait for more code.
+  @lines : Int32 = 0
+  @held : Int32 = 0
+  # What marker? read.
+  @number : Int32 = -1
+  @marker_end : Int32 = 0
+  # An empty line since the last block.
+  @blank : Bool = false
+  # The block being written.
+  @start : Int32 = 0
+  @nest : Array(Nest) = NO_NEST
+  @item : Item? = nil
+  @tight : Bool = false
+
+  # The text of the open paragraph, and what inline makes of it.
+  @buf : Array(Char) = [] of Char
+  @out : Array(Char) = [] of Char
+  @marks : Array(UInt8) = [] of UInt8
+  @delims : Array(Delim) = [] of Delim
+  @stack : Array(Delim) = [] of Delim
+  @brackets : Array(Bracket) = [] of Bracket
+  @found : Array(Link) = [] of Link
+  @url : String = ""
+  # For each length of a run of back-ticks, where the last one is.
+  @ticks : Hash(Int32, Int32) = {} of Int32 => Int32
+  @ticks_known : Bool = false
+  # Links of the paragraphs before.
+  @base : Int32 = 0
+end

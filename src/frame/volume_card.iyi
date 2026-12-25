@@ -1,0 +1,574 @@
+# The card of a tab's volume: the tab's title and its percent, a slider with a mark at 100, and "Keep for <site>". What it does
+# happens at once; the tab's pages do it (TabPages#set_volume). Where the page cannot be louder than it is, the slider ends at
+# 100 and a line says why. Where the page can have another volume only after a reload, a line says that, the slider is at the one
+# asked for, and a button loads the page anew with it.
+#
+# It stands under the tab's speaker, in the Vertical layout beside its row, in one of two ways. Shown by the pointer (a stay on the
+# speaker, or the wheel over it) it is a tip: it takes no keys and goes when the pointer has left both. Opened by a right press on
+# the speaker, the tab's menu or Ctrl+K it stays and has the keys: Left and Right change the volume, Page Up and Page Down by more,
+# Home and End go to the ends, Tab goes to the button, the switch and back, Enter and Space press those, and Escape closes it.
+
+module src/frame/volume_card
+
+import github.com/tuntii/kilim/kilim/animation::{Tween, Motion}
+import github.com/tuntii/kilim/kilim/canvas::{Canvas, Color, Font}
+import github.com/tuntii/kilim/kilim/event::*
+import github.com/tuntii/kilim/kilim/geom::{Rect, Size}
+import github.com/tuntii/kilim/kilim/popup::{Popup}
+import github.com/tuntii/kilim/kilim/theme::{Theme}
+import github.com/tuntii/kilim/kilim/widget::{Widget, Context}
+import src/app/browser_window::{BrowserWindow}
+import src/frame/hover::{HoverFade}
+import src/frame/palette::{Palette}
+import src/frame/tab_strip::{TabSound}
+import src/frame/tab_tip::{TabTip, TIP_DELAY_MS}
+import src/frame/text_fit::{fit_text}
+import src/tabs/tab::{Tab, NEW_TAB_TITLE}
+import src/tabs/tab_events::{TabEvents, TabEvent, TabEventKind}
+import src/tabs/tab_pages::{tab_title}
+import src/app/guests::{Guests}
+import src/tabs/tab_volume::{volume_after, volume_most, volume_site, volume_why, percent_text, VOLUME_STEP, VOLUME_AS_IS}
+
+pub VOLUME_W = 330_f32
+PAD_X = 16_f32
+PAD_Y = 14_f32
+# The percent, larger than the title.
+PERCENT_SIZE = 19_f32
+SMALL_SIZE = 12_f32
+HEAD_GAP = 10_f32
+SLIDE_H = 24_f32
+KNOB = 8_f32
+TRACK = 4_f32
+MARK_H = 14_f32
+MARK_W = 1.5_f32
+LINE_GAP = 9_f32
+KEEP_H = 26_f32
+BUTTON_H = 30_f32
+SWITCH_W = 36_f32
+SWITCH_H = 20_f32
+CARD_GAP = 6_f32
+RING_ROOM = 8_f32
+GLIDE_MS = 110_f32
+SWITCH_MS = 120_f32
+# A drag goes in steps of this many percent, and holds at 100 for as far to each side.
+DRAG_STEP = 5
+HOLD = 9_f32
+# How long the pointer may be off the speaker and the card before a card it brought goes.
+pub LEAVE_MS = 350
+# How often the page is asked what of it can be louder while the card is up.
+ASK_MS = 700
+pub MUTED_LINE = "This tab is muted."
+
+pub class VolumeCard < Widget
+  # The card that is up; there is one at most.
+  @@shown : VolumeCard? = nil
+
+  getter tab : Tab
+  # It stays until it is closed, and has the keys.
+  getter held : Bool
+  getter popup : Popup? = nil
+  # What the keys are at: the slider, the button of a reload, or the switch. The ring shows once a key was used.
+  getter on_reload : Bool = false
+  getter on_switch : Bool = false
+  getter keyed : Bool
+  @window : BrowserWindow
+  @listener : Int32 = -1
+  @speaker : TabSound? = nil
+  # The percent the slider shows on its way to the volume, and that way.
+  @shown : Float32
+  @glide : Tween? = nil
+  @flip : HoverFade = HoverFade.new
+  @dragging : Bool = false
+  @asking : Int32 = -1
+  @lines : Int32 = 0
+
+  pub def self.shown : VolumeCard?
+    @@shown
+  end
+
+  # Opens the card for the tab. held: it stays, and has the keys; keyed: a key asked for it.
+  pub def self.open(window : BrowserWindow, tab : Tab, held : Bool, keyed : Bool = false) : VolumeCard?
+    if (was = @@shown) && was.tab == tab && was.window == window && was.held == held
+      return was
+    end
+    place = window.speaker_place(tab.id)
+    return nil if place.nil?
+    card = VolumeCard.new(window, tab, held, keyed)
+    beside = window.layout.vertical?
+    area = beside ? window.host.bounds : window.frame_bounds
+    x = beside ? area.x + CARD_GAP : place.x + place.w / 2 - VOLUME_W / 2
+    x = TabTip.fit_x(x, VOLUME_W, area.x + CARD_GAP, area.x + area.w)
+    anchor = beside ? Rect.new(x, place.y - PAD_Y, VOLUME_W, 0_f32) : Rect.new(x, place.y, VOLUME_W, place.h + CARD_GAP)
+    p = Popup.open(window.window, card, anchor, keep: !held, theme: window.popup_theme, follows: false)
+    card.up(p)
+    card
+  end
+
+  def initialize(@window : BrowserWindow, @tab : Tab, @held : Bool, @keyed : Bool)
+    @shown = @tab.asked_volume.to_f32
+    @flip.to(kept?, nil)
+    @lines = lines.size
+  end
+
+  pub def window : BrowserWindow
+    @window
+  end
+
+  # The popup shows it.
+  pub def up(p : Popup) : Nil
+    @popup = p
+    @@shown = self
+    p.pointer_highlights = false
+    if s = @window.speaker(@tab.id)
+      s.open = true
+      @speaker = s
+    end
+    @listener = TabEvents.listen { |e| changed(e); nil }
+    p.on_closed { gone; nil }
+    if @held
+      @window.guard_popup(p)
+      p.window.ui.focus(self)
+    else
+      @window.tip_popup = p
+    end
+    ask
+  end
+
+  def gone : Nil
+    @@shown = nil if @@shown == self
+    if s = @speaker
+      s.open = false
+    end
+    TabEvents.unlisten(@listener) if @listener >= 0
+    @listener = -1
+    @window.window.cancel_timer(@asking) if @asking >= 0
+    @asking = -1
+    @window.card_closed if @held
+  end
+
+  pub def close : Nil
+    if p = @popup
+      p.close("the volume card ended") if p.open?
+    end
+  end
+
+  # Asks the page now and then: what can be louder may change while the card is up.
+  def ask : Nil
+    @window.pages.ask_volume(@tab)
+    @asking = @window.window.after(ASK_MS) { @asking = -1; ask; nil }
+  end
+
+  def changed(e : TabEvent) : Nil
+    return unless e.tab_id == @tab.id
+    if e.kind == TabEventKind::Removed || e.kind == TabEventKind::Detached || !@tab.volumed?
+      close
+      return
+    end
+    follow(!@dragging)
+    @flip.to(kept?, @window.window, true, SWITCH_MS)
+    # A line that came or went makes the card another height.
+    n = lines.size
+    if n != @lines && (p = @popup)
+      @lines = n
+      p.refit
+    end
+    invalidate
+  end
+
+  # The slider goes to the volume the tab has.
+  def follow(soft : Bool) : Nil
+    to = @tab.asked_volume.to_f32
+    if t = @glide
+      t.cancel
+      @glide = nil
+    end
+    p = @popup
+    if soft && p && @shown != to && Motion.level.full?
+      @glide = Tween.run(p.window, @shown, to, GLIDE_MS) { |v| @shown = v; invalidate; nil }
+    else
+      @shown = to
+    end
+  end
+
+  # ---- What it says ----
+
+  pub def most : Int32
+    volume_most(@tab.volume_stop)
+  end
+
+  pub def percent : Int32
+    @tab.asked_volume
+  end
+
+  # "" where the page needs no reload for its volume.
+  pub def reload_label : String
+    @tab.volume_stop.reload? ? "Reload at #{percent_text(percent)}" : ""
+  end
+
+  pub def site : String
+    volume_site(@tab.committed) || ""
+  end
+
+  # "" where nothing can be kept: in a private window.
+  pub def keep_label : String
+    return "" if @window.private? || site.empty?
+    return "Keep for this site" if unnamed?
+    site == "file" ? "Keep for files of this PC" : "Keep for #{site}"
+  end
+
+  # Guests are not told of a tab that is not in view.
+  def unnamed? : Bool
+    Guests.on? && !@window.pages.in_view.includes?(@tab)
+  end
+
+  pub def kept? : Bool
+    @window.pages.volume_kept?(@tab)
+  end
+
+  # The lines under the slider.
+  pub def lines : Array(String)
+    out = [] of String
+    out << MUTED_LINE if @tab.muted
+    why = volume_why(@tab.volume_stop)
+    out << why unless why.empty?
+    out
+  end
+
+  # Of two pages in one tab it says which one.
+  pub def title : String
+    return "This tab" if unnamed?
+    t = tab_title(@tab)
+    t = NEW_TAB_TITLE if t.empty?
+    p = @tab.pair
+    p ? "#{@tab == p.left ? "Left" : "Right"} page, #{t}" : t
+  end
+
+  # What the keys are at, for one who hears the card; "" as long as they are at nothing.
+  pub def spoken : String
+    return "" unless @held
+    return reload_label if @on_reload && !reload_label.empty?
+    @on_switch ? "#{keep_label}, #{kept? ? "on" : "off"}" : "Volume, #{percent_text(percent)}"
+  end
+
+  pub def panel_words : String
+    (["Volume of #{title}"] + lines).join(". ")
+  end
+
+  # The parts of the card for a screen reader: the words, the place, and whether the keys are there.
+  pub def said : Array(Tuple(String, Rect, Bool))
+    on_button = @on_reload && !reload_label.empty?
+    out = [{"Volume, #{percent_text(percent)}", slider_row, @held && !@on_switch && !on_button}]
+    out << {reload_label, reload_row, @held && on_button} unless reload_label.empty?
+    out << {"#{keep_label}, #{kept? ? "on" : "off"}", keep_row, @held && @on_switch} unless keep_label.empty?
+    out
+  end
+
+  # ---- Where it is ----
+
+  def head_h : Float32
+    PERCENT_SIZE * 1.35_f32
+  end
+
+  def small_h : Float32
+    SMALL_SIZE * 1.4_f32
+  end
+
+  pub def preferred(c : Canvas) : Size
+    h = PAD_Y + head_h + HEAD_GAP + SLIDE_H + small_h + lines.size * (c.line_height + 2_f32)
+    h += LINE_GAP / 2_f32 unless lines.empty?
+    h += LINE_GAP + BUTTON_H unless reload_label.empty?
+    h += LINE_GAP + KEEP_H unless keep_label.empty?
+    Size.new(VOLUME_W, (h + PAD_Y).ceil)
+  end
+
+  pub def slider_row : Rect
+    Rect.new(bounds.x + PAD_X, bounds.y + PAD_Y + head_h + HEAD_GAP, bounds.w - 2 * PAD_X, SLIDE_H)
+  end
+
+  # What the middle of the knob moves along.
+  pub def track : Rect
+    r = slider_row
+    Rect.new(r.x + KNOB, r.y, r.w - 2 * KNOB, r.h)
+  end
+
+  pub def keep_row : Rect
+    b = bounds
+    Rect.new(b.x + PAD_X, b.y + b.h - PAD_Y - KEEP_H, b.w - 2 * PAD_X, KEEP_H)
+  end
+
+  # The button that loads the page anew: under the lines, over the switch.
+  pub def reload_row : Rect
+    r = keep_row
+    y = keep_label.empty? ? r.y + r.h - BUTTON_H : r.y - LINE_GAP - BUTTON_H
+    Rect.new(r.x, y, r.w, BUTTON_H)
+  end
+
+  def place_of(percent : Float32) : Float32
+    t = track
+    t.x + t.w * (percent / most.to_f32).clamp(0_f32, 1_f32)
+  end
+
+  # The volume at a place of the slider, in steps; near the mark it is 100.
+  def percent_at(x : Float32) : Int32
+    return VOLUME_AS_IS if (x - place_of(VOLUME_AS_IS.to_f32)).abs <= HOLD
+    t = track
+    k = ((x - t.x) / t.w).clamp(0_f32, 1_f32)
+    ((k * most.to_f32) / DRAG_STEP.to_f32).round.to_i32 * DRAG_STEP
+  end
+
+  # ---- What it does ----
+
+  pub def set(percent : Int32) : Nil
+    @window.pages.set_volume(@tab, percent)
+  end
+
+  pub def turn_keep : Nil
+    return if keep_label.empty?
+    @window.pages.keep_volume(@tab, !kept?)
+    @flip.to(kept?, @window.window, true, SWITCH_MS)
+    invalidate
+  end
+
+  pub def reload_page : Nil
+    @window.pages.reload_for_volume(@tab) unless reload_label.empty?
+  end
+
+  pub def focusable? : Bool
+    true
+  end
+
+  pub def hovered=(on : Bool) : Nil
+    super(on)
+    if (h = VolumeHover.of(@window)) && !@held
+      h.card_hover(on || @dragging)
+    end
+  end
+
+  def key(e : KeyDown) : Bool
+    k = e.key
+    @keyed = true
+    invalidate
+    button = @on_reload && !reload_label.empty?
+    if k.tab?
+      was = button ? 1 : (@on_switch ? 2 : 0)
+      @on_reload = was == 0 && !reload_label.empty?
+      @on_switch = !@on_reload && was != 2 && !keep_label.empty?
+      return true
+    end
+    if button
+      return false unless k.enter? || k.space?
+      reload_page unless e.repeat
+      return true
+    end
+    if @on_switch
+      return false unless k.enter? || k.space?
+      turn_keep unless e.repeat
+      return true
+    end
+    to = case k
+         when Key::Left, Key::Down then volume_after(percent, -1, most)
+         when Key::Right, Key::Up  then volume_after(percent, 1, most)
+         when Key::PageDown        then percent - 5 * VOLUME_STEP
+         when Key::PageUp          then percent + 5 * VOLUME_STEP
+         when Key::Home            then 0
+         when Key::End             then most
+         else                           return k.enter? || k.space?
+         end
+    set(to.clamp(0, most))
+    true
+  end
+
+  pub def handle(e : Event, ui : Context) : Bool
+    case e
+    when KeyDown
+      key(e)
+    when Wheel
+      return false if e.dy == 0_f32
+      set(volume_after(percent, e.dy > 0_f32 ? 1 : -1, most))
+      true
+    when MouseDown
+      return false unless e.button.left?
+      @keyed = false
+      if slider_row.contains?(e.x, e.y)
+        @on_switch = @on_reload = false
+        @dragging = true
+        set(percent_at(e.x))
+      elsif !reload_label.empty? && reload_row.contains?(e.x, e.y)
+        reload_page
+      elsif !keep_label.empty? && keep_row.contains?(e.x, e.y)
+        turn_keep
+      end
+      invalidate
+      true
+    when MouseMove
+      return false unless @dragging
+      set(percent_at(e.x)) unless percent_at(e.x) == percent
+      true
+    when MouseUp
+      was = @dragging
+      @dragging = false
+      hovered = self.hovered
+      self.hovered = hovered if was
+      true
+    else
+      false
+    end
+  end
+
+  # ---- How it looks ----
+
+  pub def draw(c : Canvas) : Nil
+    p = @window.title_bar.palette
+    b = bounds
+    c.fill_rect(b, p.menu)
+    draw_head(c, p)
+    draw_slider(c, p)
+    y = slider_row.y + SLIDE_H + small_h + LINE_GAP / 2_f32
+    lines.each do |l|
+      c.text(b.x + PAD_X, y, fit_text(c, l, b.w - 2 * PAD_X), p.muted)
+      y += c.line_height + 2_f32
+    end
+    draw_reload(c, p) unless reload_label.empty?
+    draw_keep(c, p) unless keep_label.empty?
+  end
+
+  def draw_head(c : Canvas, p : Palette) : Nil
+    b = bounds
+    font = Font.new(PERCENT_SIZE, true)
+    words = percent_text(percent)
+    w = c.measure(words, font).w
+    foot = b.y + PAD_Y + head_h
+    c.text(b.x + b.w - PAD_X - w, foot - c.line_height(font), words, @tab.muted ? p.muted : p.text, font)
+    room = b.w - 2 * PAD_X - w - PAD_X
+    c.text(b.x + PAD_X, foot - c.line_height - 2_f32, fit_text(c, title, room, true), p.text, true)
+  end
+
+  def draw_slider(c : Canvas, p : Palette) : Nil
+    t = track
+    mid = t.y + t.h / 2_f32
+    at = place_of(@shown)
+    c.fill_round_rect(Rect.new(t.x - KNOB, mid - TRACK / 2, t.w + 2 * KNOB, TRACK), TRACK / 2, Theme.mix(p.menu, p.text, 0.16_f32))
+    ink = @tab.muted ? p.muted : p.brand
+    c.fill_round_rect(Rect.new(t.x - KNOB, mid - TRACK / 2, at - t.x + KNOB, TRACK), TRACK / 2, ink)
+    mark = place_of(VOLUME_AS_IS.to_f32)
+    c.fill_rect(Rect.new(mark - MARK_W / 2, mid - MARK_H / 2, MARK_W, MARK_H), p.muted) if most > VOLUME_AS_IS
+    c.fill_round_rect(Rect.new(at - KNOB, mid - KNOB, 2 * KNOB, 2 * KNOB), KNOB, p.dark ? p.text : ink)
+    draw_ring(c, p, slider_row) if @keyed && @held && !@on_switch && !@on_reload
+    font = Font.new(SMALL_SIZE)
+    y = t.y + t.h
+    c.text(t.x - KNOB, y, "0", p.muted, font)
+    last = most.to_s
+    c.text(t.x + t.w + KNOB - c.measure(last, font).w, y, last, p.muted, font)
+    c.text(mark - c.measure("100", font).w / 2, y, "100", p.muted, font) if most > VOLUME_AS_IS
+  end
+
+  def draw_reload(c : Canvas, p : Palette) : Nil
+    r = reload_row
+    c.fill_round_rect(r, 8_f32, p.primary)
+    words = fit_text(c, reload_label, r.w - 2 * PAD_X)
+    c.text(r.x + ((r.w - c.measure(words).w) / 2).round, r.y + ((r.h - c.line_height) / 2).round, words, p.on_primary)
+    draw_ring(c, p, r) if @keyed && @held && @on_reload
+  end
+
+  def draw_keep(c : Canvas, p : Palette) : Nil
+    r = keep_row
+    c.text(r.x, r.y + ((r.h - c.line_height) / 2).round, fit_text(c, keep_label, r.w - SWITCH_W - PAD_X), p.text)
+    s = Rect.new(r.x + r.w - SWITCH_W, r.y + (r.h - SWITCH_H) / 2, SWITCH_W, SWITCH_H)
+    at = @flip.level
+    c.fill_round_rect(s, SWITCH_H / 2, Theme.mix(Theme.mix(p.menu, p.text, 0.24_f32), p.primary, at))
+    side = SWITCH_H - 6_f32
+    x = s.x + 3_f32 + (s.w - side - 6_f32) * at
+    c.fill_round_rect(Rect.new(x, s.y + 3_f32, side, side), side / 2, Theme.mix(p.dark ? p.text : p.menu, p.on_primary, at))
+    draw_ring(c, p, r) if @keyed && @held && @on_switch
+  end
+
+  # Where the keys are: round a row, with room beside its words.
+  def draw_ring(c : Canvas, p : Palette, r : Rect) : Nil
+    c.stroke_round_rect(Rect.new(r.x - RING_ROOM, r.y - 2_f32, r.w + 2 * RING_ROOM, r.h + 4_f32), 8_f32, p.theme.focus_ring)
+  end
+end
+
+# The pointer on a window's speakers: a stay brings the card of that tab, as does the wheel, and leaving both takes it away.
+pub class VolumeHover
+  @@all : Array(VolumeHover) = [] of VolumeHover
+
+  getter window : BrowserWindow
+  # The tab whose speaker the pointer is on.
+  @on : Int32? = nil
+  @on_card : Bool = false
+  @timer : Int32 = -1
+
+  pub def self.of(window : BrowserWindow) : VolumeHover?
+    @@all.find { |h| h.window == window }
+  end
+
+  pub def self.attach(window : BrowserWindow) : Nil
+    hover = VolumeHover.new(window)
+    @@all = @@all.reject { |h| h.window.closing? }
+    @@all << hover
+    window.title_bar.tabs.on_speaker { |id| hover.moved(id); nil }
+    if side = window.sidebar
+      side.on_speaker { |id| hover.moved(id); nil }
+    end
+    window.on_deactivated { hover.stop; nil }
+  end
+
+  def initialize(@window : BrowserWindow)
+  end
+
+  # The card the pointer brought, if it is up here.
+  def card : VolumeCard?
+    c = VolumeCard.shown
+    c && c.window == @window && !c.held ? c : nil
+  end
+
+  def moved(id : Int32?) : Nil
+    @on = id
+    wait
+  end
+
+  pub def card_hover(on : Bool) : Nil
+    @on_card = on
+    wait
+  end
+
+  # The next step from where the pointer is now: nothing, the card after a stay, or its end after a moment away.
+  def wait : Nil
+    TabTip.disarm(@window.window, @timer)
+    @timer = -1
+    c = card
+    id = @on
+    return if c && (@on_card || (!id.nil? && @window.speaker_tab(id) == c.tab))
+    if id
+      @timer = TabTip.arm(@window.window, c ? LEAVE_MS : TIP_DELAY_MS) { @timer = -1; show(id); nil }
+    elsif c
+      @timer = TabTip.arm(@window.window, LEAVE_MS) { @timer = -1; c.close; nil }
+    end
+  end
+
+  def show(id : Int32) : Nil
+    tab = @window.speaker_tab(id)
+    return if tab.nil? || @on != id
+    @window.open_volume_card(tab, false)
+  end
+
+  # The wheel turned over the tab's speaker: the card shows what it does.
+  pub def turned(tab : Tab) : Nil
+    TabTip.disarm(@window.window, @timer)
+    @timer = -1
+    @window.open_volume_card(tab, false)
+    @on_card = false
+    # A card whose pointer is nowhere (the wheel without the mouse moving first) goes by itself too.
+    wait
+  end
+
+  def stop : Nil
+    @on = nil
+    @on_card = false
+    TabTip.disarm(@window.window, @timer)
+    @timer = -1
+    if c = card
+      c.close
+    end
+  end
+end

@@ -1,0 +1,1293 @@
+# Event dispatch (hover/capture/focus) and frame (layout + drawing). Independent of the backend.
+
+module kilim/ui
+
+import std/float
+import std/time::{Time}
+import std/math::{Math}
+import kilim/style::{Style, Cursor}
+import kilim/geom::{Rect}
+import kilim/canvas::{Canvas, Color, Palette}
+import kilim/display_list::{DisplayList}
+import kilim/clipboard::{Clipboard}
+import kilim/speaker::{Speaker}
+import kilim/event::*
+import kilim/widget::*
+import kilim/scroll::{Scroll}
+import kilim/markdown::{web_address?}
+import kilim/menu::{MenuPopup}
+import kilim/wrap::{wrap}
+import kilim/theme::*
+import kilim/css::{Stylesheet}
+import kilim/styler::{Styler}
+import kilim/default_sheet::{default_sheet}
+
+class Shortcut
+  getter key : Key
+  getter primary : Bool
+  getter shift : Bool
+  getter fn : -> Nil
+
+  def initialize(@key : Key, @primary : Bool, @shift : Bool, @fn : -> Nil)
+  end
+end
+
+# The mark in a note.
+NOTE_MARK = 14_f32
+
+# A frame every 16 ms (about 60 a second) while a transition runs.
+FRAME_MS = 16
+
+pub class Ui < Context
+  getter root : Widget
+  getter hovered : Widget? = nil
+  getter captured : Widget? = nil
+  getter focused : Widget? = nil
+  getter clipboard : Clipboard
+  getter overlay : Widget? = nil
+  getter modal : Widget? = nil
+  # Text an input method is still composing (macOS marked text), drawn at the caret
+  # until it is committed as TextInput. The window sets it; a focus change clears it.
+  getter preedit : String = ""
+  # The drag in progress, if any.
+  getter dragging : DragData? = nil
+  # The surface may be see-through: a frame starts from clear pixels, not from the theme's
+  # background. The window sets it (WindowOptions#translucent).
+  property see_through : Bool = false
+  # Set while a system dialog is open over the window: input stops here. Only a button's
+  # release passes, so that no press stays held.
+  getter blocked : Bool = false
+
+  pub def blocked=(on : Bool) : Nil
+    @blocked = on
+    # A frame, for sanitize to end the hover: it may be a timer that opened the dialog.
+    @paint_pending = true if on
+    # On Windows no one hears of a button let go over the dialog: its press ends here.
+    if !on && (c = @captured)
+      c.pressed = false
+      @captured = nil
+    end
+  end
+
+  # The pointer's shape: the pressed widget's while a button is held (a drag out of a
+  # textbox keeps the text cursor), else the hovered widget's.
+  pub def cursor : Cursor
+    if h = @captured || @hovered
+      return h.pointer_shape
+    end
+    Cursor::Default
+  end
+
+  @now : Int64? = nil
+  @transitions = {} of UInt64 => {Widget, Style, Int64}
+  @transitions_end = 0_i64
+
+  def initialize(@root : Widget, @canvas : Canvas, @clipboard : Clipboard)
+    @shortcuts = [] of Shortcut
+    @w = 0_f32
+    @h = 0_f32
+    @mx = 0_f32
+    @my = 0_f32
+    @mouse = false
+    @list = DisplayList.new(@canvas)
+    @styler = Styler.new(default_sheet)
+    @styler.record = true
+    @theme_seen = Theme.version
+    # Until a theme is set, the light palette.
+    self.palette = Theme.current.palette if @theme_seen > 0
+    @root.needs_frame = true
+  end
+
+  pub def resize(w : Float32, h : Float32) : Nil
+    # The popup is anchored to a rect that a new size moves; repaints at the same size keep it.
+    if w != @w || h != @h
+      hide_overlay
+      hide_note
+      cancel_drag
+      @fresh = true
+    end
+    @w = w
+    @h = h
+    @root.needs_frame = true
+  end
+
+  # Lets go of the last frame's images. A window calls it as it closes.
+  pub def close : Nil
+    @list.close
+  end
+
+  # After a font size or pixel density change: every widget measures again.
+  pub def drop_caches : Nil
+    @list.drop_inks
+    @root.drop_caches
+    if m = @modal
+      m.drop_caches
+    end
+    if o = @overlay
+      o.drop_caches
+    end
+    @root.needs_frame = true
+    @fresh = true
+  end
+
+  pub def needs_frame? : Bool
+    @paint_pending || needs_layout? || styles_pending? || animating? || @theme_seen != Theme.version
+  end
+
+  # Whether state changes ease their colours (false: at once, for tests or reduced motion).
+  getter animations : Bool = true
+
+  pub def animations=(on : Bool) : Nil
+    @animations = on
+    stop_transitions unless on
+  end
+
+  # The clock transitions run on, in ms; the monotonic clock unless set (tests set it).
+  pub def now_ms : Int64
+    @now || (Time.monotonic_nanoseconds / 1_000_000_u64).unsafe_to_i64
+  end
+
+  pub def now_ms=(t : Int64) : Nil
+    @now = t
+  end
+
+  # Frames drawn since `take_frame_stats`, their total and longest time in ms
+  # (from preparing the frame to presenting it; the Windows backend measures).
+  @stat_frames = 0
+  @stat_total = 0.0
+  @stat_max = 0.0
+
+  pub def note_frame(ms : Float64) : Nil
+    @stat_frames += 1
+    @stat_total += ms
+    @stat_max = ms if ms > @stat_max
+  end
+
+  # {frames, average ms, longest ms} since the last call; starts counting anew.
+  pub def take_frame_stats : Tuple(Int32, Float64, Float64)
+    t = {@stat_frames, @stat_frames > 0 ? @stat_total / @stat_frames : 0.0, @stat_max}
+    @stat_frames = 0
+    @stat_total = 0.0
+    @stat_max = 0.0
+    t
+  end
+
+  # Is a transition running? Then the window draws a frame every FRAME_MS.
+  pub def animating? : Bool
+    !@transitions.empty?
+  end
+
+  # How long the event loop may wait: wait (-1: until an event) or less while animating.
+  pub def frame_wait(wait : Int32) : Int32
+    # A window that does not draw (hidden) never steps them: end them on the clock.
+    stop_transitions if animating? && now_ms > @transitions_end
+    return wait unless animating?
+    wait < 0 || wait > FRAME_MS ? FRAME_MS : wait
+  end
+
+  # Starts the transitions the styler noted, from the colours each widget showed.
+  def start_transitions : Nil
+    started = @styler.take_started
+    return unless @animations
+    now = now_ms
+    window = Rect.new(0_f32, 0_f32, @w, @h)
+    started.each do |w, from|
+      # Out of sight, the rows of a long list say, it takes its new colours at once.
+      next unless w.bounds.overlaps?(window)
+      @transitions[w.object_id] = {w, from, now}
+      # Until the next frame it shows where it starts, so a resolve before then
+      # eases from what was drawn, not from a target never shown.
+      show(w, w.resolved_style.eased(from, 0_f32))
+      @transitions_end = Math.max(@transitions_end, now + w.resolved_style.longest_transition.to_i64)
+    end
+  end
+
+  # Sets each running transition's shown colours for now; drops the finished ones and
+  # those whose widget left the window.
+  def step_transitions : Nil
+    return if @transitions.empty?
+    now = now_ms
+    over = [] of UInt64
+    @transitions.each do |id, t|
+      w, from, at = t
+      s = attached?(w) ? w.resolved_style.eased(from, (now - at).clamp(0_i64, 100_000_i64).to_f32) : nil
+      show(w, s)
+      over << id if s.nil?
+    end
+    over.each { |id| @transitions.delete(id) }
+    @paint_pending = true
+  end
+
+  # w shows s while it eases (nil: its resolved style again), and so do its parts: they
+  # are worked out from s, not kept, so an animation leaves nothing behind.
+  def show(w : Widget, s : Style?) : Nil
+    w.shown_style = s
+    w.shown_parts = s && !w.style_parts.empty? ? @styler.parts_for(w, s) : nil
+  end
+
+  def stop_transitions : Nil
+    @paint_pending = true unless @transitions.empty?
+    @transitions.each { |_, t| show(t[0], nil) }
+    @transitions.clear
+    @styler.take_started
+  end
+
+  # In the window: under the root, the modal or the popup shown now.
+  pub def attached?(w : Widget) : Bool
+    top = w.root
+    top == @root || top == @modal || top == @overlay
+  end
+
+  # Resolves the styles that are due, for one who measures widgets before a frame does (a popup's window).
+  pub def ready_styles : Nil
+    resolve_styles
+  end
+
+  # Resolves the styles that went stale (a state, class, id or parent changed); a
+  # change that alters size invalidates its widget, one that alters only colour repaints.
+  def resolve_styles : Nil
+    return unless styles_pending?
+    changed = @styler.resolve(@root)
+    if m = @modal
+      changed = @styler.resolve(m) || changed
+    end
+    if o = @overlay
+      changed = @styler.resolve(o) || changed
+    end
+    @paint_pending = true if changed
+    start_transitions
+  end
+
+  def styles_pending? : Bool
+    return true if @root.style_stale? || @root.style_below?
+    if m = @modal
+      return true if m.style_stale? || m.style_below?
+    end
+    if o = @overlay
+      return true if o.style_stale? || o.style_below?
+    end
+    false
+  end
+
+  # The engine that applies the stylesheets (tests and benchmarks read its counters).
+  pub def styler : Styler
+    @styler
+  end
+
+  # The app's stylesheet, over kilim's default one; nil for the default look alone.
+  pub def stylesheet : Stylesheet?
+    @styler.sheet
+  end
+
+  pub def stylesheet=(s : Stylesheet?) : Nil
+    @styler.sheet = s
+    restyle_all
+  end
+
+  def restyle_all : Nil
+    stop_transitions
+    @styler.stale_all(@root)
+    if m = @modal
+      @styler.stale_all(m)
+    end
+    if o = @overlay
+      @styler.stale_all(o)
+    end
+    @paint_pending = true
+  end
+
+  # Something changed what the widgets measure or where they sit (hover alone only repaints).
+  def needs_layout? : Bool
+    return true if @root.needs_frame
+    if m = @modal
+      return true if m.needs_frame
+    end
+    if o = @overlay
+      return o.needs_frame
+    end
+    false
+  end
+
+  # Replaces a modal already shown. Any popup goes: it belonged to the tree underneath.
+  pub def show_modal(w : Widget) : Nil
+    close_modal if @modal
+    hide_overlay
+    cancel_drag
+    @modal_prev = @focused || @refocus
+    @modal = w
+    # It may have been shown before, under another sheet or palette.
+    w.mark_style_moved
+    # Nothing behind the modal keeps input: a drag in progress ends, hover and focus move into the modal.
+    if c = @captured
+      c.pressed = false
+      @captured = nil
+    end
+    set_hover(nil)
+    order = [] of Widget
+    collect(w, order)
+    focus(order.find { |x| x.enabled? })
+    @root.needs_frame = true
+  end
+
+  pub def close_modal : Nil
+    return unless m = @modal
+    @modal = nil
+    m.needs_frame = false
+    if o = @overlay
+      if w = o.owner
+        hide_overlay if w.attached_to?(m)
+      end
+    end
+    prev = @modal_prev
+    @modal_prev = nil
+    # Back to where the user was: sanitize focuses it, unless it left the tree meanwhile.
+    focus(nil)
+    @refocus = prev
+    @root.needs_frame = true
+    sanitize
+  end
+
+  pub def show_overlay(w : Widget, below : Rect) : Nil
+    hide_overlay
+    # Not under a system dialog: the press that asks for w may have opened one first.
+    return if @blocked
+    @overlay = w
+    w.mark_style_moved
+    @anchor = below
+    @root.needs_frame = true
+  end
+
+  pub def hide_overlay : Nil
+    if o = @overlay
+      o.needs_frame = false
+      @overlay = nil
+      @root.needs_frame = true
+      # Hover/capture inside it are dropped by sanitize.
+    end
+  end
+
+  # The widget a click at x, y reaches. The overlay is on top, then the modal; with a
+  # modal up the root is out of reach.
+  pub def hit_at(x : Float32, y : Float32) : Widget?
+    if o = @overlay
+      if h = o.hit(x, y)
+        return h
+      end
+    end
+    if m = @modal
+      return m.hit(x, y)
+    end
+    @root.hit(x, y)
+  end
+
+  def layout_modal : Nil
+    return unless m = @modal
+    s = m.cached_preferred(@canvas)
+    w = s.w < @w ? s.w : @w
+    h = s.h < @h ? s.h : @h
+    m.place(Rect.new((@w - w) / 2, (@h - h) / 2, w, h), @canvas)
+  end
+
+  def layout_overlay : Nil
+    return unless o = @overlay
+    return o.place(o.fit(@anchor, @w, @h, @canvas), @canvas) if o.is_a?(MenuPopup)
+    s = o.cached_preferred(@canvas)
+    a = @anchor
+    w = s.w > a.w ? s.w : a.w
+    # Below if it fits there, else on the side with more room, cut to that room (the popup scrolls).
+    below = @h - a.y - a.h
+    h = s.h
+    if h <= below || below >= a.y
+      h = below if h > below
+      y = a.y + a.h
+    else
+      h = a.y if h > a.y
+      y = a.y - h
+    end
+    h = 0_f32 if h < 0
+    x = a.x
+    x = @w - w if x + w > @w
+    x = 0_f32 if x < 0
+    o.place(Rect.new(x, y, w, h), @canvas)
+  end
+
+  # Lays out what changed since the last layout; the drawing waits for frame.
+  # dispatch calls it before hit-testing, so a batch of mouse events that arrives
+  # before the next frame hits the tree as it is now, not the last drawn one.
+  def layout_pending : Nil
+    resolve_styles
+    return unless needs_layout?
+    # A widget whose height follows the width it got (a wrapping label) invalidates
+    # itself during layout; the next pass gives it that height. Its width does not
+    # depend on its height, so a second pass settles it; the third is for nesting.
+    3.times do
+      break unless needs_layout?
+      @root.needs_frame = false
+      if m = @modal
+        m.needs_frame = false
+      end
+      if o = @overlay
+        o.needs_frame = false
+      end
+      @root.place(Rect.new(0_f32, 0_f32, @w, @h), @canvas)
+      layout_modal
+      layout_overlay
+    end
+    @paint_pending = true
+  end
+
+  # Lays out what changed and records the frame. Returns the area of the window that
+  # differs from the last frame painted (all of it after repaint_all), or nil when
+  # nothing does: then there is nothing to paint or present.
+  pub def prepare : Rect?
+    # Timer and inbox handlers change the tree outside dispatch: no ghost popup, modal or focus.
+    sanitize
+    return nil unless needs_frame?
+    # A new theme: the recorded frame holds the old colours, so everything is drawn again.
+    if @theme_seen != Theme.version
+      @theme_seen = Theme.version
+      self.palette = Theme.current.palette
+    end
+    layout_pending
+    # Content moved under a resting pointer; draw already shows the right hover.
+    if @mouse
+      set_hover(hit_at(@mx, @my))
+      # In its hover style, too, not the one before the move.
+      layout_pending
+      if (h = @hovered) && h.hovered
+        h.pointer_move(@mx, @my) unless @dragging || @captured
+      end
+    end
+    step_transitions
+    @paint_pending = false
+    whole = surface
+    @list.begin(whole)
+    draw(@list)
+    @damage_parts.clear
+    if @fresh
+      @fresh = false
+      @damage_parts << whole
+      return whole
+    end
+    all : Rect? = nil
+    @list.parts.each do |d|
+      # Whole units and two more on each side, so pixels cut by the clip edge hold no change.
+      x = (d.x - 2).floor
+      y = (d.y - 2).floor
+      r = Rect.new(x, y, (d.x + d.w + 2).ceil - x, (d.y + d.h + 2).ceil - y).intersect(whole)
+      next unless r.w > 0 && r.h > 0
+      @damage_parts << r
+      all = (a = all) ? @list.join(a, r) : r
+    end
+    all
+  end
+
+  # The areas that changed, inside the rect prepare returned. Two changes far apart are
+  # two areas. The array is reused by the next prepare.
+  getter damage_parts : Array(Rect) = [] of Rect
+
+  # Paints damage_parts from the recorded frame: all that a canvas which keeps its
+  # pixels, and a window which keeps its picture, have to draw and present.
+  pub def paint_damage : Nil
+    @damage_parts.each { |r| paint(r) }
+  end
+
+  # Paints r, from prepare, from the recorded frame; the canvas keeps its other pixels.
+  pub def paint(r : Rect) : Nil
+    @list.replay(@canvas, r, r != surface)
+  end
+
+  # Lays out and draws the whole window if anything changed; true if it drew. For a
+  # canvas that does not keep its pixels between frames, screenshots and tests.
+  pub def frame : Bool
+    sanitize
+    return false unless needs_frame?
+    @fresh = true
+    return false unless r = prepare
+    paint(r)
+    # It may have drawn somewhere other than the window (a screenshot).
+    @fresh = true
+    true
+  end
+
+  # The colours the window draws in (light unless set). Setting another repaints it all.
+  pub def palette : Palette
+    @list.palette
+  end
+
+  pub def palette=(p : Palette) : Nil
+    @list.palette = p
+    @canvas.palette = p
+    @styler.palette = p
+    restyle_all
+    repaint_all
+  end
+
+  # The window lost its pixels (a new surface, an expose): the next prepare covers it all.
+  pub def repaint_all : Nil
+    @fresh = true
+    @paint_pending = true
+  end
+
+  # Widget state changed outside the events Ui sees (an animation step): the next
+  # frame draws the tree again and presents only what differs.
+  pub def request_paint : Nil
+    @paint_pending = true
+  end
+
+  pub def surface : Rect
+    Rect.new(0_f32, 0_f32, @w, @h)
+  end
+
+  # A see-through window: each frame starts transparent, not in the palette's bg.
+  property transparent : Bool = false
+
+  # Hands an address to the system's browser, true if it could; the window sets it.
+  property opener : (String -> Bool)? = nil
+
+  pub def open_url(url : String) : Bool
+    return false unless web_address?(url)
+    (f = @opener) ? f.call(url) : false
+  end
+
+  # Runs a block once, that many ms from now: a held press goes on and a note ends by it.
+  # The window sets it to its own `after`, whose clock need not be this one's (macOS).
+  property later : Proc(Int32, Proc(Nil), Nil)? = nil
+
+  pub def after(ms : Int32, &fn : -> Nil) : Nil
+    if f = @later
+      f.call(ms, fn)
+    end
+  end
+
+  # Says a text to a screen reader; the window sets one of the two.
+  property announcer : (String -> Nil)? = nil
+  property speaker : Speaker? = nil
+
+  # The note shown now, if any.
+  getter told : String? = nil
+
+  pub def tell(w : Widget, text : String) : Nil
+    hide_note
+    return if text.empty?
+    @told = text
+    @told_at = w
+    @told_no += 1
+    # Made here, so that only programs that tell something carry the drawing.
+    @note_drawer ||= ->(c : Canvas) { draw_note(c) }
+    no = @told_no
+    after(NOTE_MS) { hide_note if no == @told_no }
+    if f = @announcer
+      f.call(text)
+    end
+    if s = @speaker
+      s.say(text)
+    end
+  end
+
+  def hide_note : Nil
+    return unless @told
+    @told = nil
+    @told_at = nil
+    @paint_pending = true
+  end
+
+  @note_drawer : (Canvas -> Nil)? = nil
+
+  # What the user does next takes the note away, but not a key in another widget: who
+  # tabs on and types still sees it.
+  def note_seen(e : Event) : Nil
+    return unless @told
+    case e
+    when MouseDown, Wheel then hide_note
+    when TextInput        then hide_note if @focused == @told_at
+    when KeyDown          then hide_note if @focused == @told_at && !e.repeat
+    end
+  end
+
+  # The note under its widget, above it where there is no room, inside the window.
+  def draw_note(c : Canvas) : Nil
+    return unless (s = @told) && (w = @told_at)
+    side = 2 * PADDING + NOTE_MARK + PADDING
+    lines = wrap(c, s, Math.max(@w - side, 1_f32)).map { |l| s[l.start...l.stop].rstrip }
+    tw = 0_f32
+    lines.each { |l| tw = Math.max(tw, c.measure(l).w) }
+    lh = c.line_height
+    b = Rect.new(0_f32, 0_f32, tw.ceil + side, lines.size * lh + PADDING)
+    at = w.bounds
+    y = at.y + at.h + 4
+    y = at.y - 4 - b.h if y + b.h > @h
+    b = Rect.new(Math.max(Math.min(at.x, @w - b.w), 0_f32), Math.max(y, 0_f32), b.w, b.h)
+    p = c.palette
+    c.fill_round_rect(b, p.radius, p.popup_bg)
+    c.stroke_round_rect(b, p.radius, p.border)
+    mark = Rect.new(b.x + PADDING, b.y + PADDING / 2 + (lh - NOTE_MARK) / 2, NOTE_MARK, NOTE_MARK)
+    draw_bang(c, mark, p.fg, p.popup_bg)
+    lines.each_with_index { |l, i| c.text(mark.x + NOTE_MARK + PADDING, b.y + PADDING / 2 + i * lh, l, p.fg) }
+  end
+
+  def draw(c : Canvas) : Nil
+    if @see_through
+      c.replace_rect(surface, Color.new(0_u8, 0_u8, 0_u8, 0_u8))
+    elsif @transparent
+      c.clear_transparent(surface)
+    else
+      c.fill_rect(surface, c.palette.bg)
+    end
+    @root.paint(c)
+    if m = @modal
+      c.fill_rect(surface, c.palette.scrim)
+      m.paint(c)
+    end
+    if o = @overlay
+      o.paint(c)
+    end
+    if f = @note_drawer
+      f.call(c)
+    end
+    draw_preedit(c)
+    draw_ghost(c)
+  end
+
+  # The dragged label, below and right of the pointer, kept inside the window.
+  def draw_ghost(c : Canvas) : Nil
+    return unless d = @dragging
+    s = c.measure(d.label)
+    w = s.w + 2 * PADDING
+    h = c.line_height + PADDING
+    x = @mx + 12
+    y = @my + 12
+    x = @w - w if x + w > @w
+    y = @my - 4 - h if y + h > @h
+    x = 0_f32 if x < 0
+    y = 0_f32 if y < 0
+    r = Rect.new(x, y, w, h)
+    c.fill_rect(r, c.palette.popup_bg)
+    c.stroke_rect(r, c.palette.border)
+    c.text(x + PADDING, y + PADDING / 2, d.label, c.palette.fg)
+  end
+
+  # Ends the drag without a drop: Escape, a modal, a resize, a lost mouse capture,
+  # or the source leaving the tree.
+  pub def cancel_drag : Nil
+    return unless @dragging
+    finish_drag(false)
+  end
+
+  # The mouse went to another window while a button was held, and the release with it: the
+  # press or the drag ends here.
+  pub def mouse_lost : Nil
+    cancel_drag
+    if c = @captured
+      c.pressed = false
+      @captured = nil
+    end
+  end
+
+  # Clears the session before the hooks run, so a hook that changes the tree or
+  # starts another drag sees a clean Ui.
+  def finish_drag(dropped : Bool) : Nil
+    src = @drag_source
+    tgt = @drop_target
+    @dragging = nil
+    @drag_source = nil
+    @drop_target = nil
+    @paint_pending = true
+    if t = tgt
+      t.drag_leave
+    end
+    if s = src
+      s.drag_end(dropped)
+    end
+  end
+
+  # The widget under the pointer or its nearest ancestor that takes d; none past a disabled one.
+  def drop_target_at(d : DragData, x : Float32, y : Float32) : Widget?
+    w = hit_at(x, y)
+    while w
+      return nil unless w.enabled?
+      return w if w.accepts_drop?(d)
+      w = w.parent
+    end
+    nil
+  end
+
+  def drag_move(x : Float32, y : Float32) : Nil
+    return unless d = @dragging
+    # Near the edge of a scrolled list: it scrolls first, and the target is found in the new layout.
+    w = hit_at(x, y)
+    while w
+      break if w.drag_scroll(x, y)
+      w = w.parent
+    end
+    layout_pending
+    t = drop_target_at(d, x, y)
+    if t != @drop_target
+      if o = @drop_target
+        o.drag_leave
+      end
+      @drop_target = t
+    end
+    if n = t
+      n.drag_over(d, x, y)
+    end
+    # The ghost follows the pointer.
+    @paint_pending = true
+  end
+
+  # Past the threshold, once per press: the captured widget may turn the press into a drag.
+  def maybe_start_drag(c : Widget, x : Float32, y : Float32) : Bool
+    return false if @drag_asked
+    dx = x - @press_x
+    dy = y - @press_y
+    return false if dx * dx + dy * dy < DRAG_THRESHOLD * DRAG_THRESHOLD
+    @drag_asked = true
+    return false unless d = c.drag_start(@press_x, @press_y)
+    # The source stops getting moves and the release; the session has them now.
+    c.pressed = false
+    @captured = nil
+    @dragging = d
+    @drag_source = c
+    drag_move(x, y)
+    true
+  end
+
+  pub def preedit=(s : String) : Nil
+    return if s == @preedit
+    @preedit = s
+    @paint_pending = true
+  end
+
+  # Over the text after the caret, underlined, as the composition window Windows draws there.
+  def draw_preedit(c : Canvas) : Nil
+    return if @preedit.empty?
+    r = caret_rect
+    return unless r
+    w = c.measure(@preedit).w
+    h = c.line_height
+    x = r.x
+    x = @w - w if x + w > @w
+    x = 0_f32 if x < 0
+    c.fill_rect(Rect.new(x, r.y, w, h), c.palette.popup_bg)
+    c.text(x, r.y, @preedit, c.palette.fg)
+    c.line(x, r.y + h - 1, x + w, r.y + h - 1, c.palette.fg)
+  end
+
+  # A disabled widget cannot take the focus: enable it first.
+  pub def focus(w : Widget?) : Nil
+    w = nil if w && !w.focusable?
+    # The modal owns input: app code (a timer, the inbox) cannot focus a widget behind it.
+    return if w && @modal && !in_modal?(w)
+    return if w && !w.enabled?
+    @refocus = nil
+    return if w == @focused
+    self.preedit = ""
+    old = @focused
+    if o = old
+      o.focused = false
+      o.focus_changed
+    end
+    @focused = w
+    if n = w
+      n.focused = true
+      n.focus_changed
+    end
+    @root.needs_frame = true
+    # Last: what it runs may move the focus itself, or open a modal.
+    old.settle(self) if old
+  end
+
+  # Is there a widget with text input focus (the window turns the input method on and off).
+  pub def wants_text_input? : Bool
+    # An open menu has the keys.
+    return false if open_menu
+    if f = @focused
+      return f.wants_text_input?
+    end
+    false
+  end
+
+  # The focused widget's caret, if it has one.
+  pub def caret_rect : Rect?
+    if f = @focused
+      return f.caret_rect
+    end
+    nil
+  end
+
+  # Window calls this every BLINK_MS; it only affects the focused widget.
+  pub def blink : Nil
+    if f = @focused
+      f.blink
+    end
+  end
+
+  # Runs the block on a matching KeyDown, which then never reaches the focused
+  # widget. With primary: false it applies only while no text field is focused.
+  pub def shortcut(key : Key, primary : Bool = true, shift : Bool = false, &fn : -> Nil) : Nil
+    @shortcuts << Shortcut.new(key, primary, shift, fn)
+  end
+
+  def run_shortcut(e : KeyDown) : Bool
+    return false if @modal
+    return false if !e.mods.primary && wants_text_input?
+    s = @shortcuts.find { |c| c.key == e.key && c.primary == e.mods.primary && c.shift == e.mods.shift }
+    return false unless s
+    # What is typed counts for it: a Ctrl+S saves the number in the field.
+    if f = @focused
+      f.settle(self)
+    end
+    s.fn.call
+    true
+  end
+
+  # The context menu shown now, if any.
+  def open_menu : MenuPopup?
+    o = @overlay
+    o.is_a?(MenuPopup) ? o : nil
+  end
+
+  # Opens w's menu at that place. keys: from the keyboard, so its first row is lit.
+  def show_menu(w : Widget, at : Rect, keys : Bool) : Nil
+    return unless m = w.menu
+    p = m.popup
+    return unless p.is_a?(MenuPopup)
+    p.owner = w
+    p.rest(@mx, @my)
+    p.step(1) if keys
+    # What an input method was composing ends here.
+    self.preedit = ""
+    show_overlay(p, at)
+  end
+
+  # Has it a menu that can open? (enabled? is always true for a Scroll: it scrolls.)
+  def menu_ready?(w : Widget) : Bool
+    !w.menu.nil? && !w.style_disabled?
+  end
+
+  # A right press goes up from the widget under the pointer like any press. The first on
+  # the way that has a menu opens it, unless a widget below it took the press.
+  def right_press(e : MouseDown) : Nil
+    m = @modal
+    handler : Widget? = nil
+    chain(@hovered).each do |w|
+      break unless w.enabled?
+      if menu_ready?(w) && w.menu_press(e.x, e.y)
+        # Selecting a row may have opened a dialog.
+        return unless @modal == m
+        # As a left press would, but where that takes the focus away this leaves it.
+        if t = focus_target(@hovered)
+          focus(t)
+        end
+        return show_menu(w, Rect.new(e.x, e.y, 0_f32, 0_f32), false)
+      end
+      if w.handle(e, self)
+        handler = w
+        break
+      end
+    end
+    capture(handler, e) if @modal == m
+  end
+
+  # The Menu key, or Shift+F10 on keyboards without one.
+  def menu_key?(e : KeyDown) : Bool
+    e.key.menu? || (e.key.f10? && e.mods.shift)
+  end
+
+  # It opens the menu of the focused widget, or of the nearest container that has one.
+  def menu_from_keys(e : KeyDown) : Nil
+    f = @focused
+    w = f || @modal || @root
+    while w
+      return unless w.enabled?
+      if menu_ready?(w) && !e.repeat && (w != f || w.menu_anchor)
+        b = w.bounds
+        a = nil
+        if f
+          # Scrolled away, it comes into view first.
+          f.reveal
+          layout_pending
+          b = f.bounds
+          a = f.menu_anchor
+        end
+        return show_menu(w, a || Rect.new(b.x, b.y, 0_f32, 0_f32), true)
+      end
+      # The focused widget and the modal get their keys, this one too.
+      return if (w == f || w == @modal) && w.handle(e, self)
+      w = w.parent
+    end
+  end
+
+  # A key while m is open: all of them are the menu's.
+  def menu_input(m : MenuPopup, e : KeyDown) : Nil
+    if e.key.tab?
+      hide_overlay
+      move_focus(e.mods.shift ? -1 : 1)
+    elsif menu_key?(e)
+      hide_overlay unless e.repeat
+    else
+      @spent = e.key
+      m.rest(@mx, @my)
+      m.handle(e, self)
+    end
+  end
+
+  pub def dispatch(e : Event) : Nil
+    return if @blocked && !e.is_a?(MouseUp) && !e.is_a?(Resize)
+    sanitize
+    note_seen(e)
+    case e
+    when MouseMove
+      layout_pending
+      remember(e.x, e.y)
+      set_hover(hit_at(e.x, e.y))
+      if @dragging
+        drag_move(e.x, e.y)
+      elsif c = @captured
+        # A held button: the capturing widget follows the pointer, unless it starts a drag.
+        c.handle(e, self) unless maybe_start_drag(c, e.x, e.y)
+      elsif h = @hovered
+        h.pointer_over(e.x, e.y)
+        @paint_pending = true if h.hovered && h.pointer_move(e.x, e.y)
+      end
+    when MouseLeave
+      # A held button and a drag follow the pointer out there: their moves keep coming.
+      unless @captured || @dragging
+        @mouse = false
+        set_hover(nil)
+      end
+    when MouseDown
+      # Another button while dragging or while a press is held: the first button owns the mouse.
+      return if @dragging
+      if c = @captured
+        return unless e.button == @press_button
+        # The same button again: its release was lost, so the old press ends here.
+        c.pressed = false
+        @captured = nil
+      end
+      layout_pending
+      # Before the press does anything: a list's on_select may fill the form anew.
+      if (f = @focused) && hit_at(e.x, e.y) != f
+        f.settle(self)
+        layout_pending
+      end
+      remember(e.x, e.y)
+      set_hover(hit_at(e.x, e.y))
+      # Outside an open menu a right press closes it and is then one like any other: it
+      # may open the next.
+      hide_overlay if e.button.right? && open_menu && !in_overlay?(@hovered)
+      if @overlay && !(@hovered && in_overlay?(@hovered))
+        # Outside the popup: it closes and the click goes no further.
+        hide_overlay
+      elsif @modal && !(@hovered && (in_modal?(@hovered) || in_overlay?(@hovered)))
+        # The dimmed window: nothing happens, focus stays.
+      elsif e.button.right?
+        right_press(e)
+      else
+        m = @modal
+        handler = bubble(@hovered, e)
+        # A handler that showed or closed a modal (on_select calling confirm) has placed focus already.
+        if @modal == m
+          capture(handler, e)
+        elsif handler
+          # The release will not reach it.
+          handler.pressed = false
+        end
+      end
+    when MouseUp
+      # Only the button that started the press (or the drag) ends it.
+      return if (@dragging || @captured) && e.button != @press_button
+      if d = @dragging
+        taken = false
+        if t = @drop_target
+          taken = t.drop(d, e.x, e.y)
+        end
+        finish_drag(taken)
+      elsif c = @captured
+        c.handle(e, self)
+        @captured = nil
+      end
+    when Wheel
+      layout_pending
+      remember(e.x, e.y)
+      if @overlay
+        # Over the popup the wheel is the popup's (it scrolls a cut list). Elsewhere scrolling
+        # would leave the popup behind its owner: close it. Either way the wheel goes no further.
+        h = hit_at(e.x, e.y)
+        if h && in_overlay?(h)
+          bubble(h, e)
+        else
+          hide_overlay
+        end
+      else
+        bubble(@modal ? hit_at(e.x, e.y) : @root.hit(e.x, e.y), e)
+        # The content moved under the pointer: the insertion mark follows it.
+        if @dragging
+          layout_pending
+          drag_move(e.x, e.y)
+        end
+      end
+    when KeyDown, TextInput
+      # App code may have changed the tree since the last frame (ListView#rows=): keys act on it as it is now.
+      layout_pending
+      @spent = nil if e.is_a?(KeyDown) && !e.repeat
+      if e.is_a?(KeyDown) && e.key.escape? && @dragging
+        cancel_drag
+      elsif e.is_a?(KeyDown) && e.key.escape? && (o = @overlay)
+        o.escaped
+        hide_overlay
+      elsif m = open_menu
+        menu_input(m, e) if e.is_a?(KeyDown)
+      elsif (k = @spent) && (e.is_a?(KeyDown) ? e.key == k : k.space? && e.text == " ")
+      elsif e.is_a?(KeyDown) && run_shortcut(e)
+      elsif e.is_a?(KeyDown) && menu_key?(e) && !@dragging
+        menu_from_keys(e)
+      elsif e.is_a?(KeyDown) && e.key.tab?
+        move_focus(e.mods.shift ? -1 : 1)
+      else
+        handled = false
+        if f = @focused
+          handled = f.handle(e, self)
+        end
+        # Escape / Enter that the focused widget left alone belong to the modal.
+        if !handled && e.is_a?(KeyDown)
+          if m = @modal
+            m.handle(e, self) if m.enabled?
+          end
+        end
+      end
+    when Resize
+      resize(e.w, e.h)
+    end
+    sanitize
+  end
+
+  def in_overlay?(w : Widget?) : Bool
+    return false unless w
+    if o = @overlay
+      return w.attached_to?(o)
+    end
+    false
+  end
+
+  def in_modal?(w : Widget?) : Bool
+    return false unless w
+    if m = @modal
+      return w.attached_to?(m)
+    end
+    false
+  end
+
+  # In the root tree, the modal's or the overlay's.
+  def live?(w : Widget) : Bool
+    w.attached_to?(@root) || in_modal?(w) || in_overlay?(w)
+  end
+
+  # The target or its nearest focusable ancestor.
+  def focus_target(start : Widget?) : Widget?
+    w = start
+    while w
+      return w if w.focusable?
+      w = w.parent
+    end
+    nil
+  end
+
+  # DFS order is recomputed every time; wraps at the ends. Disabled widgets are in it, so
+  # Tab goes on from one that had the focus, but are passed over.
+  def move_focus(dir : Int32) : Nil
+    order = [] of Widget
+    collect(@modal || @root, order)
+    n = order.size
+    i = nil
+    if f = @focused || @refocus
+      i = order.index(f)
+    end
+    i ||= dir > 0 ? -1 : n
+    n.times do
+      i = (i + dir + n) % n
+      w = order[i]
+      next unless w.enabled?
+      # The popup belongs to the widget focus leaves.
+      if o = @overlay
+        hide_overlay unless o.owner == w
+      end
+      focus(w)
+      w.reveal
+      break
+    end
+  end
+
+  def collect(w : Widget, acc : Array(Widget)) : Nil
+    acc << w if w.focusable?
+    w.children.each { |k| collect(k, acc) }
+  end
+
+  # The widget that handled a press gets the mouse until the release; nil: none did.
+  def capture(handler : Widget?, e : MouseDown) : Nil
+    @captured = handler
+    @press_x = e.x
+    @press_y = e.y
+    @press_button = e.button
+    @drag_asked = false
+    # Popup rows are not focus targets: the owner keeps focus. Nor is a scroll thumb.
+    # A target that answers no to focus_on_click? leaves the focus where it is.
+    unless in_overlay?(@hovered) || handler.is_a?(Scroll)
+      t = focus_target(@hovered)
+      focus(t) unless t && !t.focus_on_click?
+    end
+    @press_no += 1
+    hold(handler, @press_no, 1) if handler
+  end
+
+  # Calls w's `held` for as long as the press no lasts.
+  def hold(w : Widget, no : Int32, n : Int32) : Nil
+    after(n == 1 ? HOLD_MS : HOLD_EVERY_MS) do
+      hold(w, no, n + 1) if no == @press_no && @captured == w && w.held(n)
+      nil
+    end
+  end
+
+  # w and the widgets around it, taken down before an event starts: a handler may change
+  # the tree.
+  def chain(w : Widget?) : Array(Widget)
+    up = [] of Widget
+    while w
+      up << w
+      w = w.parent
+    end
+    up
+  end
+
+  # Returns the widget that handled the event.
+  def bubble(start : Widget?, e : Event) : Widget?
+    chain(start).each do |x|
+      # A disabled widget stops a press. Not the wheel, which only scrolls.
+      return nil unless x.enabled? || e.is_a?(Wheel)
+      return x if x.handle(e, self)
+    end
+    nil
+  end
+
+  # The pointer left the window's client area: nothing is hovered until it comes back.
+  pub def leave : Nil
+    @mouse = false
+    set_hover(nil)
+  end
+
+  def remember(x : Float32, y : Float32) : Nil
+    @mx = x
+    @my = y
+    @mouse = true
+  end
+
+  def set_hover(w : Widget?) : Nil
+    return if w == @hovered
+    if o = @hovered
+      o.hovered = false
+    end
+    @hovered = w
+    if n = w
+      # A disabled one still gives the pointer its cursor.
+      n.hovered = n.enabled?
+    end
+    @paint_pending = true
+  end
+
+  # Widgets detached from the tree, or disabled, must not stay in hover/capture/focus/drag.
+  def sanitize : Nil
+    if s = @drag_source
+      cancel_drag unless live?(s) && s.enabled?
+    end
+    if t = @drop_target
+      unless live?(t) && t.enabled?
+        t.drag_leave
+        @drop_target = nil
+      end
+    end
+    if h = @hovered
+      if live?(h)
+        # Disabled or enabled under a resting pointer. Only a change is told: a widget may start something with a
+        # hover, as a tab its tip.
+        on = h.enabled?
+        h.hovered = on unless h.hovered == on
+      else
+        h.hovered = false
+        @hovered = nil
+        @root.needs_frame = true
+        # The next frame re-hits the resting pointer once the layout is fresh.
+      end
+    end
+    if c = @captured
+      unless live?(c) && c.enabled?
+        c.pressed = false
+        @captured = nil
+      end
+    end
+    if f = @focused
+      if !(f.attached_to?(@root) || in_modal?(f))
+        f.focused = false
+        @focused = nil
+      elsif !f.enabled?
+        focus(nil)
+        @refocus = f
+      end
+    elsif f = @refocus
+      if f.attached_to?(@root) || in_modal?(f)
+        focus(f)
+      else
+        @refocus = nil
+      end
+    end
+    if o = @overlay
+      if w = o.owner
+        hide_overlay unless (w.attached_to?(@root) || in_modal?(w)) && w.enabled?
+      end
+    end
+    if w = @told_at
+      hide_note unless live?(w)
+    end
+    # Added to a tree from outside: it is no longer a root of its own.
+    if m = @modal
+      close_modal if m.parent
+    end
+    # The pointer goes to the dialog, and no event tells the window that it left.
+    if @blocked
+      @mouse = false
+      set_hover(nil)
+    end
+  end
+
+  @modal_prev : Widget? = nil
+  # Had the focus when it was disabled: gets it back when enabled, unless something else
+  # was focused in between.
+  @refocus : Widget? = nil
+  @drag_source : Widget? = nil
+  @drop_target : Widget? = nil
+  # Where the captured press started, and whether its source was asked for a drag.
+  @press_x : Float32 = 0_f32
+  @press_y : Float32 = 0_f32
+  @press_button : MouseButton = MouseButton::Left
+  @drag_asked : Bool = true
+  # The last key an open menu took. With the menu gone it is for no one while it is held
+  # down, nor is the space it types.
+  @spent : Key? = nil
+  # Where the note is, and which one it is: an older one's time does not end it.
+  @told_at : Widget? = nil
+  @told_no : Int32 = 0
+  @press_no : Int32 = 0
+  @anchor : Rect = Rect.new(0_f32, 0_f32, 0_f32, 0_f32)
+  @mx : Float32
+  @my : Float32
+  @mouse : Bool
+  # Laid out (or hover moved) since the last drawing.
+  @paint_pending : Bool = false
+  # The Theme.version the recorded frame was drawn with.
+  @theme_seen : Int32
+  @canvas : Canvas
+  @list : DisplayList
+  # The next prepare repaints the whole window.
+  @fresh : Bool = true
+  @w : Float32
+  @h : Float32
+end

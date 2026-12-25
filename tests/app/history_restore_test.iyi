@@ -1,0 +1,252 @@
+# Back and Forward from the tab's own list, with a real engine and pages served from a
+# temporary folder as https://gn.test/ (no network, no real input, no window brought forward):
+# - pages a, b and c visited in one tab: the list holds three places; the tab sleeps and is
+#   shown again: Back is on before the page loads; the first Back loads b with the engine's
+#   own list at two places, the second loads a (Back off after), Forward twice returns to c;
+# - after a Back, a link in b drops c from the list; Reload keeps the index; a restart of
+#   the engine keeps the list and Back still works;
+# - the list goes through the session file (a snapshot, written and read back, restored in
+#   another window) and the first Back there goes to the second place; a copy of the tab
+#   has the same places; a tab moved to another window keeps them;
+# - a form result is marked as posted and the saved list leaves it out; a tab with one place
+#   has Back off.
+# Prints `history_restore ok` and exits 0, or the reason and 1.
+
+module tests/app/history_restore_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/process::{Process}
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/app/native::{tick_ms}
+import src/app/placement::{Place, Monitor}
+import src/frame/palette::{ThemeChoice}
+import src/session/session_model::{SessionData, SavedClosed, encode, decode}
+import src/session/snapshot::{build_snapshot, saved_tab}
+import src/tabs/tab::{Tab}
+import src/web/web_view::{WebView}
+import tests/support/session_rig::{temp_folder}
+
+HOST = "https://gn.test/"
+
+def fail(why : String) : NoReturn
+  puts "history_restore FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def pump(bw : BrowserWindow, what : String, ms : Int32 = 30000, &cond : -> Bool) : Nil
+  start = tick_ms
+  until cond.call
+    fail("still waiting for #{what} after #{ms} ms") if tick_ms - start > ms
+    bw.window.step
+    sleep(10)
+  end
+end
+
+def settle(bw : BrowserWindow, ms : Int32) : Nil
+  start = tick_ms
+  while tick_ms - start < ms
+    bw.window.step
+    sleep(10)
+  end
+end
+
+def addresses(t : Tab) : Array(String)
+  t.history.entries.map { |e| e.url.sub(HOST, "") }
+end
+
+def shown(t : Tab) : String
+  t.committed.sub(HOST, "")
+end
+
+# The place the list shows is the page the tab committed.
+def at_page?(t : Tab) : Bool
+  e = t.history.current
+  e ? e.url == t.committed : false
+end
+
+# The page is loaded and its list is up to date: this many places, the one shown at index.
+def arrive(bw : BrowserWindow, t : Tab, size : Int32, index : Int32, what : String) : Nil
+  pump(bw, what) do
+    !t.page.nil? && !t.loading && t.last_nav_ok == true && t.history.entries.size == size && t.history.index == index && at_page?(t)
+  end
+end
+
+def page_of(t : Tab) : WebView
+  p = t.page
+  fail("tab #{t.id} has no page") unless p
+  p
+end
+
+def engine_places(bw : BrowserWindow, t : Tab) : Int32
+  got = [] of String
+  page_of(t).run_script("history.length") { |r| got << r; nil }
+  pump(bw, "history.length") { !got.empty? }
+  got[0].to_i? || -1
+end
+
+def run(t : Tab, js : String) : Nil
+  page_of(t).run_script(js) { |_r| nil }
+end
+
+def main : Int32
+  HeldKeys.fake = [] of Int32
+  dir = temp_folder("history")
+  pages = File.join(dir, "pages")
+  Dir.mkdir_p(pages)
+  File.write(File.join(pages, "a.html"), "<!doctype html><title>a</title><a id=\"go\" href=\"b.html\">b</a>")
+  File.write(File.join(pages, "b.html"), "<!doctype html><title>b</title><a id=\"go\" href=\"c.html\">c</a><a id=\"other\" href=\"d.html\">d</a>")
+  File.write(File.join(pages, "c.html"), "<!doctype html><title>c</title><a id=\"go\" href=\"a.html\">a</a>")
+  File.write(File.join(pages, "d.html"), "<!doctype html><title>d</title>")
+  File.write(File.join(pages, "form.html"), "<!doctype html><title>form</title><form id=\"f\" method=\"post\" action=\"c.html\"><input name=\"x\" value=\"1\"></form>")
+  WebView.map_host("gn.test", pages)
+  path = File.join(dir, "keep", "session.json")
+  Dir.mkdir_p(File.dirname(path))
+  app = GoodnetApp.new(File.join(dir, "data"), ThemeChoice::Light, -> { false }, agent_root: File.join(dir, "agents"), private_root: File.join(dir, "temp"), state_path: File.join(dir, "state.json"), session_path: path)
+  app.notice = ->(_text : String) { nil }
+  app.place_applier = ->(_bw : BrowserWindow, _p : Place) { nil }
+  bw = app.open(HOST + "a.html")
+  t = bw.active_tab
+  arrive(bw, t, 1, 0, "page a")
+  expect(!t.can_back && !t.can_forward && !bw.back_button.enabled, "a tab with one place has Back on")
+  bw.pages.open(t, HOST + "b.html")
+  arrive(bw, t, 2, 1, "page b")
+  bw.pages.open(t, HOST + "c.html")
+  arrive(bw, t, 3, 2, "page c")
+  expect(addresses(t) == ["a.html", "b.html", "c.html"] && t.can_back && !t.can_forward && bw.back_button.enabled, "the list after a, b, c: #{addresses(t)}")
+  expect(t.history.entries.map { |e| e.title } == ["a", "b", "c"], "the titles are #{t.history.entries.map { |e| e.title }}")
+  puts "visit: three places, Back on, Forward off, titles kept"
+
+  # Asleep and awake again.
+  other = bw.new_tab(HOST + "d.html")
+  pump(bw, "the other tab") { !other.page.nil? && !other.loading && other.last_nav_ok == true }
+  expect(bw.pages.put_to_sleep(t), "the tab did not sleep")
+  expect(t.asleep && t.page.nil? && t.can_back && addresses(t) == ["a.html", "b.html", "c.html"], "asleep: #{addresses(t)}, back #{t.can_back}")
+  bw.activate(t.id)
+  expect(t.can_back, "Back is off before the page loads")
+  pump(bw, "the woken page") { !t.page.nil? && !t.loading && t.last_nav_ok == true && !t.committed.empty? }
+  settle(bw, 200)
+  expect(t.history.index == 2 && t.history.entries.size == 3, "the wake changed the list: #{addresses(t)} at #{t.history.index}")
+  expect(engine_places(bw, t) == 1, "the engine's list has #{engine_places(bw, t)} places after the wake")
+  bw.go_back
+  arrive(bw, t, 3, 1, "Back to b")
+  expect(shown(t) == "b.html" && t.can_back && t.can_forward, "Back went to #{shown(t)}")
+  expect(engine_places(bw, t) == 2, "the engine's list has #{engine_places(bw, t)} places after one Back")
+  bw.go_back
+  arrive(bw, t, 3, 0, "Back to a")
+  expect(shown(t) == "a.html" && !t.can_back && t.can_forward && !bw.back_button.enabled, "the second Back went to #{shown(t)}")
+  bw.go_back
+  settle(bw, 300)
+  expect(shown(t) == "a.html" && t.history.index == 0, "Back at the first place moved")
+  bw.go_forward
+  arrive(bw, t, 3, 1, "Forward to b")
+  bw.go_forward
+  arrive(bw, t, 3, 2, "Forward to c")
+  expect(shown(t) == "c.html" && !t.can_forward, "Forward twice ended at #{shown(t)}")
+  puts "wake: Back is on before the page loads, a step per press from a list of one, Forward returns"
+
+  # A link after a Back drops what was ahead; Reload keeps the index.
+  bw.go_back
+  arrive(bw, t, 3, 1, "Back to b again")
+  run(t, "document.getElementById('other').click()")
+  arrive(bw, t, 3, 2, "the link to d")
+  expect(addresses(t) == ["a.html", "b.html", "d.html"] && !t.can_forward, "the link left #{addresses(t)}")
+  bw.reload
+  settle(bw, 600)
+  pump(bw, "the reload") { !t.loading && t.last_nav_ok == true }
+  expect(addresses(t) == ["a.html", "b.html", "d.html"] && t.history.index == 2, "the reload left #{addresses(t)} at #{t.history.index}")
+  puts "link: the entries ahead go; reload keeps the index"
+
+  # The engine restarts: the list stays and Back works.
+  app.restart_engine
+  pump(bw, "the engine to stop", 60000) { t.restarted }
+  pump(bw, "the engine to restart", 60000) { !t.page.nil? && !t.loading && t.last_nav_ok == true && t.restarted == false }
+  settle(bw, 300)
+  expect(addresses(t) == ["a.html", "b.html", "d.html"] && t.history.index == 2 && t.can_back, "the restart left #{addresses(t)} at #{t.history.index}")
+  bw.go_back
+  arrive(bw, t, 3, 1, "Back after the restart")
+  expect(shown(t) == "b.html", "Back after the restart went to #{shown(t)}")
+  puts "restart: the list stays and Back works"
+
+  # The list through the session file.
+  data = build_snapshot(app.normal_windows, app.last_active, [] of SavedClosed, 0_i64, false, ->(_w : BrowserWindow) { nil.as(Place?) }, [] of Monitor)
+  again = decode(encode(data)).data
+  expect(!again.nil?, "the snapshot did not read back")
+  if back = again
+    mine = back.windows[0].tabs.find { |s| s.url.ends_with?("b.html") }
+    expect(!mine.nil?, "the tab is not in the file")
+    if m = mine
+      expect(m.history.map { |e| e.url.sub(HOST, "") } == ["a.html", "b.html", "d.html"] && m.index == 1, "the file holds #{m.history.map { |e| e.url }} at #{m.index}")
+    end
+    before = app.window_count
+    app.restore_session(back, true)
+    expect(app.window_count > before, "the file opened no window")
+    revived = app.live.reject { |w| w == bw }.first
+    r = revived.active_tab
+    pump(revived, "the restored page") { !r.page.nil? && !r.loading && r.last_nav_ok == true }
+    expect(addresses(r) == ["a.html", "b.html", "d.html"] && r.history.index == 1 && r.can_back && r.can_forward, "restored: #{addresses(r)} at #{r.history.index}")
+    revived.go_back
+    arrive(revived, r, 3, 0, "Back in the restored tab")
+    expect(shown(r) == "a.html", "the first Back of a restored tab went to #{shown(r)}")
+    revived.go_forward
+    arrive(revived, r, 3, 1, "Forward in the restored tab")
+    revived.go_forward
+    arrive(revived, r, 3, 2, "Forward again in the restored tab")
+    expect(shown(r) == "d.html", "Forward in the restored tab ended at #{shown(r)}")
+    app.live.each { |w| w.close_empty unless w == bw }
+  end
+  puts "file: the list is written and read back, Back goes to the second place"
+
+  # A copy, and a move to another window.
+  bw.activate(t.id)
+  bw.duplicate_tab(t)
+  copy = bw.active_tab
+  expect(copy != t && addresses(copy) == addresses(t) && copy.history.index == t.history.index, "the copy has #{addresses(copy)}")
+  pump(bw, "the copy's page") { !copy.page.nil? && !copy.loading && copy.last_nav_ok == true }
+  bw.go_back
+  arrive(bw, copy, 3, 0, "Back in the copy")
+  other_window = app.open(HOST + "d.html")
+  pump(other_window, "the other window's page") { !other_window.active_tab.page.nil? && !other_window.active_tab.loading }
+  expect(app.move_tab(t, bw, other_window, 0), "the tab did not move")
+  expect(addresses(t) == ["a.html", "b.html", "d.html"] && t.can_back, "the moved tab has #{addresses(t)}")
+  other_window.activate(t.id)
+  pump(other_window, "the moved tab") { !t.page.nil? && !t.loading && t.last_nav_ok == true }
+  other_window.go_back
+  arrive(other_window, t, 3, 0, "Back in the moved tab")
+  expect(shown(t) == "a.html", "Back in the moved tab showed #{shown(t)}")
+  puts "copy and move: the same places"
+
+  # A form result is posted and is left out of the saved list.
+  form = other_window.new_tab(HOST + "form.html")
+  pump(other_window, "the form page") { !form.page.nil? && !form.loading && form.last_nav_ok == true && form.history.entries.size == 1 }
+  run(form, "document.getElementById('f').submit()")
+  pump(other_window, "the form result") { form.history.entries.size == 2 && form.history.index == 1 && !form.loading }
+  expect(shown(form) == "c.html" && form.history.entries[1].posted && !form.history.entries[0].posted, "the form result: #{addresses(form)}, posted #{form.history.entries.map { |e| e.posted }}")
+  if s = saved_tab(form)
+    expect(s.history.size == 1 && s.url.ends_with?("form.html") && s.index == 0, "the saved form tab holds #{s.history.map { |e| e.url }} at #{s.index}")
+  else
+    fail("the form tab is not saved at all")
+  end
+  puts "form: a result reached by sending a form is marked and left out of the file"
+
+  bw.window.after(10000) { fail("the window did not close"); nil }
+  app.live.dup.each { |w| w.tabs.tabs.dup.each { |x| w.close_tab(x.id, ask: false) } }
+  app.run
+
+  tries = 0
+  while Dir.exists?(dir) && tries < 40
+    Process.run("cmd.exe", ["/c", "rd", "/s", "/q", dir])
+    sleep(250) if Dir.exists?(dir)
+    tries += 1
+  end
+  puts "history_restore ok"
+  0
+end
+
+exit main

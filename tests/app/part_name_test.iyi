@@ -1,0 +1,278 @@
+# The name of a file while it is on its way, with the real engine and a server on this PC. Until all of it is there it
+# is "movie.mp4.crdownload" in its folder ("setup.crdownload.exe" for a type the engine checks by its name), and the row
+# has the name it is to get. Then:
+# - two of one name at once each get their own, also when a file of that name was there before;
+# - a pause and Resume go on in the same part, and the finished file has its mark;
+# - a name another program took meanwhile is left alone: the file is numbered;
+# - a program that holds the finished part for a moment (a virus scanner) only delays the name, and one that never lets
+#   go leaves the whole file under its part's name, which the row says;
+# - a file the user chose to replace stays as it is until the new one is whole, also after a cancel; one that is open in
+#   another program is not touched, and the new file is beside it, which the row says;
+# - "Open when done" gets the file under its own name;
+# - a folder that takes no files is named as the reason;
+# - when the page engine dies nothing of the file stays, also when something holds it for a moment more;
+# - what a crash left goes at the next start, and a file that was whole but had no name yet gets it then.
+# Prints `part name ok` and exits 0, or the reason and 1.
+
+module tests/app/part_name_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/json::{Any}
+import std/process::{Process}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/app/native::{tick_ms}
+import src/content/downloads_page::{DownloadsPage}
+import src/downloads/download_list::{Download, DlState}
+import src/downloads/download_text::{sub_text, trouble_line}
+import src/frame/choice_card::{ChoiceCard}
+import tests/support/download_seams::{read_mark}
+import tests/support/download_server::{DownloadServer, pct}
+import tests/support/file_lock::{pin_file}
+import tests/support/page_click::{PageClick}
+import tests/support/private_rig::{Rig}
+import tests/support/record_rig::{HOST, Folders, make_app}
+
+def expect(ok : Bool, what : String) : Nil
+  Rig.expect(ok, what)
+end
+
+def files(dir : String) : Array(String)
+  Dir.children(dir).sorted
+end
+
+# A download of n parts of 1000 bytes, ms apart, once some of it is there.
+def begin_one(bw : BrowserWindow, app : GoodnetApp, srv : DownloadServer, name : String, n : Int32 = 60, ms : Int32 = 30) : Download
+  last = app.downloads.last(1).map { |d| d.id }
+  bw.submit(srv.url("/slow?ms=#{ms}&n=#{n}&size=1&name=#{pct(name)}"))
+  Rig.pump(bw, "the row of #{name}", 30000) { app.downloads.last(1).map { |d| d.id } != last }
+  d = app.downloads.last(1)[0]
+  Rig.pump(bw, "some of #{name}", 30000) { d.bytes_received > 2000 }
+  d
+end
+
+def finish(bw : BrowserWindow, d : Download, what : String) : Nil
+  Rig.pump(bw, what, 30000) { !d.running? }
+end
+
+def start(f : Folders, dl : String, name : String) : Tuple(GoodnetApp, BrowserWindow)
+  app = make_app(f, name, dl)
+  bw = app.open(HOST + "start.html")
+  t = bw.active_tab
+  Rig.pump(bw, "the first page", 60000) { !t.page.nil? && !t.loading && t.last_nav_ok == true && app.store.open? }
+  {app, bw}
+end
+
+def quit(app : GoodnetApp, bw : BrowserWindow, asks : Bool) : Nil
+  app.quit
+  if asks
+    Rig.pump(bw, "the question") { !ChoiceCard.shown.nil? }
+    ChoiceCard.shown.as(ChoiceCard).finish(0)
+  end
+  Rig.pump(bw, "the window to close", 30000) { bw.window.closed? }
+  app.run
+end
+
+def names(app : GoodnetApp, bw : BrowserWindow, srv : DownloadServer, dl : String) : Nil
+  [{"movie.mp4", "movie.mp4.crdownload"}, {"photos.zip", "photos.crdownload.zip"}, {"setup.exe", "setup.crdownload.exe"}].each do |c|
+    d = begin_one(bw, app, srv, c[0])
+    expect(files(dl) == [c[1]], "while #{c[0]} is on its way the folder has #{files(dl)}")
+    expect(d.filename == c[0] && d.path == File.join(dl, c[0]) && !d.exists, "its row says #{d.path}")
+    if c[0] == "setup.exe"
+      # The engine's check of programs is not for a test.
+      expect(d.held && app.downloads.cancel(d.id), "the program is held: #{d.held}")
+      Rig.pump(bw, "the cancelled part to go", 10000) { d.state == DlState::Cancelled && files(dl).empty? }
+      next
+    end
+    expect(app.downloads.pause(d.id), "Pause was refused")
+    Rig.pump(bw, "the pause", 10000) { d.state == DlState::Paused }
+    expect(files(dl) == [c[1]], "paused, the folder has #{files(dl)}")
+    expect(app.downloads.resume(d.id), "Resume was refused")
+    finish(bw, d, "the end of #{c[0]}")
+    mark = read_mark(d.path) || ""
+    expect(d.state == DlState::Complete && files(dl) == [c[0]] && File.size(d.path) == 60_000, "#{c[0]} ended as #{d.state}, the folder has #{files(dl)}")
+    expect(d.marked && mark.includes?("ZoneId=3") && mark.includes?("HostUrl=" + srv.url("/slow")) && trouble_line(d).empty?, "the mark of #{c[0]} is #{mark.inspect}, #{trouble_line(d)}")
+    File.delete(d.path)
+  end
+  puts "a file has its own name only once it is whole, after a pause too, and a cancel leaves nothing"
+
+  first = begin_one(bw, app, srv, "a.txt")
+  second = begin_one(bw, app, srv, "a.txt")
+  expect(first.filename == "a.txt" && second.filename == "a (1).txt" && files(dl) == ["a (1).txt.crdownload", "a.txt.crdownload"], "two at once are #{first.filename}, #{second.filename}: #{files(dl)}")
+  finish(bw, first, "the first")
+  finish(bw, second, "the second")
+  third = begin_one(bw, app, srv, "a.txt")
+  fourth = begin_one(bw, app, srv, "a.txt")
+  finish(bw, third, "the third")
+  finish(bw, fourth, "the fourth")
+  expect(files(dl) == ["a (1).txt", "a (2).txt", "a (3).txt", "a.txt"], "four of one name are #{files(dl)}")
+  files(dl).each { |n| File.delete(File.join(dl, n)) }
+  File.write(File.join(dl, "c.txt"), "x")
+  first = begin_one(bw, app, srv, "c (2019).txt")
+  second = begin_one(bw, app, srv, "c (2019).txt")
+  expect(first.filename == "c (2019).txt" && second.filename == "c (2019) (1).txt", "two with a year in their name are #{first.filename}, #{second.filename}")
+  finish(bw, first, "the first with a year")
+  finish(bw, second, "the second with a year")
+  files(dl).each { |n| File.delete(File.join(dl, n)) }
+  puts "several of one name at once: a.txt to a (3).txt"
+
+  d = begin_one(bw, app, srv, "b.txt")
+  File.write(File.join(dl, "b.txt"), "another program's")
+  finish(bw, d, "the end of b.txt")
+  expect(d.state == DlState::Complete && d.filename == "b (1).txt" && File.size(d.path) == 60_000 && File.read(File.join(dl, "b.txt")) == "another program's", "with the name taken it is #{d.filename}, #{d.state}: #{files(dl)}")
+  files(dl).each { |n| File.delete(File.join(dl, n)) }
+  puts "a name another program took meanwhile is left alone"
+
+  # In a folder so deep that the name fills the path, the part has a shorter one.
+  deep = File.join(dl, "d" * (199 - dl.size))
+  Dir.mkdir_p(deep)
+  expect(app.set_downloads_folder(deep), "the deep folder could not be set")
+  d = begin_one(bw, app, srv, "n" * 100 + ".txt")
+  part = files(deep)
+  expect(part.size == 1 && part[0].ends_with?(".crdownload") && File.join(deep, part[0]).size <= 259 && d.path.size == 259, "in a deep folder the part is #{part}, the path #{d.path.size} long")
+  finish(bw, d, "the file in the deep folder")
+  expect(d.state == DlState::Complete && files(deep) == [d.filename] && d.filename.ends_with?("nn.txt"), "in a deep folder it ended as #{d.state}, #{files(deep)}")
+  File.delete(d.path)
+  Dir.delete(deep)
+  expect(app.set_downloads_folder(dl), "the folder could not be set back")
+  puts "a name that fills the path has a shorter part"
+end
+
+def refused(app : GoodnetApp, bw : BrowserWindow, srv : DownloadServer, dl : String) : Nil
+  opened = [] of Tuple(String, Bool)
+  app.file_opener = ->(path : String, _anyway : Bool) { opened << {path, File.exists?(path)}; true }
+  d = begin_one(bw, app, srv, "scan.txt")
+  d.open_when_done = true
+  hold = pin_file(File.join(dl, "scan.txt.crdownload"))
+  expect(hold.held?, "the part cannot be held")
+  Rig.pump(bw, "all of its bytes", 30000) { d.bytes_received == 60_000 }
+  Rig.settle(bw, 1500)
+  expect(d.state == DlState::InProgress && files(dl) == ["scan.txt.crdownload"] && opened.empty? && !app.downloads.pause(d.id), "while it is held it is #{d.state}, #{files(dl)}, opened #{opened}")
+  hold.release
+  finish(bw, d, "the name after the hold")
+  Rig.pump(bw, "the file to be opened", 5000) { !opened.empty? }
+  expect(d.state == DlState::Complete && files(dl) == ["scan.txt"] && opened == [{File.join(dl, "scan.txt"), true}], "after the hold it is #{d.state}, #{files(dl)}, opened #{opened}")
+  File.delete(d.path)
+  puts "a scanner that holds the file for a moment delays its name, and it is opened under its own"
+
+  d = begin_one(bw, app, srv, "stuck.txt")
+  hold = pin_file(File.join(dl, "stuck.txt.crdownload"))
+  finish(bw, d, "the end with a name refused")
+  buttons = DownloadsPage.buttons_of(d, false)
+  expect(d.state == DlState::Complete && d.kept && d.filename == "stuck.txt.crdownload" && d.exists && File.size(d.path) == 60_000, "refused to the end it is #{d.state} as #{d.filename}")
+  expect(trouble_line(d).includes?("refused") && buttons == ["show"] && !app.open_download(d.id), "the row says #{trouble_line(d).inspect} and offers #{buttons}")
+  hold.release
+  File.delete(d.path)
+  puts "a name refused to the end: the file is whole under the other name, and the row says so"
+end
+
+# A folder nobody may add files to (S-1-1-0 is everyone, WD the right to add a file): the row says why nothing comes.
+def locked(app : GoodnetApp, bw : BrowserWindow, srv : DownloadServer, dl : String, folder : String) : Nil
+  Dir.mkdir_p(folder)
+  Process.run("icacls.exe", [folder, "/deny", "*S-1-1-0:(WD)"], capture: true)
+  expect(app.set_downloads_folder(folder), "the folder could not be set")
+  last = app.downloads.last(1).map { |d| d.id }
+  bw.submit(srv.url("/slow?ms=30&n=60&size=1&name=no.txt"))
+  Rig.pump(bw, "the row of no.txt", 30000) { app.downloads.last(1).map { |d| d.id } != last && app.downloads.last(1)[0].state != DlState::InProgress }
+  d = app.downloads.last(1)[0]
+  expect(sub_text(d, 0_i64, false).starts_with?("Interrupted: The folder takes no files."), "in a locked folder the row says #{sub_text(d, 0_i64, false)}")
+  expect(app.downloads.cancel(d.id) && app.set_downloads_folder(dl), "Cancel was refused")
+  puts "a folder that takes no files: the row says so"
+end
+
+def replaced(app : GoodnetApp, bw : BrowserWindow, srv : DownloadServer, dl : String, picked : String) : Nil
+  chosen = File.join(picked, "report.txt")
+  app.save_chooser = ->(_w : BrowserWindow, _name : String, answer : Proc(String?, Nil)) { answer.call(chosen); nil }
+  app.choose_setting("ask_where_to_save", Any.new(true))
+  File.write(chosen, "last year's")
+  # After a click, each download asks for itself.
+  ask = -> { PageClick.click(bw, bw.active_tab, "left", "the page"); begin_one(bw, app, srv, "report.txt") }
+  d = ask.call
+  expect(files(picked) == ["report.txt", "report.txt.crdownload"] && File.read(chosen) == "last year's", "on its way the folder has #{files(picked)} and the old file #{File.size(chosen)} bytes")
+  expect(app.downloads.cancel(d.id), "Cancel was refused")
+  Rig.pump(bw, "the cancelled part to go", 10000) { files(picked) == ["report.txt"] }
+  expect(File.read(chosen) == "last year's", "a cancelled download took the old file")
+  d = ask.call
+  finish(bw, d, "the file that replaces another")
+  expect(d.state == DlState::Complete && d.path == chosen && files(picked) == ["report.txt"] && File.size(chosen) == 60_000 && !(read_mark(chosen) || "").empty?, "the replaced file is #{d.state} at #{d.path}, #{files(picked)}")
+  puts "a file the user replaces stays until the new one is whole"
+
+  File.write(chosen, "last year's")
+  d = ask.call
+  # As an editor holds what it shows.
+  hold = pin_file(chosen)
+  finish(bw, d, "the file beside the one in use")
+  expect(d.state == DlState::Complete && d.beside && d.filename == "report (1).txt" && File.size(d.path) == 60_000 && File.read(chosen) == "last year's", "beside a file in use it is #{d.filename}, #{d.state}: #{files(picked)}")
+  expect(trouble_line(d).includes?("in use") && DownloadsPage.buttons_of(d, false) == ["open", "show"], "its row says #{trouble_line(d).inspect}")
+  hold.release
+  app.choose_setting("ask_where_to_save", Any.new(false))
+  puts "one that is open in another program is not touched: the new file is beside it, and the row says so"
+end
+
+def main : Int32
+  Rig.name = "part name"
+  f = Folders.new("partname")
+  dl = File.join(f.root, "downloads")
+  picked = File.join(f.root, "picked")
+  Dir.mkdir_p(dl)
+  Dir.mkdir_p(picked)
+  f.page("start.html", "<!doctype html><title>start</title>")
+  srv = DownloadServer.new
+  group do |g|
+    srv.start(g)
+    app, bw = start(f, dl, "")
+    names(app, bw, srv, dl)
+    refused(app, bw, srv, dl)
+    locked(app, bw, srv, dl, File.join(f.root, "locked"))
+    replaced(app, bw, srv, dl, picked)
+
+    # The page engine dies: nothing of the download goes on, and nothing of it stays.
+    d = begin_one(bw, app, srv, "crash.txt", 2000)
+    hold = pin_file(File.join(dl, "crash.txt.crdownload"))
+    expect(hold.held?, "the part of the engine that dies cannot be held")
+    env = bw.pages.env
+    Rig.terminate(Rig.page_of(bw.active_tab).browser_pid, File.join(f.root, "webview"))
+    finish(bw, d, "the download of an engine that died")
+    expect(d.state == DlState::Failed, "a download of an engine that died is #{d.state}")
+    Rig.settle(bw, 400)
+    hold.release
+    Rig.pump(bw, "its part to go", 5000) { files(dl).empty? }
+    Rig.pump(bw, "the page after the engine's restart", 60000) { bw.pages.env != env && !bw.active_tab.page.nil? && !bw.active_tab.loading && bw.active_tab.last_nav_ok == true }
+    puts "an engine that dies leaves no part"
+
+    # goodnet ends while one is on its way, and while another is whole and has no name yet.
+    whole = begin_one(bw, app, srv, "whole.txt")
+    going = begin_one(bw, app, srv, "going.txt", 2000)
+    hold = pin_file(File.join(dl, "whole.txt.crdownload"))
+    Rig.pump(bw, "all of whole.txt", 30000) { whole.bytes_received == 60_000 }
+    Rig.settle(bw, 300)
+    expect(whole.running? && going.running?, "before the end they are #{whole.state} and #{going.state}")
+    quit(app, bw, true)
+    since = tick_ms
+    until files(dl) == ["whole.txt.crdownload"] && tick_ms - since > 500
+      expect(tick_ms - since < 10_000, "goodnet ended and left #{files(dl)}")
+      Rig.settle(bw, 20)
+    end
+    hold.release
+    # A crash leaves the part of the one that was on its way.
+    File.write(File.join(dl, "going.txt.crdownload"), "x" * 5000)
+    File.write(File.join(dl, "other.txt.crdownload"), "another browser's")
+    app, bw = start(f, dl, "2")
+    Rig.pump(bw, "the rows of the log", 10000) { app.downloads.rows.any? { |d| d.filename == "going.txt" } }
+    rows = app.downloads.rows
+    cut = rows.find { |d| d.filename == "going.txt" }.as(Download)
+    kept = rows.find { |d| d.filename == "whole.txt" }.as(Download)
+    expect(files(dl) == ["other.txt.crdownload", "whole.txt"], "after the next start the folder has #{files(dl)}")
+    expect(cut.state == DlState::Failed && sub_text(cut, 0_i64, false).starts_with?("Failed: goodnet was closed."), "the one that was cut off is #{cut.state}")
+    expect(kept.state == DlState::Complete && kept.exists && kept.bytes_received == 60_000 && kept.marked, "the whole one is #{kept.state} with #{kept.bytes_received} bytes")
+    puts "the next start takes away what a crash left, and gives a whole file its name"
+    quit(app, bw, false)
+    srv.stop
+  end
+  Rig.remove(f.root)
+  puts "part name ok"
+  0
+end
+
+exit main

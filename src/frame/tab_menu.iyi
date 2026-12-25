@@ -1,0 +1,204 @@
+# The menu of a tab, opened by a right click on it, the menu key or Shift+F10 on the
+# strip's focused tab: rows with a thin line icon and a label, in the app menu's look, in
+# a popup that keeps the focus where it was. Only the rows that apply are listed.
+
+module src/frame/tab_menu
+
+import github.com/tuntii/kilim/kilim/geom::{Rect}
+import github.com/tuntii/kilim/kilim/widget::{Widget}
+import github.com/tuntii/kilim/kilim/box::{Box, Axis}
+import github.com/tuntii/kilim/kilim/popup::{Popup}
+import github.com/tuntii/kilim/kilim/theme::{Theme}
+import src/app/browser_window::{BrowserWindow}
+import src/app/commands::{SPLIT_LABEL}
+import src/frame/app_menu::{AppMenuRow}
+import src/frame/hover::{HoverFade}
+import src/frame/icons::{AppGlyph}
+import src/frame/main_menu::{MenuMotion, MenuSeparator, MENU_PAD, menu_width}
+import src/frame/tab_tip::{TabTip}
+import src/tabs/tab::{Tab, BUSY_CAMERA, BUSY_MICROPHONE}
+import src/tabs/tab_volume::{percent_text, VOLUME_AS_IS}
+import src/web/memory::{TabMemory, format_bytes}
+
+pub UNLOAD_TAB = "Unload tab"
+# A size below this one is not worth a word.
+LEAST_SIZE = 1_048_576_u64
+# The widest size the row can be told, which it keeps room for.
+WIDEST_SIZE = "1023 MB"
+pub STOP_CAMERA = "Stop using the camera"
+pub STOP_MICROPHONE = "Stop using the microphone"
+pub STOP_SHARING = "Stop sharing"
+pub VOLUME_ROW = "Volume…"
+pub MOVE_TO_NEW_WINDOW = "Move tab to new window"
+pub SHOW_BESIDE = "Show beside this page"
+
+# The row that shares a tab with the agent of that name.
+pub def share_label(agent : String) : String
+  "Share with #{agent}"
+end
+
+# The rows about what stands after a tab: the tabs of the Vertical layout stand under each other.
+pub def new_tab_label(vertical : Bool) : String
+  vertical ? "New tab below" : "New tab to the right"
+end
+
+pub def close_after_label(vertical : Bool) : String
+  vertical ? "Close tabs below" : "Close tabs to the right"
+end
+
+# The row that closes the n tabs opened from a tab.
+pub def opened_label(n : Int32) : String
+  n == 1 ? "Close the tab opened from this one" : "Close #{n} tabs opened from this one"
+end
+
+pub class TabMenu
+  # The menu opened last; for tests, which find its rows here.
+  @@shown : TabMenu? = nil
+
+  getter popup : Popup?
+  getter rows : Array(AppMenuRow)
+  getter tab : Tab
+  getter motion : MenuMotion
+
+  # Opens the menu for the tab at the anchor. Opening it takes neither the focus nor the
+  # foreground.
+  pub def self.open(window : BrowserWindow, tab : Tab, anchor : Rect) : Popup
+    menu = TabMenu.new(window, tab)
+    width = menu_width(window.window.canvas, menu.items)
+    p = Popup.open(window.window, menu.root, Rect.new(anchor.x, anchor.y, width, anchor.h), theme: window.popup_theme)
+    menu.popup = p
+    @@shown = menu
+    menu.weigh
+    p.highlight_first if window.key_open
+    p.on_closed do
+      @@shown = nil if @@shown == menu
+      nil
+    end
+    p
+  end
+
+  pub def self.shown : TabMenu?
+    @@shown
+  end
+
+  # The window's colours, for the rows.
+  @theme : -> Theme
+
+  def initialize(@window : BrowserWindow, @tab : Tab)
+    @popup = nil
+    @rows = [] of AppMenuRow
+    @items = [] of Widget
+    @motion = MenuMotion.new
+    items = [] of Widget
+    tab = @tab
+    window = @window
+    @theme = -> { window.theme }
+    vertical = window.layout.vertical?
+    add(items, new_tab_label(vertical), AppGlyph::NewTab) { window.new_tab_right(tab) }
+    add(items, "Reload", AppGlyph::Reload) { window.reload_tab(tab) }
+    add(items, "Duplicate", AppGlyph::Duplicate) { window.duplicate_tab(tab) } if window.duplicable?(tab)
+    items << MenuSeparator.new(@theme)
+    if tab.pinned
+      add(items, "Unpin tab", AppGlyph::Unpin) { window.toggle_pin(tab) }
+    else
+      add(items, "Pin tab", AppGlyph::Pin) { window.toggle_pin(tab) }
+    end
+    if window.silent?(tab)
+      add(items, "Unmute tab", AppGlyph::Unmute) { window.toggle_mute(tab.id) }
+    else
+      add(items, "Mute tab", AppGlyph::Mute) { window.toggle_mute(tab.id) }
+    end
+    if tab.volumed?
+      add(items, VOLUME_ROW, AppGlyph::Volume) { window.open_volume_card(tab, true) }
+      # Another volume than the page's own is told here too.
+      @rows.last.tell(percent_text(tab.heard_volume)) unless tab.heard_volume == VOLUME_AS_IS
+    end
+    busy = tab.captures | ((m = tab.mate) ? m.captures : 0)
+    add(items, STOP_CAMERA, AppGlyph::Camera) { window.stop_capture(tab, BUSY_CAMERA) } if busy & BUSY_CAMERA != 0
+    add(items, STOP_MICROPHONE, AppGlyph::Microphone) { window.stop_capture(tab, BUSY_MICROPHONE) } if busy & BUSY_MICROPHONE != 0
+    hush = window.hush_for(tab)
+    add(items, hush.label, hush.back? ? AppGlyph::Unmute : AppGlyph::Mute) { window.mute_others(tab) } if hush.offered?
+    if window.unloadable?(tab)
+      add(items, UNLOAD_TAB, AppGlyph::Unload) { window.unload_tab(tab) }
+      @rows.last.keep_room(WIDEST_SIZE)
+    end
+    if tab.pair
+      add(items, SPLIT_LABEL, AppGlyph::Split) { window.split_pair(tab) }
+    elsif window.beside?(tab)
+      add(items, SHOW_BESIDE, AppGlyph::Beside) { window.show_beside(tab) }
+    end
+    add(items, MOVE_TO_NEW_WINDOW, AppGlyph::MoveWindow) { window.move_to_new_window(tab) } if window.can_move_to_new_window?(tab)
+    # While an agent is in use: share a tab with it, or take the sharing back.
+    if agent = window.sharing_agent
+      if tab.shared_with
+        add(items, STOP_SHARING, AppGlyph::Unshare) { window.share_tab(tab, false) }
+      elsif window.shareable?(tab)
+        add(items, share_label(agent), AppGlyph::Share) { window.share_tab(tab, true) }
+      end
+    end
+    items << MenuSeparator.new(@theme)
+    add(items, "Close tab", AppGlyph::CloseTab) { window.close_place(tab.id) }
+    add(items, "Close other tabs", AppGlyph::CloseOthers) { window.close_told(window.others_of(tab), tab, "other tab") } unless window.others_of(tab).empty?
+    add(items, close_after_label(vertical), vertical ? AppGlyph::CloseBelow : AppGlyph::CloseRight) { window.close_told(window.right_of(tab), tab) } unless window.right_of(tab).empty?
+    opened = window.opened_from(tab).size
+    add(items, opened_label(opened), AppGlyph::CloseOpened) { window.close_opened(tab) } if opened > 0
+    add(items, "Reopen closed tab", AppGlyph::Reopen) { window.reopen_tab } if window.reopenable?
+    @items = items
+    @root = Box.new(Axis::Column, items, padding: MENU_PAD)
+  end
+
+  # The row of Unload tab says what the tab's page takes, once that is known and while the menu is up.
+  # Nothing for a page whose process other tabs use too: unloading it alone frees none of that.
+  def weigh : Nil
+    r = row(UNLOAD_TAB)
+    return unless r
+    tab = @tab
+    TabTip.ask(@window, tab, ->(found : Hash(Int32, TabMemory)) {
+      bytes = freed(tab, found)
+      p = @popup
+      r.tell(format_bytes(bytes)) if bytes >= LEAST_SIZE && !p.nil? && p.open?
+      nil
+    })
+  end
+
+  # What unloading the tab gives back: the two of a pair go together, also where one process has both.
+  def freed(tab : Tab, found : Hash(Int32, TabMemory)) : UInt64
+    a = found[tab.id]?
+    b = (m = tab.mate) ? found[m.id]? : nil
+    return a.bytes if a && b && a.pid == b.pid && a.shared_with == 1
+    (a && a.shared_with == 0 ? a.bytes : 0_u64) + (b && b.shared_with == 0 ? b.bytes : 0_u64)
+  end
+
+  pub def root : Widget
+    @root
+  end
+
+  pub def items : Array(Widget)
+    @items
+  end
+
+  pub def popup=(p : Popup) : Nil
+    @popup = p
+    @motion.popup = p
+  end
+
+  pub def row(label : String) : AppMenuRow?
+    @rows.each { |r| return r if r.label == label }
+    nil
+  end
+
+  # The row closes the menu, then does its action, unless its tab is gone by now.
+  def add(items : Array(Widget), label : String, glyph : AppGlyph, &action : -> Nil) : Nil
+    window = @window
+    tab = @tab
+    r = AppMenuRow.new(label, glyph, "", -> { close; action.call if window.has_tab?(tab); nil }, @motion, @theme)
+    @rows << r
+    items << r
+  end
+
+  def close : Nil
+    if p = @popup
+      p.close("row action") if p.open?
+    end
+  end
+end

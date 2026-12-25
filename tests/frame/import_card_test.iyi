@@ -1,0 +1,174 @@
+# The import card in a window with no pages and no real input: opening it scans the fixture profiles (nothing is written),
+# the two lines that show before Import are there, and each profile has three boxes; with nothing ticked Import starts
+# nothing; Cancel (or Escape) closes the card and writes nothing to the store or the copy folder; with the boxes ticked
+# the run writes the visits and the card shows the summary; a private window opens no card. The card's presses wait for the
+# click delay, which the test's clock controls. Prints `import card ok` and exits 0, or the reason and 1.
+
+module tests/frame/import_card_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/time::{Time}
+import github.com/tuntii/kilim/kilim/event::*
+import github.com/tuntii/kilim/kilim/geom::{Rect}
+import github.com/tuntii/kilim/kilim/testing::{RecordCanvas}
+import github.com/tuntii/kilim/kilim/win_window::{WinApp}
+import src/app/browser_window::{BrowserWindow}
+import src/app/import_host::{ImportHost}
+import src/frame/import_card::{ImportCard}
+import src/import/import_plan::{ImportPlan, plain, SIGN_IN_LINE, NEVER_LINE}
+import src/store/bookmarks::{Bookmarks}
+import src/store/history_store::{HistoryStore, OpenResult}
+import src/tabs/tab_events::{WindowKind}
+import tests/support/import_rig::{make_db, typed_history}
+import tests/support/store_rig::{open_in}
+import tests/support/session_rig::{temp_folder, remove_folder}
+
+PENDING = [] of Proc(Nil)
+NOW = [0_i64]
+EVENTS = [0]
+BOOKMARKS_JSON = "{\"checksum\":\"x\",\"roots\":{\"bookmark_bar\":{\"children\":[{\"date_added\":\"1\",\"id\":\"2\",\"name\":\"One\",\"type\":\"url\",\"url\":\"https://one.test/\"}],\"date_added\":\"1\",\"id\":\"1\",\"name\":\"Bookmarks bar\",\"type\":\"folder\"},\"other\":{\"children\":[],\"date_added\":\"1\",\"id\":\"4\",\"name\":\"Other\",\"type\":\"folder\"},\"synced\":{\"children\":[],\"date_added\":\"1\",\"id\":\"5\",\"name\":\"Mobile\",\"type\":\"folder\"}},\"version\":1}"
+
+def fail(why : String) : NoReturn
+  puts "import card FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def later_fn : Proc(Int32, Proc(Nil), Nil)
+  ->(ms : Int32, f : Proc(Nil)) { PENDING << f; nil }
+end
+
+# Steps the window and the queued steps until done is true, within a deadline.
+def pump(done : Proc(Bool)) : Bool
+  deadline = Time.utc.to_unix_ms + 60000_i64
+  while !done.call
+    return false if Time.utc.to_unix_ms > deadline
+    WinApp.step
+    if PENDING.empty?
+      sleep(1)
+      next
+    end
+    PENDING.shift.call
+  end
+  true
+end
+
+def window(kind : WindowKind) : BrowserWindow
+  bw = BrowserWindow.new(nil, kind)
+  bw.show(false)
+  bw.window.inject Resize.new(900_f32, 600_f32)
+  bw.window.step
+  bw
+end
+
+def build_local(local : String) : Nil
+  user_data = File.join(local, "Google\\Chrome\\User Data")
+  urls = [["https://a.test/", "A"], ["https://b.test/", "B"]]
+  visits = [[1_i64, 1_i64, 13340000000000000_i64, 1_i64], [2_i64, 2_i64, 13340000000000001_i64, 0_i64], [3_i64, 1_i64, 13340000002000000_i64, 0_i64]]
+  make_db(File.join(File.join(user_data, "Default"), "History"), typed_history(urls, visits), false)
+  Dir.mkdir_p(File.join(user_data, "Default"))
+  File.write(File.join(File.join(user_data, "Default"), "Bookmarks"), BOOKMARKS_JSON)
+  Dir.mkdir_p(File.join(user_data, "Profile 2"))
+  nil
+end
+
+def main : Int32
+  root = temp_folder("import-card")
+  local = File.join(root, "local")
+  copies = File.join(root, "copies")
+  build_local(local)
+  store = HistoryStore.new(File.join(root, "store"))
+  expect(open_in(store) != OpenResult::Locked, "the store did not open")
+  host = ImportHost.new(Bookmarks.new, store, later_fn, local, "", copies, -> { Time.local })
+  host.on_change = -> { EVENTS[0] += 1; ImportCard.changed; nil }
+  ImportCard.clock = -> { NOW[0] }
+
+  bw = window(WindowKind::Normal)
+  bw.on_import_card { ImportCard.open(bw, host); nil }
+  bw.open_import_card
+  card = ImportCard.shown
+  expect(!card.nil?, "the card did not open")
+  expect(pump(-> { EVENTS[0] > 0 }), "the scan did not end")
+  expect(Dir.children(copies).empty?, "the scan left #{Dir.children(copies)} in the copy folder")
+  expect(store.stats.visits == 0, "the scan wrote #{store.stats.visits} visits")
+
+  c = card.as(ImportCard)
+  texts = c.entries.map { |e| e.text }
+  expect(texts.includes?(SIGN_IN_LINE) && texts.includes?(NEVER_LINE), "the lines before Import are missing")
+  expect(c.checks.size == 6, "the card has #{c.checks.size} boxes, not 6")
+  expect(texts.includes?("Chrome") && texts.includes?("Chrome, Profile 2"), "a profile is missing from the card")
+
+  # Every line and box has its own place: none lies over another, and the title is said once.
+  rc = RecordCanvas.new
+  size = c.preferred(rc)
+  c.layout(Rect.new(0_f32, 0_f32, size.w, size.h), rc)
+  c.draw(rc)
+  lines = rc.calls.select { |l| l.starts_with?("text ") || l.starts_with?("bold ") }.map { |l| l.split(' ', 2)[1].split(',', 3) }
+  expect(lines.count { |l| l[2] == "Import from another browser" } == 1, "the title stands #{lines.count { |l| l[2] == "Import from another browser" }} times")
+  lines.each_with_index do |a, i|
+    lines.each_with_index do |b, k|
+      next if k <= i
+      apart = (a[1].to_f - b[1].to_f).abs >= rc.line_height - 1 || (a[2] == "Cancel" && b[2] == "Import")
+      expect(apart, "#{a[2].inspect} at #{a[1]} lies over #{b[2].inspect} at #{b[1]}")
+    end
+  end
+
+  # Nothing ticked: Import starts nothing.
+  host.state.plan.as(ImportPlan).profiles.each { |p| host.tick(p.token, "profile", false) }
+  NOW[0] = 1000_i64
+  c.pressed_run
+  expect(!host.state.running, "Import started with nothing ticked")
+  expect(store.stats.visits == 0, "Import with nothing ticked wrote visits")
+
+  # Cancel closes the card and writes nothing.
+  c.cancel
+  expect(ImportCard.shown.nil?, "Cancel did not close the card")
+  expect(store.stats.visits == 0 && Dir.children(copies).empty?, "Cancel wrote to the store or the copy folder")
+
+  # Ticked: the card runs the import and shows the summary.
+  card2 = ImportCard.open(bw, host)
+  expect(!card2.nil?, "the card did not open again")
+  second = EVENTS[0]
+  expect(pump(-> { EVENTS[0] > second }), "the second scan did not end")
+  plan = host.state.plan.as(ImportPlan)
+  plan.profiles.each { |p| host.tick(p.token, "profile", true) }
+  NOW[0] = 2000_i64
+  c2 = card2.as(ImportCard)
+  c2.pressed_run
+  expect(host.state.running || !host.state.summary.empty?, "Import did not start with boxes ticked")
+  expect(pump(-> { !host.state.running }), "the run did not end")
+  expect(store.stats.visits == 3, "the run wrote #{store.stats.visits} visits, not 3")
+  expect(host.state.summary.starts_with?("Imported 1 bookmark and 3 visits from Chrome, Default"), "the summary was #{host.state.summary}")
+  c2.refresh
+  expect(c2.entries.map { |e| e.text }.includes?(plain(host.state.summary)), "the card does not show the summary")
+  c2.cancel
+  expect(ImportCard.shown.nil?, "Close did not close the card")
+
+  # On a PC with no other browser there is nothing to import: the card says so and has Close alone.
+  bare = ImportHost.new(Bookmarks.new, store, later_fn, File.join(root, "nobody"), "", copies, -> { Time.local })
+  bare.on_change = -> { EVENTS[0] += 1; ImportCard.changed; nil }
+  third = EVENTS[0]
+  card3 = ImportCard.open(bw, bare).as(ImportCard)
+  expect(pump(-> { EVENTS[0] > third }), "the scan of no browser did not end")
+  expect(!card3.children.includes?(card3.run_button), "Import is offered with nothing to import")
+  expect(card3.cancel_button.label == "Close", "the card with nothing to import has #{card3.cancel_button.label.inspect}")
+  expect(card3.entries.map { |e| e.text } == ["No browser profiles were found."], "the card with nothing to import says #{card3.entries.map { |e| e.text }}")
+  card3.cancel
+
+  # A private window opens no card.
+  private_bw = window(WindowKind::Private)
+  expect(ImportCard.open(private_bw, host).nil?, "a private window opened the import card")
+
+  store.close
+  bw.close_window
+  private_bw.close_window
+  remove_folder(root)
+  puts "import card ok"
+  0
+end
+
+exit main

@@ -1,0 +1,431 @@
+# The tab shape options (tabs.roundness, tabs.density, tabs.close_button, tabs.width) in browser
+# windows without a page engine, 760 units wide for the strip, on a fake clock:
+# - the default shape draws as before: a Float tab is 32 tall with 9 unit corners and 4 units
+#   between tabs, a Soft tab is 34 tall with a 7 unit join;
+# - roundness: sharp 3, soft 9 units, round as large as the tab allows (half its height), the
+#   Soft join scaled with the corner (7 for soft, half the height for round), and no rounded
+#   element is taller than twice its radius;
+# - density: compact and roomy change a tab's height by -4 and +4 and the title row by as much
+#   (42, 38 or 46 tall, in both styles), and the gap between Float tabs follows the height;
+# - close button: where each rule shows it on an inactive tab (quiet, and under the pointer)
+#   and on the active tab, a hidden close button's hit is the tab, the title keeps the room a
+#   close button the rule keeps off frees, and a middle click closes a tab whose close button is
+#   hidden (on its title, and on the place the close button would be);
+# - width: fixed gives every unpinned tab the same width, down to the equal share when the strip
+#   is full; fit keeps the active tab at ACTIVE_MIN_W once the strip is too full;
+# - a change glides at Full (corners and height over SHAPE_MS, then idle), fades at Reduced
+#   (at once, the tabs fade in, then idle) and is at once under Off;
+# - the settings: unknown names are refused and change nothing; the chosen ones reach every open
+#   window at once, are written, reach a window opened after them, and the frame loop idles after
+#   each change at Full, Reduced and Off.
+# Prints `tab_shape ok` and exits 0, or the reason and 1.
+
+module tests/frame/tab_shape_test
+
+import std/json::{Any}
+import std/file::{File}
+import github.com/tuntii/kilim/kilim/canvas::{Color}
+import github.com/tuntii/kilim/kilim/geom::{Rect}
+import github.com/tuntii/kilim/kilim/event::*
+import github.com/tuntii/kilim/kilim/testing::{RecordCanvas}
+import github.com/tuntii/kilim/kilim/clock::{Clock}
+import github.com/tuntii/kilim/kilim/animation::{Motion, MotionLevel}
+import src/app/browser_window::{BrowserWindow}
+import src/frame/tab_strip::{TabStrip, StripTab, TabStyle, tile_in}
+import src/frame/tab_shape::{TabShape, TabRoundness, TabDensity, CloseRule, TabWidth}
+import src/frame/strip_layout::{TAB_MAX_W, TAB_MIN_W, ACTIVE_MIN_W, CLOSE_MIN_W, strip_widths}
+import tests/support/record_rig::{Folders, make_app}
+
+PERIOD = 10.0
+START = 100000.0
+# The strip is 760 wide: the goodnet button and its gap come before it.
+WIDE = 804_f32
+HIGH = 600_f32
+
+def fail(why : String) : NoReturn
+  puts "tab_shape FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def near(a : Float32, b : Float32, within : Float32 = 0.01_f32) : Bool
+  (a - b).abs < within
+end
+
+# The rounded fills and outlines drawn, with their radii.
+class Seen < RecordCanvas
+  getter rounds : Array(Tuple(Rect, Float32)) = [] of Tuple(Rect, Float32)
+
+  pub def fill_round_rect(r : Rect, radius : Float32, c : Color) : Nil
+    super
+    @rounds << {r, radius}
+  end
+
+  pub def stroke_round_rect(r : Rect, radius : Float32, c : Color) : Nil
+    super
+    @rounds << {r, radius}
+  end
+end
+
+# Steps every window one fake frame at a time for ms.
+def frames(wins : Array(BrowserWindow), ms : Float64) : Nil
+  t = Clock.now_ms
+  stop = t + ms
+  while t < stop - 0.001
+    t += PERIOD
+    Clock.fake = t
+    wins.each { |bw| bw.window.step }
+  end
+end
+
+# No window animates and none owes a frame.
+def idle?(wins : Array(BrowserWindow)) : Bool
+  wins.all? { |bw| !bw.window.animating? && !bw.window.ui.needs_frame? }
+end
+
+# count tabs, the one at active the active one, in a window of the style, laid out at once.
+def open(count : Int32, active : Int32, style : TabStyle) : BrowserWindow
+  level = Motion.level
+  Motion.level = MotionLevel::Off
+  bw = BrowserWindow.new(nil)
+  bw.show(false)
+  bw.window.inject Resize.new(WIDE, HIGH)
+  (count - 1).times { bw.new_tab(active: false) }
+  bw.activate(bw.tabs.tabs[active].id)
+  bw.tab_style = style
+  bw.window.step
+  Motion.level = level
+  expect(bw.window.animatable?, "the test window cannot animate")
+  expect(bw.title_bar.tabs.tabs.size == count, "the strip shows #{bw.title_bar.tabs.tabs.size} tabs, want #{count}")
+  bw
+end
+
+def strip(bw : BrowserWindow) : TabStrip
+  bw.title_bar.tabs
+end
+
+def final(bw : BrowserWindow, id : Int32) : Rect
+  r = strip(bw).final_rect(id)
+  fail("tab #{id} has no place") unless r
+  r
+end
+
+def tile_of(s : TabStrip) : Rect
+  r = s.tile_rect
+  fail("the Float style has no tile") unless r
+  r
+end
+
+def calls_of(t : StripTab) : Array(String)
+  c = RecordCanvas.new
+  t.draw(c)
+  c.calls
+end
+
+# A close button is drawn as a cross: its strokes are shapes.
+def has_close?(t : StripTab) : Bool
+  calls_of(t).any? { |c| c.starts_with?("shape ") }
+end
+
+def set_shape(bw : BrowserWindow, r : TabRoundness, d : TabDensity, c : CloseRule, w : TabWidth) : Nil
+  bw.tab_shape = TabShape.new(r, d, c, w)
+  bw.window.step
+end
+
+def check_defaults : Nil
+  bw = open(3, 0, TabStyle::Float)
+  s = strip(bw)
+  expect(s.shape.same?(TabShape.standard), "the default shape is not the standard one")
+  expect(s.tab_h == 32_f32, "a Float tab is #{s.tab_h} tall, want 32")
+  expect(s.corner_of(s.tab_h) == 9_f32, "a Float corner is #{s.corner_of(s.tab_h)}, want 9")
+  f = final(bw, s.tabs[0].id)
+  expect(f.h == 32_f32 && near(f.w - tile_of(s).w, 4_f32), "the Float tile is not 4 units in from its tab")
+  c = Seen.new
+  s.draw(c)
+  expect(c.rounds.any? { |r| r[0] == tile_in(f, 4_f32) && r[1] == 9_f32 }, "the active tile is not drawn 9 units round")
+  bw.window.close
+
+  bw = open(3, 0, TabStyle::Soft)
+  s = strip(bw)
+  expect(s.tab_h == 34_f32, "a Soft tab is #{s.tab_h} tall, want 34")
+  expect(s.join_of(34_f32) == 7_f32, "the Soft join is #{s.join_of(34_f32)}, want 7")
+  bw.window.close
+  puts "defaults: Float 32 tall, 9 unit corners, 4 unit gaps; Soft 34 tall, 7 unit join"
+end
+
+# The corner of a 32 tall Float tab and the join of a 34 tall Soft tab, for the roundness.
+def check_roundness(r : TabRoundness, corner : Float32, join : Float32) : Nil
+  bw = open(3, 0, TabStyle::Float)
+  Motion.level = MotionLevel::Off
+  set_shape(bw, r, TabDensity::Normal, CloseRule::Style, TabWidth::Fit)
+  s = strip(bw)
+  expect(near(s.corner_of(32_f32), corner), "#{r}: a Float corner is #{s.corner_of(32_f32)}, want #{corner}")
+  c = Seen.new
+  s.draw(c)
+  f = final(bw, s.tabs[0].id)
+  expect(c.rounds.any? { |x| x[0] == tile_in(f, 4_f32) && near(x[1], corner) }, "#{r}: the active tile is not drawn #{corner} round")
+  bw.window.close
+
+  # Soft: the active tab's top corners and its join curve follow the roundness too.
+  bw = open(3, 0, TabStyle::Soft)
+  Motion.level = MotionLevel::Off
+  set_shape(bw, r, TabDensity::Normal, CloseRule::Style, TabWidth::Fit)
+  s = strip(bw)
+  expect(near(s.join_of(34_f32), join), "#{r}: the Soft join is #{s.join_of(34_f32)}, want #{join}")
+  bw.window.close
+end
+
+# Every rounded fill of the strip, in both styles, is no taller than twice its radius.
+def check_clamp : Nil
+  [TabStyle::Float, TabStyle::Soft].each do |style|
+    bw = open(6, 1, style)
+    Motion.level = MotionLevel::Off
+    set_shape(bw, TabRoundness::Round, TabDensity::Compact, CloseRule::Always, TabWidth::Fit)
+    c = Seen.new
+    strip(bw).draw(c)
+    expect(c.rounds.size > 0, "#{style}: nothing rounded was drawn")
+    c.rounds.each do |x|
+      expect(x[1] <= x[0].h / 2_f32 + 0.01_f32, "#{style}: a #{x[0].h} tall element has a #{x[1]} radius")
+    end
+    expect(strip(bw).corner_of(10_f32) == 5_f32, "#{style}: a 10 tall element is rounded #{strip(bw).corner_of(10_f32)}, want 5")
+    bw.window.close
+  end
+  puts "round: half the height of every rounded element"
+end
+
+# The title row is 42 tall at normal density, and the density changes it as it changes the tabs.
+def check_density(d : TabDensity, float_h : Float32, soft_h : Float32, row_h : Float32) : Nil
+  bw = open(3, 0, TabStyle::Float)
+  Motion.level = MotionLevel::Off
+  set_shape(bw, TabRoundness::Soft, d, CloseRule::Style, TabWidth::Fit)
+  s = strip(bw)
+  expect(s.tab_h == float_h, "#{d}: a Float tab is #{s.tab_h} tall, want #{float_h}")
+  f = final(bw, s.tabs[0].id)
+  expect(f.h == float_h, "#{d}: the Float tab's place is #{f.h} tall")
+  gap = 4_f32 * float_h / 32_f32
+  expect(near(tile_of(s).w, f.w - gap), "#{d}: the Float tile is #{tile_of(s).w} wide, want #{f.w - gap}")
+  expect(bw.title_bar.bounds.h == row_h, "#{d}: the Float title row is #{bw.title_bar.bounds.h} tall, want #{row_h}")
+  bw.window.close
+
+  bw = open(3, 0, TabStyle::Soft)
+  Motion.level = MotionLevel::Off
+  set_shape(bw, TabRoundness::Soft, d, CloseRule::Style, TabWidth::Fit)
+  expect(strip(bw).tab_h == soft_h, "#{d}: a Soft tab is #{strip(bw).tab_h} tall, want #{soft_h}")
+  expect(final(bw, strip(bw).tabs[0].id).h == soft_h, "#{d}: the Soft tab's place is not #{soft_h} tall")
+  expect(bw.title_bar.bounds.h == row_h, "#{d}: the Soft title row is #{bw.title_bar.bounds.h} tall, want #{row_h}")
+  expect(bw.toolbar.bounds.y == row_h, "#{d}: the toolbar is at #{bw.toolbar.bounds.y}, under a #{row_h} row")
+  bw.window.close
+end
+
+# Where the close button shows: quiet on an inactive tab, under the pointer on an inactive tab,
+# and on the active tab (always, whatever the rule).
+def check_close(style : TabStyle, rule : CloseRule, quiet : Bool, hovered : Bool) : Nil
+  name = "#{style} #{rule}"
+  bw = open(3, 0, style)
+  Motion.level = MotionLevel::Off
+  set_shape(bw, TabRoundness::Soft, TabDensity::Normal, rule, TabWidth::Fit)
+  s = strip(bw)
+  active = s.tabs[0]
+  t = s.tabs[1]
+  expect(has_close?(active), "#{name}: the active tab has no close button")
+  expect(has_close?(t) == quiet, "#{name}: a quiet inactive tab's close button shows #{!quiet}")
+
+  cb = t.close_button.bounds
+  hit = bw.window.ui.hit_at(cb.x + cb.w / 2_f32, cb.y + cb.h / 2_f32)
+  expect(quiet ? hit == t.close_button : hit == t, "#{name}: the place of a quiet close button is hit as #{hit}")
+
+  f = final(bw, t.id)
+  bw.window.inject MouseMove.new(f.x + f.w / 2_f32, f.y + f.h / 2_f32)
+  bw.window.step
+  expect(has_close?(t) == hovered, "#{name}: an inactive tab under the pointer shows its close button #{hovered}")
+
+  # The title keeps the close button's place when the rule keeps it for this tab, else it takes it.
+  reserved = rule != CloseRule::Active
+  bw.window.inject MouseMove.new(-50_f32, -50_f32)
+  bw.window.step
+  f = final(bw, t.id)
+  right = t.title_right(f)
+  if style.soft?
+    want = reserved ? 34_f32 : 12_f32
+    expect(near(right, f.x + f.w - want), "#{name}: the Soft title ends at #{right}, want #{f.x + f.w - want}")
+  else
+    want = reserved ? 39_f32 : 10_f32
+    expect(near(right, f.x + f.w - want), "#{name}: the Float title ends at #{right}, want #{f.x + f.w - want}")
+  end
+  bw.window.close
+  word = reserved ? "keeps" : "takes"
+  puts "close (#{name}): quiet #{quiet}, under the pointer #{hovered}, the title #{word} the room"
+end
+
+# A middle click on a tab whose close button is hidden closes it: on its title, and on the place
+# its close button would be when the rule keeps it off that tab.
+def check_middle(style : TabStyle, rule : CloseRule, on_close : Bool) : Nil
+  place = on_close ? "on the close place" : "on the title"
+  name = "#{style} #{rule} #{place}"
+  bw = open(3, 0, style)
+  Motion.level = MotionLevel::Off
+  set_shape(bw, TabRoundness::Soft, TabDensity::Normal, rule, TabWidth::Fit)
+  s = strip(bw)
+  t = s.tabs[1]
+  closed = [] of Int32
+  s.on_close_tab { |id| closed << id; nil }
+  f = final(bw, t.id)
+  x = f.x + f.w / 2_f32
+  y = f.y + f.h / 2_f32
+  if on_close
+    cb = t.close_button.bounds
+    x = cb.x + cb.w / 2_f32
+    y = cb.y + cb.h / 2_f32
+  end
+  bw.window.inject MouseMove.new(x, y)
+  bw.window.inject MouseDown.new(x, y, MouseButton::Middle)
+  bw.window.inject MouseUp.new(x, y, MouseButton::Middle)
+  expect(closed == [t.id], "#{name}: a middle click closed #{closed}, want tab #{t.id}")
+  bw.window.close
+end
+
+# The fixed widths: every unpinned tab the same, TAB_MAX_W while the strip has room for it, the
+# equal share once it is full, TAB_MIN_W at least. The fit widths keep the active tab at
+# ACTIVE_MIN_W once the share is under CLOSE_MIN_W.
+def check_width : Nil
+  expect(strip_widths(3, 0, 1000_f32, true) == [TAB_MAX_W, TAB_MAX_W, TAB_MAX_W], "three fixed tabs in 1000 are not TAB_MAX_W")
+  expect(strip_widths(3, 0, 300_f32, true) == [100_f32, 100_f32, 100_f32], "three fixed tabs in 300 are not 100")
+  expect(strip_widths(10, 0, 300_f32, true).all? { |w| w == TAB_MIN_W }, "ten fixed tabs in 300 do not overflow at TAB_MIN_W")
+
+  bw = open(8, 0, TabStyle::Soft)
+  Motion.level = MotionLevel::Off
+  s = strip(bw)
+  room = s.viewport.w
+  share = (room / 8_f32).floor
+  set_shape(bw, TabRoundness::Soft, TabDensity::Normal, CloseRule::Style, TabWidth::Fit)
+  active_w = final(bw, s.tabs[0].id).w
+  others = s.tabs[1].final_w
+  if share < CLOSE_MIN_W
+    expect(active_w == ACTIVE_MIN_W, "fit: the active tab is #{active_w} wide, want #{ACTIVE_MIN_W}")
+    expect(others < active_w, "fit: the other tabs are #{others} wide, not narrower than the active one")
+  end
+  set_shape(bw, TabRoundness::Soft, TabDensity::Normal, CloseRule::Style, TabWidth::Fixed)
+  s.tabs.each do |t|
+    expect(t.final_w == (share < TAB_MIN_W ? TAB_MIN_W : (share > TAB_MAX_W ? TAB_MAX_W : share)), "fixed: a tab is #{t.final_w} wide in a room of #{room}")
+  end
+  bw.window.close
+
+  bw = open(2, 0, TabStyle::Soft)
+  Motion.level = MotionLevel::Off
+  set_shape(bw, TabRoundness::Soft, TabDensity::Normal, CloseRule::Style, TabWidth::Fixed)
+  expect(strip(bw).tabs.all? { |t| t.final_w == TAB_MAX_W }, "fixed: two tabs are not TAB_MAX_W wide")
+  bw.window.close
+  puts "width: fixed tabs share one width until the strip is full, fit keeps the active tab at #{ACTIVE_MIN_W}"
+end
+
+# A change at one motion level: Full glides over SHAPE_MS and then idles, Reduced changes the
+# geometry at once and fades the tabs in, Off changes at once.
+def check_motion(level : MotionLevel) : Nil
+  Motion.level = level
+  bw = open(3, 0, TabStyle::Float)
+  s = strip(bw)
+  wins = [bw]
+  Motion.level = level
+  bw.tab_shape = TabShape.new(TabRoundness::Sharp, TabDensity::Compact, CloseRule::Always, TabWidth::Fixed)
+  case level
+  when MotionLevel::Full
+    expect(s.moving?, "Full: the shape does not glide")
+    frames(wins, 70.0)
+    expect(s.corner_of(32_f32) > 3_f32 && s.corner_of(32_f32) < 9_f32, "Full 70 ms: the corner is #{s.corner_of(32_f32)}")
+    expect(s.tab_h > 28_f32 && s.tab_h < 32_f32, "Full 70 ms: the tab is #{s.tab_h} tall")
+    frames(wins, 100.0)
+    expect(s.corner_of(32_f32) == 3_f32 && s.tab_h == 28_f32, "Full: the shape is not reached: #{s.corner_of(32_f32)}, #{s.tab_h}")
+    expect(!s.moving? && idle?(wins), "Full: the frame loop does not idle after the change")
+  when MotionLevel::Reduced
+    expect(s.corner_of(32_f32) == 3_f32 && s.tab_h == 28_f32, "Reduced: the geometry did not change at once")
+    frames(wins, 10.0)
+    expect(s.tabs[0].alpha < 1_f32, "Reduced: the tabs do not fade in (alpha #{s.tabs[0].alpha})")
+    frames(wins, 300.0)
+    expect(s.tabs[0].alpha == 1_f32 && !s.moving? && idle?(wins), "Reduced: the fade does not end and the loop idle")
+  else
+    expect(s.corner_of(32_f32) == 3_f32 && s.tab_h == 28_f32, "Off: the geometry did not change at once")
+    frames(wins, PERIOD)
+    expect(!s.moving? && idle?(wins), "Off: the loop is not idle after the frame that shows the change")
+  end
+  bw.window.close
+  puts "motion #{level}: the change lands, then the frame loop idles"
+end
+
+def check_settings : Nil
+  f = Folders.new("tab-shape")
+  app = make_app(f)
+  bw1 = app.open
+  bw2 = app.open
+  wins = [bw1, bw2]
+  frames(wins, 40.0)
+
+  refused = [["tabs.roundness", "wavy"], ["tabs.density", "huge"], ["tabs.close_button", "never"], ["tabs.width", "wide"]]
+  refused.each do |pair|
+    expect(!app.choose_setting(pair[0], Any.new(pair[1])), "#{pair[0]}: #{pair[1]} was accepted")
+  end
+  expect(wins.all? { |bw| bw.tab_shape.same?(TabShape.standard) }, "a refused value changed a window")
+  puts "unknown tab shape values are refused"
+
+  names = [["round", "compact", "always", "fixed"], ["sharp", "roomy", "hover", "fit"], ["soft", "normal", "active", "fixed"]]
+  want = [TabShape.new(TabRoundness::Round, TabDensity::Compact, CloseRule::Always, TabWidth::Fixed),
+          TabShape.new(TabRoundness::Sharp, TabDensity::Roomy, CloseRule::Hover, TabWidth::Fit),
+          TabShape.new(TabRoundness::Soft, TabDensity::Normal, CloseRule::Active, TabWidth::Fixed)]
+  levels = [MotionLevel::Full, MotionLevel::Reduced, MotionLevel::Off]
+  levels.each_with_index do |level, i|
+    Motion.level = level
+    n = names[i]
+    expect(app.choose_setting("tabs.roundness", Any.new(n[0])), "#{level}: the roundness was not saved")
+    expect(app.choose_setting("tabs.density", Any.new(n[1])), "#{level}: the density was not saved")
+    expect(app.choose_setting("tabs.close_button", Any.new(n[2])), "#{level}: the close button was not saved")
+    expect(app.choose_setting("tabs.width", Any.new(n[3])), "#{level}: the width was not saved")
+    expect(wins.all? { |bw| bw.tab_shape.same?(want[i]) }, "#{level}: the shape did not reach both windows at once")
+    frames(wins, 400.0)
+    expect(wins.all? { |bw| bw.tab_shape.same?(want[i]) }, "#{level}: a window did not keep the shape")
+    expect(idle?(wins), "#{level}: the frame loop does not idle after the change")
+    puts "#{level}: both windows took the tab shape, the loop idle after"
+  end
+  expect(File.read(f.settings).includes?("\"tabs.width\":\"fixed\""), "the tab width was not written")
+  bw3 = app.open
+  expect(bw3.tab_shape.same?(want[2]), "a window opened after the change does not have the shape")
+  puts "settings: unknown names refused, the chosen shape reaches every window and a new one"
+end
+
+def main : Int32
+  Clock.fake_period = PERIOD
+  Clock.fake = START
+  Motion.level = MotionLevel::Off
+  check_defaults
+  check_roundness(TabRoundness::Sharp, 3_f32, 3_f32 * 7_f32 / 9_f32)
+  check_roundness(TabRoundness::Soft, 9_f32, 7_f32)
+  check_roundness(TabRoundness::Round, 16_f32, 17_f32)
+  check_clamp
+  check_density(TabDensity::Compact, 28_f32, 30_f32, 38_f32)
+  check_density(TabDensity::Normal, 32_f32, 34_f32, 42_f32)
+  check_density(TabDensity::Roomy, 36_f32, 38_f32, 46_f32)
+  # Soft's default: the close button always shows on a wide tab; Float's: on hover.
+  check_close(TabStyle::Soft, CloseRule::Style, true, true)
+  check_close(TabStyle::Soft, CloseRule::Always, true, true)
+  check_close(TabStyle::Soft, CloseRule::Hover, false, true)
+  check_close(TabStyle::Soft, CloseRule::Active, false, false)
+  check_close(TabStyle::Float, CloseRule::Style, false, true)
+  check_close(TabStyle::Float, CloseRule::Always, true, true)
+  check_close(TabStyle::Float, CloseRule::Hover, false, true)
+  check_close(TabStyle::Float, CloseRule::Active, false, false)
+  check_middle(TabStyle::Soft, CloseRule::Hover, false)
+  check_middle(TabStyle::Soft, CloseRule::Active, false)
+  check_middle(TabStyle::Soft, CloseRule::Active, true)
+  check_middle(TabStyle::Float, CloseRule::Style, false)
+  check_middle(TabStyle::Float, CloseRule::Active, true)
+  check_width
+  check_motion(MotionLevel::Full)
+  check_motion(MotionLevel::Reduced)
+  check_motion(MotionLevel::Off)
+  check_settings
+  puts "tab_shape ok"
+  0
+end
+
+exit main

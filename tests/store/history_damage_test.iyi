@@ -1,0 +1,317 @@
+# A damaged history log: cut at any place, flipped bytes, a wrong header, garbage, one bit
+# flipped at 20 places, a record whose sum is right but whose id or lengths are wrong, zeros
+# after the last record, a file another process holds (for good, and for a moment), a folder with other users' entries, a
+# file with entries of its own, and a folder that cannot be made private. The store always
+# opens and answers; what it keeps is every whole record before the damage. Prints
+# `history damage ok` and exits 0, or the reason and 1.
+
+@[Unsafe("holds a file open without sharing, as another program would")]
+module tests/store/history_damage_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import github.com/tuntii/kilim/kilim/win32::{wide}
+import std/process::{Process, ProcessResult}
+import src/store/history_store::{HistoryStore, OpenResult, StoreStats, Transition}
+import tests/support/file_lock::{lock_file}
+import tests/support/store_seams::{test_acl_fail}
+import tests/support/session_rig::{temp_folder, remove_folder}
+import tests/support/store_rig::{NOW, expect, wait, settle, open_in, ask, read_bytes, write_bytes, walk, seeded, copy_log, acl_entries, Walked, log_record, le32, text_bytes}
+
+@[Link("kernel32")]
+lib LibHold
+  fun CreateFileW(name : UInt16*, access : Int32, share : Int32, security : Void*, disposition : Int32, flags : Int32, template : Void*) : Void*
+  fun CloseHandle(handle : Void*) : Int32
+end
+
+URLS = 2000
+VISITS = 6000
+
+# Opens a store on the folder; its result and stats, then closes it.
+def open_case(dir : String) : Tuple(OpenResult, StoreStats)
+  store = HistoryStore.new(dir)
+  result = open_in(store)
+  stats = store.stats
+  store.close
+  {result, stats}
+end
+
+# The offsets where records start.
+def starts_of(b : Array(UInt8)) : Array(Int32)
+  list = [] of Int32
+  at = 16
+  while at + 9 <= b.size
+    list << at
+    len = (b[at].to_i32 | (b[at + 1].to_i32 << 8) | (b[at + 2].to_i32 << 16) | (b[at + 3].to_i32 << 24))
+    at += 4 + 1 + len + 4
+  end
+  list
+end
+
+def kept(dir : String, w : Walked, what : String) : Nil
+  r, s = open_case(dir)
+  expect(s.urls == w.urls && s.visits == w.visits && s.downloads == w.downloads, "#{what}: kept #{s.urls} addresses, #{s.visits} visits, #{s.downloads} downloads, not #{w.urls}, #{w.visits}, #{w.downloads}")
+end
+
+def check_cuts(source : String, original : Array(UInt8)) : Nil
+  size = original.size
+  # Half of the file.
+  cut = size // 2
+  starts = starts_of(original)
+  cut += 1 if starts.includes?(cut)
+  dir = copy_log(source, "damage-half")
+  write_bytes(File.join(dir, "history.log"), original[0, cut])
+  r, s = open_case(dir)
+  w = walk(original, cut)
+  expect(r == OpenResult::TornTail, "a cut at 50% opened as #{r}")
+  expect(s.urls == w.urls && s.visits == w.visits, "a cut at 50% kept #{s.urls} addresses and #{s.visits} visits, not #{w.urls} and #{w.visits}")
+  expect(!File.exists?(File.join(dir, "history.log.bad")), "a torn tail made a .bad file")
+  expect(File.size(File.join(dir, "history.log")) == w.end_at.to_i64, "the torn tail was not cut off")
+  puts "cut at 50%: #{s.urls} addresses and #{s.visits} visits kept, no .bad"
+  remove_folder(dir)
+
+  # The last 1000 bytes (or 1001, when 1000 is where a record ends).
+  dir = copy_log(source, "damage-tail")
+  cut = size - 1000
+  cut -= 1 if starts.includes?(cut)
+  write_bytes(File.join(dir, "history.log"), original[0, cut])
+  r, s = open_case(dir)
+  w = walk(original, cut)
+  expect(r == OpenResult::TornTail, "a cut of the last 1000 bytes opened as #{r}")
+  expect(s.urls == w.urls && s.visits == w.visits && s.downloads == w.downloads, "the last 1000 bytes cut kept #{s.urls}, #{s.visits}, #{s.downloads}, not #{w.urls}, #{w.visits}, #{w.downloads}")
+  puts "last 1000 bytes cut: every whole record before it kept"
+  remove_folder(dir)
+
+  # 100 bytes, and nothing.
+  [100, 0].each do |keep|
+    dir = copy_log(source, "damage-short")
+    write_bytes(File.join(dir, "history.log"), original[0, keep])
+    r, s = open_case(dir)
+    w = walk(original, keep)
+    expect(r == OpenResult::New && s.urls == w.urls && s.visits == 0, "a log of #{keep} bytes opened as #{r} with #{s.urls} addresses")
+    expect(!File.exists?(File.join(dir, "history.log.bad")), "a log of #{keep} bytes was set aside")
+    remove_folder(dir)
+  end
+  puts "100 bytes and zero bytes: a new store"
+end
+
+def check_flips(source : String, original : Array(UInt8)) : Nil
+  starts = starts_of(original)
+  at = starts[starts.size // 2]
+  dir = copy_log(source, "damage-flip")
+  path = File.join(dir, "history.log")
+  bytes = original.dup
+  16.times { |k| bytes[at + 5 + k] = bytes[at + 5 + k] ^ 0xFF_u8 }
+  write_bytes(path, bytes)
+  r, s = open_case(dir)
+  w = walk(original, at)
+  expect(r == OpenResult::BadRecord, "16 flipped bytes opened as #{r}")
+  expect(s.urls == w.urls && s.visits == w.visits && s.downloads == w.downloads, "16 flipped bytes kept #{s.urls}, #{s.visits}, #{s.downloads}, not #{w.urls}, #{w.visits}, #{w.downloads}")
+  expect(read_bytes(path + ".bad") == bytes, ".bad does not hold the damaged file's bytes")
+  names = Dir.children(dir).sorted
+  r2, s2 = open_case(dir)
+  expect(r2 == OpenResult::Ok && s2.urls == s.urls && s2.visits == s.visits, "the next open was #{r2} with #{s2.urls} addresses")
+  expect(Dir.children(dir).sorted == names && read_bytes(path + ".bad") == bytes, "the next open set something aside again")
+  puts "16 flipped bytes: #{s.urls} addresses kept, the file set aside once, the next open is Ok"
+  remove_folder(dir)
+
+  # A wrong header, and 1 MB of garbage.
+  dir = copy_log(source, "damage-header")
+  path = File.join(dir, "history.log")
+  bytes = original.dup
+  16.times { |k| bytes[k] = bytes[k] ^ 0xFF_u8 }
+  write_bytes(path, bytes)
+  r, s = open_case(dir)
+  expect(r == OpenResult::BadHeader && s.urls == 0 && s.visits == 0, "a flipped header opened as #{r} with #{s.urls} addresses")
+  expect(File.exists?(path + ".bad"), "a bad header was not set aside")
+  remove_folder(dir)
+  dir = copy_log(source, "damage-garbage")
+  path = File.join(dir, "history.log")
+  garbage = Array(UInt8).new(1_048_576, 0_u8)
+  state = 12345_u32
+  garbage.size.times do |i|
+    state = state &* 1664525_u32 &+ 1013904223_u32
+    garbage[i] = (state >> 24).to_u8
+  end
+  write_bytes(path, garbage)
+  r, s = open_case(dir)
+  expect(r == OpenResult::BadHeader && s.urls == 0, "1 MB of garbage opened as #{r}")
+  puts "a wrong header and 1 MB of garbage: set aside, an empty store"
+  remove_folder(dir)
+
+  # One bit at 20 places.
+  state = 99_u32
+  caught = 0
+  20.times do
+    state = state &* 1103515245_u32 &+ 12345_u32
+    place = ((state >> 8) % original.size.to_u32).to_i32
+    bit = (state & 7_u32).to_i32
+    dir = copy_log(source, "damage-bit")
+    bytes = original.dup
+    bytes[place] = bytes[place] ^ (1_u8 << bit)
+    write_bytes(File.join(dir, "history.log"), bytes)
+    r, _s = open_case(dir)
+    caught += 1 if r == OpenResult::BadRecord || r == OpenResult::TornTail || r == OpenResult::BadHeader
+    remove_folder(dir)
+  end
+  expect(caught == 20, "#{caught} of 20 flipped bits were caught")
+  puts "20 flipped bits: #{caught} of 20 caught"
+end
+
+# A URL record: id, visits, typed, last, then host, address and title with their lengths.
+def url_payload(id : UInt32, host : String, url : String, title : String) : Array(UInt8)
+  b = le32(id) + le32(0_u32) + le32(0_u32) + le32(0_u32)
+  [host.bytesize, url.bytesize, title.bytesize].each { |n| b << (n & 0xFF).to_u8; b << (n >> 8).to_u8 }
+  b + text_bytes(host) + text_bytes(url) + text_bytes(title)
+end
+
+# A log with the original's records, then `bad`, then (unless last) one good record more.
+def hostile_case(source : String, original : Array(UInt8), what : String, bad : Array(UInt8), last : Bool) : Nil
+  dir = copy_log(source, "damage-hostile")
+  path = File.join(dir, "history.log")
+  bytes = original + bad
+  bytes = bytes + log_record(2_u8, le32(1_u32) + le32((NOW // 1000).to_u32) + [0_u8, 1_u8] + le32(0_u32)) unless last
+  write_bytes(path, bytes)
+  r, s = open_case(dir)
+  w = walk(original)
+  expect(r == OpenResult::BadRecord, "#{what}: opened as #{r}")
+  expect(s.urls == w.urls && s.visits == w.visits && s.downloads == w.downloads, "#{what}: kept #{s.urls}, #{s.visits}, #{s.downloads}")
+  expect(read_bytes(path) == original && read_bytes(path + ".bad") == bytes, "#{what}: the good records were not kept apart from the rest")
+  remove_folder(dir)
+end
+
+def check_hostile(source : String, original : Array(UInt8)) : Nil
+  huge = log_record(1_u8, url_payload(0x7FFFFFFF_u32, "huge.test", "https://huge.test/", "Huge"))
+  hostile_case(source, original, "an address id of 2^31", huge, false)
+  hostile_case(source, original, "an address id of 2^31 at the end", huge, true)
+  removal = log_record(5_u8, le32(0x40000000_u32))
+  hostile_case(source, original, "a removal of id 2^30", removal, false)
+  download = log_record(4_u8, le32(0x7FFFFFF0_u32) + text_bytes("row"))
+  hostile_case(source, original, "a download id of 2^31", download, true)
+  lengths = url_payload(5000_u32, "x.test", "https://x.test/", "X")
+  lengths[16] = 200_u8
+  hostile_case(source, original, "address lengths past the record", log_record(1_u8, lengths), false)
+  short_visit = log_record(2_u8, le32(1_u32) + le32(1_u32))
+  hostile_case(source, original, "a visit of 8 bytes at the end", short_visit, true)
+  big = le32(0x02000000_u32) + [1_u8] + Array(UInt8).new(64, 7_u8)
+  hostile_case(source, original, "a length over 16 MB", big, true)
+  puts "a good sum with a wrong id or length is a bad record, at the end too: the records before it kept"
+end
+
+def check_zero_tail(source : String, original : Array(UInt8)) : Nil
+  dir = copy_log(source, "damage-zeros")
+  path = File.join(dir, "history.log")
+  write_bytes(path, original + Array(UInt8).new(4096, 0_u8))
+  r, s = open_case(dir)
+  w = walk(original)
+  expect(r == OpenResult::TornTail, "4096 zeros after the last record opened as #{r}")
+  expect(s.urls == w.urls && s.visits == w.visits && s.downloads == w.downloads, "the zero tail kept #{s.urls}, #{s.visits}, #{s.downloads}")
+  expect(read_bytes(path) == original && !File.exists?(path + ".bad"), "the zeros were not cut off, or the file was set aside")
+  puts "zeros after the last record: a torn tail, cut, every record kept"
+  remove_folder(dir)
+end
+
+def check_locked(source : String) : Nil
+  dir = copy_log(source, "damage-locked")
+  path = File.join(dir, "history.log")
+  h = LibHold.CreateFileW(wide(path).to_unsafe, -2147483648, 0, Pointer(Void).new(0_u64), 3, 0x80, Pointer(Void).new(0_u64))
+  expect(h.address != 0_u64 && h.address != 0xFFFFFFFFFFFFFFFF_u64, "the test could not hold the file")
+  store = HistoryStore.new(dir)
+  r = open_in(store)
+  expect(r == OpenResult::Locked && store.memory_only?, "a held file opened as #{r}")
+  a = ask(store, "a")
+  expect(a.calls == 1, "a held file's store did not answer")
+  store.close
+  LibHold.CloseHandle(h)
+  r2, s2 = open_case(dir)
+  expect(r2 == OpenResult::Ok && s2.urls > 0, "the file was not readable after it was let go: #{r2}")
+  puts "a file held by another handle: memory only, queries answer, nothing lost"
+  remove_folder(dir)
+end
+
+# A program that has the file for a moment, as a virus scanner does: the store waits for it.
+def check_let_go(source : String) : Nil
+  dir = copy_log(source, "damage-let-go")
+  path = File.join(dir, "history.log")
+  lock = lock_file(path)
+  expect(lock.held?, "the test could not hold the file")
+  store = HistoryStore.new(dir)
+  got = [] of OpenResult
+  store.on_open { |r| got << r; nil }
+  store.open
+  settle(150)
+  lock.release
+  expect(wait { !got.empty? }, "the store did not open")
+  expect(got[0] == OpenResult::Ok && !store.memory_only? && store.stats.visits == VISITS, "a file held for 150 ms opened as #{got[0]} with #{store.stats.visits} visits")
+  store.close
+  puts "a file held for a moment at the start: the store waits and opens it"
+  remove_folder(dir)
+end
+
+# Every entry icacls lists for path is inherited.
+def inherited_only?(path : String) : Bool
+  r = Process.run("icacls", [path])
+  return false unless r.is_a?(ProcessResult)
+  lines = r.stdout.split('\n').select { |l| l.includes?(":(") }
+  !lines.empty? && lines.all? { |l| l.includes?("(I)") }
+end
+
+def check_acl(source : String) : Nil
+  dir = copy_log(source, "damage-acl")
+  Process.run("icacls", [dir, "/grant", "*S-1-1-0:(OI)(CI)R", "*S-1-5-32-545:(OI)(CI)R"])
+  File.write(File.join(dir, "history.log.bad"), "old")
+  File.write(File.join(dir, "history.log.bak"), "old")
+  expect(acl_entries(dir) > 1 && acl_entries(File.join(dir, "history.log")) > 1, "the folder did not start with other entries: #{acl_entries(dir)}")
+  r, _s = open_case(dir)
+  expect(r == OpenResult::Ok, "the folder with other entries opened as #{r}")
+  expect(acl_entries(dir) == 1, "the folder has #{acl_entries(dir)} entries after open")
+  ["history.log", "history.log.bad", "history.log.bak"].each do |name|
+    expect(acl_entries(File.join(dir, name)) == 1, "#{name} has #{acl_entries(File.join(dir, name))} entries")
+  end
+  puts "a folder with other users' entries is left with one, and its files inherit it"
+  remove_folder(dir)
+
+  # The folder is private already; its files have entries of their own.
+  dir = copy_log(source, "damage-acl-files")
+  r, _s = open_case(dir)
+  expect(r == OpenResult::Ok && acl_entries(dir) == 1, "the private folder opened as #{r} with #{acl_entries(dir)} entries")
+  log = File.join(dir, "history.log")
+  bak = File.join(dir, "history.log.bak")
+  File.write(bak, "old")
+  Process.run("icacls", [log, "/grant", "*S-1-1-0:R"])
+  Process.run("icacls", [bak, "/inheritance:r", "/grant:r", "*S-1-1-0:F"])
+  expect(acl_entries(log) == 2 && !inherited_only?(bak), "the files did not get entries of their own: #{acl_entries(log)}")
+  r, _s = open_case(dir)
+  expect(r == OpenResult::Ok, "files with entries of their own opened as #{r}")
+  [log, bak].each do |path|
+    expect(acl_entries(path) == 1 && inherited_only?(path), "#{path} has #{acl_entries(path)} entries, inherited only: #{inherited_only?(path)}")
+  end
+  puts "a file with entries of its own is put back to the folder's one entry"
+  remove_folder(dir)
+
+  dir = temp_folder("damage-acl-fail")
+  test_acl_fail(true)
+  store = HistoryStore.new(dir)
+  r = open_in(store)
+  store.visit("https://a.test/", "A", NOW, Transition::Link)
+  store.close
+  test_acl_fail(false)
+  expect(r == OpenResult::NotPrivate && !store.folder_ok?, "a folder that cannot be made private opened as #{r}")
+  expect(Dir.children(dir).empty?, "something was written to a folder that is not private: #{Dir.children(dir)}")
+  puts "a folder that cannot be made private: memory only, nothing written"
+  remove_folder(dir)
+end
+
+source = seeded("damage-source", URLS, VISITS, 100)
+original = read_bytes(File.join(source, "history.log"))
+w = walk(original)
+expect(w.urls == URLS && w.visits == VISITS && w.downloads == 100 && w.end_at == original.size, "the seeded log is #{w.urls}, #{w.visits}, #{w.downloads}")
+check_cuts(source, original)
+check_flips(source, original)
+check_hostile(source, original)
+check_zero_tail(source, original)
+check_locked(source)
+check_let_go(source)
+check_acl(source)
+remove_folder(source)
+puts "history damage ok"

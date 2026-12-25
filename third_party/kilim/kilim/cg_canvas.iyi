@@ -1,0 +1,493 @@
+# CoreGraphics + CoreText implementation of Canvas (native macOS backend).
+# Everything is drawn into a bitmap the canvas owns, in device pixels; the window's
+# view copies it to the screen in drawRect:. Drawing is synchronous, so a frame is
+# done when Ui#frame returns, and a screenshot is that bitmap.
+# Callers pass logical units (points); the CTM scales them by `density` and puts
+# the origin at the top left.
+
+@[Unsafe("draws through CoreGraphics and CoreText handles held as raw pointers")]
+module kilim/cg_canvas
+
+import std/float
+import std/math::{Math}
+import kilim/cocoa::*
+import kilim/geom::{Rect, Size}
+import kilim/canvas::{Canvas, Color, Font, SLANT}
+import kilim/face::{Face, KILIM_SANS}
+import kilim/image::{Image}
+import kilim/image_cache::{ImageCache}
+import kilim/clipboard::{Clipboard}
+import kilim/theme::*
+
+# shortcut: both caches are cleared whole when full (no LRU).
+MEASURE_CACHE_MAX = 4096
+LINE_CACHE_MAX    = 1024
+# Bold of a face without one is the regular filled and stroked: a negative stroke width (in percent of
+# the point size) does both. 4% is how much FreeType's synthetic bold widens a glyph.
+BOLD_STROKE = -4.0
+
+# A face at one size, with its metrics.
+struct CtFont
+  getter font : Void*
+  getter ascent : Float64
+  getter height : Float64
+
+  # Whether bold has still to be stroked.
+  getter stroke : Bool
+
+  def initialize(@font : Void*, @stroke : Bool)
+    @ascent = LibMac.CTFontGetAscent(@font)
+    @height = @ascent + LibMac.CTFontGetDescent(@font) + LibMac.CTFontGetLeading(@font)
+  end
+end
+
+pub class CgCanvas < Canvas
+  getter density : Float32 = 1_f32
+  # Bitmap size in device pixels.
+  getter pw : Int32 = 0
+  getter ph : Int32 = 0
+
+  def initialize
+    @face = Face.default
+    @descs = {} of Face => Void*
+    f = open_face(@face, FONT_SIZE, false)
+    @font = f ? f.font : null
+    unless f
+      # The embedded font did not load: the system UI font keeps text on screen.
+      name = cfstring(".AppleSystemUIFont")
+      @font = LibMac.CTFontCreateWithName(name, FONT_SIZE.to_f64, null)
+      LibMac.CFRelease(name)
+    end
+    mac_fatal("no font") if @font.address == 0
+    @ascent = LibMac.CTFontGetAscent(@font)
+    @height = @ascent + LibMac.CTFontGetDescent(@font) + LibMac.CTFontGetLeading(@font)
+    @space = LibMac.CGColorSpaceCreateWithName(LibMac.cg_color_space_srgb)
+    @clips = [] of Rect
+    @sizes = {} of Tuple(String, Float32, Bool, Face?) => Size
+    @lines = {} of Tuple(String, UInt8, UInt8, UInt8, UInt8, Float32, Bool, Face?) => Void*
+    @fonts = {} of Tuple(Float32, Bool, Face?) => CtFont
+    @stroke = Pointer(Void).new(0_u64)
+    @images = ImageCache.new
+  end
+
+  # *face* at *size*, bold or not; Kilim Sans if CoreText cannot read it, nil if not
+  # that either.
+  def open_face(face : Face, size : Float32, bold : Bool) : CtFont?
+    desc = descriptor(face.cut(bold))
+    return face == KILIM_SANS ? nil : open_face(KILIM_SANS, size, bold) if desc.address == 0
+    CtFont.new(LibMac.CTFontCreateWithFontDescriptor(desc, size.to_f64, null), bold && face.bold.nil?)
+  end
+
+  # CoreText's copy of a font file, made on first use and kept until close: every size
+  # is made from it. Null for one it cannot read.
+  def descriptor(file : Face) : Void*
+    if d = @descs[file]?
+      return d
+    end
+    data = LibMac.CFDataCreate(null, file.data.to_unsafe, file.data.bytesize.to_i64)
+    d = LibMac.CTFontManagerCreateFontDescriptorFromData(data)
+    LibMac.CFRelease(data)
+    @descs[file] = d
+    d
+  end
+
+  # The family of the default font text is drawn in ("Kilim Sans" unless the app chose another).
+  pub def font_family : String
+    name = LibMac.CTFontCopyFamilyName(@font)
+    s = from_nsstring(name)
+    LibMac.CFRelease(name)
+    s
+  end
+
+  # After a move to a display with another backing scale. Text is laid out in points,
+  # so measurements do not change; the next resize makes a bitmap of the new size.
+  pub def set_density(d : Float32) : Nil
+    @density = d
+  end
+
+  # A bitmap of pw x ph device pixels; the old one is dropped if the size changed.
+  pub def resize(pw : Int32, ph : Int32) : Nil
+    pw = 1 if pw < 1
+    ph = 1 if ph < 1
+    return if pw == @pw && ph == @ph && @ctx.address != 0
+    LibMac.CGContextRelease(@ctx) if @ctx.address != 0
+    @pw = pw
+    @ph = ph
+    # Owned here and kept in an ivar: CoreGraphics' copy of the pointer is invisible to the GC.
+    @bits = Pointer(UInt32).malloc((pw * ph).to_u64)
+    @ctx = LibMac.CGBitmapContextCreate(@bits.as(Void*), pw.to_u64, ph.to_u64, 8_u64, (pw * 4).to_u64, @space, BGRA)
+    mac_fatal("CGBitmapContextCreate #{pw}x#{ph}") if @ctx.address == 0
+    # As on the other platforms: glyphs at fractional positions, not thickened.
+    LibMac.CGContextSetShouldSubpixelPositionFonts(@ctx, true)
+    LibMac.CGContextSetShouldSmoothFonts(@ctx, false)
+  end
+
+  # Ui#frame goes between begin_frame and end_frame.
+  pub def begin_frame : Nil
+    LibMac.CGContextSaveGState(@ctx)
+    LibMac.CGContextTranslateCTM(@ctx, 0.0, @ph.to_f64)
+    LibMac.CGContextScaleCTM(@ctx, @density.to_f64, -@density.to_f64)
+    # The CTM is flipped; glyphs are flipped back. The text matrix is not part of the
+    # graphics state, so it is set every frame.
+    text_matrix(0.0)
+    @clips.clear
+  end
+
+  pub def end_frame : Nil
+    while !@clips.empty?
+      pop_clip
+    end
+    LibMac.CGContextRestoreGState(@ctx)
+  end
+
+  # A CGImage of the last frame, for drawRect:; the caller releases it.
+  pub def image : Void*
+    return null if @ctx.address == 0
+    LibMac.CGBitmapContextCreateImage(@ctx)
+  end
+
+  # The last frame, 0xAARRGGBB, rows top to bottom.
+  pub def pixels : Array(UInt32)
+    Array(UInt32).new(@pw * @ph) { |i| @bits[i] }
+  end
+
+  pub def fill_rect(r : Rect, c : Color) : Nil
+    LibMac.CGContextSetRGBFillColor(@ctx, c.r / 255.0, c.g / 255.0, c.b / 255.0, c.a / 255.0)
+    LibMac.CGContextFillRect(@ctx, cgrect(r.x.to_f64, r.y.to_f64, r.w.to_f64, r.h.to_f64))
+  end
+
+  # One device pixel wide, just inside r, as the other backends draw it.
+  pub def stroke_rect(r : Rect, c : Color) : Nil
+    px = 1.0 / @density
+    LibMac.CGContextSetRGBStrokeColor(@ctx, c.r / 255.0, c.g / 255.0, c.b / 255.0, c.a / 255.0)
+    LibMac.CGContextSetLineWidth(@ctx, px)
+    LibMac.CGContextStrokeRect(@ctx, cgrect(r.x.to_f64 + px / 2, r.y.to_f64 + px / 2, r.w.to_f64 - px, r.h.to_f64 - px))
+  end
+
+  pub def fill_round_rect(r : Rect, radius : Float32, c : Color) : Nil
+    LibMac.CGContextSetRGBFillColor(@ctx, c.r / 255.0, c.g / 255.0, c.b / 255.0, c.a / 255.0)
+    round_path(r.x.to_f64, r.y.to_f64, r.w.to_f64, r.h.to_f64, Canvas.corner(r, radius).to_f64)
+    LibMac.CGContextFillPath(@ctx)
+  end
+
+  # One device pixel wide, inside r, as stroke_rect.
+  pub def stroke_round_rect(r : Rect, radius : Float32, c : Color) : Nil
+    px = 1.0 / @density
+    LibMac.CGContextSetRGBStrokeColor(@ctx, c.r / 255.0, c.g / 255.0, c.b / 255.0, c.a / 255.0)
+    LibMac.CGContextSetLineWidth(@ctx, px)
+    rad = Canvas.corner(r, radius).to_f64 - px / 2
+    round_path(r.x.to_f64 + px / 2, r.y.to_f64 + px / 2, r.w.to_f64 - px, r.h.to_f64 - px, rad < 0 ? 0.0 : rad)
+    LibMac.CGContextStrokePath(@ctx)
+  end
+
+  # `width` units wide, inside r.
+  pub def stroke_round_rect(r : Rect, radius : Float32, c : Color, width : Float32) : Nil
+    return unless width > 0
+    return stroke_round_rect(r, radius, c) if width == 1
+    w = Math.min(width, Math.min(r.w, r.h) / 2).to_f64
+    LibMac.CGContextSetRGBStrokeColor(@ctx, c.r / 255.0, c.g / 255.0, c.b / 255.0, c.a / 255.0)
+    LibMac.CGContextSetLineWidth(@ctx, w)
+    rad = Canvas.corner(r, radius).to_f64 - w / 2
+    round_path(r.x.to_f64 + w / 2, r.y.to_f64 + w / 2, r.w.to_f64 - w, r.h.to_f64 - w, rad < 0 ? 0.0 : rad)
+    LibMac.CGContextStrokePath(@ctx)
+  end
+
+  # A rect with quarter-circle corners, as the current path.
+  def round_path(x : Float64, y : Float64, w : Float64, h : Float64, k : Float64) : Nil
+    LibMac.CGContextBeginPath(@ctx)
+    LibMac.CGContextMoveToPoint(@ctx, x + k, y)
+    LibMac.CGContextAddArcToPoint(@ctx, x + w, y, x + w, y + h, k)
+    LibMac.CGContextAddArcToPoint(@ctx, x + w, y + h, x, y + h, k)
+    LibMac.CGContextAddArcToPoint(@ctx, x, y + h, x, y, k)
+    LibMac.CGContextAddArcToPoint(@ctx, x, y, x + w, y, k)
+    LibMac.CGContextClosePath(@ctx)
+  end
+
+  pub def line(x1 : Float32, y1 : Float32, x2 : Float32, y2 : Float32, c : Color) : Nil
+    px = 1.0 / @density
+    LibMac.CGContextSetRGBStrokeColor(@ctx, c.r / 255.0, c.g / 255.0, c.b / 255.0, c.a / 255.0)
+    LibMac.CGContextSetLineWidth(@ctx, px)
+    # On the pixel's centre, so a one-pixel line is not spread over two.
+    LibMac.CGContextMoveToPoint(@ctx, x1.to_f64 + px / 2, y1.to_f64 + px / 2)
+    LibMac.CGContextAddLineToPoint(@ctx, x2.to_f64 + px / 2, y2.to_f64 + px / 2)
+    LibMac.CGContextStrokePath(@ctx)
+  end
+
+  pub def text(x : Float32, y : Float32, s : String, c : Color) : Nil
+    text(x, y, s, c, Font.new)
+  end
+
+  pub def text(x : Float32, y : Float32, s : String, c : Color, font : Font) : Nil
+    return spaced_text(x, y, s, c, font) unless font.plain?
+    return if s.empty?
+    f = ct(font)
+    key = {s, c.r, c.g, c.b, c.a, font.size, font.bold, font.face}
+    line = @lines[key]?
+    unless line
+      color = LibMac.CGColorCreateSRGB(c.r / 255.0, c.g / 255.0, c.b / 255.0, c.a / 255.0)
+      line = make_line(s, color, f.font, f.stroke)
+      LibMac.CGColorRelease(color)
+      drop_lines if @lines.size >= LINE_CACHE_MAX
+      @lines[key] = line
+    end
+    # The baseline on a whole device pixel keeps the glyphs sharp.
+    d = @density.to_f64
+    # Before the position, which is part of the matrix.
+    text_matrix(SLANT.to_f64) if font.italic
+    LibMac.CGContextSetTextPosition(@ctx, (x.to_f64 * d).round / d, ((y.to_f64 + f.ascent) * d).round / d)
+    LibMac.CTLineDraw(line, @ctx)
+    text_matrix(0.0) if font.italic
+  end
+
+  # Glyphs flipped back upright, leaning to the right by lean for each unit up.
+  def text_matrix(lean : Float64) : Nil
+    t = LibMac::CGAffineTransform.new
+    t.a = 1.0
+    t.c = lean
+    t.d = -1.0
+    LibMac.CGContextSetTextMatrix(@ctx, t)
+  end
+
+  # Bold is not drawn: the regular face stands in until the font has a bold one.
+  pub def text(x : Float32, y : Float32, s : String, c : Color, bold : Bool) : Nil
+    text(x, y, s, c)
+  end
+
+  pub def measure(s : String, bold : Bool) : Size
+    measure(s)
+  end
+
+  # Shapes fill their bounds, and rounded rectangles are plain rects, until the path calls are bound.
+  pub def fill_shape(s : Shape, c : Color) : Nil
+    fill_rect(s.bounds, c)
+  end
+
+  pub def fill_round_rect(r : Rect, radius : Float32, c : Color) : Nil
+    fill_rect(r, c)
+  end
+
+  pub def stroke_round_rect(r : Rect, radius : Float32, c : Color) : Nil
+    stroke_rect(r, c)
+  end
+
+  pub def stroke_shape(s : Shape, c : Color, width : Float32) : Nil
+    stroke_rect(s.bounds, c)
+  end
+
+  pub def measure(s : String) : Size
+    measure(s, Font.new)
+  end
+
+  # A stroke does not move the glyphs: a bold made by one measures as wide as regular.
+  pub def measure(s : String, font : Font) : Size
+    return spaced_measure(s, font) unless font.plain?
+    key = {s, font.size, font.bold, font.face}
+    if m = @sizes[key]?
+      return m
+    end
+    f = ct(font)
+    line = make_line(s, null, f.font, false)
+    a = dsc = lead = 0.0
+    w = LibMac.CTLineGetTypographicBounds(line, pointerof(a), pointerof(dsc), pointerof(lead))
+    LibMac.CFRelease(line)
+    m = Size.new(w.to_f32, f.height.to_f32)
+    @sizes.clear if @sizes.size >= MEASURE_CACHE_MAX
+    @sizes[key] = m
+    m
+  end
+
+  pub def text_ink(s : String, font : Font) : Rect
+    if r = known_ink(s, font, font.face || @face)
+      return r
+    end
+    f = ct(font)
+    line = make_line(s, null, f.font, false)
+    b = glyph_bounds(line)
+    LibMac.CFRelease(line)
+    # No outline at all (spaces) answers an endless or empty box.
+    return Rect.new(0_f32, 0_f32, 0_f32, 0_f32) unless b.size.w > 0 && b.size.h > 0 && b.size.w < 1.0e6 && b.size.h < 1.0e6
+    Rect.new(b.origin.x.to_f32, (f.ascent - b.origin.y - b.size.h).to_f32, b.size.w.to_f32, b.size.h.to_f32)
+  end
+
+  pub def line_height : Float32
+    @height.to_f32
+  end
+
+  pub def line_height(font : Font) : Float32
+    return font.leading if font.leading > 0
+    ct(font).height.to_f32
+  end
+
+  # The font's face at its size, made on first use and kept until close.
+  def ct(font : Font) : CtFont
+    return CtFont.new(@font, false) if font.size == FONT_SIZE && !font.bold && font.face.nil?
+    key = {font.size, font.bold, font.face}
+    if f = @fonts[key]?
+      return f
+    end
+    f = open_face(font.face || @face, font.size, font.bold) || CtFont.new(@font, font.bold)
+    @fonts[key] = f
+    f
+  end
+
+  pub def push_clip(r : Rect) : Nil
+    @clips << (@clips.empty? ? r : @clips.last.intersect(r))
+    LibMac.CGContextSaveGState(@ctx)
+    # Rounded outward to device pixels: a half pixel at the edge must not be clipped.
+    d = @density.to_f64
+    x0 = (r.x.to_f64 * d).floor / d
+    y0 = (r.y.to_f64 * d).floor / d
+    x1 = ((r.x + r.w).to_f64 * d).ceil / d
+    y1 = ((r.y + r.h).to_f64 * d).ceil / d
+    LibMac.CGContextClipToRect(@ctx, cgrect(x0, y0, x1 - x0, y1 - y0))
+  end
+
+  pub def pop_clip : Nil
+    return if @clips.empty?
+    @clips.pop
+    LibMac.CGContextRestoreGState(@ctx)
+  end
+
+  # A layer starts with alpha 1 and is drawn with the alpha set before it.
+  pub def push_opacity(a : Float32) : Nil
+    LibMac.CGContextSaveGState(@ctx)
+    LibMac.CGContextSetAlpha(@ctx, a.to_f64)
+    LibMac.CGContextBeginTransparencyLayer(@ctx, Pointer(Void).new(0_u64))
+  end
+
+  pub def pop_opacity : Nil
+    LibMac.CGContextEndTransparencyLayer(@ctx)
+    LibMac.CGContextRestoreGState(@ctx)
+  end
+
+  # Without a clip: the whole bitmap, in logical units.
+  pub def visible?(r : Rect) : Bool
+    return r.overlaps?(@clips.last) unless @clips.empty?
+    r.overlaps?(Rect.new(0_f32, 0_f32, @pw / @density, @ph / @density))
+  end
+
+  # The whole image in r. The CTM is flipped and CGContextDrawImage draws with
+  # y up, so it is flipped back around r.
+  pub def forget_image(img : Image) : Nil
+    @images.delete(img) { |v| LibMac.CGImageRelease(v) }
+  end
+
+  pub def draw_image(img : Image, r : Rect) : Nil
+    cg = cg_image(img)
+    return if cg.address == 0
+    LibMac.CGContextSaveGState(@ctx)
+    LibMac.CGContextTranslateCTM(@ctx, r.x.to_f64, (r.y + r.h).to_f64)
+    LibMac.CGContextScaleCTM(@ctx, 1.0, -1.0)
+    # kCGInterpolationHigh
+    LibMac.CGContextSetInterpolationQuality(@ctx, 3)
+    LibMac.CGContextDrawImage(@ctx, cgrect(0.0, 0.0, r.w.to_f64, r.h.to_f64), cg)
+    LibMac.CGContextRestoreGState(@ctx)
+  end
+
+  # A CGImage of img, made on first use through a bitmap context that owns its
+  # memory (BGRA premultiplied, as Image keeps it); null if CoreGraphics refused.
+  def cg_image(img : Image) : Void*
+    if c = @images[img]
+      return c
+    end
+    ctx = LibMac.CGBitmapContextCreate(null, img.width.to_u64, img.height.to_u64, 8_u64, 0_u64, @space, BGRA)
+    return null if ctx.address == 0
+    data = LibMac.CGBitmapContextGetData(ctx)
+    stride = LibMac.CGBitmapContextGetBytesPerRow(ctx)
+    row = img.width * 4
+    src = img.bgra.to_unsafe
+    y = 0
+    while y < img.height
+      Pointer(UInt8).new(data.address + y.to_u64 * stride).copy_from(Pointer(UInt8).new(src.address + (y * row).to_u64), row)
+      y += 1
+    end
+    cg = LibMac.CGBitmapContextCreateImage(ctx)
+    LibMac.CGContextRelease(ctx)
+    return null if cg.address == 0
+    @images.put(img, cg) { |v| LibMac.CGImageRelease(v) }
+    cg
+  end
+
+  pub def close : Nil
+    @images.clear { |v| LibMac.CGImageRelease(v) }
+    drop_lines
+    @fonts.each_value { |f| LibMac.CFRelease(f.font) if f.font.address != @font.address }
+    @fonts.clear
+    @descs.each_value { |d| LibMac.CFRelease(d) if d.address != 0 }
+    @descs.clear
+    LibMac.CFRelease(@stroke) if @stroke.address != 0
+    @stroke = null
+    LibMac.CGContextRelease(@ctx) if @ctx.address != 0
+    @ctx = null
+  end
+
+  # A CTLine of s in font, coloured with color unless it is null; bold strokes it too.
+  def make_line(s : String, color : Void*, font : Void*, bold : Bool) : Void*
+    str = cfstring(s)
+    astr = LibMac.CFAttributedStringCreateMutable(null, 0_i64)
+    LibMac.CFAttributedStringReplaceString(astr, range(0_i64), str)
+    all = range(LibMac.CFStringGetLength(str))
+    LibMac.CFAttributedStringSetAttribute(astr, all, LibMac.ct_font_attribute_name, font)
+    LibMac.CFAttributedStringSetAttribute(astr, all, LibMac.ct_foreground_color_attribute_name, color) if color.address != 0
+    if bold && color.address != 0
+      if @stroke.address == 0
+        w = BOLD_STROKE
+        @stroke = LibMac.CFNumberCreate(null, 6_i64, pointerof(w).as(Void*))
+      end
+      LibMac.CFAttributedStringSetAttribute(astr, all, LibMac.ct_stroke_width_attribute_name, @stroke)
+      LibMac.CFAttributedStringSetAttribute(astr, all, LibMac.ct_stroke_color_attribute_name, color)
+    end
+    line = LibMac.CTLineCreateWithAttributedString(astr)
+    LibMac.CFRelease(astr)
+    LibMac.CFRelease(str)
+    line
+  end
+
+  def range(len : Int64) : LibMac::CFRange
+    r = LibMac::CFRange.new
+    r.length = len
+    r
+  end
+
+  def drop_lines : Nil
+    @lines.each_value { |l| LibMac.CFRelease(l) }
+    @lines.clear
+  end
+
+  @font : Void*
+  @ascent : Float64
+  @height : Float64
+  @space : Void*
+  @ctx : Void* = Pointer(Void).new(0_u64)
+  @bits : UInt32* = Pointer(UInt32).new(0_u64)
+  @clips : Array(Rect)
+  @sizes : Hash(Tuple(String, Float32, Bool, Face?), Size)
+  @lines : Hash(Tuple(String, UInt8, UInt8, UInt8, UInt8, Float32, Bool, Face?), Void*)
+  # Other faces and sizes than the default font's, and the bold stroke width (a CFNumber).
+  @fonts : Hash(Tuple(Float32, Bool, Face?), CtFont)
+  @descs : Hash(Face, Void*)
+  @stroke : Void*
+  # CGImages of images, by image.
+  @images : ImageCache
+end
+
+# The general pasteboard, as plain text.
+pub class MacClipboard < Clipboard
+  # Empty when the pasteboard holds no text.
+  pub def get : String
+    pool = LibMac.objc_autoreleasePoolPush
+    pb = send(cls("NSPasteboard"), "generalPasteboard")
+    s = from_nsstring(send(pb, "stringForType:", LibMac.ns_pasteboard_type_string))
+    LibMac.objc_autoreleasePoolPop(pool)
+    s
+  end
+
+  pub def set(s : String) : Bool
+    pool = LibMac.objc_autoreleasePoolPush
+    pb = send(cls("NSPasteboard"), "generalPasteboard")
+    send(pb, "clearContents")
+    ok = msg(Proc(Void*, Void*, Void*, Void*, Bool)).call(pb, sel("setString:forType:"), nsstring(s), LibMac.ns_pasteboard_type_string)
+    LibMac.objc_autoreleasePoolPop(pool)
+    ok
+  end
+end

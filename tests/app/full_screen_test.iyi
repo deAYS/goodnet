@@ -1,0 +1,386 @@
+# Full screen. F11 in the frame and in a page covers the monitor and gives the page the whole window; again, the window
+# has the rect, the style and the maximized state it had, and the place that is remembered was that one all along. The
+# rows come out over the page when the pointer rests at the top edge, not when it only passes or was there already, and
+# for what is in use in them (the address box, the downloads); they go when it is over. A page's own full screen (a
+# video) has the window too, says whose it is and that Escape leaves it, ends with Escape, with F11, with the page, with
+# another tab and with a crash, and leaves a window the user made full screen as it was. The window follows its monitor
+# when that changes, comes back from the taskbar full screen, and is not dragged; where it goes back to is on a screen.
+@[Unsafe("sends window messages to its own windows and reads their rects and regions")]
+module tests/app/full_screen_test
+
+import github.com/tuntii/kilim/kilim/geom::{Rect}
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import github.com/tuntii/kilim/kilim/popup::{Popup}
+import github.com/tuntii/kilim/kilim/win32::*
+import github.com/tuntii/kilim/kilim/win_window::{HitArea}
+import github.com/tuntii/kilim/kilim/window::{Window}
+import src/app/browser_window::{BrowserWindow}
+import src/app/full_screen::{back_place, leave_page_text, LEAVE_BY_USER, REST_LOOKS, AWAY_LOOKS}
+import src/app/native::{window_place, window_rect}
+import src/app/placement::{Monitor, Place}
+import src/app/shortcuts::{Command, VK_F11, VK_L}
+import src/frame/layout::{LayoutMode}
+import src/tabs/tab::{Tab}
+import tests/support/key_rig::{focus_page, js}
+import tests/support/private_rig::{Rig}
+import tests/support/record_rig::{Folders, HOST, make_app, arrived}
+import tests/support/view_seams::{test_accelerator}
+
+@[Link("user32")]
+@[Link("gdi32")]
+lib LibFull
+  fun GetWindowRgn(hwnd : Void*, rgn : Void*) : Int32
+  fun CreateRectRgn(l : Int32, t : Int32, r : Int32, b : Int32) : Void*
+  fun PtInRegion(rgn : Void*, x : Int32, y : Int32) : Int32
+  fun DeleteObject(o : Void*) : Int32
+end
+
+GWL_STYLE_T = -16
+SW_MINIMIZE_T = 7
+SW_RESTORE_T = 4
+VIDEO = "<!doctype html><title>video</title><body style='margin:0;background:#205080'><div id=v style='width:300px;height:200px;background:#804020'>v</div>" +
+        "<script>addEventListener('keydown', e => { if (e.key == 'f') document.getElementById('v').requestFullscreen().catch(x => { window.why = String(x) }) })</script>"
+
+def expect(ok : Bool, what : String) : Nil
+  Rig.expect(ok, what)
+end
+
+def style(bw : BrowserWindow) : Int64
+  LibWin.GetWindowLongPtrW(bw.window.handle, GWL_STYLE_T) & 0x01CF0000_i64
+end
+
+# Whether the point (pixels of the client area) is the page's own window's, not the frame's.
+def page_has?(bw : BrowserWindow, x : Int32, y : Int32) : Bool
+  h = bw.pages.frame_handle
+  return false if h.nil?
+  rgn = LibFull.CreateRectRgn(0, 0, 0, 0)
+  kind = LibFull.GetWindowRgn(h.ptr, rgn)
+  inside = kind == 0 || LibFull.PtInRegion(rgn, x, y) != 0
+  LibFull.DeleteObject(rgn)
+  inside
+end
+
+# Where the pointer is, in pixels of the window; nil when it is not over it.
+def aim(bw : BrowserWindow, at : Tuple(Int32, Int32)?) : Nil
+  bw.full_screen.pointer = -> { at.as(Tuple(Int32, Int32)?) }
+end
+
+def f11(bw : BrowserWindow) : Nil
+  LibWin.SendMessageW(bw.window.handle, 0x0100_u32, VK_F11.to_u64, 1_i64)
+end
+
+# So many looks at the pointer at once; the window's own timer adds one now and then only while the loop runs.
+def looks(bw : BrowserWindow, n : Int32) : Nil
+  n.times { bw.full_screen.look }
+end
+
+def drawn(bw : BrowserWindow) : Nil
+  Rig.settle(bw, 30)
+end
+
+# The page of the tab makes its video full screen, as a key of the user's asks it to.
+def play_full(bw : BrowserWindow, t : Tab) : Nil
+  tries = 0
+  until t.page_full?
+    Rig.fail("the page did not get full screen: #{js(bw, t, "String(window.why)")}") if tries == 5
+    focus_page(bw, t)
+    ["keyDown", "keyUp"].each { |k| Rig.page_of(t).devtools("Input.dispatchKeyEvent", "{\"type\":\"#{k}\",\"key\":\"f\",\"code\":\"KeyF\",\"windowsVirtualKeyCode\":70}") }
+    Rig.settle(bw, 700)
+    tries += 1
+  end
+end
+
+def covers(bw : BrowserWindow, what : String) : Nil
+  expect(bw.full_screen.on? && bw.window.full_screen?, "#{what}: the window is not full screen")
+  r = window_rect(bw.window)
+  m = LibWin::MonitorInfo.new
+  m.size = sizeof(LibWin::MonitorInfo).to_u32
+  LibWin.GetMonitorInfoW(LibWin.MonitorFromWindow(bw.window.handle, 2_u32), pointerof(m))
+  expect(r[2] == m.monitor_right - m.monitor_left && r[3] == m.monitor_bottom - m.monitor_top, "#{what}: the window is #{r}, its monitor #{m.monitor_right - m.monitor_left} x #{m.monitor_bottom - m.monitor_top}")
+  expect(bw.placed == {0, 0, r[2], r[3]}, "#{what}: the page is at #{bw.placed} of #{r}")
+end
+
+def gone(bw : BrowserWindow, t : Tab, what : String) : Nil
+  Rig.pump(bw, "#{what}: the page's full screen to end", 5000) { js(bw, t, "document.fullscreenElement === null") == "true" }
+end
+
+def by_key(bw : BrowserWindow, t : Tab) : Nil
+  at = window_rect(bw.window)
+  was = style(bw)
+  page = bw.placed
+  f11(bw)
+  Rig.settle(bw, 60)
+  covers(bw, "F11")
+  expect(window_place(bw.window) == Place.new(at[0], at[1], at[2], at[3]), "full screen: the window's place is #{window_place(bw.window).inspect}, it was at #{at}")
+  expect(bw.frame.notice_text == LEAVE_BY_USER, "the notice is #{bw.frame.notice_text.inspect}")
+  expect(page_has?(bw, 10, 10), "the page does not reach the corner")
+  expect(bw.title_bar.maximized, "the maximize button does not offer to go back")
+  # The shim takes F11 from a page, and the same command comes from it.
+  expect(test_accelerator(Rig.page_of(t), VK_F11, 0, true) == Command::FullScreen.value, "a page keeps F11 for itself")
+  Rig.pump(bw, "F11 in the page to leave", 3000) { !bw.full_screen.on? }
+  Rig.settle(bw, 60)
+  expect(window_rect(bw.window) == at && style(bw) == was, "back from full screen the window is at #{window_rect(bw.window)} with the style #{style(bw).to_s(16)}, it was at #{at} with #{was.to_s(16)}")
+  expect(bw.placed == page && bw.frame.notice_text.nil? && !bw.title_bar.maximized, "the page is at #{bw.placed}, it was at #{page}")
+  puts "F11: covers the monitor and goes back to #{at}, from the frame and from the page"
+end
+
+def rows(bw : BrowserWindow) : Nil
+  aim(bw, {400, 0})
+  f11(bw)
+  Rig.settle(bw, 60)
+  w = window_rect(bw.window)[2]
+  looks(bw, REST_LOOKS * 2)
+  expect(!bw.full_screen.rows_out?, "the rows came out for a pointer that was at the edge before")
+  aim(bw, {400, 300})
+  looks(bw, 1)
+  aim(bw, {400, 0})
+  looks(bw, 1)
+  aim(bw, nil)
+  looks(bw, 1)
+  aim(bw, {400, 0})
+  looks(bw, REST_LOOKS - 1)
+  expect(!bw.full_screen.rows_out?, "the rows came out for a pointer that only passed the edge")
+  looks(bw, 1)
+  h = (bw.frame.rows_h * bw.window.density).round.to_i
+  expect(bw.full_screen.rows_out? && h > 60, "the rows did not come out for a pointer that rests at the edge")
+  drawn(bw)
+  expect(!page_has?(bw, 400, h - 2) && page_has?(bw, 400, h + 2), "the page's window covers the rows, or leaves more than them")
+  expect(bw.placed == {0, 0, w, window_rect(bw.window)[3]}, "the rows moved the page to #{bw.placed}")
+  b = bw.toolbar.more.bounds
+  expect(bw.frame.hit(b.x + 5, b.y + 5) == bw.toolbar.more, "the menu button is not found on the rows")
+  expect(bw.frame_area(w.to_f32 / 2 / bw.window.density, 5_f32) == HitArea::Client, "the title row of a full screen window drags it")
+  c = bw.title_bar.control(HitArea::Close)
+  expect(bw.frame_area(c.x + 5, c.y + 5) == HitArea::Close, "the close button is not one on the rows")
+  aim(bw, {400, h + 3})
+  looks(bw, AWAY_LOOKS + 1)
+  expect(bw.full_screen.rows_out?, "the rows went with the pointer just below them")
+  aim(bw, {400, h + 200})
+  looks(bw, AWAY_LOOKS)
+  drawn(bw)
+  expect(!bw.full_screen.rows_out? && page_has?(bw, 400, 0), "the rows stayed with the pointer in the page")
+  expect(bw.frame_area(c.x + 5, c.y + 5) == HitArea::Client, "the close button is found while it is not shown")
+
+  bw.command(Command::FocusAddress)
+  bw.address_box.focused || bw.window.ui.focus(bw.address_box)
+  looks(bw, 1)
+  expect(bw.full_screen.rows_out?, "the address box took the focus out of sight")
+  looks(bw, AWAY_LOOKS + 2)
+  expect(bw.full_screen.rows_out?, "the rows went from under the focused address box")
+  bw.window.ui.focus(nil)
+  looks(bw, AWAY_LOOKS + 1)
+  expect(!bw.full_screen.rows_out?, "the rows stayed after the address box lost the focus")
+
+  bw.open_menu
+  looks(bw, 1)
+  p = Popup.current(bw.window)
+  expect(!p.nil? && bw.full_screen.rows_out?, "the menu opened from no visible button")
+  expect(p ? p.origin[1] >= b.y + b.h - 1 && p.origin[1] < b.y + b.h + 12 : false, "the menu is not under its button")
+  p.close("the test") if p
+  looks(bw, AWAY_LOOKS + 1)
+  f11(bw)
+  Rig.settle(bw, 60)
+  expect(bw.frame.peek == 0 && !bw.full_screen.on? && page_has?(bw, 300, 300), "something of full screen is left")
+  puts "rows: out for a pointer that rests, the address box and the menu; gone after"
+end
+
+def on_new_tab(bw : BrowserWindow) : Nil
+  t = bw.new_tab
+  Rig.settle(bw, 60)
+  aim(bw, {400, 300})
+  f11(bw)
+  Rig.settle(bw, 60)
+  looks(bw, 2)
+  expect(!bw.full_screen.rows_out?, "the new tab's own search box brings the rows")
+  expect(bw.new_tab_page.bounds.y == 0 && bw.frame.hit(300_f32, 20_f32) == bw.new_tab_page, "the new tab does not have the whole window")
+  aim(bw, {400, 1})
+  looks(bw, REST_LOOKS)
+  drawn(bw)
+  expect(bw.frame.hit(bw.toolbar.more.bounds.x + 5, bw.toolbar.more.bounds.y + 5) == bw.toolbar.more, "the rows are not over the new tab")
+  # Tab goes on from the page to the rows, which come out for it.
+  aim(bw, {400, 500})
+  looks(bw, AWAY_LOOKS)
+  drawn(bw)
+  bw.window.ui.focus(bw.toolbar.more)
+  looks(bw, 1)
+  expect(bw.full_screen.rows_out?, "a button of the toolbar has the focus out of sight")
+  bw.window.ui.focus(nil)
+  f11(bw)
+  bw.close_tab(t.id, ask: false)
+  Rig.settle(bw, 60)
+  puts "new tab: it has the whole window, the rows come over it"
+end
+
+def maximized(bw : BrowserWindow) : Nil
+  LibWin.SendMessageW(bw.window.handle, WM_SYSCOMMAND, SC_MAXIMIZE.to_u64, 0_i64)
+  Rig.settle(bw, 60)
+  at = window_rect(bw.window)
+  was = style(bw)
+  place = window_place(bw.window)
+  expect(bw.window.maximized? && place.maximized, "the window did not maximize")
+  f11(bw)
+  Rig.settle(bw, 60)
+  covers(bw, "maximized")
+  expect(window_place(bw.window) == place, "full screen: the place of a maximized window is #{window_place(bw.window).inspect}, it was #{place.inspect}")
+  LibWin.ShowWindow(bw.window.handle, SW_MINIMIZE_T)
+  Rig.settle(bw, 60)
+  expect(window_place(bw.window).maximized, "minimised from full screen, the window forgot that it was maximized")
+  LibWin.ShowWindow(bw.window.handle, SW_RESTORE_T)
+  Rig.settle(bw, 100)
+  covers(bw, "back from the taskbar")
+  # The restore button of the rows.
+  LibWin.SendMessageW(bw.window.handle, WM_SYSCOMMAND, SC_RESTORE.to_u64, 0_i64)
+  Rig.settle(bw, 60)
+  expect(!bw.full_screen.on? && bw.window.maximized? && window_rect(bw.window) == at && style(bw) == was, "the window is at #{window_rect(bw.window)}, maximized #{bw.window.maximized?}; it was maximized at #{at}")
+  LibWin.SendMessageW(bw.window.handle, WM_SYSCOMMAND, SC_RESTORE.to_u64, 0_i64)
+  Rig.settle(bw, 60)
+  r = window_rect(bw.window)
+  expect(!bw.window.maximized? && r[2] == place.w && r[3] == place.h, "restored, the window is #{r}, not #{place.inspect}")
+  puts "maximized: full screen and back, through the taskbar too"
+end
+
+def by_page(bw : BrowserWindow, t : Tab) : Nil
+  at = window_rect(bw.window)
+  play_full(bw, t)
+  Rig.settle(bw, 60)
+  covers(bw, "a video")
+  expect(bw.frame.notice_text == leave_page_text("gn.test"), "the notice is #{bw.frame.notice_text.inspect}")
+  aim(bw, {400, 300})
+  looks(bw, 1)
+  aim(bw, {400, 0})
+  looks(bw, REST_LOOKS + 1)
+  expect(!bw.full_screen.rows_out?, "the rows came out over a video for the pointer")
+  expect(test_accelerator(Rig.page_of(t), 0x1B, 0, true) == Command::ClosePopup.value, "a page with full screen keeps Escape")
+  Rig.pump(bw, "Escape to end the video's full screen", 3000) { !bw.full_screen.on? }
+  gone(bw, t, "Escape")
+  expect(window_rect(bw.window) == at, "after the video the window is at #{window_rect(bw.window)}, it was at #{at}")
+  expect(test_accelerator(Rig.page_of(t), 0x1B, 0, false) == 0, "Escape stays the frame's after the video")
+
+  play_full(bw, t)
+  f11(bw)
+  expect(!bw.full_screen.on?, "F11 did not end a video's full screen")
+  gone(bw, t, "F11")
+
+  # The two together: the video ends, the user's own stays.
+  f11(bw)
+  play_full(bw, t)
+  js(bw, t, "document.exitFullscreen(); 0")
+  Rig.pump(bw, "the video to end", 3000) { !t.page_full? }
+  Rig.settle(bw, 60)
+  covers(bw, "F11, then a video that ended")
+  f11(bw)
+  expect(!bw.full_screen.on? && window_rect(bw.window) == at, "F11 did not end the user's own full screen after a video")
+
+  # Another tab, and back.
+  play_full(bw, t)
+  other = bw.new_tab
+  Rig.settle(bw, 60)
+  expect(!bw.full_screen.on?, "another tab has a video's full screen")
+  bw.close_tab(other.id, ask: false)
+  gone(bw, t, "the other tab")
+  Rig.settle(bw, 60)
+  expect(bw.active_tab == t && !bw.full_screen.on?, "back in the tab the window is full screen again")
+
+  # A page that goes elsewhere.
+  play_full(bw, t)
+  js(bw, t, "location.href = '#{HOST}plain.html'; 0")
+  arrived(bw, t, HOST + "plain.html", "the next page")
+  Rig.pump(bw, "the window to come back", 3000) { !bw.full_screen.on? }
+  expect(window_rect(bw.window) == at, "after the page went the window is at #{window_rect(bw.window)}")
+  puts "a page: a video has the window; Escape, F11, another tab and another page end it"
+end
+
+def monitors_change(bw : BrowserWindow) : Nil
+  at = window_rect(bw.window)
+  f11(bw)
+  Window.full_area = {-32000, -32000, -30000, -30900}
+  LibWin.SendMessageW(bw.window.handle, WM_DISPLAYCHANGE, 32_u64, 0_i64)
+  expect(window_rect(bw.window) == {-32000, -32000, 2000, 1100}, "the window did not follow its monitor: #{window_rect(bw.window)}")
+  # Another scale: Windows proposes a size for a window that is not full screen.
+  r = LibWin::RectI.new
+  r.left = -32000
+  r.top = -32000
+  r.right = -31000
+  r.bottom = -31000
+  LibWin.SendMessageW(bw.window.handle, WM_DPICHANGED_T, 192_u64 | (192_u64 << 16), pointerof(r).address.unsafe_to_i64)
+  Rig.settle(bw, 60)
+  expect(window_rect(bw.window) == {-32000, -32000, 2000, 1100} && bw.window.density == 2_f32 && bw.placed == {0, 0, 2000, 1100}, "at 200 % the window is #{window_rect(bw.window)}, its page #{bw.placed}")
+  d = LibWin.GetDpiForWindow(bw.window.handle).to_u64
+  LibWin.SendMessageW(bw.window.handle, WM_DPICHANGED_T, d | (d << 16), pointerof(r).address.unsafe_to_i64)
+  Window.full_area = nil
+  f11(bw)
+  Rig.settle(bw, 60)
+  expect(window_rect(bw.window) == at, "after the monitor changed the window is at #{window_rect(bw.window)}, it was at #{at}")
+
+  a = Monitor.new("A", 96, 0, 0, 1920, 1040, true)
+  b = Monitor.new("B", 144, 1920, 0, 2560, 1400)
+  on_b = Place.new(2100, 100, 1500, 900)
+  expect(back_place([a, b], "B@144", on_b).nil?, "a window whose monitor is there goes elsewhere")
+  hangs = Place.new(1700, 900, 1200, 800)
+  expect(back_place([a], "A@96", hangs).nil?, "a window that hangs over the edge goes elsewhere")
+  p = back_place([a], "B@144", on_b)
+  expect(!p.nil? && p.as(Place).x >= 0 && p.as(Place).x + p.as(Place).w <= 1920, "a window whose monitor is gone goes to #{p.inspect}")
+  half = back_place([a, Monitor.new("B", 96, 1920, 0, 2560, 1400)], "B@144", on_b)
+  expect(!half.nil? && half.as(Place).w == 1000 && half.as(Place).h == 600, "at another scale the window is #{half.inspect}")
+  moved = back_place([a, Monitor.new("B", 144, -2560, 0, 2560, 1400)], "B@144", on_b)
+  expect(!moved.nil? && moved.as(Place).x < 1920, "a window whose monitor moved goes to #{moved.inspect}")
+  puts "monitors: the window follows its monitor and goes back to where it can be seen"
+end
+
+WM_DPICHANGED_T = 0x02E0_u32
+
+def layouts(bw : BrowserWindow) : Nil
+  aim(bw, {600, 300})
+  [LayoutMode::Compact, LayoutMode::Vertical, LayoutMode::Standard].each do |m|
+    bw.layout = m
+    Rig.settle(bw, 60)
+    page = bw.placed
+    f11(bw)
+    Rig.settle(bw, 60)
+    covers(bw, m.to_s)
+    looks(bw, 1)
+    aim(bw, {600, 0})
+    looks(bw, REST_LOOKS)
+    drawn(bw)
+  drawn(bw)
+    h = (bw.frame.rows_h * bw.window.density).round.to_i
+    left = page_has?(bw, 20, h + 100)
+    expect(left != m.vertical?, "#{m}: the page's window has the sidebar's place: #{left}")
+    aim(bw, {600, 400})
+    looks(bw, AWAY_LOOKS)
+    drawn(bw)
+  drawn(bw)
+    expect(page_has?(bw, 2, 2), "#{m}: the rows stayed")
+    f11(bw)
+    Rig.settle(bw, 60)
+    expect(bw.placed == page, "#{m}: the page is at #{bw.placed}, it was at #{page}")
+  end
+  puts "layouts: Compact, Vertical and Standard"
+end
+
+def main : Int32
+  Rig.name = "full screen"
+  HeldKeys.fake = [] of Int32
+  f = Folders.new("full-screen")
+  f.page("video.html", VIDEO)
+  f.page("plain.html", "<!doctype html><title>plain</title>")
+  app = make_app(f)
+  bw = app.open(HOST + "video.html")
+  t = bw.active_tab
+  arrived(bw, t, HOST + "video.html", "the first page")
+  Rig.settle(bw, 300)
+  LibWin.SetWindowPos(bw.window.handle, null, -31950, -31940, 1111, 777, SWP_NOZORDER | SWP_NOACTIVATE)
+  Rig.settle(bw, 60)
+  by_key(bw, t)
+  rows(bw)
+  on_new_tab(bw)
+  layouts(bw)
+  maximized(bw)
+  monitors_change(bw)
+  by_page(bw, t)
+  bw.close_window
+  Rig.settle(bw, 200)
+  puts "full screen ok"
+  exit 0
+end
+
+exit main

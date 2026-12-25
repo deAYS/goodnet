@@ -1,0 +1,305 @@
+# Picture in picture when the user switches tabs. A video that plays with sound goes into its
+# picture window when the user switches from its tab to another tab of the window, and that window
+# leaves when the user comes back, if goodnet put it there. The clip is tests/fixtures/pip_clip.webm,
+# served as https://clip.test/ (no network). Playing is started with a user gesture of the test's
+# own, so no click in the page is needed; the test window is off-screen.
+# The test build mutes the engine (--mute-audio), and the engine then does not report the sound, so
+# the page's audio event is injected as sound_test does. The video itself plays for real, and its
+# own state (paused, muted, volume, size) is what the page is asked. Without --mute-audio the
+# engine's own report was seen to make the same tab audible.
+# - Away from a playing video with sound: the picture bit comes on and goodnet remembers it; back
+#   to the tab: the picture leaves, and the video goes on playing.
+# - A muted video does not go, even on an audible tab.
+# - With the setting off nothing happens; on again it works.
+# - An agent's tab never does it.
+# - A tab that has a picture out already gets no request.
+# - A picture the user closed: nothing happens when the tab is back.
+# - A tab the user muted, or "Mute other tabs" silenced, stays as it is when the user switches away: no picture in
+#   picture. A picture that is out goes silent with its tab and stays out.
+# - A page that wraps the video's requestPictureInPicture sees none of goodnet's call (goodnet's
+#   script runs in its own isolated world), and a window the page opens from a timer 1 s after the
+#   switch gets no tab (the page has goodnet's user gesture for 5 s, and goodnet refuses windows then).
+# - A page whose timer asks for fullscreen 1 s after goodnet's gesture, in its shown tab, does not
+#   go fullscreen, though it wraps document.exitFullscreen (goodnet leaves it from an isolated world).
+# - A press of the user's in the page ends that hold: the window its click handler opens within the
+#   5 s gets its tab, and a key's fullscreen stays. The page cannot end it by itself: not with events
+#   it makes, a label's click(), or a report without the token.
+# Prints `pip switch ok` and exits 0, or the reason and 1.
+
+module tests/app/pip_switch_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/app/native::{tick_ms}
+import src/frame/palette::{ThemeChoice}
+import src/tabs/tab::{Tab, AgentTag, BUSY_PIP, MutedReason}
+import src/web/web_view::{WebView}
+import tests/support/key_rig::{focus_page}
+import tests/support/page_click::{PageClick}
+import tests/support/private_rig::{Rig, A_URL, HOST}
+
+VIDEO_URL = HOST + "video.html"
+
+# The page wraps the video's picture in picture request and counts the calls; armOpen opens a window
+# from a timer 1 s after it runs (the test runs it at the switch). The page also counts its
+# fullscreen changes and wraps document.exitFullscreen to do nothing.
+VIDEO_PAGE = "<!doctype html><title>video</title><video id=\"v\" width=\"320\" height=\"240\" loop src=\"https://clip.test/pip_clip.webm\"></video><script>window.pipCalls = 0; const pipRequest = HTMLVideoElement.prototype.requestPictureInPicture; HTMLVideoElement.prototype.requestPictureInPicture = function () { window.pipCalls++; return pipRequest.apply(this, arguments); }; window.armOpen = () => { setTimeout(() => { window.openedTab = window.open('https://clip.test/popup.html') ? 'window' : 'none'; }, 1000); return 0; }; document.addEventListener('fullscreenchange', () => { window.fsChanges = (window.fsChanges || 0) + 1; }); Document.prototype.exitFullscreen = function () { return Promise.resolve(); };</script>"
+
+# The video plays with sound and is big enough to go into picture in picture.
+PLAYING_JS = "(() => { const v = document.getElementById('v'); const r = v.getBoundingClientRect(); return !v.paused && !v.muted && v.volume > 0 && r.width >= 200 && r.height >= 112 })()"
+
+def expect(ok : Bool, what : String) : Nil
+  Rig.expect(ok, what)
+end
+
+def page_of(t : Tab) : WebView
+  Rig.page_of(t)
+end
+
+# Runs a script in the tab's page as a user gesture of the test's own (DevTools), so the page may
+# start a video.
+def gesture(t : Tab, js : String) : Nil
+  page_of(t).dev_call("Runtime.evaluate", "{\"expression\":\"#{js}\",\"userGesture\":true}") { |hr, json| nil }
+end
+
+# Starts the video, with the tab audible, and waits until the video plays with sound.
+def start(bw : BrowserWindow, t : Tab) : Nil
+  gesture(t, "document.getElementById('v').play()")
+  page_of(t).test_audio(true)
+  Rig.pump(bw, "the tab to be audible") { t.audible }
+  Rig.settle(bw, 800)
+  expect(Rig.ask(bw, t, PLAYING_JS, "the video's state") == "true", "the video is not playing with sound")
+end
+
+def switching(bw : BrowserWindow, home : Tab, v : Tab) : Nil
+  bw.activate(v.id)
+  start(bw, v)
+  bw.activate(home.id)
+  Rig.pump(bw, "the picture in picture") { v.pip? && v.pip_by_us }
+  expect(Rig.ask(bw, v, "document.pictureInPictureElement !== null", "the picture") == "true", "the page has no picture in picture")
+  bw.activate(v.id)
+  Rig.pump(bw, "the picture to leave") { !v.pip? }
+  expect(!v.pip_by_us, "goodnet still remembers a picture that left")
+  expect(Rig.ask(bw, v, "document.pictureInPictureElement === null", "the picture's end") == "true", "the picture is still out in the page")
+  expect(Rig.ask(bw, v, PLAYING_JS, "the video after the picture") == "true", "the video stopped with its picture")
+  puts "switch: a playing video goes into picture in picture when the user leaves its tab, and leaves when the user comes back"
+end
+
+def muted(bw : BrowserWindow, home : Tab, v : Tab) : Nil
+  bw.activate(v.id)
+  gesture(v, "document.getElementById('v').muted = true")
+  Rig.settle(bw, 300)
+  expect(Rig.ask(bw, v, "document.getElementById('v').muted", "the muted video") == "true", "the video is not muted")
+  # The engine reports a muted video as silent, late or not at all, so the tab's sound is the test's
+  # own, set just before the switch (as start sets it): the check below is on an audible tab.
+  page_of(v).test_audio(true)
+  Rig.pump(bw, "the muted video's tab to be audible") { v.audible }
+  expect(v.audible, "the tab is not audible with its video muted")
+  bw.activate(home.id)
+  Rig.settle(bw, 1500)
+  expect(!v.pip? && !v.pip_by_us, "a muted video went into picture in picture")
+  bw.activate(v.id)
+  gesture(v, "document.getElementById('v').muted = false")
+  Rig.settle(bw, 300)
+  expect(Rig.ask(bw, v, PLAYING_JS, "the unmuted video") == "true", "the video did not play with sound again")
+  puts "muted: a muted video does not go into picture in picture"
+end
+
+def setting_off(app : GoodnetApp, bw : BrowserWindow, home : Tab, v : Tab) : Nil
+  app.pip_on_switch = false
+  bw.activate(home.id)
+  Rig.settle(bw, 1500)
+  expect(!v.pip? && !v.pip_by_us, "the setting off did not stop a picture")
+  bw.activate(v.id)
+  Rig.settle(bw, 300)
+  app.pip_on_switch = true
+  bw.activate(home.id)
+  Rig.pump(bw, "the picture with the setting on again") { v.pip? && v.pip_by_us }
+  bw.activate(v.id)
+  Rig.pump(bw, "the picture to leave after the setting") { !v.pip? }
+  puts "setting: off, nothing happens; on again, the picture comes back"
+end
+
+def agent(bw : BrowserWindow, home : Tab, v : Tab) : Nil
+  bw.activate(v.id)
+  start(bw, v)
+  v.opened_by = AgentTag.new(1, "Helper")
+  bw.activate(home.id)
+  Rig.settle(bw, 1500)
+  expect(!v.pip? && !v.pip_by_us, "an agent's video went into picture in picture")
+  v.opened_by = nil
+  bw.activate(v.id)
+  Rig.settle(bw, 300)
+  puts "agent: an agent's tab never goes into picture in picture"
+end
+
+def already_out(bw : BrowserWindow, home : Tab, v : Tab) : Nil
+  bw.activate(v.id)
+  start(bw, v)
+  page_of(v).test_busy(BUSY_PIP)
+  bw.activate(home.id)
+  Rig.settle(bw, 1500)
+  expect(!v.pip_by_us && v.pip?, "a tab with a picture out got a request")
+  bw.activate(v.id)
+  page_of(v).test_busy(0)
+  Rig.settle(bw, 300)
+  puts "out: a tab with a picture out already gets no request"
+end
+
+def user_closed(bw : BrowserWindow, home : Tab, v : Tab) : Nil
+  bw.activate(v.id)
+  start(bw, v)
+  bw.activate(home.id)
+  Rig.pump(bw, "the picture for the user to close") { v.pip? && v.pip_by_us }
+  page_of(v).run_script("document.exitPictureInPicture(); 0") { |_r| nil }
+  Rig.pump(bw, "the picture the user closed to go") { !v.pip? }
+  bw.activate(v.id)
+  Rig.settle(bw, 800)
+  expect(!v.pip? && !v.pip_by_us, "a picture the user closed came back")
+  expect(Rig.ask(bw, v, PLAYING_JS, "the video after the user's close") == "true", "the video stopped")
+  puts "closed: a picture the user closed is left alone when the tab is back"
+end
+
+# A tab the user muted is one they do not want to hear: switching away leaves its video in the tab.
+def user_muted(bw : BrowserWindow, home : Tab, v : Tab) : Nil
+  bw.activate(v.id)
+  start(bw, v)
+  bw.pages.mute(v, true)
+  page_of(v).test_audio(false)
+  Rig.pump(bw, "the muted tab to be silent") { !v.audible && v.muted == MutedReason::User }
+  Rig.settle(bw, 300)
+  bw.activate(home.id)
+  Rig.settle(bw, 800)
+  expect(!v.pip? && !v.pip_by_us, "a tab the user muted went into picture in picture")
+  bw.activate(v.id)
+  bw.pages.mute(v, false)
+  page_of(v).test_audio(true)
+  Rig.settle(bw, 300)
+  # So does one that "Mute other tabs" silenced; a picture that is out already stays out, silent.
+  bw.pages.hush(v, true)
+  bw.activate(home.id)
+  Rig.settle(bw, 800)
+  expect(!v.pip? && !v.pip_by_us, "a tab silenced by Mute other tabs went into picture in picture")
+  bw.activate(v.id)
+  bw.pages.hush(v, false)
+  bw.activate(home.id)
+  Rig.pump(bw, "the picture of the tab with its sound back") { v.pip? && v.pip_by_us }
+  bw.mute_others(home)
+  Rig.settle(bw, 300)
+  expect(v.pip? && page_of(v).muted?, "Mute other tabs: the picture is out #{v.pip?}, the page muted #{page_of(v).muted?}")
+  bw.mute_others(home)
+  expect(!page_of(v).muted?, "the sound of the picture did not come back")
+  bw.activate(v.id)
+  Rig.pump(bw, "the picture to leave") { !v.pip? }
+  puts "muted tab: a tab the user muted stays in the tab when the user switches away"
+end
+
+# A page that wraps the video's picture in picture request and opens a window from a timer 1 s
+# after the switch: goodnet's start does not reach the wrapper, and the window is refused.
+def wrapped(bw : BrowserWindow, home : Tab, v : Tab) : Nil
+  bw.activate(v.id)
+  expect(Rig.ask(bw, v, PLAYING_JS, "the video before the switch") == "true", "the video is not playing before the switch")
+  page_of(v).run_script("window.pipCalls = 0; 0") { |_r| nil }
+  Rig.settle(bw, 300)
+  tabs = bw.tabs.size
+  bw.activate(home.id)
+  page_of(v).run_script("window.armOpen()") { |_r| nil }
+  Rig.pump(bw, "the picture in picture") { v.pip? && v.pip_by_us }
+  Rig.settle(bw, 2500)
+  expect(Rig.ask(bw, v, "window.pipCalls", "the page's wrapper count") == "0", "the page's wrapper saw goodnet's picture in picture call")
+  expect(bw.tabs.size == tabs, "a window the page opened after the switch got a tab")
+  bw.activate(v.id)
+  Rig.pump(bw, "the picture to leave after the wrapped page") { !v.pip? }
+  Rig.settle(bw, 300)
+  puts "wrapped: the page's wrapper sees no picture in picture call, and its timer's window is refused"
+end
+
+# A page that asks for fullscreen from a timer 1 s after goodnet's gesture, in the tab it is shown in:
+# the engine would grant the request (the page is focused and visible, and the page's activation
+# lasts 5 s), so the window must not go fullscreen though the page wraps document.exitFullscreen.
+# A hidden tab is refused by the engine ("not granted") and is not a case of this test.
+def fullscreen(bw : BrowserWindow, v : Tab) : Nil
+  bw.activate(v.id)
+  expect(Rig.ask(bw, v, PLAYING_JS, "the video before the fullscreen switch") == "true", "the video is not playing before the switch")
+  focus_page(bw, v)
+  gesture(v, "setTimeout(() => { document.documentElement.requestFullscreen().catch((e) => { window.fsError = String(e); }) }, 1000)")
+  Rig.settle(bw, 2500)
+  expect(Rig.ask(bw, v, "(window.fsChanges || 0) >= 1", "the page's fullscreen request") == "true", "the page's timer did not get fullscreen to test: #{Rig.ask(bw, v, "String(window.fsError || 'no error')", "the fullscreen error")}")
+  expect(Rig.ask(bw, v, "document.fullscreenElement === null", "the page's fullscreen") == "true", "the window went fullscreen for the page's timer")
+  puts "fullscreen: a page's timer cannot make the window fullscreen within goodnet's hold"
+end
+
+# What a page can do by itself does not end the hold; a click and a key of the user's do.
+def pressed(bw : BrowserWindow, v : Tab) : Nil
+  bw.activate(v.id)
+  tabs = bw.tabs.size
+  made = "const l = document.createElement('label'); const f = document.createElement('input'); f.type = 'checkbox'; f.style.display = 'none'; l.append(f); document.body.append(l); f.addEventListener('click', e => { window.byLabel = e.isTrusted }); l.click(); for (const k of ['mousedown', 'pointerup', 'click', 'keydown']) dispatchEvent(k === 'keydown' ? new KeyboardEvent(k, { key: 'a' }) : new PointerEvent(k)); chrome.webview.postMessage('goodnet-busy::g'); chrome.webview.postMessage('goodnet-click::0:00'); window.selfOpened = 'not run'; setTimeout(() => { window.selfOpened = window.open('https://clip.test/self.html') ? 'window' : 'none' }, 500); 0"
+  gesture(v, "(() => { #{made} })()")
+  Rig.settle(bw, 1500)
+  expect(Rig.ask(bw, v, "window.selfOpened", "the page's own window") != "\"not run\"", "the page's timer did not run")
+  expect(bw.tabs.size == tabs, "a page ended goodnet's hold by itself")
+  puts "hold: a page's own events do not end it (its label's click was trusted: #{Rig.ask(bw, v, "window.byLabel", "the label's click")})"
+
+  Rig.ask(bw, v, "document.addEventListener('click', () => { window.open('https://clip.test/mine.html') }, { once: true }); 0", "the click's handler")
+  gesture(v, "0")
+  started = tick_ms
+  Rig.settle(bw, 200)
+  PageClick.click_until(bw, v, "left", "the user's click") { bw.tabs.size == tabs + 1 }
+  Rig.settle(bw, 700)
+  expect(tick_ms - started < 5000, "the click came after the hold was over: the test is too late")
+  expect(bw.tabs.size == tabs + 1, "the window of a real click was refused within goodnet's hold")
+  bw.close_tab(bw.active_tab.id, ask: false)
+  bw.activate(v.id)
+
+  Rig.ask(bw, v, "document.addEventListener('keydown', () => { document.documentElement.requestFullscreen() }, { once: true }); 0", "the key's handler")
+  focus_page(bw, v)
+  gesture(v, "0")
+  Rig.settle(bw, 200)
+  ["keyDown", "keyUp"].each { |k| page_of(v).devtools("Input.dispatchKeyEvent", "{\"type\":\"#{k}\",\"key\":\"f\",\"code\":\"KeyF\",\"windowsVirtualKeyCode\":70}") }
+  Rig.settle(bw, 1500)
+  expect(Rig.ask(bw, v, "document.fullscreenElement !== null", "the key's fullscreen") == "true", "the fullscreen of a real key was left within goodnet's hold")
+  puts "hold: a real click and a real key end it"
+end
+
+def main : Int32
+  Rig.name = "pip switch"
+  HeldKeys.fake = [] of Int32
+  dir = Rig.pages_folder
+  File.write(File.join(dir, "pages", "video.html"), VIDEO_PAGE)
+  WebView.map_host("clip.test", File.expand_path("tests/fixtures"))
+  troot = File.join(dir, "temp")
+  Dir.mkdir_p(troot)
+  app = GoodnetApp.new(File.join(dir, "data"), ThemeChoice::Light, -> { false }, agent_root: troot, private_root: troot)
+  bw = app.open(A_URL)
+  home = bw.active_tab
+  Rig.loaded(bw, home, "a")
+  Rig.settle(bw, 300)
+  v = bw.new_tab(VIDEO_URL, active: false)
+  bw.pages.ensure(v)
+  Rig.loaded(bw, v, "video")
+
+  switching(bw, home, v)
+  muted(bw, home, v)
+  user_muted(bw, home, v)
+  setting_off(app, bw, home, v)
+  agent(bw, home, v)
+  already_out(bw, home, v)
+  user_closed(bw, home, v)
+  wrapped(bw, home, v)
+  fullscreen(bw, v)
+  pressed(bw, v)
+  bw.close_tab(v.id, ask: false)
+
+  bw.window.after(20000) { Rig.fail("the windows did not close"); nil }
+  app.quit
+  app.run
+  HeldKeys.fake = nil
+  Rig.remove(dir)
+  puts "pip switch ok"
+  0
+end
+
+exit main

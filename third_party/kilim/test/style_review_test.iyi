@@ -1,0 +1,191 @@
+# Fixes from the stylesheet review: cache growth with inline styles, restyling hidden
+# pages and reused modals, derived variables, :checked from the keyboard, parser limits,
+# unknown variables and hostile selectors.
+
+module test/style_review_test
+
+import std/gc::{GC}
+import std/math::{Math}
+import kilim/geom::{Rect, Size}
+import kilim/canvas::{Canvas, Color, Palette}
+import kilim/event::*
+import kilim/widget::*
+import kilim/box::*
+import kilim/label::{Label}
+import kilim/button::{Button}
+import kilim/checkbox::{Checkbox}
+import kilim/tabs::{Tabs}
+import kilim/ui::{Ui}
+import kilim/css::*
+import kilim/styler::{Styler}
+import kilim/default_sheet::{default_sheet}
+import kilim/testing::*
+
+def sheet(text : String) : Stylesheet
+  r = Stylesheet.parse(text)
+  if r.is_a?(StyleError)
+    puts "FAIL: #{r}"
+    exit 1
+  end
+  r
+end
+
+def ui_for(root : Widget) : Ui
+  ui = Ui.new(root, RecordCanvas.new, MemoryClipboard.new)
+  ui.resize(400_f32, 300_f32)
+  ui
+end
+
+class Tagged < Label
+  def initialize(text : String, @tag : String)
+    super(text)
+  end
+
+  pub def style_type : String
+    @tag
+  end
+end
+
+RED = Color.new(255_u8, 0_u8, 0_u8)
+BLACK = Color.new(0_u8, 0_u8, 0_u8)
+
+def main : Int32
+  # test_inline_styles_do_not_grow_the_cache
+  l = Label.new("status")
+  root = Box.new(Axis::Column, [l] of Widget)
+  ui = ui_for(root)
+  ui.frame
+  n = ui.styler.cache_size
+  100.times do |i|
+    l.style = i.even? ? "color: #0f0" : "color: #f00"
+    ui.frame
+  end
+  expect ui.styler.cache_size <= n + 2, "inline styles are not cached (#{ui.styler.cache_size - n} new entries)"
+  expect_eq l.style.color, RED, "the last inline colour"
+
+  # test_ever_new_inline_styles_are_let_go
+  l = Label.new("status")
+  busy = Box.new(Axis::Row, [l] of Widget)
+  rows = Array(Widget).new(1300) { |i| Box.new(Axis::Row, [Label.new("row")] of Widget) }
+  ui = ui_for(Box.new(Axis::Column, [busy] of Widget + rows))
+  tint = ->(k : Int32) { Color.new((k % 256).to_u8, (k // 256).to_u8, 7_u8) }
+  paint = ->(w : Widget, k : Int32) { w.style = "color: rgb(#{k % 256}, #{k // 256}, 7)"; nil }
+  rows.each_with_index { |r, i| paint.call(r, i) }
+  ui.prepare
+  k = 2000
+  most = 0
+  until ui.styler.cache_size < most || k == 20_000
+    most = Math.max(most, ui.styler.cache_size)
+    paint.call(busy, k += 1)
+    ui.prepare
+  end
+  expect most < 6000, "the tables of styles start over (#{most} kept)"
+  expect_eq l.style.color, tint.call(k), "and the styles after that are right"
+  # A style resolved under a row's old one must not come back for a new one that got
+  # the old one's memory.
+  rows.each { |r| r.children[0].add_class("x") }
+  ui.prepare
+  wrong = 0
+  4.times do |lap|
+    rows.each_with_index { |r, i| paint.call(r, 30_000 + lap * 1300 + i) }
+    ui.prepare
+    rows.each_with_index { |r, i| wrong += 1 unless r.children[0].style.color == tint.call(30_000 + lap * 1300 + i) }
+    GC.collect
+  end
+  expect_eq wrong, 0, "labels that show another row's style"
+
+  # test_hidden_tab_page_follows_a_new_sheet
+  b2 = Button.new("two")
+  tabs = Tabs.new(["One", "Two"], [Label.new("one"), Box.new(Axis::Column, [b2] of Widget)] of Widget)
+  ui = ui_for(Box.new(Axis::Column, [tabs] of Widget))
+  ui.frame
+  tabs.selected = 1
+  ui.frame
+  tabs.selected = 0
+  ui.frame
+  ui.stylesheet = sheet("button { background: #f00 }")
+  ui.frame
+  tabs.selected = 1
+  ui.frame
+  expect_eq b2.style.background, RED, "a page shown after the sheet changed has the new look"
+
+  # test_reused_modal_follows_the_palette
+  ml = Label.new("about")
+  modal = Box.new(Axis::Column, [ml] of Widget)
+  ui = ui_for(Box.new(Axis::Column, [Label.new("main")] of Widget))
+  ui.frame
+  ui.show_modal(modal)
+  ui.frame
+  ui.close_modal
+  ui.frame
+  ui.palette = Palette.dark
+  ui.frame
+  ui.show_modal(modal)
+  ui.frame
+  expect_eq ml.style.color, Palette.dark.fg, "a modal shown again is in the new palette"
+
+  # test_app_vars_reach_derived_defaults
+  st = Styler.new(default_sheet)
+  st.sheet = sheet(":root { --accent: #f00; --radius: 4 }")
+  b = Button.new("go", nil, true)
+  cb = Checkbox.new("x")
+  root = Box.new(Axis::Column, [b, cb] of Widget)
+  st.resolve(root)
+  b.hovered = true
+  st.resolve(root)
+  expect_eq b.style.background, RED.mix(BLACK, 0.12_f32), "--accent-hover follows the app's --accent"
+  expect_eq cb.style.radius, 2_f32, "--half-radius follows the app's --radius"
+
+  # test_space_restyles_checked
+  cb = Checkbox.new("done")
+  ui = ui_for(Box.new(Axis::Column, [cb] of Widget))
+  ui.frame
+  ui.focus(cb)
+  ui.frame
+  ui.dispatch(KeyDown.new(Key::Space, Mods.new(false, false)))
+  ui.frame
+  expect cb.checked, "Space checks it"
+  expect_eq cb.style.color, Palette.light.muted, ":checked applies after Space"
+
+  # test_many_lines
+  r = Stylesheet.parse("\n" * 30000 + "button { gap: 1 }")
+  expect r.is_a?(Stylesheet), "a sheet past 21 474 lines parses"
+
+  # test_long_chains_are_errors
+  long = "button { gap: calc(" + "1+" * 20000 + "1) }"
+  r = Stylesheet.parse(long)
+  expect r.is_a?(StyleError) && r.message == "too many values in calc()", "a 20 000-term calc() is an error"
+  long = "button { gap: min(" + "1," * 20000 + "1) }"
+  r = Stylesheet.parse(long)
+  expect r.is_a?(StyleError) && r.message == "too many values in min()", "a 20 000-value min() is an error"
+  r = Stylesheet.parse("button { gap: calc(" + "1+" * 500 + "1) }")
+  expect r.is_a?(Stylesheet), "500 terms are fine"
+
+  # test_unknown_variables
+  r = Stylesheet.parse("button {\n  color: var(--acent);\n}")
+  expect r.is_a?(StyleError) && r.message == "unknown variable '--acent'" && r.line == 2 && r.col == 10, "a typo in a variable"
+  expect Stylesheet.parse("button { color: var(--accent); radius: var(--pill) }").is_a?(Stylesheet), "palette and default variables"
+  expect Stylesheet.parse("button { color: var(--brand) } :root { --brand: #fff }").is_a?(Stylesheet), "a variable defined later"
+  expect Stylesheet.parse("button { color: var(--nope, #fff) }").is_a?(Stylesheet), "a fallback makes it optional"
+  expect parse_inline("color: var(--anything)").is_a?(Array(Decl)), "inline styles may name the app's variables"
+  default_sheet.vars.each { |d| expect DEFAULT_VARS.includes?(d.name), "--#{d.name} is listed in DEFAULT_VARS" }
+
+  # test_hostile_selector_does_not_hang
+  leaf = Tagged.new("leaf", "label")
+  leaf.add_class("b")
+  w = leaf.as(Widget)
+  40.times do
+    box = Box.new(Axis::Column, [w] of Widget)
+    box.add_class("a")
+    w = box
+  end
+  st = Styler.new(sheet(".c .a .a .a .a .a .a .a .a .a .a .a .a .a .a .b { color: #f00 } .a .b { gap: 3 }"))
+  st.resolve(w)
+  expect leaf.style.color != RED, "no .c above: no match"
+  expect_eq leaf.style.gap, 3_f32, "a simple descendant rule still matches"
+
+  puts "style_review_test OK"
+  0
+end
+
+exit main

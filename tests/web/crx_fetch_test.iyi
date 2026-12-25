@@ -1,0 +1,155 @@
+# The Chrome Web Store download (native/wvshim/crx_fetch.cpp, through src/web/extension_shim) on the
+# scripted transport: the request has the fixed form with the runtime's version; one redirect to the
+# Store's hosts is followed and the body arrives; any other host, a second redirect, an http or
+# user-name address, a certificate error, a stall past the deadline, a body over 100 MB and a cancel
+# each refuse or stop the download and leave no file. No socket is opened. Prints `crx_fetch ok` and
+# exits 0, or the reason and 1.
+
+module tests/web/crx_fetch_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/random::{Random}
+import src/extensions/download_policy::{FetchOutcome, update_url}
+import src/extensions/files::{ExtFiles}
+import src/web/extension_shim::{crx_fetch}
+import tests/support/crx_fixture::{key_spki, id_of, use_publisher, build}
+import tests/support/zip_writer::{zip_part, zip_of}
+import tests/support/fetch_seams::{reset_fetch, answer_redirect, answer_body, answer_filled, answer_certificate, fetch_urls, handed, cancel_after}
+
+RUNTIME = "159.0.4402.55"
+CAP = 104857600_i64
+HOST = "https://clients2.googleusercontent.com/crx/blobs/tok/pkg.crx"
+
+def fail(why : String) : NoReturn
+  puts "crx_fetch FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def gone?(path : String) : Bool
+  File.info?(path).nil?
+end
+
+def read_of(path : String) : String
+  text = File.read?(path)
+  text.is_a?(String) ? text.as(String) : ""
+end
+
+# A CRX3 of a small zip, signed by test developer key 0 and test publisher key 1.
+def package : String
+  archive = zip_of([zip_part("manifest.json", "{\"manifest_version\":3,\"name\":\"T\",\"version\":\"1.0.0\"}")])
+  build(archive, 0, 1)
+end
+
+def main : Int32
+  expect(use_publisher(1), "the test publisher key 1 is not made")
+  id = id_of(key_spki(0, 0))
+  pkg = package
+  expect(pkg.bytesize > 0, "the test package is not built")
+  dir = File.join(Dir.tempdir, "goodnet-test-fetch-#{Random.rand(1_000_000_000)}")
+  Dir.mkdir_p(dir)
+  flag = [0]
+
+  # The request is the fixed form, with the runtime's version and the ID; one redirect is followed.
+  reset_fetch
+  file = dir + "\\" + Random.hex(8) + ".crx"
+  answer_redirect(HOST)
+  answer_body(pkg)
+  flag[0] = 0
+  percent = [0]
+  expect(crx_fetch(id, RUNTIME, file, flag, percent) == FetchOutcome::Ok, "a redirect to the Store's host is not followed")
+  expect(percent == [100], "a whole package is #{percent[0]} percent")
+  urls = fetch_urls
+  expect(urls.size == 2, "the requests were #{urls.size}")
+  expect(urls[0] == update_url(id, RUNTIME), "the request is #{urls[0]}")
+  expect(urls[0] == "https://clients2.google.com/service/update2/crx?response=redirect&prodversion=159.0.4402.55&acceptformat=crx3&x=id%3D#{id}%26uc", "the request form is not the fixed one")
+  expect(urls[1] == HOST, "the second request is #{urls[1]}")
+  expect(read_of(file) == pkg, "the staged bytes are not the package's")
+  expect(handed == pkg.bytesize.to_i64, "the bytes handed out are #{handed}")
+
+  # Other hosts, the first host itself and look-alike hosts are refused at the first redirect, with no
+  # second request. Another googleusercontent host is refused too: only clients2's is the package's.
+  ["https://evil.test/crx.crx", "https://clients2.google.com/service/update2/crx/blob", "https://x.googleusercontent.com/crx/blobs/tok/pkg.crx", "https://googleusercontent.com.evil.test/a.crx", "https://evilgoogleusercontent.com/a.crx", "https://chromewebstore.google.com/a.crx"].each do |bad|
+    reset_fetch
+    file = dir + "\\" + Random.hex(8) + ".crx"
+    answer_redirect(bad)
+    answer_body(pkg)
+    expect(crx_fetch(id, RUNTIME, file, flag) == FetchOutcome::Refused, "a redirect to #{bad} is not refused")
+    expect(fetch_urls.size == 1, "a redirect to #{bad} asked again")
+    expect(gone?(file), "a refused redirect left a file")
+  end
+
+  # An http target, a port other than 443, and a user name are refused.
+  ["http://clients2.googleusercontent.com/a.crx", "https://clients2.googleusercontent.com:8443/a.crx", "https://u@clients2.googleusercontent.com/a.crx"].each do |bad|
+    reset_fetch
+    file = dir + "\\" + Random.hex(8) + ".crx"
+    answer_redirect(bad)
+    answer_body(pkg)
+    expect(crx_fetch(id, RUNTIME, file, flag) == FetchOutcome::Refused, "a redirect to #{bad} is not refused")
+    expect(gone?(file), "a refused redirect left a file")
+  end
+
+  # A second redirect is refused, with the file never made.
+  reset_fetch
+  file = dir + "\\" + Random.hex(8) + ".crx"
+  answer_redirect(HOST)
+  answer_redirect(HOST)
+  answer_body(pkg)
+  expect(crx_fetch(id, RUNTIME, file, flag) == FetchOutcome::Refused, "a second redirect is not refused")
+  expect(fetch_urls.size == 2, "a second redirect was followed")
+  expect(gone?(file), "a second redirect left a file")
+
+  # A first answer that is not the redirect is a failure.
+  reset_fetch
+  file = dir + "\\" + Random.hex(8) + ".crx"
+  answer_body(pkg)
+  expect(crx_fetch(id, RUNTIME, file, flag) == FetchOutcome::Failed, "an answer without a redirect is not a failure")
+  expect(gone?(file), "a failed download left a file")
+
+  # A certificate the engine refuses leaves no file.
+  reset_fetch
+  file = dir + "\\" + Random.hex(8) + ".crx"
+  answer_certificate
+  expect(crx_fetch(id, RUNTIME, file, flag) == FetchOutcome::Certificate, "a certificate error is not refused")
+  expect(gone?(file), "a certificate error left a file")
+
+  # A stall past the 60 s deadline stops the download, with no file.
+  reset_fetch
+  file = dir + "\\" + Random.hex(8) + ".crx"
+  answer_redirect(HOST)
+  answer_body(pkg, 70000)
+  expect(crx_fetch(id, RUNTIME, file, flag) == FetchOutcome::TimedOut, "a stall past 60 s is not stopped")
+  expect(gone?(file), "a stalled download left a file")
+
+  # A body of 100 MB plus one byte is cut off after exactly 100 MB has been read, and nothing is left.
+  reset_fetch
+  file = dir + "\\" + Random.hex(8) + ".crx"
+  answer_redirect(HOST)
+  answer_filled(104857601_u64, 65_u8)
+  expect(crx_fetch(id, RUNTIME, file, flag) == FetchOutcome::TooBig, "a body over 100 MB is not refused")
+  expect(handed == CAP, "the body read #{handed} bytes, not 100 MB")
+  expect(gone?(file), "an over-cap download left a file")
+
+  # A cancel at half way stops the download, and its partial file is removed.
+  reset_fetch
+  file = dir + "\\" + Random.hex(8) + ".crx"
+  answer_redirect(HOST)
+  answer_filled(1048576_u64, 66_u8)
+  cancel_after(524288_i64)
+  flag[0] = 0
+  percent[0] = 0
+  expect(crx_fetch(id, RUNTIME, file, flag, percent) == FetchOutcome::Cancelled, "a cancel at half way did not stop the download")
+  expect(percent == [50], "a package cancelled at half way is #{percent[0]} percent")
+  expect(gone?(file), "a cancelled download left its partial file")
+  cancel_after(-1_i64)
+  reset_fetch
+  ExtFiles.remove_tree(dir)
+  puts "crx_fetch ok"
+  0
+end
+
+exit main

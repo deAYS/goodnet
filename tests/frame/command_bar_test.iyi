@@ -1,0 +1,397 @@
+# The command bar, in windows without pages, with a history store and bookmarks in a temporary
+# folder and no real input:
+# - it is 640 px wide in a 1280 px window and 432 in a 480 px one, centred over the page card
+#   with its top 64 px below the card's top, a 48 px field, rows of 36 px under headings of 28;
+# - typed text shows the groups Tabs, Bookmarks, Commands and History in that order, at most
+#   10 rows, every row ending with its kind in words, commands with their key, and the key
+#   hints at the foot; a bookmark titled "Close all tabs" is a Bookmark and Enter opens its
+#   address;
+# - nothing typed shows this window's 5 most recently used tabs (not the one in front) and the
+#   commands run last;
+# - a command that cannot be undone turns the list into its question: Cancel is lit first, a
+#   press at 300 ms is ignored, Escape cancels, and only the other button runs it;
+# - the bar never takes the focus, the page is not dimmed, and it follows the three motion
+#   levels with the frame loop idle after each.
+# Prints `command bar ok` and exits 0, or the reason and 1.
+
+@[Unsafe("reads window rectangles and the focus through the Win32 API")]
+module tests/frame/command_bar_test
+
+import github.com/tuntii/kilim/kilim/animation::{Ease, Motion, MotionLevel}
+import github.com/tuntii/kilim/kilim/canvas::{Color}
+import github.com/tuntii/kilim/kilim/clock::{Clock}
+import github.com/tuntii/kilim/kilim/event::*
+import github.com/tuntii/kilim/kilim/geom::{Rect}
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import github.com/tuntii/kilim/kilim/popup::{Popup}
+import github.com/tuntii/kilim/kilim/testing::{RecordCanvas}
+import github.com/tuntii/kilim/kilim/win32
+import src/app/browser_window::{BrowserWindow}
+import src/app/commands::{BarMode, CommandInfo, command_table}
+import src/frame/icons::{AppGlyph}
+import src/app/shortcuts::{Command}
+import src/frame/card_keys::{VK_RETURN, VK_ESCAPE, VK_TAB, VK_DOWN, VK_BACK, VK_A}
+import src/frame/command_bar::{CommandBar, glyph_of, Section, BAR_W, BAR_TOP, FIELD_H, BAR_ROWS, BAR_RISE, BAR_OPEN_MS, HEAD_H}
+import src/frame/restore_note::{RestoreNote}
+import src/search/engines::{ENGINES}
+import src/suggest/ranker::{Row}
+import src/suggest/suggester::{Suggester}
+import src/tabs/tab::{Tab}
+import tests/support/store_rig::{wait}
+import tests/support/suggest_rig::{World}
+
+@[Link("user32")]
+lib LibBarTest
+  fun GetWindowRect(hwnd : Void*, r : LibWin::RectI*) : Int32
+  fun GetFocus : Void*
+end
+
+PERIOD = 10.0
+FAKE = [1000.0]
+NOW = [0_i64]
+
+def fail(why : String) : NoReturn
+  puts "command bar FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+class InkCanvas < RecordCanvas
+  getter words : Array(String) = [] of String
+  getter fills : Array(Rect) = [] of Rect
+
+  pub def text(x : Float32, y : Float32, s : String, c : Color) : Nil
+    super
+    @words << s
+  end
+
+  pub def text(x : Float32, y : Float32, s : String, c : Color, bold : Bool) : Nil
+    super
+    @words << s
+  end
+
+  pub def fill_rect(r : Rect, c : Color) : Nil
+    super
+    @fills << r
+  end
+
+  pub def drawn?(s : String) : Bool
+    @words.any? { |t| t == s }
+  end
+end
+
+def window(w : Float32, h : Float32, world : World) : BrowserWindow
+  bw = BrowserWindow.new(nil)
+  bw.show(false)
+  bw.window.inject Resize.new(w, h)
+  bw.window.step
+  bw.bookmarks = world.bookmarks
+  bw.on_command_bar { |mode| CommandBar.open(bw, mode); nil }
+  bw.on_note = ->(text : String, undo : Proc(BrowserWindow, Nil), elsewhere : Bool) { RestoreNote.open(bw, text, -> { undo.call(bw); nil }); nil }
+  store = world.store
+  books = world.bookmarks
+  bw.bar_suggester = -> {
+    s = Suggester.new(-> { bw.tabs.tabs }, books, store, -> { ENGINES[0] })
+    s.window_id = bw.id
+    s
+  }
+  bw
+end
+
+def bar_of : CommandBar
+  b = CommandBar.shown
+  fail("no bar is up") if b.nil?
+  b.as(CommandBar)
+end
+
+def screen_rect(h : Void*) : LibWin::RectI
+  r = LibWin::RectI.new
+  LibBarTest.GetWindowRect(h, pointerof(r))
+  r
+end
+
+def run_for(bw : BrowserWindow, ms : Float64) : Nil
+  t = 0.0
+  while t < ms - 0.001
+    t += PERIOD
+    FAKE[0] += PERIOD
+    Clock.fake = FAKE[0]
+    bw.window.step
+  end
+end
+
+def type_in(bar : CommandBar, text : String) : Nil
+  bar.key(VK_A, false, true, false, false)
+  bar.key(VK_BACK, false, false, false, false)
+  bar.text(text) unless text.empty?
+end
+
+# Lays the bar out alone and draws it.
+def drawn(bar : CommandBar) : InkCanvas
+  c = InkCanvas.new
+  size = bar.preferred(c)
+  bar.layout(Rect.new(0_f32, 0_f32, size.w, size.h), c)
+  bar.draw(c)
+  c
+end
+
+# The bar's window is as tall as the bar needs, keeps its top and lies inside the window.
+def fits(bar : CommandBar, bw : BrowserWindow, top : Int32, what : String, whole : Bool = true) : Nil
+  pop = bar.popup.as(Popup)
+  win = pop.window
+  win.step
+  r = screen_rect(win.handle)
+  d = win.density
+  h = (r.bottom - r.top).to_f32 / d
+  need = bar.preferred(win.canvas).h
+  expect(h >= need - 1_f32 && h <= need + 3_f32, "#{what}: the bar is #{h} high, it needs #{need}")
+  expect(r.top == top, "#{what}: the top moved from #{top} to #{r.top}")
+  outer = screen_rect(bw.window.handle)
+  expect(r.bottom <= outer.bottom, "#{what}: the bar ends at #{r.bottom}, the window at #{outer.bottom}")
+  q = bar.question
+  if q && whole
+    last = bar.button_rects.last
+    expect(last.y + last.h <= h, "#{what}: the buttons end at #{last.y + last.h}, the bar at #{h}")
+  end
+end
+
+def sections(bar : CommandBar) : Array(Section)
+  bar.rows.map { |r| r.section }
+end
+
+def close(bar : CommandBar, bw : BrowserWindow) : Nil
+  bar.close
+  bw.window.step
+end
+
+def main : Int32
+  HeldKeys.fake = [] of Int32
+  Motion.level = MotionLevel::Off
+  Clock.fake = FAKE[0]
+  Clock.fake_period = PERIOD
+  CommandBar.clock = -> { NOW[0] }
+  RestoreNote.clock = -> { NOW[0] }
+  expect(BAR_W == 640_f32 && BAR_TOP == 64_f32 && FIELD_H == 48_f32 && BAR_ROWS == 10 && BAR_RISE == 6_f32 && BAR_OPEN_MS == 160_f32, "the bar's sizes changed")
+  world = World.new("command-bar")
+  world.visit("https://rust.test/release", "Rust release notes", 3)
+  world.visit("https://plain.test/page", "A plain page", 1)
+  world.bookmark("Reactor docs", "https://react.test/")
+  world.bookmark("Close all tabs", "https://close.test/all")
+
+  # Size and place.
+  bw = window(1280_f32, 800_f32, world)
+  first = bw.active_tab
+  first.url = "https://front.test/"
+  first.title = "Front page"
+  first.last_used = 100_i64
+  names = ["Inbox", "Release notes", "Docs", "Chat", "Maps", "News", "Wiki"]
+  names.each_with_index do |n, i|
+    t = bw.new_tab("https://tab#{i}.test/", false)
+    t.title = n
+    t.last_used = (10 + i).to_i64
+  end
+  bw.open_command_bar
+  bar = bar_of
+  pop = bar.popup.as(Popup)
+  d = pop.window.density
+  r = screen_rect(pop.window.handle)
+  expect(((r.right - r.left) / d - 640_f32).abs <= 1_f32, "the bar is #{(r.right - r.left) / d} wide in a 1280 window")
+  card = bw.host.bounds
+  o = pop.origin
+  expect((o[1] - (card.y + 64_f32)).abs <= 1_f32, "the bar's top is #{o[1]}, the card's #{card.y} + 64")
+  expect((o[0] - (card.x + (card.w - 640_f32) / 2)).abs <= 1_f32, "the bar is not centred: #{o[0]} for a card at #{card.x} wide #{card.w}")
+  expect(LibBarTest.GetFocus != pop.window.handle, "the bar took the focus")
+  puts "size: 640 wide, centred, its top 64 below the card's top"
+
+  # Nothing typed: the 5 most recently used tabs of this window, not the one in front.
+  expect(bar.headings == ["Tabs"], "nothing typed shows #{bar.headings}")
+  shown = bar.rows.map { |x| x.row.as(Row).title }
+  expect(shown == ["Wiki", "News", "Maps", "Chat", "Docs"], "the recent tabs are #{shown}")
+  bw.recent_commands = -> { [Command::Reload, Command::NewTab] }
+  close(bar, bw)
+  bw.open_command_bar
+  bar = bar_of
+  expect(bar.headings == ["Tabs", "Commands"], "the empty bar shows #{bar.headings}")
+  last = bar.rows.select { |x| x.section == Section::Commands }.map { |x| x.info.as(CommandInfo).name }
+  expect(last == ["Reload", "New tab"], "the last commands are #{last}")
+  puts "empty: 5 recent tabs and the last commands"
+
+  # Typed text: groups in order, kinds in words, keys, 10 rows at most, foot hints.
+  type_in(bar, "re")
+  expect(wait { bar.rows.any? { |x| x.section == Section::History } }, "no history row for re: #{sections(bar)}")
+  expect(bar.headings == ["Tabs", "Bookmarks", "Commands", "History"], "the groups are #{bar.headings}")
+  expect(bar.row_count <= 10, "#{bar.row_count} rows")
+  c = drawn(bar)
+  ["Switch to tab", "Bookmark", "History", "Command", "Tabs", "Bookmarks", "Commands", "Ctrl+R"].each do |w|
+    expect(c.drawn?(w), "#{w.inspect} is not drawn: #{c.words}")
+  end
+  # A command's name is drawn once: what was typed in bold and then the rest, not the bold over the whole.
+  [{"Re", "load"}, {"Re", "set zoom"}].each do |n|
+    side_by_side = false
+    c.words.each_with_index { |w, i| side_by_side = true if w == n[1] && i > 0 && c.words[i - 1] == n[0] }
+    expect(side_by_side, "#{n} is not drawn: #{c.words}")
+    expect(!c.drawn?(n[0] + n[1]), "the bold #{n[0]} lies over #{n[0] + n[1]}: #{c.words}")
+  end
+  ["↑ ↓", "move", "Enter", "open", "Alt+Enter", "new tab", "Esc", "close"].each do |w|
+    expect(c.drawn?(w), "the foot hint #{w.inspect} is not drawn")
+  end
+  expect(bar.row_rect(0).y - bar.bounds.y == 48_f32 + 4_f32 + 28_f32 && bar.row_rect(0).h == 36_f32, "the first row is at #{bar.row_rect(0).y - bar.bounds.y}, #{bar.row_rect(0).h} tall")
+  puts "typed: #{bar.headings.join(", ")}; every kind in words; commands with their key; foot hints"
+
+  # Ten rows at most.
+  world.visit("https://many.test/", "Region page", 1)
+  15.times { |i| world.visit("https://many.test/p#{i}", "Region page #{i}", 1) }
+  type_in(bar, "region")
+  expect(wait { bar.rows.count { |x| x.section == Section::History } >= 5 }, "no history rows for region")
+  expect(bar.row_count <= 10, "#{bar.row_count} rows for region, want 10 at most")
+  top0 = screen_rect(bar.popup.as(Popup).window.handle).top
+  fits(bar, bw, top0, "ten rows")
+  type_in(bar, "zzzz")
+  expect(wait { bar.row_count <= 1 }, "rows for zzzz: #{bar.row_count}")
+  fits(bar, bw, top0, "no row")
+  type_in(bar, "region")
+  expect(wait { bar.row_count >= 5 }, "the rows did not come back")
+  fits(bar, bw, top0, "rows again")
+  puts "rows: at most 10"
+
+  # A bookmark named like a command is a bookmark, and Enter opens its address.
+  type_in(bar, "close all")
+  expect(wait { bar.rows.any? { |x| x.section == Section::Bookmarks } }, "no bookmark for close all")
+  expect(bar.rows[0].section == Section::Bookmarks && bar.rows[0].row.as(Row).title == "Close all tabs", "the first row is #{sections(bar)}")
+  expect(bar.rows.any? { |x| x.section == Section::Commands && x.info.as(CommandInfo).command == Command::CloseOtherTabs }, "Close other tabs is not listed")
+  bar.enter
+  expect(bw.ran.empty?, "a command ran for the bookmark: #{bw.ran}")
+  expect(bw.active_tab.url == "https://close.test/all", "the bookmark opened #{bw.active_tab.url}")
+  bw.window.step
+  expect(CommandBar.shown.nil?, "the bar stayed after Enter")
+  puts "a bookmark named Close all tabs is a Bookmark and opens its address"
+
+  # A question: Cancel lit first, a press at 300 ms ignored, Escape cancels.
+  bw.open_command_bar
+  bar = bar_of
+  type_in(bar, "quit")
+  expect(bar.rows[0].info.as(CommandInfo).command == Command::Quit, "the first row for quit is #{sections(bar)}")
+  NOW[0] = 10_000_i64
+  list_top = screen_rect(bar.popup.as(Popup).window.handle).top
+  bar.enter
+  expect(bar.asking != nil && bar.ask_choice == 0, "Enter on Quit did not ask with Cancel lit")
+  fits(bar, bw, list_top, "the question")
+  q = bar.question.as(Tuple(String, Array(String), String))
+  expect(q[0] == "Quit goodnet?" && q[2] == "Quit", "the question is #{q}")
+  expect(q[1].any? { |l| l.includes?("come back when you start goodnet again") }, "the question lines are #{q[1]}")
+  expect(bw.ran.empty?, "Quit ran before the answer")
+  c = drawn(bar)
+  expect(c.drawn?("Quit goodnet?") && c.drawn?("Cancel") && c.drawn?("Quit"), "the question is not drawn: #{c.words}")
+  expect(c.drawn?("choose") && c.drawn?("cancel"), "the question's foot is not drawn")
+  NOW[0] = 10_300_i64
+  bar.key(VK_TAB, false, false, false, false)
+  bar.key(VK_RETURN, false, false, false, false)
+  expect(bar.asking != nil && bw.ran.empty?, "a press at 300 ms counted")
+  bar.key(VK_TAB, false, false, false, false)
+  expect(bar.ask_choice == 0, "Tab did not come back to Cancel")
+  bar.key(VK_ESCAPE, false, false, false, false)
+  expect(bar.asking.nil? && CommandBar.shown == bar && bw.ran.empty?, "Escape did not cancel the question and keep the list")
+  fits(bar, bw, list_top, "the list after Escape")
+  bar.key(VK_RETURN, false, false, false, false)
+  expect(bar.asking != nil, "Enter did not ask again")
+  fits(bar, bw, list_top, "the question again")
+  NOW[0] = 11_000_i64
+  bar.key(VK_RETURN, false, false, false, false)
+  expect(bar.asking.nil? && bw.ran.empty?, "Enter on Cancel did not cancel")
+  puts "question: Cancel first, 300 ms ignored, Escape and Cancel back out, nothing ran"
+  close(bar, bw)
+
+  # No overlay: the bar is the only window the page card lost nothing to.
+  bw.open_command_bar
+  bar = bar_of
+  expect(Popup.current(bw.window) == bar.popup, "another popup is up")
+  close(bar, bw)
+
+  # Motion.
+  Motion.level = MotionLevel::Full
+  FAKE[0] += 1000.0
+  Clock.fake = FAKE[0]
+  bw.open_command_bar
+  bar = bar_of
+  q = bar.popup.as(Popup)
+  expect(q.alpha == 0_f32, "Full: alpha is #{q.alpha} at 0 ms")
+  expect((q.offset - BAR_RISE).abs < 0.05_f32, "Full: the bar is #{q.offset} off its place at 0 ms, want #{BAR_RISE} below")
+  run_for(bw, 80.0)
+  want = Ease::Out.at(0.5_f32)
+  expect((q.alpha - want).abs < 0.03_f32, "Full: alpha #{q.alpha} at 80 ms, the curve says #{want}")
+  expect(q.offset > 0_f32 && q.offset < BAR_RISE, "Full: offset #{q.offset} at 80 ms")
+  run_for(bw, 80.0)
+  expect(q.alpha == 1_f32 && q.offset == 0_f32, "Full: not settled at 160 ms (#{q.alpha}, #{q.offset})")
+  type_in(bar, "r")
+  expect(!q.window.animating?, "Full: typing started a tween")
+  bar.close
+  run_for(bw, 150.0)
+  expect(!bw.window.animating?, "Full: the loop is not idle")
+  Motion.level = MotionLevel::Reduced
+  bw.open_command_bar
+  bar = bar_of
+  q = bar.popup.as(Popup)
+  expect(q.alpha == 0_f32 && q.offset == 0_f32, "Reduced: fades without moving (#{q.alpha}, #{q.offset})")
+  run_for(bw, 120.0)
+  expect(q.alpha == 1_f32, "Reduced: alpha #{q.alpha} at 120 ms")
+  bar.close
+  run_for(bw, 150.0)
+  expect(!bw.window.animating?, "Reduced: the loop is not idle")
+  Motion.level = MotionLevel::Off
+  bw.open_command_bar
+  bar = bar_of
+  q = bar.popup.as(Popup)
+  expect(q.alpha == 1_f32 && q.offset == 0_f32 && !q.window.animating?, "Off: not settled at once")
+  bar.close
+  run_for(bw, 50.0)
+  expect(!bw.window.animating?, "Off: the loop is not idle")
+  puts "motion: 6 px rise in 160 ms at Full, a fade at Reduced, instant at Off; the loop idles"
+  bw.window.close
+
+  # Every command has a glyph of its own kind: none draws the pencil, and the zoom ones are
+  # a magnifier each.
+  command_table(->(c : Command) { true }).each do |e|
+    g = glyph_of(e.command)
+    expect(!g.nil? && g != AppGlyph::Edit, "#{e.name} has the glyph #{g.inspect}")
+  end
+  expect(glyph_of(Command::ZoomIn) == AppGlyph::ZoomIn && glyph_of(Command::ZoomOut) == AppGlyph::ZoomOut && glyph_of(Command::ZoomReset) == AppGlyph::ZoomReset, "the zoom commands have no magnifiers")
+  expect(glyph_of(Command::ThemeDark) == AppGlyph::Settings && glyph_of(Command::LayoutCompact) == AppGlyph::Settings && glyph_of(Command::MotionOff) == AppGlyph::Settings, "the setting choices have no setting glyph")
+  puts "glyphs: every command has one, none the pencil"
+
+  # A window too short for the question: the bar ends inside it.
+  short = window(640_f32, 330_f32, world)
+  short.open_command_bar
+  bar = bar_of
+  type_in(bar, "quit")
+  NOW[0] = 20_000_i64
+  bar.enter
+  expect(bar.asking != nil, "no question in a short window")
+  fits(bar, short, screen_rect(bar.popup.as(Popup).window.handle).top, "the question in a short window", false)
+  bar.key(VK_ESCAPE, false, false, false, false)
+  fits(bar, short, screen_rect(bar.popup.as(Popup).window.handle).top, "the list in a short window", false)
+  puts "refit: the bar follows its rows and its question and ends inside the window"
+  bar.close
+  short.window.close
+
+  # A narrow window.
+  small = window(480_f32, 600_f32, world)
+  small.open_command_bar
+  bar = bar_of
+  pop = bar.popup.as(Popup)
+  r = screen_rect(pop.window.handle)
+  expect(((r.right - r.left) / pop.window.density - 432_f32).abs <= 1_f32, "the bar is #{(r.right - r.left) / pop.window.density} wide in a 480 window, want 432")
+  puts "narrow: 432 wide in a 480 window"
+  bar.close
+  small.window.close
+  world.close
+  Clock.fake = nil
+  Clock.fake_period = nil
+  HeldKeys.fake = nil
+  puts "command bar ok"
+  0
+end
+
+exit main

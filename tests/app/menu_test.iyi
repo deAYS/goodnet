@@ -1,0 +1,485 @@
+# The main menu, opened by the button at the right of the toolbar. Its rows, top to bottom: Zoom,
+# Theme and Layout (wells of segments: minus, the percent and plus; Follow Windows, Light and Dark;
+# Standard, Compact and Vertical), History, Bookmarks, Downloads, Command bar, Print, the agent
+# access row, Settings and Quit goodnet, 30 px tall (the wells 36) and under 430 units in all,
+# in a popup as wide as its widest row that leaves the focus where it was. The zoom steps the
+# page's zoom (100 % to 110 %); choosing a theme switches the palette and leaves the menu open;
+# choosing a layout rearranges the window and closes the menu. Left and Right move between a
+# row's segments, Enter and Space choose them. A menu on a short work area scrolls to its last row,
+# and the glide of a choice runs and stops. A click outside the open menu on the menu button
+# closes it and the replayed press does not open it again, while the next click does; any other
+# press or a key clears that. Clicking the menu button leaves the address box's focus and text.
+# Prints `menu ok` and exits 0, or the reason and 1.
+
+@[Unsafe("sends window messages and reads window geometry through the Win32 API")]
+module tests/app/menu_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/process::{Process}
+import std/random::{Random}
+import github.com/tuntii/kilim/kilim/win32::*
+import github.com/tuntii/kilim/kilim/event::*
+import github.com/tuntii/kilim/kilim/geom::{Rect}
+import github.com/tuntii/kilim/kilim/widget::{Widget}
+import github.com/tuntii/kilim/kilim/popup::{Popup}
+import github.com/tuntii/kilim/kilim/animation::{Motion, MotionLevel}
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/frame/layout::{LayoutMode}
+import src/frame/main_menu::{MainMenu, MenuRow, menu_width, well_row_h, GLIDE_MS}
+import src/frame/palette::{ThemeChoice}
+import src/web/shim::{view_set_zoom}
+
+@[Link("user32")]
+lib LibMenuTest
+  fun GetFocus : Void*
+  fun GetForegroundWindow : Void*
+  fun GetWindowRect(hwnd : Void*, r : LibWin::RectI*) : Int32
+end
+
+VK_F10_T = 0x79_u64
+
+def fail(why : String) : NoReturn
+  puts "menu FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def lparam(x : Int32, y : Int32) : Int64
+  (x & 0xFFFF).to_i64 | ((y & 0xFFFF).to_i64 << 16)
+end
+
+def now_ms : Int64
+  LibWin.GetTickCount64.unsafe_to_i64
+end
+
+# Steps the loop until cond holds, up to 30 s.
+def pump(bw : BrowserWindow, what : String, &cond : -> Bool) : Nil
+  start = now_ms
+  until cond.call
+    fail("still waiting for #{what} after 30 s") if now_ms - start > 30000
+    bw.window.step
+    sleep(10)
+  end
+end
+
+# A left click on a widget of the owner, through its input path.
+def click(bw : BrowserWindow, w : Widget) : Nil
+  b = w.bounds
+  bw.window.inject MouseDown.new(b.x + b.w / 2, b.y + b.h / 2, MouseButton::Left)
+  bw.window.inject MouseUp.new(b.x + b.w / 2, b.y + b.h / 2, MouseButton::Left)
+end
+
+# A left click on a widget of the popup, as the system delivers it.
+def click_in(p : Popup, w : Widget) : Nil
+  click_rect(p, w.bounds)
+end
+
+# A left click at the centre of a rectangle of the popup (a segment, say), as the system delivers it.
+def click_rect(p : Popup, r : Rect) : Nil
+  d = p.window.density
+  at = lparam(((r.x + r.w / 2) * d).round.to_i, ((r.y + r.h / 2) * d).round.to_i)
+  LibWin.SendMessageW(p.window.handle, WM_LBUTTONDOWN, 1_u64, at)
+  LibWin.SendMessageW(p.window.handle, WM_LBUTTONUP, 0_u64, at)
+end
+
+# A point of the owner's client area (logical units) as a screen pixel.
+def screen_at(bw : BrowserWindow, x : Float32, y : Float32) : LibWin::Point
+  d = bw.window.density
+  spot = LibWin::Point.new
+  spot.x = (x * d).round.to_i
+  spot.y = (y * d).round.to_i
+  LibWin.ClientToScreen(bw.window.handle, pointerof(spot))
+  spot
+end
+
+def screen_of(bw : BrowserWindow, w : Widget) : LibWin::Point
+  b = w.bounds
+  screen_at(bw, b.x + b.w / 2, b.y + b.h / 2)
+end
+
+# The lparam of a mouse message to the owner at a point of its client area.
+def owner_lparam(bw : BrowserWindow, x : Float32, y : Float32) : Int64
+  d = bw.window.density
+  lparam((x * d).round.to_i, (y * d).round.to_i)
+end
+
+# The popup is sent the button-down the system would deliver for a press at a screen point.
+def outside_press(p : Popup, at : LibWin::Point) : Nil
+  inside = LibWin::Point.new
+  inside.x = at.x
+  inside.y = at.y
+  LibWin.ScreenToClient(p.window.handle, pointerof(inside))
+  LibWin.SendMessageW(p.window.handle, WM_LBUTTONDOWN, 1_u64, lparam(inside.x, inside.y))
+end
+
+# The pointer moved over a widget of the popup, as the system delivers it.
+def hover_in(p : Popup, w : Widget) : Nil
+  hover_rect(p, w.bounds)
+end
+
+# The pointer moved to the centre of a rectangle of the popup.
+def hover_rect(p : Popup, r : Rect) : Nil
+  d = p.window.density
+  LibWin.SendMessageW(p.window.handle, WM_MOUSEMOVE, 0_u64, lparam(((r.x + r.w / 2) * d).round.to_i, ((r.y + r.h / 2) * d).round.to_i))
+end
+
+# The popup's height in logical units, from its window.
+def popup_h(p : Popup) : Float32
+  r = LibWin::RectI.new
+  LibMenuTest.GetWindowRect(p.window.handle, pointerof(r))
+  (r.bottom - r.top) / p.window.density
+end
+
+# A key message to the frame. No input is sent.
+def key(bw : BrowserWindow, vk : UInt64, msg : UInt32 = WM_KEYDOWN, lp : Int64 = 1_i64) : Int64
+  LibWin.SendMessageW(bw.window.handle, msg, vk, lp)
+end
+
+def close_current(bw : BrowserWindow) : Nil
+  if c = Popup.current(bw.window)
+    c.close
+  end
+end
+
+def open_menu(bw : BrowserWindow, by_click : Bool = true) : Popup
+  by_click ? click(bw, bw.toolbar.more) : bw.open_menu
+  p = Popup.current(bw.window)
+  fail("the menu button did not open the menu") unless p
+  p.window.step
+  p
+end
+
+def main : Int32
+  # The key messages sent see no modifier held, whatever the user holds meanwhile.
+  HeldKeys.fake = [] of Int32
+  dir = File.join(Dir.tempdir, "goodnet-test-#{Random.rand(1_000_000_000)}")
+  app = GoodnetApp.new(dir, ThemeChoice::Light, -> { false })
+  bw = app.open
+  pump(bw, "the page") { !bw.page.nil? && !bw.placed.nil? }
+  # A page that is not the blank placeholder, so the zoom is the page's.
+  page = bw.page
+  fail("no page") unless page
+  pump(bw, "layout") { bw.toolbar.more.bounds.w > 0 }
+
+  focus = LibMenuTest.GetFocus
+  fg = LibMenuTest.GetForegroundWindow
+  was_focused = bw.address_box.focused
+  p = open_menu(bw, false)
+  expect(p.open?, "the menu is not open")
+  expect(LibMenuTest.GetFocus.address == focus.address, "opening the menu moved the Win32 focus")
+  expect(LibMenuTest.GetForegroundWindow.address == fg.address, "opening the menu moved the foreground window")
+  expect(ENV["KILIM_QUIET"]? != "1" || LibMenuTest.GetForegroundWindow.address != bw.window.handle.address, "a quiet test window became the foreground window")
+  expect(bw.address_box.focused == was_focused, "opening the menu changed the address box's focus")
+  puts "menu open: focus unchanged"
+
+  m = MainMenu.shown
+  fail("no menu shown") unless m
+  labels = m.labels
+  want = ["Zoom", "Theme", "Layout", "History", "Bookmarks", "Downloads", "Command bar", "Full screen", "Print", "Let AI agents use goodnet", "Practice the shortcuts", "Settings", "Quit goodnet"]
+  expect(labels == want, "the rows are #{labels}, want #{want}")
+  expect(m.theme_row.chosen == 1, "the theme shows segment #{m.theme_row.chosen}, want Light (1)")
+  expect(m.layout_row.chosen == 0, "the layout shows segment #{m.layout_row.chosen}, want Standard (0)")
+  expect(!m.theme_row.outlined? && !m.layout_row.outlined?, "the palette outlines a chosen segment without High Contrast")
+  checked = m.rows.select { |r| r.checked }.map { |r| r.label }
+  expect(checked.empty?, "the agent access row has a check mark while agent access is off: #{checked}")
+  m.rows.each { |r| expect(r.bounds.h == 30, "row #{r.label} is #{r.bounds.h} tall, want 30") }
+  expect(m.theme_row.bounds.h == well_row_h && m.layout_row.bounds.h == well_row_h, "the choice rows are not #{well_row_h} tall")
+  ys = m.items.map { |r| r.bounds.y }
+  expect(ys == ys.sorted, "the rows are not in order top to bottom")
+  expect(m.zoom_row.bounds.y < m.theme_row.bounds.y, "the zoom row is not first")
+  expect(m.zoom_row.percent == 100, "the zoom row shows #{m.zoom_row.percent} %")
+  h = popup_h(p)
+  expect(h < 460_f32, "the menu is #{h} units tall, want under 460")
+  r = LibWin::RectI.new
+  LibMenuTest.GetWindowRect(p.window.handle, pointerof(r))
+  w = (r.right - r.left) / p.window.density
+  want_w = menu_width(bw.window.canvas, m.items)
+  expect((w - want_w).abs <= 1, "the menu is #{w} wide, want #{want_w}")
+  # A bound that does not follow the code under test: every row's label, the 28 px gap and the
+  # shortcut fit, and the menu is not wider than 360.
+  need = 0_f32
+  m.rows.each do |row|
+    row_w = bw.window.canvas.measure(row.label).w
+    row_w += 28_f32 + bw.window.canvas.measure(row.shortcut).w unless row.shortcut.empty?
+    need = row_w if row_w > need
+  end
+  expect(w >= need, "the menu is #{w} wide, a row needs #{need}")
+  expect(w <= 360_f32, "the menu is #{w} wide, more than 360")
+  puts "rows: #{labels.join(", ")}; #{h.round} units tall, #{w.round} wide"
+
+  click_rect(p, m.zoom_row.cell(2))
+  expect(p.open?, "the zoom button closed the menu")
+  expect(MainMenu.shown == m, "the open menu is not the one shown")
+  expect(page.zoom == 1.1, "the page zoom is #{page.zoom} after Zoom +, want 1.1")
+  expect(m.zoom_row.percent == 110, "the zoom row shows #{m.zoom_row.percent} % after Zoom +")
+  click_rect(p, m.zoom_row.cell(0))
+  expect(page.zoom == 1.0, "the page zoom is #{page.zoom} after Zoom -, want 1.0")
+  puts "zoom: + gives 1.1, - gives 1.0"
+
+  # The page zoomed by itself (Ctrl+wheel), here through the shim behind the wrapper's
+  # back: the wrapper and the open menu follow, and + steps from there.
+  ph = page.handle
+  fail("no view handle") unless ph
+  zr = m.zoom_row
+  expect(view_set_zoom(ph, 1.25) == 0, "the shim refused zoom 1.25")
+  pump(bw, "the wrapper to follow the page's zoom") { page.zoom == 1.25 }
+  pump(bw, "the menu to show the page's zoom") { zr.percent == 125 }
+  click_rect(p, zr.cell(2))
+  expect(page.zoom == 1.5, "Zoom + after the page zoomed to 125 % gave #{page.zoom}, want 1.5")
+  expect(zr.percent == 150, "the zoom row shows #{zr.percent} % after Zoom +, want 150")
+  expect(view_set_zoom(ph, 1.0) == 0, "the shim refused zoom 1.0")
+  pump(bw, "the wrapper to follow the page back to 100 %") { page.zoom == 1.0 && zr.percent == 100 }
+  puts "zoom: a change made in the page shows in the wrapper and the menu"
+
+  # A theme segment chosen by a click switches the palette and the menu stays open.
+  click_rect(p, m.theme_row.cell(2))
+  expect(p.open?, "choosing Dark closed the menu")
+  expect(MainMenu.shown == m, "choosing Dark lost the menu")
+  expect(app.palette.dark, "choosing Dark did not switch the palette")
+  expect(bw.theme_choice == ThemeChoice::Dark && m.theme_row.chosen == 2, "the theme is #{bw.theme_choice}, the row shows #{m.theme_row.chosen}")
+  click_rect(p, m.theme_row.cell(0))
+  expect(p.open?, "choosing Follow Windows closed the menu")
+  expect(bw.theme_choice == ThemeChoice::System && m.theme_row.chosen == 0, "Follow Windows left the theme #{bw.theme_choice}")
+  click_rect(p, m.theme_row.cell(1))
+  expect(p.open?, "choosing Light closed the menu")
+  expect(!app.palette.dark && bw.theme_choice == ThemeChoice::Light && m.theme_row.chosen == 1, "choosing Light left the theme #{bw.theme_choice}")
+  puts "theme: Dark, Follow Windows and Light by click; the menu stayed open each time"
+
+  # A layout segment chosen by a click rearranges the window and closes the menu.
+  click_rect(p, m.layout_row.cell(1))
+  expect(!p.open?, "choosing Compact left the menu open")
+  expect(MainMenu.shown.nil?, "the closed menu is still kept as shown")
+  expect(bw.layout == LayoutMode::Compact, "choosing Compact left the layout #{bw.layout}")
+  expect(bw.toolbar.parent == bw.title_bar, "choosing Compact did not move the toolbar into the title row")
+  pump(bw, "the compact layout") { bw.toolbar.bounds.y == 0 }
+  p = open_menu(bw)
+  m = MainMenu.shown.as(MainMenu)
+  click_rect(p, m.layout_row.cell(2))
+  expect(!p.open? && bw.layout == LayoutMode::Vertical, "choosing Vertical left the layout #{bw.layout}")
+  p = open_menu(bw)
+  m = MainMenu.shown.as(MainMenu)
+  click_rect(p, m.layout_row.cell(0))
+  expect(!p.open? && bw.layout == LayoutMode::Standard, "choosing Standard left the layout #{bw.layout}")
+  pump(bw, "the standard layout") { bw.toolbar.bounds.y > 0 }
+  puts "layout: Compact, Vertical and Standard by click; the menu closed each time"
+
+  # A half-typed address survives a click on the menu button: the button does not take
+  # the focus, so the box keeps it and its text.
+  bw.window.ui.focus(bw.address_box)
+  bw.address_box.text = "exam"
+  expect(bw.address_box.focused, "the address box could not be focused")
+  p = open_menu(bw)
+  expect(bw.address_box.focused, "clicking the menu button took the focus from the address box")
+  expect(bw.address_box.text == "exam", "clicking the menu button changed the address text to #{bw.address_box.text}")
+  expect(bw.window.ui.focused == bw.address_box, "the focus is on #{bw.window.ui.focused}, not the address box")
+  p.close
+  puts "menu button click: address box keeps focus and text"
+
+  # A real click, as the system sends it to the window: the menu opens during the
+  # button-up and must still be open, holding the mouse, after a few loop steps.
+  more_at = owner_lparam(bw, bw.toolbar.more.bounds.x + bw.toolbar.more.bounds.w / 2, bw.toolbar.more.bounds.y + bw.toolbar.more.bounds.h / 2)
+  LibWin.SendMessageW(bw.window.handle, WM_LBUTTONDOWN, 1_u64, more_at)
+  LibWin.SendMessageW(bw.window.handle, WM_LBUTTONUP, 0_u64, more_at)
+  p = Popup.current(bw.window)
+  fail("a real click on the menu button did not open the menu") unless p
+  3.times { bw.window.step; sleep(10) }
+  expect(p.open?, "the menu closed after a real click on the menu button")
+  expect(LibWin.GetCapture.address == p.window.handle.address, "the menu does not hold the mouse after a real click")
+  p.close
+  puts "menu button real click: the menu stays open"
+
+  # An outside click on the menu button closes the menu; the replayed press must not
+  # open it again, however long it takes. The replay is recorded, then delivered as the
+  # system would, without sleeping.
+  replays = [] of Tuple(Int32, Int32, UInt32)
+  Popup.injector = ->(x : Int32, y : Int32, flag : UInt32) { replays << {x, y, flag}; nil }
+  # Buttons not swapped, the pressed one still held: the replay is a plain left press.
+  Popup.button_state = {false, true}
+  more = screen_of(bw, bw.toolbar.more)
+  p = open_menu(bw)
+  outside_press(p, more)
+  expect(!p.open?, "an outside click on the menu button left the menu open")
+  expect(replays.size == 1 && replays[0][0] == more.x && replays[0][1] == more.y, "the outside click was not replayed at the button: #{replays}")
+  click(bw, bw.toolbar.more)
+  expect(Popup.current(bw.window).nil?, "the replayed press on the menu button opened the menu again")
+  click(bw, bw.toolbar.more)
+  expect(!Popup.current(bw.window).nil?, "the next click on the menu button did not open the menu")
+  puts "outside click on the menu button: closed, not reopened; the next click opens it"
+  close_current(bw)
+
+  # A press in the page area closes the menu and is replayed there; it does not arm the button.
+  replays.clear
+  p = open_menu(bw)
+  hb = bw.host.bounds
+  spot = screen_at(bw, hb.x + hb.w / 2, hb.y + hb.h / 2)
+  outside_press(p, spot)
+  expect(!p.open?, "a press in the page area left the menu open")
+  expect(replays.size == 1 && replays[0][0] == spot.x && replays[0][1] == spot.y && replays[0][2] == MOUSEEVENTF_LEFTDOWN, "the page press was not replayed at its point: #{replays}")
+  click(bw, bw.toolbar.more)
+  expect(!Popup.current(bw.window).nil?, "a press elsewhere armed the menu button")
+  puts "page-area press: menu closed, replay aimed at the point"
+  close_current(bw)
+
+  # Any other press or key clears the guard.
+  replays.clear
+  p = open_menu(bw)
+  outside_press(p, more)
+  ab = bw.address_box.bounds
+  LibWin.SendMessageW(bw.window.handle, WM_LBUTTONDOWN, 1_u64, owner_lparam(bw, ab.x + ab.w / 2, ab.y + ab.h / 2))
+  LibWin.SendMessageW(bw.window.handle, WM_LBUTTONUP, 0_u64, owner_lparam(bw, ab.x + ab.w / 2, ab.y + ab.h / 2))
+  click(bw, bw.toolbar.more)
+  expect(!Popup.current(bw.window).nil?, "a press elsewhere did not clear the guard")
+  close_current(bw)
+  p = open_menu(bw)
+  outside_press(p, more)
+  key(bw, VK_SHIFT.to_u64, lp: 0_i64)
+  click(bw, bw.toolbar.more)
+  expect(!Popup.current(bw.window).nil?, "a key did not clear the guard")
+  close_current(bw)
+  puts "guard: cleared by another press and by a key"
+
+  # The owner losing the foreground to another app closes the menu; focus is unchanged.
+  focus = LibMenuTest.GetFocus
+  fg = LibMenuTest.GetForegroundWindow
+  was_focused = bw.address_box.focused
+  p = open_menu(bw)
+  LibWin.SendMessageW(bw.window.handle, WM_ACTIVATEAPP, 0_u64, 0_i64)
+  expect(!p.open?, "WM_ACTIVATEAPP(0) left the menu open")
+  expect(LibMenuTest.GetFocus.address == focus.address, "WM_ACTIVATEAPP(0) moved the Win32 focus")
+  expect(LibMenuTest.GetForegroundWindow.address == fg.address, "WM_ACTIVATEAPP(0) moved the foreground window")
+  expect(ENV["KILIM_QUIET"]? != "1" || LibMenuTest.GetForegroundWindow.address != bw.window.handle.address, "a quiet test window became the foreground window")
+  expect(bw.address_box.focused == was_focused, "WM_ACTIVATEAPP(0) changed the address box's focus")
+  puts "deactivation: menu closed, focus unchanged"
+
+  # Keyboard: F10 opens the menu with the theme row highlighted, its segment the chosen one. Up,
+  # Down, Home and End move the highlight over the rows and round at the ends; Left and Right
+  # move the focus between a row's segments; Enter and Space choose; the focus never moves.
+  expect(key(bw, VK_F10_T, WM_SYSKEYDOWN, 0_i64) == 0, "F10 was left to the window's default")
+  p = Popup.current(bw.window)
+  fail("F10 did not open the menu") unless p
+  p.window.step
+  m = MainMenu.shown.as(MainMenu)
+  zr = m.zoom_row
+  focus = LibMenuTest.GetFocus
+  expect(p.highlighted == m.theme_row, "F10 opened the menu with #{p.highlighted} highlighted, want the theme row, the first row that is not the zoom row")
+  key(bw, VK_HOME)
+  expect(p.highlighted == zr, "Home did not highlight the zoom row")
+  key(bw, VK_DOWN)
+  expect(p.highlighted == m.theme_row, "Down did not move to the theme row")
+  key(bw, VK_DOWN)
+  expect(p.highlighted == m.layout_row, "Down did not move to the layout row")
+  key(bw, VK_DOWN)
+  expect(p.highlighted == m.row("History"), "Down did not move to History")
+  key(bw, VK_END)
+  expect(p.highlighted == m.row("Quit goodnet"), "End did not highlight Quit goodnet")
+  key(bw, VK_HOME)
+  expect(p.highlighted == zr, "Home did not highlight the zoom row")
+  key(bw, VK_UP)
+  expect(p.highlighted == m.row("Quit goodnet"), "Up from the first row did not go round to Quit goodnet")
+  key(bw, VK_HOME)
+  key(bw, VK_DOWN)
+  expect(p.highlighted == m.theme_row, "the second Down did not reach the theme row")
+  # Light is chosen: Right then Enter takes Dark, the menu stays open.
+  key(bw, VK_RIGHT)
+  key(bw, VK_RETURN)
+  expect(p.open?, "Enter on a theme segment closed the menu")
+  expect(app.palette.dark && bw.theme_choice == ThemeChoice::Dark, "Enter on the Dark segment did not choose Dark")
+  # Left twice reaches Follow Windows, Space chooses it; Right takes Light back.
+  key(bw, VK_LEFT)
+  key(bw, VK_LEFT)
+  key(bw, VK_SPACE)
+  expect(p.open? && bw.theme_choice == ThemeChoice::System, "Space on Follow Windows did not choose it (#{bw.theme_choice})")
+  key(bw, VK_RIGHT)
+  key(bw, VK_RETURN)
+  expect(p.open? && bw.theme_choice == ThemeChoice::Light && !app.palette.dark, "Enter on Light did not choose Light (#{bw.theme_choice})")
+  expect(LibMenuTest.GetFocus.address == focus.address, "moving the highlight or the segments moved the Win32 focus")
+  # The layout row: Left and Right stay on the segments; Enter on Compact closes the menu.
+  key(bw, VK_DOWN)
+  expect(p.highlighted == m.layout_row, "Down from the theme row did not reach the layout row")
+  key(bw, VK_RIGHT)
+  key(bw, VK_RETURN)
+  expect(!p.open?, "Enter on the Compact segment left the menu open")
+  expect(bw.layout == LayoutMode::Compact, "Enter on Compact left the layout #{bw.layout}")
+  pump(bw, "the compact layout after the keys") { bw.toolbar.bounds.y == 0 }
+  puts "keyboard: F10 highlights the theme row; the keys move the highlight and the segments; Enter and Space choose"
+
+  # Opened with the mouse, nothing is highlighted until a key is pressed; the zoom row's
+  # minus is first, Enter zooms out, Right and Space zoom in.
+  p = open_menu(bw)
+  m = MainMenu.shown.as(MainMenu)
+  zr = m.zoom_row
+  expect(p.highlighted.nil?, "the menu opened by a click highlights #{p.highlighted}")
+  key(bw, VK_DOWN)
+  expect(p.highlighted == zr, "Down in a menu opened by a click did not highlight the zoom row")
+  key(bw, VK_RETURN)
+  expect(page.zoom == 0.9, "Enter on Zoom - gave zoom #{page.zoom}, want 0.9")
+  key(bw, VK_RIGHT)
+  key(bw, VK_SPACE)
+  expect(page.zoom == 1.0, "Space on Zoom + gave zoom #{page.zoom}, want 1.0")
+  expect(p.open?, "the zoom keys closed the menu")
+  close_current(bw)
+  puts "keyboard: a menu opened by a click highlights nothing until Down"
+
+  # A short work area below the menu button: the menu is cut to it and scrolls to the row
+  # the keys reach. The work area is the owner's window's top to 160 units under the button.
+  tb = bw.toolbar.more.bounds
+  top_left = screen_at(bw, 0_f32, 0_f32)
+  below = screen_at(bw, 0_f32, tb.y + tb.h + 160_f32)
+  Popup.work_area = {top_left.x - 2000, top_left.y, top_left.x + 4000, below.y}
+  p = open_menu(bw)
+  m = MainMenu.shown.as(MainMenu)
+  expect(popup_h(p) <= 170_f32, "the menu is #{popup_h(p)} units tall on a work area 160 below the button")
+  key(bw, VK_END)
+  expect(p.highlighted == m.row("Quit goodnet"), "End did not highlight Quit goodnet on the short work area")
+  q = m.row("Quit goodnet").as(MenuRow).bounds
+  expect(m.zoom_row.bounds.y < 0_f32, "the menu did not scroll: the zoom row is at #{m.zoom_row.bounds.y}")
+  expect(q.y + q.h <= popup_h(p) - 1_f32, "Quit goodnet is cut: it ends at #{q.y + q.h}, the menu is #{popup_h(p)}")
+  key(bw, VK_HOME)
+  expect(m.zoom_row.bounds.y >= 1_f32, "Home did not scroll back to the zoom row (#{m.zoom_row.bounds.y})")
+  close_current(bw)
+  Popup.work_area = nil
+  puts "short work area: the menu scrolls to its last row and back"
+
+  # A choice's fill glides to the new segment on the popup window, for at most GLIDE_MS, and then
+  # the window stops animating: no frames are asked for once the glide is over. Reduced motion
+  # moves it at once.
+  expect(GLIDE_MS <= 200_f32, "the glide takes #{GLIDE_MS} ms, want at most 200")
+  before = Motion.level
+  Motion.level = MotionLevel::Full
+  p = open_menu(bw)
+  m = MainMenu.shown.as(MainMenu)
+  click_rect(p, m.theme_row.cell(2))
+  expect(p.open?, "choosing Dark closed the menu")
+  expect(m.theme_row.gliding?, "the fill did not glide to Dark at Full motion")
+  pump(bw, "the glide to end") { !m.theme_row.gliding? }
+  expect(!p.window.animating?, "the popup window still animates after the glide")
+  Motion.level = MotionLevel::Reduced
+  click_rect(p, m.theme_row.cell(1))
+  expect(!m.theme_row.gliding?, "the fill glided at Reduced motion")
+  expect(!p.window.animating?, "the popup window animates after a Reduced change")
+  Motion.level = before
+  close_current(bw)
+  puts "glide: runs at Full and stops; Reduced moves it at once"
+
+  LibWin.PostMessageW(bw.window.handle, WM_CLOSE, 0_u64, 0_i64)
+  app.run
+  tries = 0
+  while Dir.exists?(dir) && tries < 40
+    Process.run("cmd.exe", ["/c", "rd", "/s", "/q", dir])
+    sleep(250) if Dir.exists?(dir)
+    tries += 1
+  end
+  puts "temp folder left behind: #{dir}" if Dir.exists?(dir)
+  Popup.injector = nil
+  Popup.button_state = nil
+  puts "menu ok"
+  0
+end
+
+exit main

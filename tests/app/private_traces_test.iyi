@@ -1,0 +1,187 @@
+# What a private window leaves in Windows, in windows without a page engine:
+# - what its address box, its new tab's search box and a popup of it (a card, a menu) copy
+#   carries the formats that keep a text out of the clipboard history and the cloud clipboard;
+#   a normal window's copies are the text alone; so it is with Copy link on its downloads page,
+#   whichever window of the app is the oldest;
+# - its save, open, picture and folder dialogs tell Windows not to put the choice in Recent files;
+#   a normal window's do not.
+# The clipboard of the user is never touched (WinClipboard.sink takes what would go there) and
+# no dialog is shown (quiet mode). Prints `private_traces ok` and exits 0, or the reason and 1.
+
+module tests/app/private_traces_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import github.com/tuntii/kilim/kilim/animation::{Motion, MotionLevel}
+import github.com/tuntii/kilim/kilim/event::*
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import github.com/tuntii/kilim/kilim/textbox::{Textbox}
+import github.com/tuntii/kilim/kilim/win_window::{WinClipboard, PRIVATE_CLIP_FORMATS}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/app/file_picker::{FilePicker, OFN_DONTADDTORECENT, FOS_PICKFOLDERS, FOS_DONTADDTORECENT}
+import src/content/bridge::{Bridge}
+import src/downloads/download_list::{DlState, ShimRow}
+import src/frame/app_menu::{AppMenu}
+import src/frame/palette::{ThemeChoice}
+import src/tabs/tab_events::{WindowKind}
+import tests/support/private_rig::{Rig}
+import tests/support/session_rig::{temp_folder}
+
+NORMAL_LINK = "https://site.test/normal.bin"
+PRIVATE_LINK = "https://site.test/private.bin"
+FLAG_PRIVATE = 1
+
+def fail(why : String) : NoReturn
+  puts "private_traces FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+# What was put on the clipboard: each format's name with its units, "" for the text.
+class Copies
+  @@items = [] of Tuple(String, Array(UInt16))
+
+  def self.take(items : Array(Tuple(String, Array(UInt16)))) : Nil
+    @@items = items
+  end
+
+  def self.items : Array(Tuple(String, Array(UInt16)))
+    @@items
+  end
+
+  def self.clear : Nil
+    @@items = [] of Tuple(String, Array(UInt16))
+  end
+end
+
+def open(kind : WindowKind) : BrowserWindow
+  level = Motion.level
+  Motion.level = MotionLevel::Off
+  bw = BrowserWindow.new(nil, kind)
+  bw.on_app_menu { AppMenu.open(bw) }
+  bw.show(false)
+  bw.window.inject Resize.new(804_f32, 600_f32)
+  bw.window.step
+  Motion.level = level
+  bw
+end
+
+# The last copy is `units` long (its end mark counted), with the marks or without any.
+def check_copy(units : Int32, marked : Bool, what : String) : Nil
+  items = Copies.items
+  names = items.map { |i| i[0] }
+  want = marked ? PRIVATE_CLIP_FORMATS + [""] : [""]
+  expect(names == want, "#{what} put #{names} on the clipboard")
+  expect(items.last[1].size == units, "#{what} put a text of #{items.last[1].size} units on the clipboard, want #{units}")
+  if marked
+    expect(items.first(PRIVATE_CLIP_FORMATS.size).all? { |i| i[1] == [0_u16, 0_u16] }, "#{what} has a mark that is not a DWORD of 0")
+  end
+  Copies.clear
+end
+
+# Ctrl+C in the box with all of its text selected.
+def copy_from(bw : BrowserWindow, box : Textbox, text : String) : Nil
+  bw.window.ui.focus(box)
+  box.text = text
+  box.select_all
+  bw.window.inject KeyDown.new(Key::C, Mods.new(primary: true))
+end
+
+def check_copies(kind : WindowKind) : Nil
+  marked = kind.private?
+  who = marked ? "a private window's" : "a normal window's"
+  bw = open(kind)
+  copy_from(bw, bw.address_box, "abc")
+  check_copy(4, marked, "#{who} address box")
+  # A new tab shows the page with the search box.
+  bw.new_tab
+  bw.window.step
+  copy_from(bw, bw.new_tab_page.search, "abcde")
+  check_copy(6, marked, "#{who} search box")
+  bw.open_app_menu(false)
+  m = AppMenu.shown
+  fail("the app menu did not open") unless m
+  p = m.popup
+  fail("the app menu has no popup") unless p
+  expect(p.window.ui.clipboard.set("ab"), "a popup could not copy")
+  check_copy(3, marked, "#{who} popup")
+  p.close
+  bw.window.close
+end
+
+def check_dialogs(app : GoodnetApp, kind : WindowKind) : Nil
+  marked = kind.private?
+  who = marked ? "a private window's" : "a normal window's"
+  bw = open(kind)
+  answers = [] of String?
+  answer = ->(path : String?) { answers << path; nil }
+  app.save_chooser.call(bw, "secret.bin", answer)
+  expect((FilePicker.quiet_flags & OFN_DONTADDTORECENT != 0_u32) == marked, "#{who} save dialog has the flags #{FilePicker.quiet_flags}")
+  app.file_chooser.call(bw, answer)
+  expect((FilePicker.quiet_flags & OFN_DONTADDTORECENT != 0_u32) == marked, "#{who} open dialog has the flags #{FilePicker.quiet_flags}")
+  app.picture_chooser.call(bw, answer)
+  expect((FilePicker.quiet_flags & OFN_DONTADDTORECENT != 0_u32) == marked, "#{who} picture dialog has the flags #{FilePicker.quiet_flags}")
+  app.folder_chooser.call(bw, answer)
+  expect(FilePicker.quiet_flags & FOS_PICKFOLDERS != 0_u32 && (FilePicker.quiet_flags & FOS_DONTADDTORECENT != 0_u32) == marked, "#{who} folder dialog has the options #{FilePicker.quiet_flags}")
+  expect(answers.size == 4 && answers.all? { |a| a.nil? }, "a dialog of quiet mode answered #{answers}")
+  bw.window.close
+end
+
+# Copy link in the downloads page of a window of the kind, as the page's message.
+def copy_link(app : GoodnetApp, kind : WindowKind, what : String) : Nil
+  url = kind.private? ? PRIVATE_LINK : NORMAL_LINK
+  d = app.downloads.rows.find { |x| x.url == url }
+  fail("the download of #{url} is not listed") if d.nil?
+  bridge = Bridge.standard(-> { 0_i64 }, -> { kind.private? })
+  reply = bridge.receive(true, "goodnet://downloads/\ntoken\n{\"type\":\"downloads.act\",\"id\":1,\"token\":\"token\",\"row\":#{d.id},\"action\":\"copy_link\"}")
+  expect(reply.includes?("\"ok\":true"), "#{what}: Copy link was answered #{reply}")
+  check_copy(url.size + 1, kind.private?, "#{what}: Copy link")
+end
+
+def check_links(app : GoodnetApp, dir : String) : Nil
+  first = app.open
+  app.open(nil, WindowKind::Private)
+  app.open
+  app.downloads.without_store
+  [{1, 0, NORMAL_LINK}, {2, FLAG_PRIVATE, PRIVATE_LINK}].each do |r|
+    app.downloads.apply(r[0], ShimRow.new(1000_i64, 2000_i64, 10_i64, 10_i64, DlState::Complete, r[1], r[2], "", File.join(dir, "file#{r[0]}.bin"), "application/octet-stream"))
+  end
+  copy_link(app, WindowKind::Normal, "a normal window first")
+  copy_link(app, WindowKind::Private, "a normal window first")
+  first.window.close
+  expect(app.live[0].private?, "the private window is not the oldest")
+  copy_link(app, WindowKind::Normal, "a private window first")
+  copy_link(app, WindowKind::Private, "a private window first")
+  app.private_windows.each { |w| w.window.close }
+  expect(!app.download_actions.copy_link.call(PRIVATE_LINK, true) && Copies.items.empty?, "a private link was copied with no private window open")
+  app.live.each { |w| w.window.close }
+end
+
+def main : Int32
+  HeldKeys.fake = [] of Int32
+  WinClipboard.sink = ->(items : Array(Tuple(String, Array(UInt16)))) { Copies.take(items); nil }
+  check_copies(WindowKind::Private)
+  check_copies(WindowKind::Normal)
+  puts "copies: a private window's are marked in its boxes and popups, a normal window's are not"
+
+  dir = temp_folder("private-traces")
+  Dir.mkdir_p(File.join(dir, "downloads"))
+  app = GoodnetApp.new(File.join(dir, "data"), ThemeChoice::Light, -> { false }, agent_root: File.join(dir, "agents"), private_root: File.join(dir, "temp"), state_path: File.join(dir, "state.json"), downloads_folder: File.join(dir, "downloads"))
+  check_dialogs(app, WindowKind::Private)
+  check_dialogs(app, WindowKind::Normal)
+  puts "dialogs: a private window's keep the file out of Recent files, a normal window's do not"
+  check_links(app, dir)
+  puts "links: the downloads page's Copy link copies through a window of its kind"
+
+  WinClipboard.sink = nil
+  HeldKeys.fake = nil
+  Rig.remove(dir)
+  puts "private_traces ok"
+  0
+end
+
+exit main

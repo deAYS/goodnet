@@ -1,0 +1,370 @@
+# The Windows "open file" dialog for one HTML file, the "save as" dialog for one download, or the
+# dialog that chooses a folder, shown from a thread of its own so the
+# window's message loop keeps running while it is open (the frame keeps painting; the dialog is
+# modal to the window, which Windows disables meanwhile). The thread is a plain Windows thread
+# that touches nothing of iyi's: no object, no allocation. Everything it uses is memory the
+# caller made before it asked: the thread's desk (DialogThread), and for each dialog one block
+# (the owner, the filter, the title and room for the answer), which stays until the answer is
+# read. The caller polls `done?`. In quiet mode (tests) no dialog is ever shown.
+#
+# The thread stays for the next dialog and is never ended: its CoUninitialize takes the shell's
+# DLLs out of memory while the shell's own threads, still loading icons, may read in them, and
+# then the process dies of a memory fault. Windows ends the thread with the process.
+
+@[Unsafe("a Windows thread, the file dialogs (comdlg32, and the shim's folder dialog) and a block of memory shared with the thread")]
+module src/app/file_picker
+
+import github.com/tuntii/kilim/kilim/win32::{wide, from_wide, release, PM_REMOVE, QS_ALLINPUT, MWMO_INPUTAVAILABLE, INFINITE}
+import github.com/tuntii/kilim/kilim/win_window::{WinWindow, quiet_mode?}
+
+@[Link("kernel32")]
+lib LibPicker
+  fun CreateThread(attributes : Void*, stack : UInt64, start : Void*, parameter : Void*, flags : Int32, id : Int32*) : Void*
+  fun CloseHandle(handle : Void*) : Int32
+  fun CreateEventW(attributes : Void*, manual : Int32, set : Int32, name : UInt16*) : Void*
+  fun SetEvent(event : Void*) : Int32
+end
+
+@[Link("ole32")]
+lib LibPickerOle
+  fun CoInitializeEx(reserved : Void*, flags : UInt32) : Int32
+  fun CoCreateInstance(clsid : Void*, outer : Void*, ctx : UInt32, iid : Void*, out : Void**) : Int32
+end
+
+@[Link("comdlg32")]
+lib LibPickerDialog
+  struct OpenFileName
+    size : UInt32
+    owner : Void*
+    instance : Void*
+    filter : UInt16*
+    custom_filter : UInt16*
+    custom_max : UInt32
+    filter_index : UInt32
+    file : UInt16*
+    file_max : UInt32
+    file_title : UInt16*
+    file_title_max : UInt32
+    initial_dir : UInt16*
+    title : UInt16*
+    flags : UInt32
+    file_offset : UInt16
+    file_extension : UInt16
+    default_ext : UInt16*
+    custom_data : Int64
+    hook : Void*
+    template : UInt16*
+    reserved : Void*
+    reserved_dword : UInt32
+    flags_ex : UInt32
+  end
+
+  fun GetOpenFileNameW(info : OpenFileName*) : Int32
+  fun GetSaveFileNameW(info : OpenFileName*) : Int32
+end
+
+# The folder dialog is a COM object, so the shim shows it; the call returns when it is closed.
+@[Link("wvshim")]
+lib LibPickerFolder
+  fun wv_pick_folder(owner : Void*, title : UInt16*, start : UInt16*, options : UInt32, out : UInt16*, capacity : Int32) : Int32
+end
+
+OFFSET_OWNER = 8
+OFFSET_KIND = 16
+# Not 0: the owner is a private window.
+OFFSET_PRIVATE = 24
+OFFSET_FILE = 64
+FILE_UNITS = 1024
+OFFSET_FILTER = 2112
+FILTER_UNITS = 128
+OFFSET_TITLE = 2368
+TITLE_UNITS = 64
+OFFSET_DIR = 2560
+DIR_UNITS = 520
+BLOCK_BYTES = 3600
+# What the thread shows: the open dialog (0, the block is zeroed), the save dialog or the folder dialog.
+KIND_SAVE = 1_u64
+KIND_FOLDER = 2_u64
+KIND_TRIAL = 3_u64
+OFN_OVERWRITEPROMPT = 0x2_u32
+OFN_HIDEREADONLY = 0x4_u32
+OFN_NOCHANGEDIR = 0x8_u32
+OFN_PATHMUSTEXIST = 0x800_u32
+OFN_FILEMUSTEXIST = 0x1000_u32
+OFN_EXPLORER = 0x80000_u32
+# The file chosen does not go to the Recent files of Windows.
+pub OFN_DONTADDTORECENT = 0x2000000_u32
+# The options of the folder dialog: a folder that is there and has a path of its own. The last one keeps the choice out
+# of the recent places.
+FOS_NOCHANGEDIR = 0x8_u32
+pub FOS_PICKFOLDERS = 0x20_u32
+pub FOS_FORCEFILESYSTEM = 0x40_u32
+pub FOS_PATHMUSTEXIST = 0x800_u32
+pub FOS_DONTADDTORECENT = 0x2000000_u32
+# The dialog's own thread is a single-threaded COM apartment, as the shell's dialogs want.
+COINIT_APARTMENTTHREADED = 2_u32
+COINIT_DISABLE_OLE1DDE = 4_u32
+
+# A desk, the memory a dialog thread shares with the program: the block of the dialog it is asked to
+# show (0 while the thread is free), then the event that wakes it.
+DESK_EVENT = 8
+DESK_BYTES = 16
+
+# A thread that shows dialogs, one after the other. Another one is made only while each of them has
+# a dialog open.
+class DialogThread
+  @@all = [] of DialogThread
+
+  @desk : Pointer(UInt8)
+  # Keeps the block the thread works on from being freed.
+  @block : Pointer(UInt8)
+
+  def initialize(@desk : Pointer(UInt8), @block : Pointer(UInt8))
+  end
+
+  # Hands the block to a free thread, or to a new one; false when none can be made.
+  def self.show(block : Pointer(UInt8)) : Bool
+    if free = @@all.find { |t| t.free? }
+      free.give(block)
+      return true
+    end
+    made = DialogThread.make(block)
+    return false unless made
+    @@all << made
+    true
+  end
+
+  def self.make(block : Pointer(UInt8)) : DialogThread?
+    none = Pointer(Void).new(0_u64)
+    event = LibPicker.CreateEventW(none, 0, 0, Pointer(UInt16).new(0_u64))
+    return nil if event.address == 0_u64
+    desk = Pointer(UInt8).malloc(DESK_BYTES.to_u64)
+    desk.as(UInt64*).value = block.address
+    (desk + DESK_EVENT).as(UInt64*).value = event.address
+    # The thread starts at the proc's code address; the proc captures nothing.
+    entry = ->(argument : UInt64) { DialogThread.live(argument) }
+    id = 0
+    thread = LibPicker.CreateThread(none, 0_u64, Pointer(Void).new(Pointer(UInt64).new(pointerof(entry).address).value),
+      Pointer(Void).new(desk.address), 0, pointerof(id))
+    if thread.address == 0_u64
+      LibPicker.CloseHandle(event)
+      return nil
+    end
+    LibPicker.CloseHandle(thread)
+    DialogThread.new(desk, block)
+  end
+
+  def free? : Bool
+    IyiAtomic.load(@desk.as(UInt64*), :acquire, false) == 0_u64
+  end
+
+  def give(block : Pointer(UInt8)) : Nil
+    @block = block
+    IyiAtomic.store(@desk.as(UInt64*), block.address, :release, false)
+    LibPicker.SetEvent(Pointer(Void).new((@desk + DESK_EVENT).as(UInt64*).value))
+    nil
+  end
+
+  # The thread's whole life: touches no iyi object and allocates nothing. While it waits it answers the
+  # messages of the windows COM and the shell have on it, or whoever sends to them would hang.
+  def self.live(argument : UInt64) : Nil
+    desk = Pointer(UInt8).new(argument)
+    LibPickerOle.CoInitializeEx(Pointer(Void).new(0_u64), COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+    msg = LibWin::Msg.new
+    while true
+      asked = IyiAtomic.load(desk.as(UInt64*), :acquire, false)
+      if asked != 0_u64
+        block = Pointer(UInt8).new(asked)
+        ok = FilePicker.work(block)
+        IyiAtomic.store(desk.as(UInt64*), 0_u64, :release, false)
+        # The answer is written last and with release order: the file's text is in the block, and the
+        # thread is free for the next dialog, by the time the caller sees the word.
+        IyiAtomic.store(block.as(UInt64*), ok ? 1_u64 : 2_u64, :release, false)
+      end
+      LibWin.MsgWaitForMultipleObjectsEx(1_u32, (desk + DESK_EVENT).as(Void*), INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+      while LibWin.PeekMessageW(pointerof(msg), Pointer(Void).new(0_u64), 0_u32, 0_u32, PM_REMOVE) != 0
+        LibWin.DispatchMessageW(pointerof(msg))
+      end
+    end
+  end
+end
+
+pub class FilePicker
+  @block : Pointer(UInt8)
+  # The flags of the last dialog quiet mode did not show, for tests.
+  @@quiet_flags : UInt32 = 0_u32
+
+  def initialize(@block : Pointer(UInt8))
+  end
+
+  pub def self.quiet_flags : UInt32
+    @@quiet_flags
+  end
+
+  {% if flag?(:goodnet_test) %}
+    # A job for the dialog thread that shows nothing: it loads the DLL of the shell that leaves with a thread's
+    # CoUninitialize, makes a window on the thread that is never shown, and ends once let_go is called.
+    pub def self.trial : FilePicker?
+      block = FilePicker.empty
+      (block + OFFSET_KIND).as(UInt64*).value = KIND_TRIAL
+      # CLSID_TaskbarList, which ExplorerFrame.dll makes, and IID_IUnknown.
+      ids = [0x11d0fd6d56fdf344_u64, 0x90a0c99760008a95_u64, 0_u64, 0x46000000000000c0_u64]
+      ids.each_with_index { |n, i| (block + OFFSET_FILTER + 8 * i).as(UInt64*).value = n }
+      put(block + OFFSET_TITLE, wide("Static"), TITLE_UNITS - 1)
+      DialogThread.show(block) ? FilePicker.new(block) : nil
+    end
+
+    pub def let_go : Nil
+      IyiAtomic.store((@block + OFFSET_PRIVATE).as(UInt64*), 1_u64, :release, false)
+      nil
+    end
+
+    # The window the job made, 0 before that; its thread is the one that ran the job.
+    pub def trial_window : UInt64
+      IyiAtomic.load((@block + OFFSET_FILE).as(UInt64*), :acquire, false)
+    end
+
+    def self.work_trial(block : Pointer(UInt8)) : Bool
+      null = Pointer(Void).new(0_u64)
+      made = null
+      hr = LibPickerOle.CoCreateInstance((block + OFFSET_FILTER).as(Void*), null, 1_u32, (block + OFFSET_FILTER + 16).as(Void*), pointerof(made))
+      return false if hr < 0
+      release(made)
+      message_only = Pointer(Void).new(0xFFFFFFFFFFFFFFFD_u64)
+      hwnd = LibWin.CreateWindowExW(0_u32, (block + OFFSET_TITLE).as(UInt16*), (block + OFFSET_DIR).as(UInt16*), 0_u32, 0, 0, 0, 0, message_only, null, null, null)
+      IyiAtomic.store((block + OFFSET_FILE).as(UInt64*), hwnd.address, :release, false)
+      while IyiAtomic.load((block + OFFSET_PRIVATE).as(UInt64*), :acquire, false) == 0_u64
+        LibWin.MsgWaitForMultipleObjectsEx(0_u32, null, 2_u32, 0_u32, 0_u32)
+      end
+      hwnd.address != 0_u64
+    end
+  {% end %}
+
+  # Shows the dialog over a window; nil when none can be shown (quiet mode, or no thread).
+  pub def self.start(owner : WinWindow) : FilePicker?
+    block = FilePicker.blank(owner)
+    put(block + OFFSET_FILTER, wide("HTML bookmarks (*.html;*.htm)\0*.html;*.htm\0All files\0*.*\0"), FILTER_UNITS - 2)
+    put(block + OFFSET_TITLE, wide("Import bookmarks"), TITLE_UNITS - 1)
+    FilePicker.launch(block)
+  end
+
+  # The open dialog for the new tab's picture, over a window: only png and jpg files are offered. nil when
+  # none can be shown.
+  pub def self.start_picture(owner : WinWindow) : FilePicker?
+    block = FilePicker.blank(owner)
+    put(block + OFFSET_FILTER, wide("Pictures (*.png;*.jpg;*.jpeg)\0*.png;*.jpg;*.jpeg\0"), FILTER_UNITS - 2)
+    put(block + OFFSET_TITLE, wide("Choose picture"), TITLE_UNITS - 1)
+    FilePicker.launch(block)
+  end
+
+  # The "save as" dialog for a download (or, with another title, for another file), over a window: name is the file's name the dialog starts
+  # with and folder is where it opens (empty for the dialog's own choice). The dialog asks before it
+  # replaces a file. nil when none can be shown.
+  pub def self.start_save(owner : WinWindow, name : String, folder : String, title : String = "Save download") : FilePicker?
+    block = FilePicker.blank(owner)
+    (block + OFFSET_KIND).as(UInt64*).value = KIND_SAVE
+    put(block + OFFSET_FILTER, wide("All files\0*.*\0"), FILTER_UNITS - 2)
+    put(block + OFFSET_TITLE, wide(title), TITLE_UNITS - 1)
+    put(block + OFFSET_FILE, wide(name), FILE_UNITS - 1)
+    put(block + OFFSET_DIR, wide(folder), DIR_UNITS - 1)
+    FilePicker.launch(block)
+  end
+
+  # The dialog that chooses the folder downloads go to, over a window. It opens in folder. nil when none can be shown.
+  pub def self.start_folder(owner : WinWindow, folder : String) : FilePicker?
+    block = FilePicker.blank(owner)
+    (block + OFFSET_KIND).as(UInt64*).value = KIND_FOLDER
+    put(block + OFFSET_TITLE, wide("Choose download folder"), TITLE_UNITS - 1)
+    put(block + OFFSET_DIR, wide(folder), DIR_UNITS - 1)
+    FilePicker.launch(block)
+  end
+
+  # A block of memory the thread reads, zeroed, with the owner window in it and whether it is private.
+  def self.blank(owner : WinWindow) : Pointer(UInt8)
+    block = FilePicker.empty
+    (block + OFFSET_OWNER).as(UInt64*).value = owner.handle.address
+    (block + OFFSET_PRIVATE).as(UInt64*).value = 1_u64 if owner.private_texts?
+    block
+  end
+
+  def self.empty : Pointer(UInt8)
+    block = Pointer(UInt8).malloc(BLOCK_BYTES.to_u64)
+    i = 0
+    while i < BLOCK_BYTES
+      block[i] = 0_u8
+      i += 1
+    end
+    block
+  end
+
+  # The flags of the dialog a block asks for; touches no iyi object.
+  def self.flags_of(block : Pointer(UInt8)) : UInt32
+    if (block + OFFSET_KIND).as(UInt64*).value == KIND_FOLDER
+      options = FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR
+      options |= FOS_DONTADDTORECENT if (block + OFFSET_PRIVATE).as(UInt64*).value != 0_u64
+      return options
+    end
+    flags = OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR
+    saving = (block + OFFSET_KIND).as(UInt64*).value == KIND_SAVE
+    flags |= saving ? OFN_OVERWRITEPROMPT : OFN_FILEMUSTEXIST
+    flags |= OFN_DONTADDTORECENT if (block + OFFSET_PRIVATE).as(UInt64*).value != 0_u64
+    flags
+  end
+
+  # Has a dialog thread show the block's dialog; nil when there is no thread, and in quiet mode.
+  def self.launch(block : Pointer(UInt8)) : FilePicker?
+    if quiet_mode?
+      @@quiet_flags = FilePicker.flags_of(block)
+      return nil
+    end
+    DialogThread.show(block) ? FilePicker.new(block) : nil
+  end
+
+  def self.put(to : Pointer(UInt8), w : Array(UInt16), room : Int32) : Nil
+    p = to.as(UInt16*)
+    w.each_with_index do |u, k|
+      break if k >= room
+      p[k] = u
+    end
+    nil
+  end
+
+  # Shows the block's dialog on the calling dialog thread until it is closed; whether it gave a file. Touches no
+  # iyi object and allocates nothing.
+  def self.work(block : Pointer(UInt8)) : Bool
+    {% if flag?(:goodnet_test) %}
+      return FilePicker.work_trial(block) if (block + OFFSET_KIND).as(UInt64*).value == KIND_TRIAL
+    {% end %}
+    return FilePicker.work_folder(block) if (block + OFFSET_KIND).as(UInt64*).value == KIND_FOLDER
+    info = LibPickerDialog::OpenFileName.new
+    info.size = sizeof(LibPickerDialog::OpenFileName).to_u32
+    info.owner = Pointer(Void).new((block + OFFSET_OWNER).as(UInt64*).value)
+    info.filter = (block + OFFSET_FILTER).as(UInt16*)
+    info.filter_index = 1_u32
+    info.file = (block + OFFSET_FILE).as(UInt16*)
+    info.file_max = FILE_UNITS.to_u32
+    info.title = (block + OFFSET_TITLE).as(UInt16*)
+    saving = (block + OFFSET_KIND).as(UInt64*).value == KIND_SAVE
+    info.flags = FilePicker.flags_of(block)
+    info.initial_dir = (block + OFFSET_DIR).as(UInt16*) if saving && (block + OFFSET_DIR).as(UInt16*).value != 0_u16
+    ok = saving ? LibPickerDialog.GetSaveFileNameW(pointerof(info)) : LibPickerDialog.GetOpenFileNameW(pointerof(info))
+    ok != 0
+  end
+
+  # The same for the folder dialog, whose answer goes where a file's does.
+  def self.work_folder(block : Pointer(UInt8)) : Bool
+    LibPickerFolder.wv_pick_folder(Pointer(Void).new((block + OFFSET_OWNER).as(UInt64*).value), (block + OFFSET_TITLE).as(UInt16*),
+      (block + OFFSET_DIR).as(UInt16*), FilePicker.flags_of(block), (block + OFFSET_FILE).as(UInt16*), FILE_UNITS) > 0
+  end
+
+  # The dialog is closed, with a file or without.
+  pub def done? : Bool
+    IyiAtomic.load(@block.as(UInt64*), :acquire, false) != 0_u64
+  end
+
+  # The file or folder chosen, once the dialog is closed; nil for a cancel.
+  pub def path : String?
+    return nil unless IyiAtomic.load(@block.as(UInt64*), :acquire, false) == 1_u64
+    from_wide((@block + OFFSET_FILE).as(UInt16*))
+  end
+end

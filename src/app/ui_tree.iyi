@@ -1,0 +1,601 @@
+# What a screen reader hears of a window's frame: its tabs, buttons, boxes, the new tab's page and the card or menu that is
+# up, each with a name, a kind and a state. The shim (native/wvshim/uia.cpp) hands it to Windows' UI Automation and asks for it
+# only when something listens; nothing here runs before. What is drawn for the eye only has no node. The names in a card
+# or menu are the words drawn there, so they are the ones a seeing user reads; a panel that draws its rows itself has them told
+# by the app. A page speaks for itself (the engine's window).
+# A card or menu is a window of its own, which the keyboard never goes to: it stands in the tree of the window it belongs to,
+# and answers for its part as well, for a pointer or a finger that is moved over it.
+@[Unsafe("binds the wvshim UI Automation calls")]
+module src/app/ui_tree
+
+import github.com/tuntii/kilim/kilim/button::{Button}
+import github.com/tuntii/kilim/kilim/canvas::{Canvas, Color}
+import github.com/tuntii/kilim/kilim/event::{MouseButton, MouseDown, MouseMove, MouseUp}
+import github.com/tuntii/kilim/kilim/geom::{Rect, Size}
+import github.com/tuntii/kilim/kilim/popup::{Popup}
+import github.com/tuntii/kilim/kilim/testing::{RecordCanvas}
+import github.com/tuntii/kilim/kilim/textbox::{Textbox}
+import github.com/tuntii/kilim/kilim/widget::{Widget}
+import github.com/tuntii/kilim/kilim/win32::{wide, WM_DESTROY}
+import github.com/tuntii/kilim/kilim/win_window::{WinWindow}
+import src/app/commands::{FOLD_TABS, OPEN_TABS}
+import src/frame/app_button::{AppButton}
+import src/frame/crash_card::{CrashCard, CRASH_TITLE, CRASH_TEXT}
+import src/frame/error_card::{ErrorCard}
+import src/frame/icons::{Glyph}
+import src/frame/new_tab::{NewTabPage, SearchBox}
+import src/frame/pair_parts::{PairDivider, HalfClose}
+import src/frame/peek_stage::{PeekButton, PeekStage}
+import src/frame/rewind_page::{RewindPage}
+import src/frame/sidebar_parts::{SidebarToggle}
+import src/frame/star::{Star}
+import src/frame/tab_strip::{StripTab, TabClose, TabSound, TabStrip, NewTabButton}
+import src/frame/toolbar::{AddressBox, IconButton, Toolbar, ZoomPill}
+import src/frame/vertical_tabs::{VerticalTabs, NewTabRow}
+import src/suggest/shortcuts::{Tile}
+import src/ui/page_host::{PageHost}
+import src/app/guests::{GUESTS_TITLE, GUESTS_DONE, GUESTS_LINE}
+import src/frame/guests_mark::{GuestsMark}
+import src/frame/guests_cover::{GuestsCover}
+
+@[Link("wvshim")]
+lib LibUiTree
+  fun wv_ui_object(hwnd : Void*, wp : UInt64, lp : Int64) : Int64
+  fun wv_ui_tree(hwnd : Void*, data : UInt8*, length : Int32) : Int32
+  fun wv_ui_heard(hwnd : Void*) : Int32
+  fun wv_ui_focus(hwnd : Void*, id : Int32) : Nil
+  fun wv_ui_say(hwnd : Void*, text : UInt16*) : Nil
+  fun wv_ui_gone(hwnd : Void*) : Nil
+end
+
+pub WM_GETOBJECT = 0x003D_u32
+# The shim's own messages (WV_UI_ASK, WV_UI_ACT).
+pub UI_ASK = 0x8051_u32
+pub UI_ACT = 0x8052_u32
+
+ROLE_BUTTON = 50000
+ROLE_CHECK = 50002
+ROLE_EDIT = 50004
+ROLE_SLIDER = 50015
+ROLE_ROW = 50007
+ROLE_TAB = 50018
+ROLE_TAB_ITEM = 50019
+ROLE_TEXT = 50020
+ROLE_TOOLBAR = 50021
+ROLE_GROUP = 50026
+ROLE_THUMB = 50027
+
+pub ENABLED = 1
+pub FOCUSABLE = 2
+pub FOCUSED = 4
+pub ON = 8
+pub PRESS = 16
+pub CHOICE = 32
+pub TOGGLE = 64
+pub VALUE = 128
+
+# The ids of what is drawn with no widget of its own: the new tab's tiles, the items of its open folder, and the controls of
+# the first-run page.
+TILE_IDS = 1_000_000
+ITEM_IDS = 2_000_000
+CARD_IDS = 3_000_000
+CHIP_IDS = 5_000_000
+ROW_IDS = 4_000_000
+
+# What a widget is that its drawing does not tell: a name of its own and whether it is a box that is ticked or not (nil: no
+# box). The app gives the cards' answers.
+pub struct Said
+  getter name : String?
+  getter ticked : Bool?
+  # It is pressed though Tab does not come to it (its card has keys of its own).
+  getter press : Bool
+
+  def initialize(@name : String? = nil, @ticked : Bool? = nil, @press : Bool = false)
+  end
+end
+
+# A row of a panel that draws its rows itself, in the panel's units: chosen where the keys are, and pressed unless it only shows.
+pub struct SaidRow
+  getter name : String
+  getter rect : Rect
+  getter chosen : Bool
+  getter press : Bool
+
+  def initialize(@name : String, @rect : Rect, @chosen : Bool, @press : Bool)
+  end
+end
+
+# What such a panel is called, and its rows.
+pub struct SaidList
+  getter name : String
+  getter rows : Array(SaidRow)
+
+  def initialize(@name : String, @rows : Array(SaidRow))
+  end
+end
+
+# Hears the words of a drawing, and where they stand. Every text is taken for thin, so none is cut to its room.
+class Ear < RecordCanvas
+  getter words : Array(Tuple(Float32, Float32, String)) = [] of Tuple(Float32, Float32, String)
+
+  pub def text(x : Float32, y : Float32, s : String, c : Color) : Nil
+    @words << {x, y, s} unless s.strip.empty?
+  end
+
+  pub def text(x : Float32, y : Float32, s : String, c : Color, bold : Bool) : Nil
+    text(x, y, s, c)
+  end
+
+  pub def measure(s : String) : Size
+    Size.new(0.01_f32, 16_f32)
+  end
+
+  pub def measure(s : String, bold : Bool) : Size
+    measure(s)
+  end
+end
+
+# One thing that is heard, and what a press on it presses.
+class Heard
+  getter id : Int32
+  getter parent : Int32
+  getter role : Int32
+  getter name : String
+  getter flags : Int32
+  getter rect : Rect
+  getter window : WinWindow
+  getter widget : Widget?
+  getter value : String
+
+  def initialize(@id : Int32, @parent : Int32, @role : Int32, @name : String, @flags : Int32, @rect : Rect, @window : WinWindow, @widget : Widget?, @value : String = "")
+  end
+end
+
+pub class UiTree
+  @@says : Proc(Widget, Said) = ->(_w : Widget) { Said.new }
+  @@lists : Proc(Popup, SaidList?) = ->(_p : Popup) { nil.as(SaidList?) }
+
+  @window : WinWindow
+  @frame : Widget
+  @page : NewTabPage
+  @list : Array(Heard) = [] of Heard
+  # The widgets that have an id, and their ids: a widget keeps its own while it is there. Each is held, so
+  # that no other one can come to have its object_id.
+  @known : Hash(UInt64, Tuple(Widget, Int32)) = {} of UInt64 => Tuple(Widget, Int32)
+  @next : Int32 = 1
+  # What had the focus and which card was up when that was last told.
+  @told : Int32 = 0
+  @told_name : String = ""
+  @card : Popup? = nil
+  # The popups that answer for themselves.
+  @listened : Array(Popup) = [] of Popup
+  @told_choice : String = ""
+  # What the keys are at in a list or panel that draws its rows itself, in words; "" for nothing.
+  property choice : Proc(String) = -> { "" }
+
+  def initialize(@window : WinWindow, @frame : Widget, @page : NewTabPage)
+  end
+
+  # What the cards' widgets are, from the app, which knows them.
+  pub def self.says=(f : Proc(Widget, Said)) : Nil
+    @@says = f
+  end
+
+  # The panels that draw their rows themselves, from the app; nil for any other popup.
+  pub def self.lists=(f : Proc(Popup, SaidList?)) : Nil
+    @@lists = f
+  end
+
+  # The window's messages that are for the tree: the answer, or nil for any other.
+  pub def message(msg : UInt32, wp : UInt64, lp : Int64) : Int64?
+    answer(@window, msg, wp, lp)
+  end
+
+  def answer(of : WinWindow, msg : UInt32, wp : UInt64, lp : Int64) : Int64?
+    case msg
+    when WM_GETOBJECT
+      r = LibUiTree.wv_ui_object(of.handle, wp, lp)
+      r < 0 ? nil : r
+    when UI_ASK
+      build
+      of == @window ? give(of, @list) : give(of, part_of(of))
+      0_i64
+    when UI_ACT
+      act(wp.to_i32, lp == 1_i64)
+      0_i64
+    else
+      nil
+    end
+  end
+
+  pub def gone : Nil
+    LibUiTree.wv_ui_gone(@window.handle)
+  end
+
+  # Whether a screen reader has asked for the window and still listens.
+  pub def heard? : Bool
+    LibUiTree.wv_ui_heard(@window.handle) != 0
+  end
+
+  # Tells what has the focus now, when that is another thing than before, and reads out a card that came up.
+  pub def tell : Nil
+    unless heard?
+      # Nothing of a card that closed is held for a listener that has gone.
+      @card = nil
+      return
+    end
+    build
+    give(@window, @list)
+    p = Popup.current(@window)
+    if p != @card
+      @card = p
+      LibUiTree.wv_ui_say(@window.handle, wide(card_words(p.window)).to_unsafe) unless p.nil?
+    end
+    row = @choice.call
+    LibUiTree.wv_ui_say(@window.handle, wide(row).to_unsafe) unless row.empty? || row == @told_choice
+    @told_choice = row
+    f = @list.find { |h| h.flags & FOCUSED != 0 }
+    return if f.nil?
+    return if f.id == @told && f.name == @told_name
+    @told = f.id
+    @told_name = f.name
+    LibUiTree.wv_ui_focus(@window.handle, f.id)
+  end
+
+  # Reads a line out.
+  pub def say(text : String) : Nil
+    LibUiTree.wv_ui_say(@window.handle, wide(text).to_unsafe) if heard?
+  end
+
+  # The words of the card that is up, but for its buttons.
+  def card_words(of : WinWindow) : String
+    t = @list.find { |h| h.role == ROLE_GROUP && h.window == of }
+    t ? t.name : ""
+  end
+
+  # What of the list is in a popup's own window.
+  def part_of(of : WinWindow) : Array(Heard)
+    from = @list.index { |h| h.window == of } || 0
+    @list.select { |h| h.window == of }.map { |h| Heard.new(h.id, h.parent < from ? -1 : h.parent - from, h.role, h.name, h.flags, h.rect, of, h.widget, h.value) }
+  end
+
+  # A popup answers for itself from when it was first found.
+  def listen(p : Popup) : Nil
+    return if @listened.includes?(p)
+    @listened = @listened.select { |q| q.open? }
+    @listened << p
+    w = p.window
+    w.on_message do |msg, wp, lp|
+      LibUiTree.wv_ui_gone(w.handle) if msg == WM_DESTROY
+      answer(w, msg, wp, lp)
+    end
+  end
+
+  def give(of : WinWindow, list : Array(Heard)) : Nil
+    acc = [] of UInt8
+    list.each do |h|
+      put(acc, h.id)
+      put(acc, h.parent)
+      put(acc, h.role)
+      put(acc, h.flags)
+      at = h.window.handle.address
+      put(acc, (at & 0xFFFFFFFF_u64).unsafe_to_i32)
+      put(acc, (at >> 32).unsafe_to_i32)
+      d = h.window.density
+      put(acc, (h.rect.x * d).round.to_i)
+      put(acc, (h.rect.y * d).round.to_i)
+      put(acc, (h.rect.w * d).round.to_i)
+      put(acc, (h.rect.h * d).round.to_i)
+      put_text(acc, h.name)
+      put_text(acc, h.value)
+    end
+    LibUiTree.wv_ui_tree(of.handle, acc.to_unsafe, acc.size)
+    nil
+  end
+
+  def put(acc : Array(UInt8), v : Int32) : Nil
+    u = v.unsafe_to_u32
+    4.times { |i| acc << ((u >> (8 * i)) & 0xFF_u32).to_u8 }
+  end
+
+  # wide ends the text with a zero, which is not part of it.
+  def put_text(acc : Array(UInt8), s : String) : Nil
+    units = wide(s)
+    n = units.size - 1
+    put(acc, n)
+    n.times do |i|
+      acc << (units[i] & 0xFF_u16).to_u8
+      acc << (units[i] >> 8).to_u8
+    end
+  end
+
+  def id_of(w : Widget) : Int32
+    if k = @known[w.object_id]?
+      return k[1]
+    end
+    @next += 1
+    @known[w.object_id] = {w, @next}
+    @next
+  end
+
+  def add(h : Heard) : Int32
+    @list << h
+    @list.size - 1
+  end
+
+  def build : Nil
+    @list = [] of Heard
+    p = Popup.current(@window)
+    lit = nil.as(Widget?)
+    while p && (c = p.child)
+      p = c
+    end
+    lit = p.highlighted if p
+    beside = Popup.apart(@window)
+    keyed = beside.find { |a| a.keyed }
+    walk(@frame, -1, lit || keyed ? nil : @window.ui.focused)
+    beside.each { |a| card(a, a == keyed && lit.nil? ? a.highlighted : nil) }
+    q = Popup.current(@window)
+    while q
+      card(q, lit)
+      q = q.child
+    end
+    # A widget that is gone loses its id, and the list of them does not hold it any longer.
+    there = {} of UInt64 => Tuple(Widget, Int32)
+    @list.each do |h|
+      if w = h.widget
+        there[w.object_id] = {w, h.id}
+      end
+    end
+    @known = there
+  end
+
+  # side: the sidebar's tab that w is a part of. Only what shows of that has a place on the screen, as the rest is under the
+  # pinned tabs or out of the column.
+  def walk(w : Widget, parent : Int32, focused : Widget?, side : StripTab? = nil) : Nil
+    b = w.bounds
+    if side && (s = side.parent).is_a?(VerticalTabs)
+      b = s.shown_part(side, b)
+    end
+    if w.is_a?(NewTabPage)
+      new_tab(w, parent, focused)
+      return
+    end
+    if w.is_a?(RewindPage)
+      rewind(w, parent, focused)
+      return
+    end
+    # With the tabs in the sidebar the strip on top is not there, though its tabs keep their last places.
+    return if w.is_a?(TabStrip) && w.away
+    up = parent
+    if (b.w > 0_f32 && b.h > 0_f32) || (side && side == w)
+      lit = focused && w == focused ? FOCUSED : 0
+      can = w.focusable? ? FOCUSABLE : 0
+      case w
+      when StripTab
+        at = w.parent
+        ringed = focused && at == focused && ((at.is_a?(TabStrip) && at.focused_tab == w) || (at.is_a?(VerticalTabs) && at.focused_tab == w))
+        up = add(Heard.new(id_of(w), parent, ROLE_TAB_ITEM, w.spoken_name, ENABLED | CHOICE | PRESS | (w.active ? ON : 0) | (ringed ? FOCUSABLE | FOCUSED : 0), b, @window, w))
+      when TabStrip, VerticalTabs
+        # The ring's tab has the focus, not all of them.
+        up = add(Heard.new(id_of(w), parent, ROLE_TAB, "Tabs", ENABLED | can, b, @window, w))
+      when TabClose
+        t = w.parent
+        button(w, parent, "Close tab", lit | can, true, b) unless t.is_a?(StripTab) && !t.shows_close?
+      when TabSound
+        # It is drawn for a tab that can be heard or was muted only.
+        t = w.parent
+        button(w, parent, w.muted ? "Unmute tab" : "Mute tab", lit | can, true, b) if w.muted || (t.is_a?(StripTab) && t.audible)
+      when GuestsMark
+        button(w, parent, "#{GUESTS_TITLE}. #{GUESTS_DONE}", lit | can)
+      when GuestsCover
+        up = add(Heard.new(id_of(w), parent, ROLE_GROUP, GUESTS_LINE, ENABLED, b, @window, w))
+      when NewTabButton, NewTabRow
+        button(w, parent, "New tab", lit | can)
+      when SidebarToggle
+        button(w, parent, w.expanded ? FOLD_TABS : OPEN_TABS, lit | can)
+      when Toolbar
+        up = add(Heard.new(id_of(w), parent, ROLE_TOOLBAR, "Toolbar", ENABLED, b, @window, w))
+      when AddressBox, SearchBox
+        add(Heard.new(id_of(w), parent, ROLE_EDIT, w.is_a?(AddressBox) ? "Address" : "Search or enter address", ENABLED | FOCUSABLE | VALUE | lit, b, @window, w, w.as(Textbox).text))
+      when PageHost
+        up = add(Heard.new(id_of(w), parent, ROLE_GROUP, w.spoken, ENABLED, b, @window, w)) unless w.spoken.empty?
+      when PairDivider
+        add(Heard.new(id_of(w), parent, ROLE_THUMB, "Divider between the two pages", ENABLED | VALUE | lit | can, b, @window, w, "#{w.percent} percent for the left page"))
+      when HalfClose
+        button(w, parent, "Close this page, #{w.title}", lit | can)
+      when PeekStage
+        up = add(Heard.new(id_of(w), parent, ROLE_GROUP, w.spoken, ENABLED, w.card, @window, w))
+      when PeekButton
+        button(w, parent, w.spoken, lit | can)
+      when CrashCard
+        up = add(Heard.new(id_of(w), parent, ROLE_GROUP, "#{CRASH_TITLE}. #{CRASH_TEXT}", ENABLED, b, @window, w))
+      when ErrorCard
+        up = add(Heard.new(id_of(w), parent, ROLE_GROUP, w.spoken, ENABLED, b, @window, w)) if w.kind
+      when Button
+        button(w, parent, button_name(w), lit | can, !w.is_a?(IconButton) || w.enabled)
+      else
+        drawn(w, parent, lit | can, @window) if w.focusable?
+      end
+    end
+    w.children.each { |c| walk(c, up, focused, w.is_a?(VerticalTabs) && c.is_a?(StripTab) ? c : side) }
+  end
+
+  def button(w : Widget, parent : Int32, name : String, state : Int32, enabled : Bool = true, at : Rect = w.bounds) : Nil
+    add(Heard.new(id_of(w), parent, ROLE_BUTTON, name, state | PRESS | (enabled ? ENABLED : 0), at, @window, w))
+  end
+
+  def button_name(w : Button) : String
+    case w
+    when AppButton then "goodnet menu"
+    when Star      then w.filled ? "Edit bookmark" : w.text
+    when ZoomPill  then "Zoom #{w.text}"
+    when IconButton
+      return "Stop loading" if w.glyph.stop?
+      return "Edit bookmark" if w.glyph.star_filled?
+      w.text
+    else w.text
+    end
+  end
+
+  # A widget of a card, a menu or a bar by the words it draws. A text box is called by the words left of it.
+  def drawn(w : Widget, parent : Int32, state : Int32, window : WinWindow, around : Array(Tuple(Float32, Float32, String)) = [] of Tuple(Float32, Float32, String)) : Nil
+    said = @@says.call(w)
+    b = w.bounds
+    if w.is_a?(Textbox)
+      l = around.reversed.find { |t| t[0] < b.x && t[1] >= b.y - 2_f32 && t[1] < b.y + b.h }
+      add(Heard.new(id_of(w), parent, ROLE_EDIT, said.name || (l ? l[2] : ""), ENABLED | FOCUSABLE | VALUE | state, b, window, w, w.text))
+      return
+    end
+    name = said.name || words_of(w).map { |t| t[2] }.join(" ")
+    on = said.ticked
+    role = on.nil? ? ROLE_BUTTON : ROLE_CHECK
+    flags = state | ENABLED | PRESS | (on.nil? ? 0 : TOGGLE | (on ? ON : 0))
+    add(Heard.new(id_of(w), parent, role, name, flags, b, window, w))
+  end
+
+  # What the widget draws in words. Drawing may keep places it measured, so it is drawn for the eye again.
+  def words_of(w : Widget) : Array(Tuple(Float32, Float32, String))
+    ear = Ear.new
+    w.draw(ear)
+    w.invalidate
+    # The letters that match what was typed are drawn again, bold, at the start of their word.
+    ear.words.reject { |t| ear.words.any? { |o| o[0] == t[0] && o[1] == t[1] && o[2].size > t[2].size && o[2].starts_with?(t[2]) } }
+  end
+
+  # A card or menu: a group called by its words, without those of its rows and buttons, and these in it.
+  def card(p : Popup, lit : Widget?) : Nil
+    inner = p.window.ui.hit_at(3_f32, 3_f32)
+    return if inner.nil?
+    root = inner.root
+    listen(p)
+    all = words_of(root)
+    parts = [] of Widget
+    focusables(root, parts)
+    # A panel that takes the keys as one is the group itself.
+    parts = parts.reject { |w| w == root || w.parent == root }
+    if list = @@lists.call(p)
+      at = add(Heard.new(id_of(root), -1, ROLE_GROUP, list.name, ENABLED, root.bounds, p.window, root))
+      parts.each { |w| drawn(w, at, FOCUSABLE | (lit && w == lit ? FOCUSED : 0), p.window, all) }
+      list.rows.each_with_index do |r, i|
+        flags = ENABLED | (r.press ? CHOICE | PRESS : 0) | (r.chosen ? ON : 0)
+        add(Heard.new(ROW_IDS + i, at, r.press ? ROLE_ROW : ROLE_TEXT, r.name, flags, r.rect, p.window, nil))
+      end
+      return
+    end
+    left = all.dup
+    parts.each do |w|
+      words_of(w).each do |t|
+        i = left.index { |x| x == t }
+        left.delete_at(i) if i
+      end
+    end
+    # A menu has no words but its rows'.
+    name = left.empty? ? "Menu" : left.map { |t| t[2] }.join(" ")
+    at = add(Heard.new(id_of(root), -1, ROLE_GROUP, name, ENABLED, root.bounds, p.window, root))
+    parts.each { |w| drawn(w, at, FOCUSABLE | (lit && w == lit ? FOCUSED : 0), p.window, all) }
+  end
+
+  def focusables(w : Widget, acc : Array(Widget)) : Nil
+    acc << w if (w.focusable? || @@says.call(w).press) && w.bounds.w > 0_f32 && w.bounds.h > 0_f32
+    w.children.each { |c| focusables(c, acc) }
+  end
+
+  # The new tab: its search box, and its shortcuts and Background button or the first-run page, which are drawn by the page.
+  def new_tab(page : NewTabPage, parent : Int32, focused : Widget?) : Nil
+    return unless page.bounds.w > 0_f32 && page.bounds.h > 0_f32
+    walk(page.search, parent, focused)
+    return cards(page, parent, focused) if page.first_run_showing?
+    spot = focused && focused == page.tile_stop ? page.focused_spot : -1
+    if page.open_slot >= 0
+      items = page.tile(page.open_slot).as(Tile).shortcuts
+      items.each_with_index { |t, i| add(Heard.new(ITEM_IDS + i, parent, ROLE_BUTTON, t.name, state_at(i == spot), page.item_rect(i), @window, nil)) }
+      add(Heard.new(ITEM_IDS + items.size, parent, ROLE_BUTTON, "Add shortcut", state_at(items.size == spot), page.item_rect(items.size), @window, nil))
+      return
+    end
+    page.capacity.times do |i|
+      if t = page.tile(i)
+        n = t.shortcuts.size
+        name = t.folder? ? "#{t.name}, folder with #{n} #{n == 1 ? "shortcut" : "shortcuts"}" : t.name
+        add(Heard.new(TILE_IDS + i, parent, ROLE_BUTTON, name, state_at(i == spot), page.rect_of(i), @window, nil))
+      elsif i == page.add_slot
+        add(Heard.new(TILE_IDS + i, parent, ROLE_BUTTON, "Add shortcut", state_at(i == spot), page.rect_of(i), @window, nil))
+      end
+    end
+    if page.button_stop.focusable?
+      button_at(page, parent, !focused.nil? && focused == page.button_stop)
+    end
+  end
+
+  # Rewind: the moment in words, the line as a slider that says it too, the tabs by what a press on them does, and the buttons.
+  def rewind(page : RewindPage, parent : Int32, focused : Widget?) : Nil
+    return unless page.bounds.w > 0_f32 && page.bounds.h > 0_f32
+    up = add(Heard.new(id_of(page), parent, ROLE_GROUP, "Rewind. #{page.spoken}", ENABLED, page.bounds, @window, page))
+    page.children.each do |c|
+      lit = focused && c == focused ? FOCUSED : 0
+      if c == page.line
+        add(Heard.new(id_of(c), up, ROLE_SLIDER, "Moment", ENABLED | FOCUSABLE | VALUE | lit, c.bounds, @window, c, page.spoken))
+      elsif c == page.tile_stop
+        page.live_chips.each_with_index do |chip, i|
+          add(Heard.new(CHIP_IDS + i, up, ROLE_BUTTON, page.chip_words(chip), state_at(i == page.ringed), page.seen_rect(i), @window, nil))
+        end
+      elsif c == page.close_button
+        button(c, up, "Close Rewind", lit | FOCUSABLE)
+      else
+        drawn(c, up, lit | FOCUSABLE, @window)
+      end
+    end
+  end
+
+  def button_at(page : NewTabPage, parent : Int32, lit : Bool) : Nil
+    add(Heard.new(TILE_IDS - 1, parent, ROLE_BUTTON, "Background", state_at(lit), page.button_rect, @window, nil))
+  end
+
+  def state_at(lit : Bool) : Int32
+    ENABLED | FOCUSABLE | PRESS | (lit ? FOCUSED : 0)
+  end
+
+  # The first-run page: each control by the card it is on and its own words.
+  def cards(page : NewTabPage, parent : Int32, focused : Widget?) : Nil
+    f = page.first_run
+    return if f.nil?
+    ring = focused ? f.ring : nil
+    f.hits.each do |h|
+      said = f.spoken(h.code)
+      on = said[1]
+      flags = state_at(ring == h.rect) | (on.nil? ? 0 : TOGGLE | (on ? ON : 0))
+      add(Heard.new(CARD_IDS + h.code, parent, on.nil? ? ROLE_BUTTON : ROLE_CHECK, said[0], flags, h.rect, @window, nil))
+    end
+  end
+
+  # Presses the thing as a click in its middle does, or gives it the focus.
+  def act(id : Int32, press : Bool) : Nil
+    build
+    h = @list.find { |x| x.id == id }
+    return if h.nil?
+    unless press
+      w = h.widget
+      h.window.ui.focus(w) if w && w.focusable?
+      return
+    end
+    t = h.widget
+    if h.rect.h <= 0_f32 && t.is_a?(StripTab) && (s = t.parent).is_a?(VerticalTabs)
+      s.press(t)
+      return
+    end
+    # A tab in Rewind may be scrolled away, too.
+    if id >= CHIP_IDS
+      @list.each do |x|
+        page = x.widget
+        page.press(id - CHIP_IDS) if page.is_a?(RewindPage)
+      end
+      return
+    end
+    x = h.rect.x + h.rect.w / 2_f32
+    y = h.rect.y + h.rect.h / 2_f32
+    h.window.inject MouseMove.new(x, y)
+    h.window.inject MouseDown.new(x, y, MouseButton::Left)
+    h.window.inject MouseUp.new(x, y, MouseButton::Left)
+    h.window.ui.leave unless h.window.closed?
+  end
+end

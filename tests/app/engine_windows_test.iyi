@@ -1,0 +1,191 @@
+# The windows the page engine makes by itself are on no display while the tests run (native/wvshim/keep_off.cpp): goodnet's own
+# window stands off the screen in quiet mode, but the engine puts such a window on the display nearest to it, before the user's
+# eyes. A real engine makes each of them here, from pages of a temporary folder as https://gn.test/, with DevTools events of the
+# test's own (no real input, no network, no sound); Windows is asked every few milliseconds where they stand, and none is looked at.
+# - a video's picture, which is really there and stays the engine's: it leaves when the page lets it go;
+# - the list of a choice, of a date, of a colour and of suggestions, the bubble of a field that is not filled in, a tooltip and
+#   the address of a link under the pointer.
+# Prints `engine windows ok` and exits 0, or the reason and 1.
+
+@[Unsafe("lists the page engine's windows through the Win32 API")]
+module tests/app/engine_windows_test
+
+import std/file::{File}
+import github.com/tuntii/kilim/kilim/win32::*
+import src/app/browser_window::{BrowserWindow}
+import src/app/native::{tick_ms}
+import src/tabs/tab::{Tab}
+import src/web/web_view::{WebView}
+import tests/support/private_rig::{Rig}
+import tests/support/record_rig::{Folders, make_app, HOST}
+
+@[Link("user32")]
+lib LibEngineWindows
+  fun EnumWindows(fn : (Void*, Int64) -> Int32, data : Int64) : Int32
+  fun IsWindowVisible(h : Void*) : Int32
+  fun GetClassNameW(h : Void*, s : UInt16*, n : Int32) : Int32
+  fun GetWindowTextW(h : Void*, s : UInt16*, n : Int32) : Int32
+  fun GetWindowThreadProcessId(h : Void*, pid : UInt32*) : UInt32
+  fun GetWindowRect(h : Void*, r : LibWin::RectI*) : Int32
+  fun MonitorFromRect(r : LibWin::RectI*, flags : UInt32) : Void*
+  fun GetLayeredWindowAttributes(h : Void*, key : UInt32*, alpha : UInt8*, flags : UInt32*) : Int32
+end
+
+PAGE = "<!doctype html><meta charset=utf-8><title>windows</title><style>body{font:16px sans-serif;margin:10px}select,input,a,button{display:block;margin:6px;width:200px;height:24px}</style>" \
+       "<select id=s><option>One<option>Two<option>Three</select><input id=d type=date><input id=c type=color><input id=l list=x><datalist id=x><option>Lisbon<option>Lima</datalist>" \
+       "<form id=f><input id=r required></form><button id=t title='A tooltip'>Title</button><a id=a href='plain.html?a-long-address'>Link</a><video id=v width=320 height=240 muted loop src='https://clip.test/pip_clip.webm'></video>"
+
+class Eye
+  @@pid : UInt32 = 0_u32
+  # Windows that were there, by what they are, and the first that was on a display.
+  @@seen : Array(String) = [] of String
+  @@on : String = ""
+
+  def self.pid=(n : UInt32) : Nil
+    @@pid = n
+  end
+
+  def self.pid : UInt32
+    @@pid
+  end
+
+  def self.seen : Array(String)
+    @@seen
+  end
+
+  def self.on : String
+    @@on
+  end
+
+  def self.begin : Nil
+    @@seen = [] of String
+    @@on = ""
+  end
+
+  def self.note(h : Void*) : Nil
+    r = LibWin::RectI.new
+    return if LibEngineWindows.GetWindowRect(h, pointerof(r)) == 0 || r.right <= r.left || r.bottom <= r.top
+    buf = Array(UInt16).new(100, 0_u16)
+    n = LibEngineWindows.GetClassNameW(h, buf.to_unsafe, 99)
+    name = from_wide(buf.to_unsafe, n)
+    # Not what Windows' own text input puts into the process.
+    return unless name.starts_with?("Chrome_") || name == "#32770"
+    n = LibEngineWindows.GetWindowTextW(h, buf.to_unsafe, 99)
+    what = "#{name} '#{from_wide(buf.to_unsafe, n)}' #{r.right - r.left}x#{r.bottom - r.top}"
+    @@seen << what unless @@seen.includes?(what)
+    alpha = 255_u8
+    flags = 0_u32
+    key = 0_u32
+    alpha = 255_u8 if LibEngineWindows.GetLayeredWindowAttributes(h, pointerof(key), pointerof(alpha), pointerof(flags)) == 0 || flags & 2_u32 == 0_u32
+    @@on = "#{what} at #{r.left},#{r.top}" if @@on.empty? && alpha > 0 && LibEngineWindows.MonitorFromRect(pointerof(r), 0_u32).address != 0
+  end
+end
+
+def look : Nil
+  LibEngineWindows.EnumWindows(->(h : Void*, _d : Int64) {
+    pid = 0_u32
+    LibEngineWindows.GetWindowThreadProcessId(h, pointerof(pid))
+    Eye.note(h) if pid == Eye.pid && LibEngineWindows.IsWindowVisible(h) != 0
+    1
+  }, 0_i64)
+end
+
+# Looks for ms, while the window's loop runs, or until the block is true.
+def watch(bw : BrowserWindow, ms : Int32, &over : -> Bool) : Bool
+  start = tick_ms
+  while tick_ms - start < ms
+    bw.window.step
+    look
+    return true if over.call
+    # Without a pause at first: a window that is only shown for a moment is found too.
+    sleep(1) if tick_ms - start > 400
+  end
+  false
+end
+
+def gesture(t : Tab, js : String) : Nil
+  Rig.page_of(t).dev_call("Runtime.evaluate", "{\"expression\":\"#{js}\",\"userGesture\":true}") { |_hr, _json| nil }
+end
+
+def at(bw : BrowserWindow, t : Tab, id : String) : Array(String)
+  Rig.ask(bw, t, "(function(){var r=document.getElementById('#{id}').getBoundingClientRect();return Math.round(r.x+r.width/2)+','+Math.round(r.y+r.height/2)})()", "the place of #{id}").delete('"').split(',')
+end
+
+def mouse(t : Tab, kind : String, p : Array(String)) : Nil
+  held = kind == "mousePressed" ? "\"button\":\"left\",\"buttons\":1,\"clickCount\":1" : (kind == "mouseReleased" ? "\"button\":\"left\",\"buttons\":0,\"clickCount\":1" : "\"button\":\"none\",\"buttons\":0")
+  Rig.page_of(t).devtools("Input.dispatchMouseEvent", "{\"type\":\"#{kind}\",#{held},\"x\":#{p[0]},\"y\":#{p[1]}}")
+end
+
+def key(t : Tab, name : String, vk : Int32) : Nil
+  ["rawKeyDown", "keyUp"].each { |k| Rig.page_of(t).devtools("Input.dispatchKeyEvent", "{\"type\":\"#{k}\",\"key\":\"#{name}\",\"code\":\"#{name}\",\"windowsVirtualKeyCode\":#{vk}}") }
+end
+
+def off(what : String) : Nil
+  Rig.expect(Eye.on.empty?, "#{what} is on a display: #{Eye.on}")
+end
+
+def main : Int32
+  Rig.name = "engine windows"
+  f = Folders.new("engine-windows")
+  f.page("plain.html", "<!doctype html><title>plain</title><p>Nothing.")
+  f.page("windows.html", PAGE)
+  app = make_app(f)
+  WebView.map_host("clip.test", File.expand_path("tests/fixtures"))
+  bw = app.open(HOST + "windows.html")
+  t = bw.active_tab
+  Rig.loaded(bw, t, "windows")
+  Eye.pid = Rig.page_of(t).browser_pid
+  Rig.expect(Eye.pid != 0_u32, "the page has no browser process")
+  Rig.settle(bw, 500)
+
+  gesture(t, "document.getElementById('v').play()")
+  Rig.pump(bw, "the video to play", 10000) { Rig.ask(bw, t, "document.getElementById('v').readyState>2", "the video") == "true" }
+  3.times do
+    Eye.begin
+    gesture(t, "document.getElementById('v').requestPictureInPicture()")
+    there = watch(bw, 10000) { Eye.seen.any? { |x| x.includes?("Picture in picture") } }
+    Rig.expect(there, "the engine made no picture window: #{Eye.seen}")
+    watch(bw, 1200) { false }
+    off("the picture")
+    Rig.expect(Rig.ask(bw, t, "document.pictureInPictureElement!==null", "the picture") == "true", "the page has no picture any more")
+    gesture(t, "document.exitPictureInPicture()")
+    Rig.pump(bw, "the picture to go", 10000) { Rig.ask(bw, t, "document.pictureInPictureElement===null", "the picture") == "true" }
+    watch(bw, 200) { false }
+    off("the picture as it goes")
+  end
+  puts "a video's picture is there and on no display"
+
+  [{"a choice", "s"}, {"a date", "d"}, {"a colour", "c"}, {"suggestions", "l"}, {"a field not filled in", "f"}, {"a tooltip", "t"}, {"a link", "a"}].each do |x|
+    Eye.begin
+    case x[1]
+    when "s"
+      p = at(bw, t, "s")
+      mouse(t, "mousePressed", p)
+      mouse(t, "mouseReleased", p)
+    when "d", "c" then gesture(t, "document.getElementById('#{x[1]}').showPicker()")
+    when "l"
+      gesture(t, "document.getElementById('l').focus()")
+      key(t, "ArrowDown", 40)
+    when "f" then gesture(t, "document.getElementById('f').reportValidity()")
+    else          mouse(t, "mouseMoved", at(bw, t, x[1]))
+    end
+    watch(bw, 1500) { false }
+    puts "  #{x[0]}: #{Eye.seen.empty? ? "no window of the engine's" : Eye.seen.to_s}"
+    off(x[0])
+    key(t, "Escape", 27)
+    mouse(t, "mouseMoved", ["600", "5"])
+    watch(bw, 300) { false }
+    off(x[0] + " as it goes")
+  end
+  puts "nor is the list of a field, a bubble or a tooltip"
+
+  bw.window.after(20000) { Rig.fail("the window did not close"); nil }
+  app.quit
+  app.run
+  Rig.remove(f.root)
+  puts "engine windows ok"
+  0
+end
+
+exit main
+

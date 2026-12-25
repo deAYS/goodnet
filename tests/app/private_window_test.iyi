@@ -1,0 +1,367 @@
+# Private windows in their own engine (a real browser, pages served as https://gn.test/).
+# - A private window is hidden until its first page reported itself private; its first tab,
+#   a tab a page opens, a duplicate and a popup window are private; a normal window's pages
+#   are not and use another environment, made with extensions off for the private one.
+# - A cookie and a local storage item set in a private tab are not seen in a normal tab, and
+#   the reverse. Two private windows share one environment and one folder; closing both ends
+#   it (folder gone, list empty); a third gets a new folder and does not see the cookie.
+# - A page that is not private (a seam), an engine that cannot be made, and InPrivate options
+#   that cannot be made: the window never shows, the user is told once, nothing was loaded.
+# - The private browser stopped by the test: the tabs are rebuilt in a new folder without the
+#   cookie, the old folder goes; the fourth stop within a minute closes the private windows.
+# - A window closed while its engine is starting leaves no folder; a start deletes a
+#   leftover unlocked private folder and keeps a locked one.
+# Prints `private window ok` and exits 0, or the reason and 1.
+
+@[Unsafe("reads window icon handles and sends window messages to the test windows")]
+module tests/app/private_window_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/random::{Random}
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import src/app/app::{GoodnetApp, PRIVATE_FAILED, PRIVATE_STOPPED, RESTART_LIMIT, RESTART_WINDOW_MS}
+import src/app/browser_window::{BrowserWindow}
+import src/app/native::{tick_ms, lock_file, unlock_file}
+import src/app/popup_window::{PopupWindow}
+import src/app/placement::{Place}
+import src/app/private_environment::{PRIVATE_PREFIX, PRIVATE_LIST, PRIVATE_LOCK}
+import src/agent/environment::{pending_folders, remove_tree, remember_folder}
+import github.com/tuntii/kilim/kilim/canvas::{Color}
+import github.com/tuntii/kilim/kilim/geom::{Rect}
+import github.com/tuntii/kilim/kilim/popup::{Popup}
+import github.com/tuntii/kilim/kilim/theme::{Theme}
+import github.com/tuntii/kilim/kilim/win32
+import src/frame/app_menu::{AppMenu}
+import src/frame/blocked_mark::{BlockedPanel}
+import src/frame/main_menu::{MainMenu}
+import src/frame/tab_menu::{TabMenu}
+import src/frame/palette::{ThemeChoice}
+import src/frame/themes::{private_palette}
+
+import src/tabs/tab::{Tab, BlockReason}
+import src/web/shim::{test_fail_private_options}
+import src/web/web_view::{WebEnv, WebView}
+import tests/support/private_rig::{Rig, B_URL}
+
+def same(a : Color, b : Color) : Bool
+  a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a
+end
+
+def window(w : BrowserWindow?) : BrowserWindow
+  fail_now("no private window") if w.nil?
+  w.as(BrowserWindow)
+end
+
+def fail_now(why : String) : NoReturn
+  Rig.fail(why)
+end
+
+def expect(ok : Bool, what : String) : Nil
+  Rig.expect(ok, what)
+end
+
+# Waits until the private window shows with its first page loaded.
+def ready(nw : BrowserWindow, w : BrowserWindow) : Tab
+  Rig.pump(nw, "the private window's page") { !w.active_tab.page.nil? && w.active_tab.title == "b" && !w.active_tab.loading }
+  w.active_tab
+end
+
+def flags(e : WebEnv?) : Int32
+  if x = e
+    x.test_flags
+  else
+    -2
+  end
+end
+
+def folder_of(app : GoodnetApp) : String
+  if pe = app.private_env
+    pe.folder
+  else
+    ""
+  end
+end
+
+def cookie(nw : BrowserWindow, t : Tab) : String
+  Rig.ask(nw, t, "document.cookie", "the cookie")
+end
+
+def gone(nw : BrowserWindow, troot : String, app : GoodnetApp) : Nil
+  Rig.pump(nw, "the private engine to end", 30000) { app.private_env.nil? && Rig.private_folders(troot).empty? && !File.exists?(File.join(troot, PRIVATE_LIST)) }
+end
+
+def opening(app : GoodnetApp, nw : BrowserWindow, troot : String) : Nil
+  p1 = window(app.open_private(B_URL))
+  expect(p1.kind.private? && p1.private?, "the window is not private")
+  expect(!p1.window.visible?, "the window shows before its page is known to be private")
+  t0 = ready(nw, p1)
+  expect(p1.window.visible?, "the window did not show once its page was private")
+  expect(Rig.page_of(t0).private?, "the first page is not private")
+  pe = app.private_env
+  fail_now("no private environment") unless pe
+  expect(flags(pe.env) == 4, "the environment was made with flags #{flags(pe.env)}")
+  expect(File.dirname(pe.folder) == troot && File.basename(pe.folder).starts_with?(PRIVATE_PREFIX), "the folder is #{pe.folder}")
+  expect(pending_folders(troot, PRIVATE_LIST) == [pe.folder], "the folder is not on the private list")
+
+  # A normal window uses another environment, and its pages are not private.
+  ntab = nw.active_tab
+  expect(!Rig.page_of(ntab).private?, "a normal page is private")
+  expect(nw.pages.env != p1.pages.env, "the normal and the private window share an environment")
+  expect(flags(nw.pages.env) == 1, "the normal environment's flags are #{flags(nw.pages.env)}")
+
+  # Cookies and storage do not cross.
+  Rig.ask(nw, t0, "document.cookie = 'p=1; path=/'; localStorage.setItem('p', '1'); 1", "set in private")
+  expect(cookie(nw, t0) == "\"p=1\"", "the private cookie is #{cookie(nw, t0)}")
+  expect(cookie(nw, ntab) == "\"\"" && Rig.ask(nw, ntab, "String(localStorage.getItem('p'))", "storage") == "\"null\"", "a private cookie or item reached a normal tab")
+  Rig.ask(nw, ntab, "document.cookie = 'n=1; path=/'; localStorage.setItem('n', '1'); 1", "set in normal")
+  expect(cookie(nw, t0) == "\"p=1\"" && Rig.ask(nw, t0, "String(localStorage.getItem('n'))", "storage") == "\"null\"", "a normal cookie or item reached a private tab")
+  # A blocked window in a private window is not offered Always allow; in a normal one it is.
+  t0.committed = "https://popup.example/page"
+  t0.add_blocked("https://popup.example/x", BlockReason::NoClick)
+  expect(BlockedPanel.new(p1, t0).content.always.nil?, "a private window offers Always allow")
+  ntab.committed = "https://popup.example/page"
+  ntab.add_blocked("https://popup.example/x", BlockReason::NoClick)
+  expect(!BlockedPanel.new(nw, ntab).content.always.nil?, "a normal window does not offer Always allow")
+  ntab.clear_blocked
+  # In a light app, a private window's menus take the private palette's colours; a normal
+  # window's take the current ones.
+  want = private_palette.theme.popup_bg
+  got = [] of Color
+  got << MainMenu.open(p1).theme.popup_bg
+  got << AppMenu.open(p1).theme.popup_bg
+  got << TabMenu.open(p1, t0, Rect.new(40_f32, 30_f32, 160_f32, 34_f32)).theme.popup_bg
+  got.each { |c| expect(same(c, want), "a private window's menu is #{c}, not #{want}") }
+  expect(!same(Theme.current.popup_bg, want), "the current theme is not light")
+  normal = MainMenu.open(nw)
+  expect(same(normal.theme.popup_bg, Theme.current.popup_bg), "a normal window's menu is not in the current theme")
+  normal.close("test")
+  if open_one = Popup.current(p1.window)
+    open_one.close("test")
+  end
+  puts "a private window shows once its page is private; its cookies and storage stay apart from a normal window's"
+
+  # A page's window, a duplicate and a popup window are private too.
+  n = p1.tabs.size
+  Rig.ask(nw, t0, "window.open('b.html'); 1", "window.open")
+  Rig.pump(nw, "the tab the page opened", 20000) { p1.tabs.size == n + 1 && !p1.active_tab.page.nil? && !p1.active_tab.loading }
+  child = p1.active_tab
+  expect(child != t0 && Rig.page_of(child).private?, "the page's tab is not private")
+  p1.duplicate_tab(t0)
+  Rig.pump(nw, "the duplicate", 20000) { p1.tabs.size == n + 2 && !p1.active_tab.page.nil? }
+  dup = p1.active_tab
+  expect(Rig.page_of(dup).private?, "the duplicate is not private")
+  Rig.ask(nw, t0, "window.open('b.html', '', 'width=400,height=300'); 1", "the popup")
+  Rig.pump(nw, "the popup window", 20000) { p1.popups.size == 1 && !p1.popups[0].as(PopupWindow).tab.page.nil? }
+  pw = p1.popups[0].as(PopupWindow)
+  expect(Rig.page_of(pw.tab).private? && pw.pages.env == p1.pages.env, "the popup's page is not private, or not in the window's environment")
+  puts "a page's tab, a duplicate and a popup window are private, in the private environment"
+
+  # Two private windows share one environment and folder; closing both ends it.
+  p2 = window(app.open_private(B_URL))
+  t2 = ready(nw, p2)
+  expect(p2.pages.env == p1.pages.env && app.private_env == pe && Rig.private_folders(troot).size == 1, "the windows do not share one engine")
+  expect(cookie(nw, t2) == "\"p=1\"", "the second private window does not share the first's cookie: #{cookie(nw, t2)}")
+  old = pe.folder
+  p1.close_window
+  Rig.pump(nw, "the first private window to close", 30000) { p1.window.closed? }
+  expect(app.private_env == pe && Dir.exists?(old), "the engine ended with one window left")
+  p2.close_window
+  Rig.pump(nw, "the second private window to close", 30000) { p2.window.closed? }
+  gone(nw, troot, app)
+  expect(!Dir.exists?(old), "the folder is still there")
+  p3 = window(app.open_private(B_URL))
+  t3 = ready(nw, p3)
+  expect(app.private_env != pe && folder_of(app) != old, "a new window did not get a new engine")
+  expect(cookie(nw, t3) == "\"\"", "a later private window sees the cookie: #{cookie(nw, t3)}")
+  p3.close_window
+  Rig.pump(nw, "the third private window to close", 30000) { p3.window.closed? }
+  gone(nw, troot, app)
+  puts "two private windows share one engine; the last close deletes its folder; a new one starts clean"
+end
+
+# A place that was maximized: a normal window is maximized right after it shows; a private
+# window stays hidden and is maximized only once its page was seen to be private, after it shows.
+def maximizing(app : GoodnetApp, nw : BrowserWindow) : Nil
+  asked = [] of Tuple(Int32, Bool)
+  app.place_reader = ->(_bw : BrowserWindow) { Place.new(100, 100, 900, 600, true) }
+  app.maximizer = ->(bw : BrowserWindow) { asked << {bw.id, bw.window.visible?}; nil }
+  w = window(app.open_private(B_URL))
+  expect(w.maximize_wanted && !w.window.visible? && asked.empty?, "a private window was maximized before it showed: #{asked}")
+  Rig.pump(nw, "the private window to show") { w.window.visible? }
+  expect(asked == [{w.id, true}] && !w.maximize_wanted, "the private window was maximized #{asked}, want once and shown")
+  n = app.open(B_URL)
+  expect(asked == [{w.id, true}, {n.id, true}], "the normal window was maximized #{asked}, want once and shown")
+  n.close_window
+  w.close_window
+  Rig.pump(nw, "the windows to close") { n.window.closed? && w.window.closed? }
+  app.place_reader = nil
+  app.maximizer = ->(_bw : BrowserWindow) { nil }
+  puts "a maximized place maximizes a private window only after it shows"
+end
+
+WM_GETICON  = 0x007F_u32
+ICON_SMALL  = 0_u64
+ICON_BIG    = 1_u64
+GCLP_HICON  = -14
+
+@[Link("user32")]
+lib LibClassIcon
+  fun GetClassLongPtrW(hwnd : Void*, index : Int32) : UInt64
+end
+
+def icon_of(bw : BrowserWindow, which : UInt64) : Int64
+  LibWin.SendMessageW(bw.window.handle, WM_GETICON, which, 0_i64)
+end
+
+def class_icon(bw : BrowserWindow) : UInt64
+  LibClassIcon.GetClassLongPtrW(bw.window.handle, GCLP_HICON)
+end
+
+# A normal window keeps its own icons, big, small and the class one, through a private
+# window's open and close: the private window's mark and icons touch its own window only.
+def icons(app : GoodnetApp, nw : BrowserWindow) : Nil
+  small = icon_of(nw, ICON_SMALL)
+  big = icon_of(nw, ICON_BIG)
+  klass = class_icon(nw)
+  expect(small != 0 && big != 0, "the normal window has no icons")
+  p = window(app.open_private(B_URL))
+  Rig.pump(nw, "the private window to show") { p.window.visible? }
+  p.close_window
+  Rig.pump(nw, "the private window to close", 30000) { p.window.closed? }
+  expect(icon_of(nw, ICON_SMALL) == small, "the normal small icon changed after a private window closed")
+  expect(icon_of(nw, ICON_BIG) == big, "the normal big icon changed after a private window closed")
+  expect(class_icon(nw) == klass, "the normal window's class icon changed after a private window closed")
+  puts "a normal window keeps its normal icons after a private window opens and closes"
+end
+
+def failing(app : GoodnetApp, nw : BrowserWindow, troot : String, notes : Array(String)) : Nil
+  # A page that does not say it is private.
+  seen = [] of WebView
+  WebView.test_private = ->(v : WebView) { seen << v; false }
+  count = app.window_count
+  notes.clear
+  w = window(app.open_private(B_URL))
+  shown = false
+  Rig.pump(nw, "the window to be destroyed") { shown = true if w.window.visible?; w.window.closed? }
+  WebView.test_private = nil
+  expect(!shown, "the window was shown")
+  expect(notes == [PRIVATE_FAILED], "the user was told #{notes}")
+  expect(seen.size == 1 && seen[0].started == 0, "the page was loaded: #{seen.size} views, #{seen.map { |v| v.started }}")
+  expect(app.window_count == count, "the window count is #{app.window_count}, not #{count}")
+  gone(nw, troot, app)
+
+  # The engine cannot be made.
+  app.private_maker = ->(dir : String, done : Proc(WebEnv?, String?, Nil)) { done.call(nil, "no runtime"); nil }
+  notes.clear
+  w = window(app.open_private(B_URL))
+  Rig.pump(nw, "the window to be destroyed") { shown = true if w.window.visible?; w.window.closed? }
+  app.private_maker = nil
+  expect(!shown && notes == [PRIVATE_FAILED], "an engine that could not be made: shown #{shown}, told #{notes}")
+  expect(app.window_count == count, "the window count is #{app.window_count}")
+  gone(nw, troot, app)
+
+  # InPrivate options that cannot be made give no page at all.
+  test_fail_private_options(true)
+  notes.clear
+  w = window(app.open_private(B_URL))
+  Rig.pump(nw, "the window to be destroyed") { shown = true if w.window.visible?; w.window.closed? }
+  test_fail_private_options(false)
+  expect(!shown && notes == [PRIVATE_FAILED], "InPrivate options that failed: shown #{shown}, told #{notes}")
+  gone(nw, troot, app)
+  puts "a page that is not private, an engine that cannot be made and options that fail give no window, one notice, nothing loaded"
+end
+
+def stopping(app : GoodnetApp, nw : BrowserWindow, troot : String, notes : Array(String)) : Nil
+  GoodnetApp.restart_window_ms = 3_600_000_i64
+  w = window(app.open_private(B_URL))
+  t = ready(nw, w)
+  Rig.ask(nw, t, "document.cookie = 'p=1; path=/'; 1", "set in private")
+  notes.clear
+  RESTART_LIMIT.times do |i|
+    pe = app.private_env
+    fail_now("no private environment") unless pe
+    old = pe.folder
+    Rig.terminate(Rig.page_of(w.active_tab).browser_pid, old)
+    Rig.pump(nw, "a new private engine", 30000) { folder_of(app) != old && !w.active_tab.page.nil? && !w.active_tab.loading && w.active_tab.title == "b" }
+    now = app.private_env
+    fail_now("no private environment") unless now
+    expect(now.folder != old, "the new engine uses the old folder")
+    expect(cookie(nw, w.active_tab) == "\"\"", "the cookie survived stop #{i + 1}: #{cookie(nw, w.active_tab)}")
+    Rig.pump(nw, "the old folder to go", 30000) { !Dir.exists?(old) }
+    expect(Rig.private_folders(troot).size == 1 && notes.empty?, "after stop #{i + 1}: #{Rig.private_folders(troot)} #{notes}")
+    Rig.ask(nw, w.active_tab, "document.cookie = 'p=1; path=/'; 1", "set again")
+  end
+  pe = app.private_env
+  fail_now("no private environment") unless pe
+  Rig.terminate(Rig.page_of(w.active_tab).browser_pid, pe.folder)
+  Rig.pump(nw, "the private window to close", 30000) { w.window.closed? }
+  expect(notes == [PRIVATE_STOPPED], "the user was told #{notes}")
+  gone(nw, troot, app)
+  GoodnetApp.restart_window_ms = RESTART_WINDOW_MS
+  puts "a stopped private engine rebuilds the tabs in a new folder without the cookie; the stop after #{RESTART_LIMIT} closes the windows"
+end
+
+def starting(app : GoodnetApp, nw : BrowserWindow, troot : String) : Nil
+  w = window(app.open_private(B_URL))
+  w.close_window
+  Rig.pump(nw, "the window to close", 30000) { w.window.closed? }
+  gone(nw, troot, app)
+  Rig.settle(nw, 500)
+  expect(Rig.private_folders(troot).empty?, "a folder is left: #{Rig.private_folders(troot)}")
+  puts "a window closed while its engine starts leaves no folder"
+end
+
+def leftovers(dir : String) : Nil
+  root = File.join(dir, "old")
+  Dir.mkdir_p(root)
+  free = File.join(root, "#{PRIVATE_PREFIX}x")
+  held = File.join(root, "#{PRIVATE_PREFIX}y")
+  Dir.mkdir_p(File.join(free, "Default"))
+  Dir.mkdir_p(held)
+  remember_folder(root, free, PRIVATE_LIST)
+  remember_folder(root, held, PRIVATE_LIST)
+  h = lock_file(File.join(held, PRIVATE_LOCK))
+  expect(h != 0_u64, "no lock")
+  app = GoodnetApp.new(File.join(dir, "data2"), ThemeChoice::Light, -> { false }, agent_root: root, private_root: root)
+  start = tick_ms
+  while Dir.exists?(free)
+    expect(tick_ms - start < 30000, "the start did not delete the unlocked folder")
+    sleep(10)
+  end
+  expect(Dir.exists?(held), "the start deleted a folder whose lock is held")
+  unlock_file(h)
+  puts "a start deletes a leftover unlocked private folder and keeps a locked one"
+end
+
+def main : Int32
+  Rig.name = "private window"
+  HeldKeys.fake = [] of Int32
+  dir = Rig.pages_folder
+  troot = File.join(dir, "temp")
+  Dir.mkdir_p(troot)
+  app = GoodnetApp.new(File.join(dir, "data"), ThemeChoice::Light, -> { false }, agent_root: troot, private_root: troot)
+  notes = [] of String
+  app.notice = ->(text : String) { notes << text; nil }
+  nw = app.open(B_URL)
+  Rig.loaded(nw, nw.active_tab, "b")
+  Rig.settle(nw, 300)
+
+  opening(app, nw, troot)
+  maximizing(app, nw)
+  icons(app, nw)
+  failing(app, nw, troot, notes)
+  stopping(app, nw, troot, notes)
+  starting(app, nw, troot)
+
+  nw.window.after(20000) { Rig.fail("the window did not close"); nil }
+  nw.close_window
+  app.run
+  leftovers(dir)
+  HeldKeys.fake = nil
+  Rig.remove(dir)
+  puts "private window ok"
+  0
+end
+
+exit main

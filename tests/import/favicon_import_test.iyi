@@ -1,0 +1,235 @@
+# The icons of an import: a Chromium profile's Favicons file, read through a copy beside its History. A made-up
+# Favicons file (three sizes of one host, a broken blob, an oversized blob, a host the visits do not name, a host
+# goodnet already has, and a host with a 16 px icon only) is imported with its visits: each host with an icon gets
+# the icon of its page's most mapped icon at 32 px, else the nearest larger, else the largest smaller; the broken and
+# the oversized bitmaps are skipped; a host not in the visits keeps none, a host with an icon as large keeps its own. The
+# source is never opened: the copies logged are the only files read. A missing or damaged Favicons still imports the
+# visits. A profile of 1000 icons is timed (printed). Prints `import favicon ok` and exits 0, or the reason and 1.
+
+module tests/import/favicon_import_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/time::{Time}
+import github.com/tuntii/kilim/kilim/canvas::{Image}
+import github.com/tuntii/kilim/kilim/win_window::{WinApp}
+import src/app/import_host::{ImportHost}
+import src/import/import_plan::{ImportPlan}
+import src/store/bookmarks::{Bookmarks}
+import src/store/history_store::{HistoryStore, OpenResult}
+import src/store/shortcut_art::{ShortcutArt, ICON_SIDE}
+import tests/support/favicon_png::{solid_png}
+import tests/support/import_rig::{make_db, typed_history, put}
+import tests/support/store_rig::{open_in}
+import tests/support/session_rig::{temp_folder, remove_folder}
+
+PENDING = [] of Proc(Nil)
+LOOP_LIMIT_MS = 120000_i64
+HEX_DIGITS = "0123456789ABCDEF"
+RED = 0xFFFF0000_u32
+GREEN = 0xFF00FF00_u32
+BLUE = 0xFF0000FF_u32
+
+def fail(why : String) : NoReturn
+  puts "import favicon FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def later_fn : Proc(Int32, Proc(Nil), Nil)
+  ->(ms : Int32, f : Proc(Nil)) { PENDING << f; nil }
+end
+
+# Runs the queued steps until done is true; false when the limit passes first.
+def pump(done : Proc(Bool)) : Bool
+  deadline = Time.utc.to_unix_ms + LOOP_LIMIT_MS
+  while !done.call
+    return false if Time.utc.to_unix_ms > deadline
+    WinApp.step
+    if PENDING.empty?
+      sleep(1)
+      next
+    end
+    PENDING.shift.call
+  end
+  true
+end
+
+# The hex digits of bytes, two a byte, as an SQLite blob literal's body.
+def hex_of(bytes : Array(UInt8)) : String
+  out = ""
+  bytes.each do |b|
+    out += HEX_DIGITS[(b >> 4).to_i32, 1]
+    out += HEX_DIGITS[(b & 15_u8).to_i32, 1]
+  end
+  out
+end
+
+# A PNG of one opaque colour (0xAARRGGBB; the alpha is ignored), as an SQL blob literal.
+def png_literal(side : Int32, colour : UInt32) : String
+  "X'" + hex_of(solid_png(side, side, colour & 0xFFFFFF_u32).bytes) + "'"
+end
+
+# A Favicons file in the profile folder: the fixture's tables and rows.
+def make_favicons(folder : String) : Nil
+  sql = "CREATE TABLE favicons(id INTEGER PRIMARY KEY, url TEXT, icon_type INTEGER); "
+  sql += "CREATE TABLE favicon_bitmaps(id INTEGER PRIMARY KEY, icon_id INTEGER, image_data BLOB, width INTEGER, height INTEGER, last_updated INTEGER); "
+  sql += "CREATE TABLE icon_mapping(id INTEGER PRIMARY KEY, page_url TEXT, icon_id INTEGER); "
+  [[1, "a"], [2, "b"], [3, "d"], [4, "x"], [5, "e"]].each do |row|
+    sql += "INSERT INTO favicons(id, url, icon_type) VALUES(#{row[0]}, 'https://#{row[1]}.test/favicon.ico', 1); "
+  end
+  blue16 = png_literal(16, BLUE)
+  red32 = png_literal(32, RED)
+  green64 = png_literal(64, GREEN)
+  sql += "INSERT INTO favicon_bitmaps(id, icon_id, image_data, width, height) VALUES(1, 1, #{blue16}, 16, 16); "
+  sql += "INSERT INTO favicon_bitmaps(id, icon_id, image_data, width, height) VALUES(2, 1, #{red32}, 32, 32); "
+  sql += "INSERT INTO favicon_bitmaps(id, icon_id, image_data, width, height) VALUES(3, 1, #{green64}, 64, 64); "
+  sql += "INSERT INTO favicon_bitmaps(id, icon_id, image_data, width, height) VALUES(4, 2, X'0102030405060708090A', 32, 32); "
+  sql += "INSERT INTO favicon_bitmaps(id, icon_id, image_data, width, height) VALUES(5, 3, zeroblob(40000), 32, 32); "
+  sql += "INSERT INTO favicon_bitmaps(id, icon_id, image_data, width, height) VALUES(6, 3, #{blue16}, 16, 16); "
+  sql += "INSERT INTO favicon_bitmaps(id, icon_id, image_data, width, height) VALUES(7, 4, #{red32}, 32, 32); "
+  sql += "INSERT INTO favicon_bitmaps(id, icon_id, image_data, width, height) VALUES(8, 5, #{red32}, 32, 32); "
+  # a.test is mapped to icon 1 three times and to icon 2 once: icon 1 is its icon.
+  sql += "INSERT INTO icon_mapping(id, page_url, icon_id) VALUES(1, 'https://a.test/', 1); "
+  sql += "INSERT INTO icon_mapping(id, page_url, icon_id) VALUES(2, 'https://a.test/page', 1); "
+  sql += "INSERT INTO icon_mapping(id, page_url, icon_id) VALUES(3, 'https://a.test/other', 1); "
+  sql += "INSERT INTO icon_mapping(id, page_url, icon_id) VALUES(4, 'https://a.test/z', 2); "
+  sql += "INSERT INTO icon_mapping(id, page_url, icon_id) VALUES(5, 'https://b.test/', 2); "
+  sql += "INSERT INTO icon_mapping(id, page_url, icon_id) VALUES(6, 'https://d.test/', 3); "
+  sql += "INSERT INTO icon_mapping(id, page_url, icon_id) VALUES(7, 'https://x.test/', 4); "
+  sql += "INSERT INTO icon_mapping(id, page_url, icon_id) VALUES(8, 'https://e.test/', 5); "
+  expect(make_db(File.join(folder, "Favicons"), sql, false), "the Favicons fixture was not made")
+  nil
+end
+
+# The fixture local folder: one Chrome profile (Default) whose History holds visits to a, b, d and e.
+def build_profile(local : String, favicons : String?) : String
+  profile = File.join(local, "Google\\Chrome\\User Data\\Default")
+  urls = [["https://a.test/", "A"], ["https://b.test/", "B"], ["https://d.test/", "D"], ["https://e.test/", "E"]]
+  visits = [[1_i64, 1_i64, 13340000000000000_i64, 1_i64], [2_i64, 2_i64, 13340000000000001_i64, 1_i64], [3_i64, 3_i64, 13340000000000002_i64, 1_i64], [4_i64, 4_i64, 13340000000000003_i64, 1_i64]]
+  make_db(File.join(profile, "History"), typed_history(urls, visits), false)
+  if f = favicons
+    put(File.join(profile, "Favicons"), f)
+  end
+  profile
+end
+
+# One import of the local folder into a store in root, with the icons of art (nil for none). Returns the store, the
+# host, and the copies the run read.
+def run_import(root : String, local : String, art : ShortcutArt?) : Tuple(HistoryStore, ImportHost, Array(String))
+  store = HistoryStore.new(File.join(root, "store"))
+  expect(open_in(store) != OpenResult::Locked, "the store did not open")
+  host = ImportHost.new(Bookmarks.new, store, later_fn, local, "", File.join(root, "copies"), -> { Time.local })
+  log = [] of String
+  host.read_log = log
+  host.art = art
+  scanned = [false]
+  host.scan(-> { scanned[0] = true; nil })
+  expect(pump(-> { scanned[0] }), "the scan did not end")
+  plan = host.state.plan
+  expect(!plan.nil?, "the scan made no plan")
+  p = plan.as(ImportPlan).profiles[0]
+  expect(host.tick(p.token, "history", true), "the history was not ticked")
+  expect(host.run, "the run did not start")
+  expect(pump(-> { !host.state.running }), "the run did not end")
+  {store, host, log}
+end
+
+# The centre pixel of the icon kept for host, or 0.
+def centre(art : ShortcutArt, host : String, side : Int32 = ICON_SIDE) : UInt32
+  img = art.icon(host)
+  return 0_u32 if img.nil?
+  picture = img.as(Image)
+  expect(picture.width == side && picture.height == side, "the icon of #{host} is #{picture.width} by #{picture.height}")
+  picture.pixels[(picture.height // 2) * picture.width + picture.width // 2]
+end
+
+def main : Int32
+  root = temp_folder("favicon-import")
+
+  # The full import: the icons of the profile's pages, each by its rule, with the visits.
+  full = File.join(root, "full")
+  local = File.join(full, "local")
+  profile = build_profile(local, nil)
+  make_favicons(profile)
+  art = ShortcutArt.new(File.join(full, "shortcuts"))
+  # e.test has an icon from its own visit: the import keeps it.
+  mine = Image.new(32, 32, Array(UInt32).new(1024, GREEN))
+  expect(art.keep_icon("e.test", mine), "the icon of e.test was not kept")
+  # a.test has the small one a visit gives: the import's larger one takes its place.
+  expect(art.keep_icon("a.test", Image.new(16, 16, Array(UInt32).new(256, GREEN))), "the icon of a.test was not kept")
+  store, host, log = run_import(full, local, art)
+  expect(store.stats.visits == 4, "the store holds #{store.stats.visits} visits, not 4")
+  expect(log.includes?("Favicons"), "the copies read were #{log}: Favicons was not copied")
+  expect(log.includes?("History"), "the copies read were #{log}: History was not copied")
+  expect(centre(art, "a.test") == RED, "a.test kept #{centre(art, "a.test")}, not the 32 px red")
+  expect(centre(art, "d.test", 16) == BLUE, "d.test kept #{centre(art, "d.test", 16)}, not the 16 px blue")
+  expect(art.icon("b.test").nil?, "b.test kept an icon from a broken blob")
+  expect(art.icon("x.test").nil?, "x.test kept an icon the visits do not name")
+  expect(centre(art, "e.test") == GREEN, "e.test lost its own icon")
+  expect(art.icon_count == 3, "the folder holds #{art.icon_count} icons, not 3")
+  url = art.icon_url("a.test")
+  expect(url.is_a?(String) && url.as(String).starts_with?("data:image/png;base64,"), "a.test's icon is not a PNG data address")
+  store.close
+
+  # A missing Favicons: the visits come in and no icon is kept.
+  missing = File.join(root, "missing")
+  mlocal = File.join(missing, "local")
+  build_profile(mlocal, nil)
+  march = ShortcutArt.new(File.join(missing, "shortcuts"))
+  mstore, mhost, mlog = run_import(missing, mlocal, march)
+  expect(mstore.stats.visits == 4, "without Favicons the store holds #{mstore.stats.visits} visits")
+  expect(march.icon_count == 0, "without Favicons the folder holds icons")
+  mstore.close
+
+  # A damaged Favicons: the visits come in and no icon is kept.
+  damaged = File.join(root, "damaged")
+  dlocal = File.join(damaged, "local")
+  build_profile(dlocal, "this is not a sqlite file at all")
+  dart = ShortcutArt.new(File.join(damaged, "shortcuts"))
+  dstore, dhost, dlog = run_import(damaged, dlocal, dart)
+  expect(dstore.stats.visits == 4, "with a damaged Favicons the store holds #{dstore.stats.visits} visits")
+  expect(dart.icon_count == 0, "with a damaged Favicons the folder holds icons")
+  dstore.close
+
+  # 1000 icons: the import of them is timed.
+  big = File.join(root, "big")
+  blocal = File.join(big, "local")
+  bprofile = File.join(blocal, "Google\\Chrome\\User Data\\Default")
+  urls = [] of Array(String)
+  visits = [] of Array(Int64)
+  i = 0
+  while i < 1000
+    urls << ["https://h#{i}.test/", "H#{i}"]
+    visits << [(i + 1).to_i64, (i + 1).to_i64, 13340000000000000_i64 + i.to_i64, 1_i64]
+    i += 1
+  end
+  make_db(File.join(bprofile, "History"), typed_history(urls, visits), false)
+  sql = "CREATE TABLE favicons(id INTEGER PRIMARY KEY, url TEXT, icon_type INTEGER); CREATE TABLE favicon_bitmaps(id INTEGER PRIMARY KEY, icon_id INTEGER, image_data BLOB, width INTEGER, height INTEGER, last_updated INTEGER); CREATE TABLE icon_mapping(id INTEGER PRIMARY KEY, page_url TEXT, icon_id INTEGER); "
+  blue16 = png_literal(16, BLUE)
+  i = 0
+  while i < 1000
+    sql += "INSERT INTO favicons(id, url, icon_type) VALUES(#{i + 1}, 'https://h#{i}.test/i', 1); "
+    sql += "INSERT INTO favicon_bitmaps(id, icon_id, image_data, width, height) VALUES(#{i + 1}, #{i + 1}, #{blue16}, 16, 16); "
+    sql += "INSERT INTO icon_mapping(id, page_url, icon_id) VALUES(#{i + 1}, 'https://h#{i}.test/', #{i + 1}); "
+    i += 1
+  end
+  make_db(File.join(bprofile, "Favicons"), sql, false)
+  bart = ShortcutArt.new(File.join(big, "shortcuts"))
+  began = Time.utc.to_unix_ms
+  bstore, bhost, blog = run_import(big, blocal, bart)
+  elapsed = Time.utc.to_unix_ms - began
+  puts "favicon import: 1000 icons and 1000 visits in #{elapsed} ms"
+  expect(bart.icon_count == 1000, "the big folder holds #{bart.icon_count} icons, not 1000")
+  expect(bstore.stats.visits == 1000, "the big store holds #{bstore.stats.visits} visits")
+  bstore.close
+
+  remove_folder(root)
+  puts "import favicon ok"
+  0
+end
+
+exit main

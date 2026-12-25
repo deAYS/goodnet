@@ -1,0 +1,216 @@
+# Which volume a page has, with the real engine and whatever happens to its tab. The volume is read in the page, where the engine
+# has it; nothing is heard, as the browser of a test is muted.
+# - "Keep for <site>": a tab opened there next begins with it, and one that is open stays as it is until it loads again. One set
+#   by hand in a tab goes before it.
+# - A tab unloaded and waked, one that goes to another window, a duplicate and one whose page process ended have their volume.
+# - A private window has none of what is kept. The view of an agent's page refuses a volume.
+# - "Clear browsing data" with the history forgets it, a clear without the history does not.
+# - Sound the script does not know of (an element that is nowhere in the page) is found once the page is heard.
+# Prints `volume sites ok` and exits 0, or the reason and 1.
+
+module tests/app/volume_sites_test
+
+import std/file::{File}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/store/clearing::{Range, ClearChoice}
+import src/tabs/tab::{Tab}
+import tests/support/private_rig::{Rig}
+import tests/support/record_rig::{Folders, make_app}
+
+HERE = "https://gn.test/"
+
+def expect(ok : Bool, what : String) : Nil
+  Rig.expect(ok, what)
+end
+
+# The volume the engine has for the page's element: a start script put the engine's own reading aside before goodnet's comes only
+# where the page is at 100 %, so an isolated world is asked.
+def engine(bw : BrowserWindow, t : Tab) : String
+  page = Rig.page_of(t)
+  got = [] of String
+  page.dev_call("Page.getFrameTree", "{}") do |_hr, tree|
+    at = tree.index("\"id\":\"") || 0
+    id = tree[at + 6, tree.bytesize - at - 6]
+    id = id[0, id.index('"') || 0]
+    page.dev_call("Page.createIsolatedWorld", "{\"frameId\":\"#{id}\",\"worldName\":\"volume test\"}") do |_hr2, made|
+      n = made.gsub("{\"executionContextId\":", "").gsub("}", "").to_i? || 0
+      page.dev_call("Runtime.evaluate", "{\"expression\":\"String(document.getElementById('v').volume)\",\"contextId\":#{n},\"returnByValue\":true}") { |_hr3, json| got << json; nil }
+      nil
+    end
+    nil
+  end
+  Rig.pump(bw, "the engine's volume", 8000) { got.size > 0 }
+  at = got[0].index("\"value\":\"")
+  return got[0] if at.nil?
+  rest = got[0][at + 9, got[0].bytesize - at - 9]
+  rest[0, rest.index('"') || 0]
+end
+
+# Until the page's element is at the volume, or some seconds are over.
+def comes_to(bw : BrowserWindow, t : Tab, want : String) : String
+  got = ""
+  15.times do
+    got = engine(bw, t)
+    break if got == want
+    Rig.settle(bw, 150)
+  end
+  got
+end
+
+def opened(bw : BrowserWindow, page : String) : Tab
+  t = bw.new_tab(HERE + page)
+  Rig.pump(bw, page) { t.committed == HERE + page && !t.loading }
+  t
+end
+
+def keeping(bw : BrowserWindow) : Nil
+  a = opened(bw, "a.html?1")
+  b = opened(bw, "a.html?2")
+  bw.pages.set_volume(a, 50)
+  bw.pages.keep_volume(a, true)
+  expect(comes_to(bw, a, "0.5") == "0.5", "the tab is at #{engine(bw, a)}")
+  expect(b.volume == 100 && engine(bw, b) == "1", "the other tab of the site went to #{b.volume}")
+  c = opened(bw, "a.html?3")
+  expect(c.volume == 50 && comes_to(bw, c, "0.5") == "0.5", "a tab opened next is at #{c.volume}, its page at #{engine(bw, c)}")
+  n = b.documents
+  bw.pages.reload(b)
+  Rig.pump(bw, "the reload") { b.documents > n && !b.loading }
+  expect(b.volume == 50, "the open tab is at #{b.volume} after a reload")
+  # By hand in a tab: that tab's, and the one kept follows, as its card says it is kept.
+  bw.pages.set_volume(b, 70)
+  expect(bw.pages.volume_kept?(b) && a.volume == 50 && c.volume == 50, "the others went along: #{a.volume}, #{c.volume}")
+  d = opened(bw, "a.html?4")
+  expect(d.volume == 70, "the last one set is not the one kept: #{d.volume}")
+  bw.pages.keep_volume(d, false)
+  e = opened(bw, "a.html?5")
+  expect(e.volume == 100 && d.volume == 70, "let go of, a new tab is at #{e.volume} and the tab itself at #{d.volume}")
+  [b, c, d, e].each { |t| bw.close_tab(t.id) }
+  puts "kept: for the next tab, not for those that are open"
+end
+
+def lives(app : GoodnetApp, bw : BrowserWindow) : Nil
+  t = opened(bw, "a.html?6")
+  bw.pages.set_volume(t, 40)
+  expect(comes_to(bw, t, "0.4") == "0.4", "the tab is at #{engine(bw, t)}")
+  o = opened(bw, "a.html?7")
+  bw.unload_tab(t)
+  Rig.pump(bw, "the tab to be unloaded") { t.page.nil? && t.asleep }
+  expect(t.volume == 40, "unloaded it is at #{t.volume}")
+  bw.activate(t.id)
+  Rig.pump(bw, "the tab to wake") { !t.page.nil? && !t.loading && t.documents > 1 }
+  expect(comes_to(bw, t, "0.4") == "0.4", "waked its page is at #{engine(bw, t)}")
+  Rig.page_of(t).test_failure(1)
+  expect(t.crashed, "the page did not stop working")
+  n = t.documents
+  bw.pages.reload_crashed(t)
+  Rig.pump(bw, "the page to work again") { t.documents > n && !t.loading }
+  expect(t.volume == 40 && comes_to(bw, t, "0.4") == "0.4", "after its page stopped it is at #{t.volume}, the page at #{engine(bw, t)}")
+  bw.duplicate_tab(t)
+  copy = bw.tabs.tabs[bw.tabs.index_of(t.id) + 1]
+  bw.activate(copy.id)
+  Rig.pump(bw, "the duplicate") { copy.committed == t.committed && !copy.loading && !copy.page.nil? }
+  expect(copy.volume == 40, "a duplicate is at #{copy.volume}")
+  bw.pages.set_volume(copy, 90)
+  expect(t.volume == 40 && t.volumes != copy.volumes, "the duplicate's volume is the tab's too")
+  w = app.move_to_new_window(t, bw)
+  expect(!w.nil?, "the tab did not move")
+  if w
+    3.times { Rig.settle(w, 100) }
+    expect(w.active_tab == t && t.volume == 40 && comes_to(w, t, "0.4") == "0.4", "in another window it is at #{t.volume}, its page at #{engine(w, t)}")
+    st = w.speaker(t.id)
+    expect(!st.nil? && st.volume == 40, "its speaker there says #{st.nil? ? "nothing" : st.volume}")
+    w.pages.set_volume(t, 80)
+    expect(comes_to(w, t, "0.8") == "0.8", "set in the other window its page is at #{engine(w, t)}")
+    w.close_window
+  end
+  [o, copy].each { |x| bw.close_tab(x.id) }
+  puts "lives: unloaded and waked, stopped, copied and moved"
+end
+
+def private_ones(app : GoodnetApp, bw : BrowserWindow) : Nil
+  app.site_volumes.keep("gn.test", 30)
+  q = app.open_private(HERE + "a.html?p").as(BrowserWindow)
+  t = q.active_tab
+  Rig.pump(q, "the private page") { t.committed == HERE + "a.html?p" && !t.loading }
+  expect(t.volume == 100 && engine(q, t) == "1", "a private tab begins at #{t.volume}")
+  q.pages.set_volume(t, 60)
+  expect(comes_to(q, t, "0.6") == "0.6", "a private page is at #{engine(q, t)}")
+  q.pages.keep_volume(t, true)
+  expect(app.site_volumes["gn.test"] == 30 && !q.pages.volume_kept?(t), "a private window kept #{app.site_volumes["gn.test"]}")
+  q.close_window
+  puts "private: it has a volume, and keeps none"
+end
+
+def cleared(app : GoodnetApp, f : Folders, bw : BrowserWindow) : Nil
+  path = File.join(f.store, "volumes.json")
+  app.site_volumes.save
+  text = File.read?(path)
+  expect(text.is_a?(String) && text.includes?("gn.test"), "the file has #{text}")
+  n = app.clears_done
+  app.clear_data(bw, ClearChoice.new(Range::Hour, false, true, false, false, false))
+  Rig.pump(bw, "the clear of the downloads") { app.clears_done > n }
+  expect(app.site_volumes["gn.test"] == 30, "a clear without the history took it")
+  n = app.clears_done
+  app.clear_data(bw, ClearChoice.new(Range::Hour, true, false, false, false, false))
+  Rig.pump(bw, "the clear of the history") { app.clears_done > n }
+  text = File.read?(path)
+  expect(app.site_volumes["gn.test"].nil? && text.is_a?(String) && !text.includes?("gn.test"), "a clear of the history left #{text}")
+  puts "cleared: with the history"
+end
+
+# The shim itself refuses, whoever asks.
+def agents(bw : BrowserWindow) : Nil
+  t = opened(bw, "a.html?agent")
+  page = Rig.page_of(t)
+  page.agent_rules(true)
+  page.set_volume(50)
+  page.set_volume(50, true)
+  Rig.settle(bw, 300)
+  expect(page.volume_script == 100 && !page.volume_touched? && engine(bw, t) == "1", "an agent's page took a volume: #{engine(bw, t)}")
+  puts "agent: refused"
+end
+
+# new Audio() that the page plays and shows nowhere.
+def unseen(bw : BrowserWindow) : Nil
+  t = opened(bw, "unseen.html")
+  page = Rig.page_of(t)
+  played = false
+  page.dev_call("Runtime.evaluate", "{\"expression\":\"play()\",\"awaitPromise\":true,\"userGesture\":true}") { |_hr, _json| played = true; nil }
+  Rig.pump(bw, "the unseen sound") { played }
+  page.test_heard(true)
+  bw.pages.set_volume(t, 50)
+  got = ""
+  30.times do
+    got = Rig.ask(bw, t, "window.own.get.call(a)", "the element")
+    break if got == "0.5"
+    Rig.settle(bw, 100)
+  end
+  expect(got == "0.5", "a sound that is nowhere in the page is at #{got}")
+  page.test_heard(false)
+  puts "unseen: found once the page is heard"
+end
+
+def main : Int32
+  Rig.name = "volume sites"
+  f = Folders.new("volume-sites")
+  f.page("a.html", "<!doctype html><title>a</title><audio id=v></audio>")
+  # A second of silence is enough: the element's volume is what is looked at.
+  f.page("unseen.html", "<!doctype html><title>unseen</title><script>window.own = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'volume');" \
+    " window.play = () => { const n = 48000, b = new DataView(new ArrayBuffer(44 + 2 * n)), s = (o, t) => { for (let i = 0; i < t.length; i++) b.setUint8(o + i, t.charCodeAt(i)); };" \
+    " s(0, 'RIFF'); b.setUint32(4, 36 + 2 * n, true); s(8, 'WAVEfmt '); b.setUint32(16, 16, true); b.setUint16(20, 1, true); b.setUint16(22, 1, true); b.setUint32(24, n, true); b.setUint32(28, 2 * n, true); b.setUint16(32, 2, true); b.setUint16(34, 16, true); s(36, 'data'); b.setUint32(40, 2 * n, true);" \
+    " window.a = new Audio(URL.createObjectURL(new Blob([b.buffer], { type: 'audio/wav' }))); a.loop = true; return a.play(); }</script>")
+  app = make_app(f)
+  bw = app.open(HERE + "a.html?0")
+  Rig.loaded(bw, bw.active_tab, "a")
+  keeping(bw)
+  lives(app, bw)
+  private_ones(app, bw)
+  cleared(app, f, bw)
+  unseen(bw)
+  agents(bw)
+  puts "volume sites ok"
+  exit 0
+end
+
+exit main

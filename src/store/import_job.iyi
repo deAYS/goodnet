@@ -1,0 +1,294 @@
+# Reads and parses a bookmarks file on a thread of its own, so the window never waits for a
+# big file. A Chrome or Edge `Bookmarks` file is first copied to the temp folder and read from
+# the copy (the browser may be writing it), and the copy is deleted when the read is over.
+# The thread touches nothing the UI thread uses meanwhile: the job object is its own until
+# `done?` says it ended, and only then are the items taken.
+
+@[Unsafe("starts a thread of the runtime, hands it the job by its address and copies a file with kernel32")]
+module src/store/import_job
+
+import std/atomic
+import std/dir::{Dir}
+import std/box::{Box}
+import std/file::{File}
+import std/random::{Random}
+import std/time::{Time}
+import github.com/tuntii/kilim/kilim/win32::{wide}
+import src/store/import_html::{ImportItem, parse_bookmarks_html, IMPORT_MAX_BYTES}
+import src/store/import_chrome::{parse_chrome_bookmarks}
+import src/import/copy::{make_copy, ImportCopy, CopyStatus}
+import src/import/chromium::{chromium_counts, chromium_page, ChromiumCounts, ChromiumStatus}
+import src/import/profiles::{ProfileEntry, ProfileState}
+import src/import/firefox::{firefox_counts, firefox_page, FIREFOX}
+import src/store/history_store::{HistoryStore, Transition}
+
+@[Link("kernel32")]
+lib LibImport
+  fun CopyFileW(from : UInt16*, to : UInt16*, fail_if_exists : Int32) : Int32
+  fun DeleteFileW(name : UInt16*) : Int32
+  fun SetFileAttributesW(name : UInt16*, attributes : Int32) : Int32
+end
+
+ATTRIBUTE_NORMAL = 0x80
+# Another browser's file is JSON and is held whole in memory as a tree, so it may be less
+# than an HTML file.
+pub JSON_MAX_BYTES = 16_777_216
+# A copy older than this many milliseconds is one an earlier run left behind.
+pub STALE_MS = 600_000_i64
+COPY_PREFIX = "goodnet-import-"
+
+pub enum ImportKind
+  # A bookmarks file in HTML, read where it is.
+  Html
+  # Another browser's `Bookmarks` file (JSON), copied before it is read.
+  Chrome
+end
+
+pub enum ImportStatus
+  Working
+  Done
+  # The file is not there or cannot be read.
+  Unreadable
+  TooBig
+  # The text is not a `Bookmarks` file.
+  NotBookmarks
+end
+
+pub class ImportJob
+  getter status : ImportStatus = ImportStatus::Working
+  getter items : Array(ImportItem) = [] of ImportItem
+  # The file the text was read from: the copy, for another browser's file.
+  getter read_path : String = ""
+  # How long reading and parsing took.
+  getter ms : Int64 = 0_i64
+  # Tests only: how long the thread waits before it starts, as a big file.
+  property stall_ms : Int32 = 0
+  # How old a copy an earlier run left must be to be swept (tests lower it).
+  property stale_ms : Int64 = STALE_MS
+  # Tests only: the name of each file read here is added to this list.
+  property read_log : Array(String)? = nil
+  @flag : Atomic(Int32) = Atomic(Int32).new(0)
+  @thread : IyiThread? = nil
+  # What the thread takes the job from. The thread has only its address, which the garbage collector
+  # does not see, so it is held here.
+  @box : Void*? = nil
+
+  def initialize(@path : String, @kind : ImportKind, @temp : String)
+  end
+
+  # The most bytes the file may have.
+  pub def limit_bytes : Int64
+    (@kind == ImportKind::Chrome ? JSON_MAX_BYTES : IMPORT_MAX_BYTES).to_i64
+  end
+
+  # The work is over, whatever came of it.
+  pub def done? : Bool
+    @flag.get_acquire == 1
+  end
+
+  # Starts the thread. The job must stay referenced until it is over.
+  pub def start : Nil
+    box = Box(ImportJob).box(self)
+    @box = box
+    addr = box.address
+    @thread = IyiThread.start(-> { ImportJob.run_at(addr); nil })
+    nil
+  end
+
+  # Lets the thread's end be seen; call once it is done.
+  pub def join : Nil
+    if t = @thread
+      t.join
+      @thread = nil
+    end
+    nil
+  end
+
+  def self.run_at(addr : UInt64) : Nil
+    Box(ImportJob).unbox(Pointer(Void).new(addr)).run
+  end
+
+  def run : Nil
+    sleep(@stall_ms) if @stall_ms > 0
+    began = Time.utc.to_unix_ms
+    @status = work
+    @ms = Time.utc.to_unix_ms - began
+    @flag.set_release(1)
+    nil
+  end
+
+  pub def work : ImportStatus
+    info = File.info?(@path)
+    return ImportStatus::Unreadable if info.nil? || !info.type.file?
+    return ImportStatus::TooBig if info.size > limit_bytes
+    text = @kind == ImportKind::Chrome ? read_copy : read_here
+    return ImportStatus::Unreadable if text.nil?
+    if @kind == ImportKind::Chrome
+      list = parse_chrome_bookmarks(text)
+      return ImportStatus::NotBookmarks if list.nil?
+      @items = list
+    else
+      @items = parse_bookmarks_html(text)
+    end
+    ImportStatus::Done
+  end
+
+  def read_here : String?
+    @read_path = @path
+    text = File.read?(@path)
+    text.is_a?(String) ? text : nil
+  end
+
+  # The copies an earlier run left in the temp folder (it was ended while reading) go.
+  def sweep : Nil
+    return unless Dir.exists?(@temp)
+    now = Time.utc.to_unix_ms
+    Dir.children(@temp).each do |n|
+      next unless n.starts_with?(COPY_PREFIX) && n.ends_with?(".tmp")
+      path = File.join(@temp, n)
+      info = File.info?(path)
+      next if info.nil? || !info.type.file?
+      next if now - info.modification_time * 1000_i64 < @stale_ms
+      drop(path)
+    end
+    nil
+  end
+
+  def drop(path : String) : Nil
+    LibImport.SetFileAttributesW(wide(path).to_unsafe, ATTRIBUTE_NORMAL)
+    LibImport.DeleteFileW(wide(path).to_unsafe)
+    nil
+  end
+
+  def read_copy : String?
+    sweep
+    copy = File.join(@temp, "goodnet-import-#{Time.utc.to_unix_ms}-#{Random.rand(1_000_000_000)}.tmp")
+    @read_path = copy
+    if LibImport.CopyFileW(wide(@path).to_unsafe, wide(copy).to_unsafe, 1) == 0
+      # A copy that stopped half way (the file is locked, the disk is full) is not left.
+      drop(copy)
+      return nil
+    end
+    if log = @read_log
+      log << File.basename(@path)
+    end
+    text : String? = nil
+    info = File.info?(copy)
+    if info && info.size <= limit_bytes
+      r = File.read?(copy)
+      text = r if r.is_a?(String)
+    end
+    drop(copy)
+    text
+  end
+end
+
+# How many visits a batch of reads takes from a copy (the shim's cap).
+pub IMPORT_PAGE = 1000
+
+# The history of Chromium profiles, imported through the store. A profile's History is copied, read in pages
+# and written as one batch, and the batch is flushed before the next profile starts. Profiles run in the order
+# given; cancel is seen between profiles, so the completed ones are kept. Lines carry counts and names only.
+pub class HistoryImport
+  getter log : Array(String) = [] of String
+  getter added : Int32 = 0
+  getter skipped : Int32 = 0
+  @store : HistoryStore
+  @root : String
+  @profiles : Array(ProfileEntry) = [] of ProfileEntry
+  @take : Array(Int32) = [] of Int32
+  @cancelled : Proc(Bool)? = nil
+  @finished : Proc(Nil)? = nil
+
+  def initialize(@store : HistoryStore, @root : String)
+  end
+
+  # The counts of one profile, read from a copy that is dropped at once: nothing is written. Nil when the copy
+  # cannot be made.
+  pub def self.scan(root : String, profile : ProfileEntry) : ChromiumCounts?
+    copy = make_copy(root, profile.file)
+    return nil unless copy.status == CopyStatus::Ok
+    counts = chromium_counts(copy)
+    copy.release
+    counts
+  end
+
+  # Imports the profiles at the indexes take of profiles, in that order. cancelled is asked between profiles;
+  # finished runs from the message loop when the run is over.
+  pub def run(profiles : Array(ProfileEntry), take : Array(Int32), cancelled : Proc(Bool), finished : Proc(Nil)) : Nil
+    @profiles = profiles
+    @take = take
+    @cancelled = cancelled
+    @finished = finished
+    step(0)
+  end
+
+  def step(at : Int32) : Nil
+    cancel = @cancelled
+    if at >= @take.size || (cancel && cancel.call)
+      fin = @finished
+      fin.call if fin
+      return
+    end
+    profile = @profiles[@take[at]]
+    if profile.state == ProfileState::Missing
+      @log << "#{profile.label}: skipped, the profile folder is missing."
+      step(at + 1)
+      return
+    end
+    unless profile.found?
+      @log << "#{profile.label}: no history."
+      step(at + 1)
+      return
+    end
+    copy = make_copy(@root, profile.file)
+    unless copy.status == CopyStatus::Ok
+      @log << "#{profile.label}: skipped, the file could not be copied."
+      copy.release
+      step(at + 1)
+      return
+    end
+    firefox = profile.browser == FIREFOX
+    counts = firefox ? firefox_counts(copy) : chromium_counts(copy)
+    if counts.status == ChromiumStatus::Missing
+      @log << (firefox ? "Firefox history was skipped: winsqlite3 is not available." : "History was skipped: winsqlite3 is not available.")
+      copy.release
+      step(at + 1)
+      return
+    end
+    unless counts.status == ChromiumStatus::Ok
+      @log << "#{profile.label}: skipped, the file is not a history this reader knows."
+      copy.release
+      step(at + 1)
+      return
+    end
+    write_profile(profile, copy)
+    copy.release
+    @store.import_end do |a, s|
+      @added += a
+      @skipped += s
+      @log << "#{profile.label}: #{a} visits added, #{s} already there."
+      step(at + 1)
+      nil
+    end
+    nil
+  end
+
+  # Reads the visits of the copy, page by page, into the store's batch.
+  def write_profile(profile : ProfileEntry, copy : ImportCopy) : Nil
+    after = 0_i64
+    more = true
+    firefox = profile.browser == FIREFOX
+    while more
+      page = firefox ? firefox_page(copy, after, IMPORT_PAGE) : chromium_page(copy, after, IMPORT_PAGE)
+      break unless page.status == ChromiumStatus::Ok
+      page.visits.each do |v|
+        kind = v.typed ? Transition::Typed : Transition::Link
+        @store.import_visit(v.url, v.title, v.at_ms, kind, profile.label, "#{profile.browser}|#{profile.folder}|#{v.id}")
+      end
+      after = page.last_id
+      more = page.rows >= IMPORT_PAGE
+    end
+    nil
+  end
+end

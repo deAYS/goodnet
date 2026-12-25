@@ -1,0 +1,1486 @@
+# Direct2D + DirectWrite implementation of Canvas. It draws into a flip-model DXGI
+# swap chain that keeps the last frame, and presents only the area that changed
+# (Present1 with a dirty rect), so the compositor copies only that. The target's DPI is
+# 96 * density, so Direct2D takes kilim's logical units (DIPs) directly and
+# scales to pixels itself; DirectWrite lays text out in DIPs too, so sizes do not
+# change with the display scale and need no re-measure. The devices, factories, font
+# and text layouts are every window's (D2dDevice); a canvas owns only its swap chain
+# and the device context drawing into it.
+
+@[Unsafe("holds Direct2D and DirectWrite COM objects as raw pointers")]
+module kilim/d2d_canvas
+
+import std/float
+import std/math::{Math}
+import std/int
+import std/static_array
+import kilim/win32::*
+import kilim/d2d_device::{D2dDevice, TextLayout, LAYOUT_BOX, hr_fatal, win_fatal}
+import kilim/bmp::{save_bmp}
+import kilim/geom::{Rect, Size}
+import kilim/canvas::{Canvas, Color, Font, Shape, Image, Photo, SLANT, SEG_MOVE, SEG_LINE, SEG_CUBIC, SEG_QUAD, SEG_CLOSE}
+import kilim/image
+import kilim/image_cache::{ImageCache}
+import kilim/theme::*
+
+# D2D1_ANTIALIAS_MODE_ALIASED: crisp pixel edges, same look as SDL_Renderer.
+ALIASED = 1_u32
+# D2D1_ANTIALIAS_MODE_PER_PRIMITIVE: for shapes and rounded rectangles only, so the
+# rects and lines around them stay pixel-exact.
+SMOOTH = 0_u32
+# The most pictures a window's canvas keeps as Direct2D bitmaps, and the most bytes of
+# them: room for two that fill a 4K screen and all the small ones.
+pub IMAGE_CACHE = 64
+pub IMAGE_BYTES = 96_i64 * 1024_i64 * 1024_i64
+
+pub class D2dCanvas < Canvas
+  getter density : Float32
+
+  # translucent: the window's swap chain is premultiplied and shown by a DirectComposition
+  # visual (see attach); otherwise the window is drawn as it always was. change_surface goes from
+  # one to the other.
+  def initialize(@translucent : Bool = false)
+    @device = D2dDevice.shared
+    @density = 1_f32
+    @comp_device = null
+    @comp_target = null
+    @comp_visual = null
+    @swap = null
+    @flat = null
+    @flat_shown = false
+    @changing = false
+    @moving = false
+    @hwnd = null
+    @under = Color.new(0_u8, 0_u8, 0_u8, 255_u8)
+    @bitmap = null
+    @still = null
+    @ctx = null
+    @ctx_brush = null
+    @pw = 0
+    @ph = 0
+    @target = null
+    @brush = null
+    @w = 0_f32
+    @h = 0_f32
+    @clips = [] of Rect
+    @lose_device = false
+    @watch = 0
+    @presented = false
+    @dc_target = null
+    @dc_brush = null
+    @grad_colors = [] of Color
+    @grad_brushes = [] of Void*
+    @photos = ImageCache.new
+    @images = {} of Int32 => Void*
+    @image_order = KeptImages.new(IMAGE_CACHE, IMAGE_BYTES)
+  end
+
+  # The family text is drawn in: the embedded Noto Sans, or Segoe UI if it could not be loaded.
+  pub def font_family : String
+    @device.font_family
+  end
+
+  pub def attached? : Bool
+    @ctx.address != 0
+  end
+
+  # Makes the window's swap chain and the context drawing into it, on the shared
+  # device; again after the device was lost. When the new one is lost before this is done,
+  # nothing is attached: try again later.
+  pub def attach(hwnd : Void*, pw : Int32, ph : Int32) : Nil
+    @hwnd = hwnd
+    @pw = pw < 1 ? 1 : pw
+    @ph = ph < 1 ? 1 : ph
+    # When any window loses the device, this one's target goes too, and its next
+    # WM_PAINT makes it again.
+    @watch = @device.watch(-> { move_out; nil }) do
+      drop_target
+      LibWin.InvalidateRect(hwnd, Pointer(LibWin::RectI).new(0_u64), 0)
+      nil
+    end
+    @device.lose unless make_target
+  end
+
+  # False when the device is lost meanwhile; what was made stays for `lose` to drop.
+  def make_target : Bool
+    @ctx = @device.new_context
+    return false if @ctx.address == 0
+    swap, hr = @device.try_swap_chain(@hwnd, @pw, @ph, @translucent)
+    @swap = swap
+    return false if @device.lost?(hr)
+    hr_fatal(hr, @translucent ? "CreateSwapChainForComposition" : "CreateSwapChainForHwnd")
+    return false unless bind_buffer && (!@translucent || @moving || attach_visual(@hwnd))
+    brush, hr = try_brush(@ctx)
+    @ctx_brush = brush
+    return false unless @device.alive?(hr, "CreateSolidColorBrush")
+    @target = @ctx
+    @brush = @ctx_brush
+    true
+  end
+
+  # The windows go to another device (D2dDevice.take_card): what was made on the old one goes, but the visual keeps
+  # showing the old swap chain until the new one has a frame (show_moved). A window's own swap chain goes at once, as a
+  # window can have only one; Windows keeps its last frame.
+  def move_out : Nil
+    return drop_target unless @translucent && !@changing && @comp_visual.address != 0
+    release_gradients
+    release_images
+    drop_photos
+    drop_still
+    release_buffer
+    release(@ctx_brush)
+    release(@ctx)
+    @ctx_brush = @ctx = @brush = @target = null
+    unless @flat.address == 0
+      release(@flat)
+      @flat = null
+      @flat_shown = true
+    end
+    release(@old_swap)
+    @old_swap = @swap
+    @swap = null
+    @moving = true
+    LibWin.InvalidateRect(@hwnd, Pointer(LibWin::RectI).new(0_u64), 0)
+  end
+
+  # The first frame on the new device is drawn: once the card has finished it (the compositor would pass over it
+  # before), the visual shows the new swap chain instead of the old one, in one commit.
+  def show_moved : Int32
+    @moving = false
+    @device.finish
+    # IDCompositionVisual::SetContent(swap chain)
+    hr = com(Proc(Void*, Void*, Int32), slot(@comp_visual, 15)).call(@comp_visual, @swap)
+    commit_visual
+    release(@old_swap)
+    @old_swap = null
+    hr
+  end
+
+  # The DirectComposition device, a target on the window and a visual showing the swap chain,
+  # committed; Present commits again after each frame. False when the device is lost.
+  def attach_visual(hwnd : Void*) : Bool
+    # A window that will go to another device takes no device for its visual, which only drawing into a surface of
+    # DirectComposition's own would need: the visual outlives this one.
+    dxgi = @device.waits_for_card? ? null : @device.dxgi_device
+    iid = guid(0xc37ea93a_u32, 0xe7aa_u16, 0x450d_u16, StaticArray[0xb1_u8, 0x6f_u8, 0x97_u8, 0x46_u8, 0xcb_u8, 0x04_u8, 0x07_u8, 0xf3_u8])
+    ok = @device.alive?(LibDComp.DCompositionCreateDevice(dxgi, pointerof(iid).as(Void*), pointerof(@comp_device)), "DCompositionCreateDevice")
+    release(dxgi)
+    # IDCompositionDevice::CreateTargetForHwnd(hwnd, topmost false, target), ::CreateVisual
+    ok = ok && @device.alive?(com(Proc(Void*, Void*, Int32, Void**, Int32), slot(@comp_device, 6)).call(@comp_device, hwnd, 0, pointerof(@comp_target)), "CreateTargetForHwnd")
+    ok = ok && @device.alive?(com(Proc(Void*, Void**, Int32), slot(@comp_device, 7)).call(@comp_device, pointerof(@comp_visual)), "CreateVisual")
+    # IDCompositionVisual::SetContent(swap chain), IDCompositionTarget::SetRoot(visual)
+    ok = ok && @device.alive?(com(Proc(Void*, Void*, Int32), slot(@comp_visual, 15)).call(@comp_visual, @swap), "SetContent")
+    ok = ok && @device.alive?(com(Proc(Void*, Void*, Int32), slot(@comp_target, 3)).call(@comp_target, @comp_visual), "SetRoot")
+    commit_visual if ok
+    ok
+  end
+
+  # IDCompositionDevice::Commit: the visual tree, and the swap chain's new frame, reach the screen.
+  def commit_visual : Nil
+    return if @comp_device.address == 0
+    com(Proc(Void*, Int32), slot(@comp_device, 3)).call(@comp_device)
+  end
+
+  # Goes from the window's own swap chain to the translucent one, or back, while the window is open. The new surface
+  # has no frame yet and the old one stays on the screen: draw and present the whole window, wait until that is on
+  # the screen, then drop_old. False when nothing changed: it is so already, or Windows gave no new swap chain.
+  pub def change_surface(on : Bool) : Bool
+    return false if on == @translucent
+    @device.lose if @device.gone?
+    unless attached?
+      @translucent = on
+      return true
+    end
+    # The context and what was made on it stay, only its target changes.
+    release_buffer
+    swap = @flat
+    hr = 0
+    if on || swap.address == 0
+      swap, hr = @device.try_swap_chain(@hwnd, @pw, @ph, on)
+    else
+      hr = resize_chain(swap, @pw, @ph)
+    end
+    return change_lost(on) if @device.lost?(hr)
+    if hr < 0
+      return change_lost(on) unless bind_buffer
+      return false
+    end
+    if on
+      @flat = @swap
+    else
+      @flat = null
+      @old_swap = @swap
+    end
+    @swap = swap
+    @translucent = on
+    @changing = true
+    return change_lost(on) unless bind_buffer && (!on || attach_visual(@hwnd))
+    true
+  end
+
+  # The device is lost in the middle of change_surface: the next frame makes the new surface, on a new device.
+  def change_lost(on : Bool) : Bool
+    @device.lose
+    @translucent = on
+    true
+  end
+
+  # After change_surface, once a frame of the new surface is on the screen: the old one goes. Of the window's own swap
+  # chain that is what it shows (leave_pixel, with the next frame).
+  pub def drop_old : Nil
+    @changing = false
+    return if @translucent
+    unless @comp_target.address == 0
+      # IDCompositionTarget::SetRoot(none)
+      com(Proc(Void*, Void*, Int32), slot(@comp_target, 3)).call(@comp_target, null)
+      commit_visual
+    end
+    drop_visual
+    release(@old_swap)
+    @old_swap = null
+    @device.flush
+  end
+
+  # The colour of the pixel leave_pixel puts under the visual.
+  pub def under=(c : Color) : Nil
+    return if c == @under
+    @under = c
+    leave_pixel if @translucent && @flat.address != 0 && !@flat_shown
+  end
+
+  # What a window's own swap chain showed last stays under the visual, even when the chain is gone, and only another
+  # frame of it takes that away. No such frame can be see-through, so it is one of a single pixel, in the top left
+  # corner. The chain itself stays for the way back: a window can have only one, and gets no new one before the last is
+  # really gone.
+  def leave_pixel : Nil
+    # A device that is gone: the next frame notices, and the one after it comes here again.
+    return if @device.gone?
+    if @flat.address == 0
+      swap, hr = @device.try_swap_chain(@hwnd, 1, 1, false)
+      return if hr < 0
+      @flat = swap
+    elsif @flat_shown
+      return if resize_chain(@flat, 1, 1) < 0
+    end
+    ctx = @device.new_context
+    return if ctx.address == 0
+    bitmap = buffer_bitmap(ctx, @flat, 3_u32)
+    if bitmap.address == 0
+      release(ctx)
+      return
+    end
+    set_target = com(Proc(Void*, Void*, Nil), slot(ctx, 74))
+    set_target.call(ctx, bitmap)
+    # ID2D1RenderTarget::BeginDraw, ::Clear, ::EndDraw
+    com(Proc(Void*, Nil), slot(ctx, 48)).call(ctx)
+    cf = color_f(@under)
+    com(Proc(Void*, LibD2D::ColorF*, Nil), slot(ctx, 47)).call(ctx, pointerof(cf))
+    t1 = t2 = 0_u64
+    com(Proc(Void*, UInt64*, UInt64*, Int32), slot(ctx, 49)).call(ctx, pointerof(t1), pointerof(t2))
+    set_target.call(ctx, null)
+    release(bitmap)
+    release(ctx)
+    params = LibD2D::PresentParams.new
+    @flat_shown = false if com(Proc(Void*, UInt32, UInt32, LibD2D::PresentParams*, Int32), slot(@flat, 22)).call(@flat, 0_u32, 0_u32, pointerof(params)) >= 0
+  end
+
+  # IDXGISwapChain::ResizeBuffers(keep count, w, h, keep format, flags)
+  def resize_chain(swap : Void*, pw : Int32, ph : Int32) : Int32
+    @device.hooked(com(Proc(Void*, UInt32, UInt32, UInt32, UInt32, UInt32, Int32), slot(swap, 13)).call(swap, 0_u32, pw.to_u32, ph.to_u32, 0_u32, 0_u32))
+  end
+
+  # The context lets go of the back buffer it draws into.
+  def release_buffer : Nil
+    # ID2D1DeviceContext::SetTarget
+    com(Proc(Void*, Void*, Nil), slot(@ctx, 74)).call(@ctx, null)
+    release(@bitmap)
+    @bitmap = null
+  end
+
+  pub def translucent? : Bool
+    @translucent
+  end
+
+  # Whether the window's frames go to a DirectComposition visual (the translucent swap chain).
+  pub def composition? : Bool
+    @comp_device.address != 0
+  end
+
+  # The swap chain's alpha mode: DXGI_ALPHA_MODE_IGNORE, or PREMULTIPLIED when translucent.
+  pub def alpha_mode : UInt32
+    @translucent ? 1_u32 : 3_u32
+  end
+
+  # The swap chain's back buffer as the context's target, at the window's DPI. False when the device is lost.
+  def bind_buffer : Bool
+    @bitmap = buffer_bitmap(@ctx, @swap, alpha_mode)
+    return false if @bitmap.address == 0
+    com(Proc(Void*, Void*, Nil), slot(@ctx, 74)).call(@ctx, @bitmap)
+    # The context draws at its own DPI, not its target's, and a new one starts at 96.
+    # ID2D1RenderTarget::SetDpi
+    com(Proc(Void*, Float32, Float32, Nil), slot(@ctx, 51)).call(@ctx, 96_f32 * @density, 96_f32 * @density)
+    true
+  end
+
+  # A swap chain's back buffer as a bitmap ctx can draw into; the caller releases it. Null when the device is lost.
+  def buffer_bitmap(ctx : Void*, swap : Void*, alpha : UInt32) : Void*
+    surface = null
+    bitmap = null
+    # IDXGISwapChain::GetBuffer(0, IDXGISurface)
+    iid = guid(0xcafcb56c_u32, 0x6ac3_u16, 0x4889_u16, StaticArray[0xbf_u8, 0x47_u8, 0x9e_u8, 0x23_u8, 0xbb_u8, 0xd2_u8, 0x60_u8, 0xec_u8])
+    unless @device.alive?(com(Proc(Void*, UInt32, LibD2D::Guid*, Void**, Int32), slot(swap, 9)).call(swap, 0_u32, pointerof(iid), pointerof(surface)), "GetBuffer")
+      release(surface)
+      return null
+    end
+    props = LibD2D::BitmapProps1.new
+    props.format = 87_u32
+    props.alpha_mode = alpha      # D2D1_ALPHA_MODE_IGNORE, or PREMULTIPLIED when translucent
+    props.dpi_x = 96_f32 * @density
+    props.dpi_y = 96_f32 * @density
+    props.options = 3_u32         # D2D1_BITMAP_OPTIONS_TARGET | CANNOT_DRAW
+    # ID2D1DeviceContext::CreateBitmapFromDxgiSurface
+    create = com(Proc(Void*, Void*, LibD2D::BitmapProps1*, Void**, Int32), slot(ctx, 62))
+    ok = @device.alive?(create.call(ctx, surface, pointerof(props), pointerof(bitmap)), "CreateBitmapFromDxgiSurface")
+    release(surface)
+    return bitmap if ok
+    release(bitmap)
+    null
+  end
+
+  # Physical pixel size of the window's client area. On a lost device every window's target
+  # goes, as after end_frame.
+  pub def resize(pw : Int32, ph : Int32) : Nil
+    @w = pw / @density
+    @h = ph / @density
+    pw = 1 if pw < 1
+    ph = 1 if ph < 1
+    return unless attached?
+    return if pw == @pw && ph == @ph
+    @pw = pw
+    @ph = ph
+    drop_still
+    # The buffers can be resized only once nothing refers to them.
+    release_buffer
+    hr = resize_chain(@swap, pw, ph)
+    return @device.lose if @device.lost?(hr)
+    hr_fatal(hr, "ResizeBuffers")
+    @device.lose unless bind_buffer
+  end
+
+  # When the window moves to a display with a different scale.
+  pub def set_density(d : Float32) : Nil
+    return if d == @density
+    @density = d
+    return unless attached?
+    # ID2D1RenderTarget::SetDpi
+    com(Proc(Void*, Float32, Float32, Nil), slot(@ctx, 51)).call(@ctx, 96_f32 * d, 96_f32 * d)
+  end
+
+  pub def begin_frame : Nil
+    @clips.clear
+    @image_order.next_frame
+    # ID2D1RenderTarget::BeginDraw
+    com(Proc(Void*, Nil), slot(@target, 48)).call(@target)
+    # The target may be new (a resize, a lost device): crisp until a curve asks.
+    com(Proc(Void*, UInt32, Nil), slot(@target, 32)).call(@target, ALIASED)
+    @smooth = false
+  end
+
+  # Ends the frame and, on the window, presents the `dirty` areas (logical units; nil: all of
+  # it). False when the device was lost: every window's target is gone and must be
+  # recreated (`attach`).
+  pub def end_frame(dirty : Array(Rect)? = nil) : Bool
+    until @clips.empty?
+      pop_clip
+    end
+    t1 = t2 = 0_u64
+    # ID2D1RenderTarget::EndDraw
+    hr = com(Proc(Void*, UInt64*, UInt64*, Int32), slot(@target, 49)).call(@target, pointerof(t1), pointerof(t2))
+    release_gradients
+    # Compare addresses: `==` on two Void* is not pointer equality in iyi.
+    on_window = @target.address == @ctx.address
+    if @lose_device && on_window
+      @lose_device = false
+      hr = D2DERR_RECREATE_TARGET
+    end
+    unless on_window
+      hr_fatal(hr, "EndDraw")
+      return true
+    end
+    unless @device.alive?(hr, "EndDraw")
+      @device.lose
+      return false
+    end
+    # Before a frame it could be seen through; the first one after change_surface lies over the old frame.
+    leave_pixel if @translucent && @flat_shown && !@changing
+    unless @device.alive?(present(dirty), "Present1")
+      @device.lose
+      return false
+    end
+    @presented = true
+    @flat_shown = true unless @translucent
+    true
+  end
+
+  # Keeps what the block draws as a picture of the whole window, opaque, for draw_still. False when it cannot be kept.
+  pub def take_still(& : -> Nil) : Bool
+    drop_still
+    return false unless attached?
+    props = LibD2D::BitmapProps1.new
+    props.format = 87_u32
+    props.alpha_mode = 3_u32      # D2D1_ALPHA_MODE_IGNORE
+    props.dpi_x = 96_f32 * @density
+    props.dpi_y = 96_f32 * @density
+    props.options = 1_u32         # D2D1_BITMAP_OPTIONS_TARGET
+    size = @pw.to_u64 | (@ph.to_u64 << 32)
+    # ID2D1DeviceContext::CreateBitmap(size, no pixels, pitch, properties, bitmap)
+    create = com(Proc(Void*, UInt64, Void*, UInt32, LibD2D::BitmapProps1*, Void**, Int32), slot(@ctx, 57))
+    return false if create.call(@ctx, size, null, 0_u32, pointerof(props), pointerof(@still)) < 0
+    set_target = com(Proc(Void*, Void*, Nil), slot(@ctx, 74))
+    set_target.call(@ctx, @still)
+    begin_frame
+    yield
+    until @clips.empty?
+      pop_clip
+    end
+    t1 = t2 = 0_u64
+    # ID2D1RenderTarget::EndDraw
+    hr = com(Proc(Void*, UInt64*, UInt64*, Int32), slot(@ctx, 49)).call(@ctx, pointerof(t1), pointerof(t2))
+    release_gradients
+    set_target.call(@ctx, @bitmap)
+    drop_still if hr < 0
+    hr >= 0
+  end
+
+  # In a frame: lays the picture over what was drawn, `share` (0 to 1) of it showing, inside r.
+  pub def draw_still(r : Rect, share : Float32) : Nil
+    return if @still.address == 0 || share <= 0_f32
+    push_clip(r)
+    rf = rectf(0_f32, 0_f32, @pw / @density, @ph / @density)
+    # ID2D1RenderTarget::DrawBitmap(bitmap, dest, opacity, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, whole source)
+    com(Proc(Void*, Void*, LibD2D::RectF*, Float32, UInt32, Void*, Nil), slot(@target, 26)).call(@target, @still, pointerof(rf), share, 0_u32, null)
+    pop_clip
+  end
+
+  pub def still? : Bool
+    @still.address != 0
+  end
+
+  pub def drop_still : Nil
+    release(@still)
+    @still = null
+  end
+
+  # Whether a frame has been presented to the window (Present1 succeeded) at least once.
+  pub def presented? : Bool
+    @presented
+  end
+
+  # The back buffer outside the dirty rect is the last frame (flip model copies it),
+  # so only the rect is drawn and handed to the compositor.
+  def present(dirty : Array(Rect)?) : Int32
+    params = LibD2D::PresentParams.new
+    # Every area that was drawn, and no other: the buffer holds an older frame there.
+    rects = [] of LibWin::RectI
+    if parts = dirty
+      d = @density
+      parts.each do |r|
+        px = LibWin::RectI.new
+        px.left = (r.x * d).floor.to_i.clamp(0, @pw)
+        px.top = (r.y * d).floor.to_i.clamp(0, @ph)
+        px.right = ((r.x + r.w) * d).ceil.to_i.clamp(0, @pw)
+        px.bottom = ((r.y + r.h) * d).ceil.to_i.clamp(0, @ph)
+        rects << px if px.right > px.left && px.bottom > px.top
+      end
+      whole = rects.any? { |px| px.left == 0 && px.top == 0 && px.right == @pw && px.bottom == @ph }
+      unless whole || rects.empty?
+        params.dirty_count = rects.size.to_u32
+        params.dirty = rects.to_unsafe.as(Void*)
+      end
+    end
+    # IDXGISwapChain1::Present1(sync interval 0: no vsync wait, like SDL_Renderer's default)
+    hr = com(Proc(Void*, UInt32, UInt32, LibD2D::PresentParams*, Int32), slot(@swap, 22)).call(@swap, 0_u32, 0_u32, pointerof(params))
+    return show_moved if @moving && hr >= 0
+    commit_visual if @translucent && hr >= 0
+    hr
+  end
+
+  # Test hook: the next frame on the window ends as if the GPU device had been lost
+  # (EndDraw returning D2DERR_RECREATE_TARGET), which cannot be caused on demand.
+  pub def lose_device : Nil
+    @lose_device = true
+  end
+
+  # Is a `lose_device` still waiting for its frame?
+  pub def losing_device? : Bool
+    @lose_device
+  end
+
+  # Draws what the block draws into a memory bitmap of pw x ph pixels and saves it as
+  # a BMP; returns the pixels (0xFFRRGGBB, rows top to bottom). The window's target
+  # cannot be read back, so a DC render target is used.
+  pub def capture(path : String, pw : Int32, ph : Int32, & : -> Nil) : Array(UInt32)
+    # DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE
+    pixels = render_dc(pw, ph, 3_u32) { yield }
+    save_bmp(path, pixels.to_unsafe, pw, ph)
+    pixels
+  end
+
+  # Draws what the block draws onto a transparent pw x ph bitmap and returns its
+  # pixels with alpha, premultiplied (0xAARRGGBB, rows top to bottom).
+  pub def capture_alpha(pw : Int32, ph : Int32, & : -> Nil) : Array(UInt32)
+    # D2D1_ALPHA_MODE_PREMULTIPLIED
+    render_dc(pw, ph, 1_u32) do
+      # ID2D1RenderTarget::Clear to transparent black
+      clear = LibD2D::ColorF.new
+      com(Proc(Void*, LibD2D::ColorF*, Nil), slot(@target, 47)).call(@target, pointerof(clear))
+      yield
+    end
+  end
+
+  # Draws what the block draws, over transparent, into the top-left pw x ph pixels of
+  # the bitmap, premultiplied. The render target stays for the next call, so drawing
+  # again and again allocates nothing. False when Direct2D fails; the next call makes
+  # a new target.
+  pub def draw_alpha(b : AlphaBitmap, pw : Int32, ph : Int32, & : -> Nil) : Bool
+    return false unless b.ok? && pw <= b.width && ph <= b.height
+    if @dc_target.address == 0
+      # DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED. On the CPU
+      # (D2D1_RENDER_TARGET_TYPE_SOFTWARE): no read-back from the GPU on every frame.
+      props = target_props(87_u32, 1_u32)
+      props.type = 1_u32
+      factory = @device.factory
+      # ID2D1Factory::CreateDCRenderTarget
+      create = com(Proc(Void*, LibD2D::RenderTargetProps*, Void**, Int32), slot(factory, 16))
+      return false if create.call(factory, pointerof(props), pointerof(@dc_target)) < 0
+      brush, hr = try_brush(@dc_target)
+      @dc_brush = brush
+      if hr < 0
+        drop_dc_target
+        return false
+      end
+    end
+    r = LibWin::RectI.new
+    r.right = pw
+    r.bottom = ph
+    # ID2D1DCRenderTarget::BindDC
+    if com(Proc(Void*, Void*, LibWin::RectI*, Int32), slot(@dc_target, 57)).call(@dc_target, b.dc, pointerof(r)) < 0
+      drop_dc_target
+      return false
+    end
+    @target = @dc_target
+    @brush = @dc_brush
+    begin_frame
+    clear = LibD2D::ColorF.new
+    # ID2D1RenderTarget::Clear to transparent black
+    com(Proc(Void*, LibD2D::ColorF*, Nil), slot(@target, 47)).call(@target, pointerof(clear))
+    yield
+    until @clips.empty?
+      pop_clip
+    end
+    t1 = t2 = 0_u64
+    # ID2D1RenderTarget::EndDraw
+    hr = com(Proc(Void*, UInt64*, UInt64*, Int32), slot(@target, 49)).call(@target, pointerof(t1), pointerof(t2))
+    release_gradients
+    @target = @ctx
+    @brush = @ctx_brush
+    if hr < 0
+      drop_dc_target
+      return false
+    end
+    true
+  end
+
+  def drop_dc_target : Nil
+    release(@dc_brush)
+    release(@dc_target)
+    @dc_brush = @dc_target = null
+  end
+
+  # The block's drawing on a DC render target over a memory DIB.
+  def render_dc(pw : Int32, ph : Int32, alpha : UInt32, & : -> Nil) : Array(UInt32)
+    screen = LibWin.GetDC(null)
+    mem = LibWin.CreateCompatibleDC(screen)
+    LibWin.ReleaseDC(null, screen)
+    bmi = LibWin::BitmapInfoHeader.new
+    bmi.size = 40_u32
+    bmi.width = pw
+    bmi.height = -ph
+    bmi.planes = 1_u16
+    bmi.bit_count = 32_u16
+    bits = null
+    dib = LibWin.CreateDIBSection(mem, pointerof(bmi), 0_u32, pointerof(bits), null, 0_u32)
+    win_fatal("CreateDIBSection") if dib.address == 0
+    old = LibWin.SelectObject(mem, dib)
+    # DXGI_FORMAT_B8G8R8A8_UNORM
+    props = target_props(87_u32, alpha)
+    dc_target = null
+    # ID2D1Factory::CreateDCRenderTarget
+    factory = @device.factory
+    create = com(Proc(Void*, LibD2D::RenderTargetProps*, Void**, Int32), slot(factory, 16))
+    hr_fatal(create.call(factory, pointerof(props), pointerof(dc_target)), "CreateDCRenderTarget")
+    r = LibWin::RectI.new
+    r.right = pw
+    r.bottom = ph
+    # ID2D1DCRenderTarget::BindDC
+    hr_fatal(com(Proc(Void*, Void*, LibWin::RectI*, Int32), slot(dc_target, 57)).call(dc_target, mem, pointerof(r)), "BindDC")
+    prev_target = @target
+    prev_brush = @brush
+    @target = dc_target
+    @brush = new_brush(dc_target)
+    # A bitmap belongs to the target that made it: the window's stay for later.
+    window_photos = @photos
+    @photos = ImageCache.new
+    begin_frame
+    yield
+    end_frame
+    px = bits.as(UInt32*)
+    pixels = Array(UInt32).new(pw * ph) { |i| px[i] }
+    drop_photos
+    @photos = window_photos
+    release(@brush)
+    release(dc_target)
+    @target = prev_target
+    @brush = prev_brush
+    LibWin.SelectObject(mem, old)
+    LibWin.DeleteObject(dib)
+    LibWin.DeleteDC(mem)
+    pixels
+  end
+
+  pub def fill_rect(r : Rect, c : Color) : Nil
+    color(c)
+    smooth(false)
+    rf = rectf(r.x, r.y, r.x + r.w, r.y + r.h)
+    # ID2D1RenderTarget::FillRectangle
+    com(Proc(Void*, LibD2D::RectF*, Void*, Nil), slot(@target, 17)).call(@target, pointerof(rf), @brush)
+  end
+
+  pub def replace_rect(r : Rect, c : Color) : Nil
+    replacing { fill_rect(r, c) }
+  end
+
+  pub def replace_round_rect(r : Rect, radius : Float32, c : Color) : Nil
+    replacing { fill_round_rect(r, radius, c) }
+  end
+
+  pub def replace_shape(s : Shape, c : Color) : Nil
+    replacing { fill_shape(s, c) }
+  end
+
+  # Runs the block with D2D1_PRIMITIVE_BLEND_COPY: what it fills takes the place of the target's
+  # pixels, at an antialiased edge by the share of the pixel it covers. On a target that is no
+  # device context (a capture's, where Windows gives none) it fills.
+  def replacing(& : -> Nil) : Nil
+    dc = @ctx
+    on_window = @target.address == @ctx.address
+    unless on_window
+      dc = null
+      # IUnknown::QueryInterface(ID2D1DeviceContext)
+      iid = guid(0xe8f7fe7a_u32, 0x191c_u16, 0x466d_u16, StaticArray[0xad_u8, 0x95_u8, 0x97_u8, 0x56_u8, 0x78_u8, 0xbd_u8, 0xa9_u8, 0x98_u8])
+      com(Proc(Void*, LibD2D::Guid*, Void**, Int32), slot(@target, 0)).call(@target, pointerof(iid), pointerof(dc))
+    end
+    # ID2D1DeviceContext::SetPrimitiveBlend: COPY, then SOURCE_OVER again
+    com(Proc(Void*, UInt32, Nil), slot(dc, 78)).call(dc, 1_u32) unless dc.address == 0
+    yield
+    com(Proc(Void*, UInt32, Nil), slot(dc, 78)).call(dc, 0_u32) unless dc.address == 0
+    release(dc) unless on_window
+  end
+
+  # A ramp from `from` at r's left edge to `to` at its right edge, with a gradient
+  # brush made once per colour pair in a frame.
+  pub def fill_gradient_rect(r : Rect, from : Color, to : Color) : Nil
+    brush = gradient_brush(from, to)
+    return if brush.address == 0
+    smooth(false)
+    # ID2D1LinearGradientBrush::SetStartPoint, ::SetEndPoint
+    com(Proc(Void*, LibD2D::PointF, Nil), slot(brush, 8)).call(brush, point(r.x, r.y))
+    com(Proc(Void*, LibD2D::PointF, Nil), slot(brush, 9)).call(brush, point(r.x + r.w, r.y))
+    rf = rectf(r.x, r.y, r.x + r.w, r.y + r.h)
+    # ID2D1RenderTarget::FillRectangle
+    com(Proc(Void*, LibD2D::RectF*, Void*, Nil), slot(@target, 17)).call(@target, pointerof(rf), brush)
+  end
+
+  # The frame's brush for the pair; null if Direct2D cannot make one.
+  def gradient_brush(from : Color, to : Color) : Void*
+    i = 0
+    while i < @grad_brushes.size
+      return @grad_brushes[i] if @grad_colors[2 * i] == from && @grad_colors[2 * i + 1] == to
+      i += 1
+    end
+    stops = StaticArray(LibD2D::GradientStop, 2).new(LibD2D::GradientStop.new)
+    stops[0] = gradient_stop(0_f32, from)
+    stops[1] = gradient_stop(1_f32, to)
+    collection = null
+    # ID2D1RenderTarget::CreateGradientStopCollection(stops, count, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+    create = com(Proc(Void*, LibD2D::GradientStop*, UInt32, UInt32, UInt32, Void**, Int32), slot(@target, 9))
+    return null if create.call(@target, stops.to_unsafe, 2_u32, 0_u32, 0_u32, pointerof(collection)) < 0
+    props = LibD2D::LinearGradientProps.new
+    brush = null
+    # ID2D1RenderTarget::CreateLinearGradientBrush
+    make = com(Proc(Void*, LibD2D::LinearGradientProps*, Void*, Void*, Void**, Int32), slot(@target, 10))
+    hr = make.call(@target, pointerof(props), null, collection, pointerof(brush))
+    release(collection)
+    return null if hr < 0
+    @grad_colors << from
+    @grad_colors << to
+    @grad_brushes << brush
+    brush
+  end
+
+  pub def radial_gradients? : Bool
+    true
+  end
+
+  # A radial ramp from inner at the centre to outer at radius, over the square around the circle.
+  # The stops and the brush are made for the call and released after it.
+  pub def fill_radial_gradient(cx : Float32, cy : Float32, radius : Float32, inner : Color, outer : Color) : Nil
+    stops = StaticArray(LibD2D::GradientStop, 2).new(LibD2D::GradientStop.new)
+    stops[0] = gradient_stop(0_f32, inner)
+    stops[1] = gradient_stop(1_f32, outer)
+    collection = null
+    # ID2D1RenderTarget::CreateGradientStopCollection(stops, count, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+    create = com(Proc(Void*, LibD2D::GradientStop*, UInt32, UInt32, UInt32, Void**, Int32), slot(@target, 9))
+    return if create.call(@target, stops.to_unsafe, 2_u32, 0_u32, 0_u32, pointerof(collection)) < 0
+    props = LibD2D::RadialGradientProps.new
+    props.cx = cx
+    props.cy = cy
+    props.rx = radius
+    props.ry = radius
+    brush = null
+    # ID2D1RenderTarget::CreateRadialGradientBrush(props, null, stops, &brush)
+    make = com(Proc(Void*, LibD2D::RadialGradientProps*, Void*, Void*, Void**, Int32), slot(@target, 11))
+    hr = make.call(@target, pointerof(props), null, collection, pointerof(brush))
+    release(collection)
+    return if hr < 0 || brush.address == 0
+    smooth(false)
+    rf = rectf(cx - radius, cy - radius, cx + radius, cy + radius)
+    # ID2D1RenderTarget::FillRectangle
+    com(Proc(Void*, LibD2D::RectF*, Void*, Nil), slot(@target, 17)).call(@target, pointerof(rf), brush)
+    release(brush)
+  end
+
+  def gradient_stop(position : Float32, c : Color) : LibD2D::GradientStop
+    s = LibD2D::GradientStop.new
+    s.position = position
+    s.r = c.r / 255_f32
+    s.g = c.g / 255_f32
+    s.b = c.b / 255_f32
+    s.a = c.a / 255_f32
+    s
+  end
+
+  # The largest side of a picture that is shrunk to the pixels it is drawn at: a logo. A photo is as large as its place.
+  SHRUNK_SIDE = 256
+  # The most shrunk pictures kept.
+  SHRUNK_MAX = 400
+
+  @shrunk : Hash(Int64, Image) = {} of Int64 => Image
+
+  # The picture at the pixels r has on the target, when it has more than that.
+  def shrunk_to(img : Image, r : Rect) : Image
+    w = (r.w * @density).round.to_i32
+    h = (r.h * @density).round.to_i32
+    return img if img.width > SHRUNK_SIDE || img.height > SHRUNK_SIDE || w < 1 || h < 1
+    w = img.width if w > img.width
+    h = img.height if h > img.height
+    return img if w == img.width && h == img.height
+    place = img.serial.to_i64 * 262144_i64 + w * 512 + h
+    @shrunk.clear if @shrunk.size >= SHRUNK_MAX
+    @shrunk[place] ||= img.shrunk(w, h)
+  end
+
+  # The picture stretched to r (linear filtering). On the window it is a bitmap made once
+  # per picture and kept (until evicted, the device is lost or the canvas closes); on a
+  # capture's target, one made for this call.
+  pub def draw_image(img : Image, r : Rect, opacity : Float32) : Nil
+    return unless img.ok? && @target.address != 0
+    img = shrunk_to(img, r)
+    kept = @target.address == @ctx.address
+    bitmap = kept ? kept_bitmap(img) : new_bitmap(img)
+    return if bitmap.address == 0
+    smooth(false)
+    rf = rectf(r.x, r.y, r.x + r.w, r.y + r.h)
+    # ID2D1RenderTarget::DrawBitmap(bitmap, dest, opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, whole source)
+    com(Proc(Void*, Void*, LibD2D::RectF*, Float32, UInt32, Void*, Nil), slot(@target, 26)).call(@target, bitmap, pointerof(rf), opacity, 1_u32, null)
+    release(bitmap) unless kept
+  end
+
+  def kept_bitmap(img : Image) : Void*
+    if b = @images[img.serial]?
+      @image_order.use(img.serial)
+      return b
+    end
+    b = new_bitmap(img)
+    return b if b.address == 0
+    @images[img.serial] = b
+    @image_order.add(img.serial, img.width.to_i64 * img.height.to_i64 * 4_i64).each do |old|
+      if o = @images.delete(old)
+        release(o)
+      end
+    end
+    b
+  end
+
+  pub def let_go(serial : Int32) : Nil
+    @shrunk.keys.each do |key|
+      next unless key // 262144_i64 == serial
+      if small = @shrunk.delete(key)
+        let_go(small.serial)
+      end
+    end
+    @image_order.drop(serial)
+    if b = @images.delete(serial)
+      release(b)
+    end
+  end
+
+  # Whether the window's bitmap of the picture is kept.
+  pub def keeps?(img : Image) : Bool
+    @images.has_key?(img.serial)
+  end
+
+  # The bytes of all the bitmaps kept.
+  pub def image_bytes : Int64
+    @image_order.bytes
+  end
+
+  # An ID2D1Bitmap of the picture's pixels on the current target; null if it cannot be
+  # made. The caller releases it.
+  def new_bitmap(img : Image) : Void*
+    props = LibD2D::BitmapProps1.new
+    props.format = 87_u32
+    props.alpha_mode = 1_u32      # D2D1_ALPHA_MODE_PREMULTIPLIED
+    props.dpi_x = 96_f32 * img.scale
+    props.dpi_y = 96_f32 * img.scale
+    size = img.width.to_u64 | (img.height.to_u64 << 32)
+    bitmap = null
+    # ID2D1RenderTarget::CreateBitmap(size, pixels, pitch, properties, bitmap); the
+    # properties are D2D1_BITMAP_PROPERTIES, the first 16 bytes of BitmapProps1.
+    make = com(Proc(Void*, UInt64, Void*, UInt32, LibD2D::BitmapProps1*, Void**, Int32), slot(@target, 4))
+    return null if make.call(@target, size, img.pixels.to_unsafe.as(Void*), (img.width * 4).to_u32, pointerof(props), pointerof(bitmap)) < 0
+    bitmap
+  end
+
+  def release_images : Nil
+    @images.each_value { |b| release(b) }
+    @images.clear
+    @image_order.clear
+  end
+
+  def release_gradients : Nil
+    @grad_brushes.each { |b| release(b) }
+    @grad_brushes.clear
+    @grad_colors.clear
+  end
+
+  # One device pixel wide, inside r (as SDL_RenderRect draws it).
+  pub def stroke_rect(r : Rect, c : Color) : Nil
+    color(c)
+    smooth(false)
+    px = 1_f32 / @density
+    half = px / 2
+    rf = rectf(r.x + half, r.y + half, r.x + r.w - half, r.y + r.h - half)
+    # ID2D1RenderTarget::DrawRectangle
+    com(Proc(Void*, LibD2D::RectF*, Void*, Float32, Void*, Nil), slot(@target, 16)).call(@target, pointerof(rf), @brush, px, null)
+  end
+
+  # `width` units wide, inside r.
+  pub def stroke_round_rect(r : Rect, radius : Float32, c : Color, width : Float32) : Nil
+    return unless width > 0
+    return stroke_round_rect(r, radius, c) if width == 1
+    w = Math.min(width, Math.min(r.w, r.h) / 2)
+    color(c)
+    half = w / 2
+    rad = Canvas.corner(r, radius) - half
+    smooth(rad > 0)
+    rr = rounded(r.x + half, r.y + half, r.x + r.w - half, r.y + r.h - half, rad < 0 ? 0_f32 : rad)
+    # ID2D1RenderTarget::DrawRoundedRectangle
+    com(Proc(Void*, LibD2D::RoundedRect*, Void*, Float32, Void*, Nil), slot(@target, 18)).call(@target, pointerof(rr), @brush, w, null)
+  end
+
+  # Anti-aliased shapes from here (curves, slants) or crisp ones (square edges).
+  def smooth(on : Bool) : Nil
+    return if on == @smooth
+    @smooth = on
+    # ID2D1RenderTarget::SetAntialiasMode
+    com(Proc(Void*, UInt32, Nil), slot(@target, 32)).call(@target, on ? SMOOTH : ALIASED)
+  end
+
+  pub def line(x1 : Float32, y1 : Float32, x2 : Float32, y2 : Float32, c : Color) : Nil
+    color(c)
+    px = 1_f32 / @density
+    half = px / 2
+    # Crisp also when it slants, unlike upstream's: the crosses and ticks of goodnet are drawn for whole pixels.
+    smooth(false)
+    # ID2D1RenderTarget::DrawLine
+    com(Proc(Void*, LibD2D::PointF, LibD2D::PointF, Void*, Float32, Void*, Nil), slot(@target, 15)).call(@target, point(x1 + half, y1 + half), point(x2 + half, y2 + half), @brush, px, null)
+  end
+
+  pub def text(x : Float32, y : Float32, s : String, c : Color) : Nil
+    text(x, y, s, c, false)
+  end
+
+  pub def text(x : Float32, y : Float32, s : String, c : Color, bold : Bool) : Nil
+    return if s.empty?
+    draw_text(x, y, @device.layout(s, bold), c, false)
+  end
+
+  pub def text(x : Float32, y : Float32, s : String, c : Color, font : Font) : Nil
+    return spaced_text(x, y, s, c, font) unless font.plain?
+    return if s.empty?
+    draw_text(x, y, @device.layout(s, font), c, font.italic)
+  end
+
+  def draw_text(x : Float32, y : Float32, t : TextLayout, c : Color, italic : Bool) : Nil
+    color(c)
+    # Snapped to whole pixels so glyphs are not shifted by a fraction.
+    ox = (x * @density).round / @density
+    oy = (y * @density).round / @density
+    # Around about where the baseline is, so that the text stays in its place.
+    lean(SLANT, oy + t.size.h * 0.8_f32) if italic
+    # ID2D1RenderTarget::DrawTextLayout
+    com(Proc(Void*, LibD2D::PointF, Void*, Void*, UInt32, Nil), slot(@target, 28)).call(@target, point(ox, oy), t.layout, @brush, 0_u32)
+    lean(0_f32, 0_f32) if italic
+  end
+
+  # What is drawn from now on leans to the right by k for each unit above y.
+  def lean(k : Float32, y : Float32) : Nil
+    # D2D1_MATRIX_3X2_F: _11, _12, _21, _22, _31, _32.
+    m = [1_f32, 0_f32, -k, 1_f32, k * y, 0_f32]
+    # ID2D1RenderTarget::SetTransform
+    com(Proc(Void*, Float32*, Nil), slot(@target, 30)).call(@target, m.to_unsafe)
+  end
+
+  pub def forget_image(img : Photo) : Nil
+    @photos.delete(img) { |v| release(v) }
+  end
+
+  pub def draw_image(img : Photo, r : Rect) : Nil
+    bmp = photo(img)
+    return if bmp.address == 0
+    smooth(false)
+    rf = rectf(r.x, r.y, r.x + r.w, r.y + r.h)
+    # ID2D1RenderTarget::DrawBitmap(bitmap, dest, opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, whole source)
+    # shortcut: linear, the best a DC render target has; an image much larger than r
+    # looks a little rough. ID2D1DeviceContext's cubic mode would need two paths.
+    draw = com(Proc(Void*, Void*, LibD2D::RectF*, Float32, UInt32, LibD2D::RectF*, Nil), slot(@target, 26))
+    draw.call(@target, bmp, pointerof(rf), 1_f32, 1_u32, Pointer(LibD2D::RectF).new(0_u64))
+  end
+
+  # The target's bitmap of img, made on first use; null if Direct2D refused it
+  # (larger than the device allows, say): nothing is drawn then.
+  def photo(img : Photo) : Void*
+    if b = @photos[img]
+      return b
+    end
+    props = LibD2D::BitmapProps.new
+    props.format = 87_u32         # DXGI_FORMAT_B8G8R8A8_UNORM
+    props.alpha_mode = 1_u32      # D2D1_ALPHA_MODE_PREMULTIPLIED
+    props.dpi_x = 96_f32
+    props.dpi_y = 96_f32
+    size = img.width.to_u32.to_u64 | (img.height.to_u32.to_u64 << 32)
+    made = null
+    # ID2D1RenderTarget::CreateBitmap(D2D1_SIZE_U, data, pitch, props, out)
+    create = com(Proc(Void*, UInt64, Void*, UInt32, LibD2D::BitmapProps*, Void**, Int32), slot(@target, 4))
+    return null if create.call(@target, size, img.bgra.to_unsafe.as(Void*), (img.width * 4).to_u32, pointerof(props), pointerof(made)) < 0
+    @photos.put(img, made) { |v| release(v) }
+    made
+  end
+
+  def drop_photos : Nil
+    @photos.clear { |v| release(v) }
+  end
+
+  pub def measure(s : String) : Size
+    @device.layout(s).size
+  end
+
+  pub def measure(s : String, bold : Bool) : Size
+    @device.layout(s, bold).size
+  end
+
+  # Antialiased. shortcut: the path geometry is built on every draw, not cached.
+  pub def fill_shape(s : Shape, c : Color) : Nil
+    return if s.ops.empty?
+    color(c)
+    geometry = path_geometry(s)
+    smooth do
+      # ID2D1RenderTarget::FillGeometry
+      com(Proc(Void*, Void*, Void*, Void*, Nil), slot(@target, 23)).call(@target, geometry, @brush, null)
+    end
+    release(geometry)
+  end
+
+  # Antialiased, round caps and joins. shortcut: the geometry is built on every draw, as in fill_shape.
+  pub def stroke_shape(s : Shape, c : Color, width : Float32) : Nil
+    return if s.ops.empty?
+    color(c)
+    geometry = path_geometry(s)
+    smooth do
+      # ID2D1RenderTarget::DrawGeometry
+      com(Proc(Void*, Void*, Void*, Float32, Void*, Nil), slot(@target, 22)).call(@target, geometry, @brush, width, @device.round_stroke)
+    end
+    release(geometry)
+  end
+
+  # An ID2D1PathGeometry of s; the caller releases it.
+  def path_geometry(s : Shape) : Void*
+    geometry = null
+    # ID2D1Factory::CreatePathGeometry
+    hr_fatal(com(Proc(Void*, Void**, Int32), slot(@device.factory, 10)).call(@device.factory, pointerof(geometry)), "CreatePathGeometry")
+    sink = null
+    # ID2D1PathGeometry::Open
+    hr_fatal(com(Proc(Void*, Void**, Int32), slot(geometry, 17)).call(geometry, pointerof(sink)), "ID2D1PathGeometry::Open")
+    trace(sink, s)
+    # ID2D1GeometrySink::Close
+    hr_fatal(com(Proc(Void*, Int32), slot(sink, 9)).call(sink), "ID2D1GeometrySink::Close")
+    release(sink)
+    geometry
+  end
+
+  # The segments of s into a geometry sink, each figure ended where it stops or is closed.
+  def trace(sink : Void*, s : Shape) : Nil
+    open = false
+    i = 0
+    s.ops.each do |op|
+      p = s.pts
+      case op
+      when SEG_CLOSE
+        # ID2D1SimplifiedGeometrySink::EndFigure(D2D1_FIGURE_END_CLOSED)
+        com(Proc(Void*, UInt32, Nil), slot(sink, 8)).call(sink, 1_u32) if open
+        open = false
+        next
+      when SEG_MOVE
+        com(Proc(Void*, UInt32, Nil), slot(sink, 8)).call(sink, 0_u32) if open
+        begin_figure(sink, p[i], p[i + 1])
+        open = true
+        i += 2
+        next
+      end
+      # A segment without a move_to starts its figure at its own end point.
+      unless open
+        n = op == SEG_LINE ? 0 : (op == SEG_CUBIC ? 4 : 2)
+        begin_figure(sink, p[i + n], p[i + n + 1])
+        open = true
+      end
+      case op
+      when SEG_LINE
+        # ID2D1GeometrySink::AddLine
+        com(Proc(Void*, LibD2D::PointF, Nil), slot(sink, 10)).call(sink, point(p[i], p[i + 1]))
+        i += 2
+      when SEG_CUBIC
+        b = LibD2D::Bezier.new
+        b.x1 = p[i]
+        b.y1 = p[i + 1]
+        b.x2 = p[i + 2]
+        b.y2 = p[i + 3]
+        b.x3 = p[i + 4]
+        b.y3 = p[i + 5]
+        # ID2D1GeometrySink::AddBezier
+        com(Proc(Void*, LibD2D::Bezier*, Nil), slot(sink, 11)).call(sink, pointerof(b))
+        i += 6
+      else
+        q = LibD2D::Quad.new
+        q.x1 = p[i]
+        q.y1 = p[i + 1]
+        q.x2 = p[i + 2]
+        q.y2 = p[i + 3]
+        # ID2D1GeometrySink::AddQuadraticBezier
+        com(Proc(Void*, LibD2D::Quad*, Nil), slot(sink, 12)).call(sink, pointerof(q))
+        i += 4
+      end
+    end
+    com(Proc(Void*, UInt32, Nil), slot(sink, 8)).call(sink, 0_u32) if open
+  end
+
+  def begin_figure(sink : Void*, x : Float32, y : Float32) : Nil
+    # ID2D1SimplifiedGeometrySink::BeginFigure(start, D2D1_FIGURE_BEGIN_FILLED)
+    com(Proc(Void*, LibD2D::PointF, UInt32, Nil), slot(sink, 5)).call(sink, point(x, y), 0_u32)
+  end
+
+  pub def fill_round_rect(r : Rect, radius : Float32, c : Color) : Nil
+    color(c)
+    rr = rounded(r.x, r.y, r.x + r.w, r.y + r.h, radius)
+    smooth do
+      # ID2D1RenderTarget::FillRoundedRectangle
+      com(Proc(Void*, LibD2D::RoundedRect*, Void*, Nil), slot(@target, 19)).call(@target, pointerof(rr), @brush)
+    end
+  end
+
+  # One device pixel wide, inside r, like stroke_rect.
+  pub def stroke_round_rect(r : Rect, radius : Float32, c : Color) : Nil
+    color(c)
+    px = 1_f32 / @density
+    half = px / 2
+    rr = rounded(r.x + half, r.y + half, r.x + r.w - half, r.y + r.h - half, radius - half)
+    smooth do
+      # ID2D1RenderTarget::DrawRoundedRectangle
+      com(Proc(Void*, LibD2D::RoundedRect*, Void*, Float32, Void*, Nil), slot(@target, 18)).call(@target, pointerof(rr), @brush, px, null)
+    end
+  end
+
+  # Runs the block with antialiasing on.
+  def smooth(&) : Nil
+    smooth(true)
+    yield
+    smooth(false)
+  end
+
+  def rounded(l : Float32, t : Float32, r : Float32, b : Float32, radius : Float32) : LibD2D::RoundedRect
+    x = LibD2D::RoundedRect.new
+    x.left = l
+    x.top = t
+    x.right = r
+    x.bottom = b
+    x.rx = radius < 0_f32 ? 0_f32 : radius
+    x.ry = x.rx
+    x
+  end
+
+  pub def measure(s : String, font : Font) : Size
+    return spaced_measure(s, font) unless font.plain?
+    @device.layout(s, font).size
+  end
+
+  pub def text_version : Int32
+    @device.text_version
+  end
+
+  pub def text_ink(s : String, font : Font) : Rect
+    t = @device.layout(s, font)
+    m = LibDWrite::OverhangMetrics.new
+    # IDWriteTextLayout::GetOverhangMetrics, against the box the layout was made with.
+    hr = com(Proc(Void*, LibDWrite::OverhangMetrics*, Int32), slot(t.layout, 61)).call(t.layout, pointerof(m))
+    w = LAYOUT_BOX + m.right + m.left
+    h = LAYOUT_BOX + m.bottom + m.top
+    # No ink at all, as of spaces.
+    return Rect.new(0_f32, 0_f32, 0_f32, 0_f32) unless hr >= 0 && w > 0 && h > 0
+    Rect.new(-m.left, -m.top, w, h)
+  end
+
+  pub def line_height : Float32
+    @device.line_height
+  end
+
+  pub def line_height(font : Font) : Float32
+    return font.leading if font.leading > 0
+    @device.line_height(font.core)
+  end
+
+  pub def push_clip(r : Rect) : Nil
+    c = @clips.empty? ? r : @clips.last.intersect(r)
+    @clips << c
+    d = @density
+    # Rounded outward: a half pixel at the edge must not be clipped.
+    rf = rectf((c.x * d).floor / d, (c.y * d).floor / d, ((c.x + c.w) * d).ceil / d, ((c.y + c.h) * d).ceil / d)
+    # ID2D1RenderTarget::PushAxisAlignedClip
+    com(Proc(Void*, LibD2D::RectF*, UInt32, Nil), slot(@target, 45)).call(@target, pointerof(rf), ALIASED)
+  end
+
+  pub def pop_clip : Nil
+    return if @clips.empty?
+    @clips.pop
+    # ID2D1RenderTarget::PopAxisAlignedClip
+    com(Proc(Void*, Nil), slot(@target, 46)).call(@target)
+  end
+
+  pub def push_opacity(a : Float32) : Nil
+    # The clip, and the rest of a device pixel at its edges.
+    c = (@clips.last? || Rect.new(0_f32, 0_f32, @w, @h)).inset(-1_f32)
+    p = LibD2D::LayerParams.new
+    p.bounds = rectf(c.x, c.y, c.x + c.w, c.y + c.h)
+    p.m11 = 1_f32
+    p.m22 = 1_f32
+    p.opacity = a
+    # ID2D1RenderTarget::PushLayer; without a layer of ours Direct2D takes one it keeps.
+    com(Proc(Void*, LibD2D::LayerParams*, Void*, Nil), slot(@target, 40)).call(@target, pointerof(p), null)
+  end
+
+  pub def pop_opacity : Nil
+    # ID2D1RenderTarget::PopLayer
+    com(Proc(Void*, Nil), slot(@target, 41)).call(@target)
+  end
+
+  pub def visible?(r : Rect) : Bool
+    return r.overlaps?(@clips.last) unless @clips.empty?
+    r.overlaps?(Rect.new(0_f32, 0_f32, @w, @h))
+  end
+
+  # The window is going: its target goes, the shared device stays for the others.
+  pub def close : Nil
+    release_gradients
+    drop_dc_target
+    drop_target
+  end
+
+  def drop_target : Nil
+    release_gradients
+    release_images
+    drop_photos
+    drop_still
+    @device.unwatch(@watch)
+    release(@ctx_brush)
+    release(@bitmap)
+    release(@ctx)
+    # The visual shows the swap chain: it goes before the chain.
+    drop_visual
+    release(@old_swap)
+    @old_swap = null
+    @changing = false
+    @moving = false
+    unless @flat.address == 0
+      release(@flat)
+      @flat = null
+      # The colour of its pixel can change until the visual comes again: the pixel is made again then.
+      @flat_shown = true
+    end
+    unless @swap.address == 0
+      release(@swap)
+      # A window can have one flip-model swap chain, and D3D frees it only after its
+      # pending work: sent now, since a new one may follow at once.
+      @device.flush
+    end
+    @ctx_brush = @bitmap = @ctx = @swap = null
+    @brush = @target = null
+  end
+
+  def drop_visual : Nil
+    release(@comp_visual)
+    release(@comp_target)
+    release(@comp_device)
+    @comp_visual = @comp_target = @comp_device = null
+  end
+
+  def new_brush(target : Void*) : Void*
+    brush, hr = try_brush(target)
+    hr_fatal(hr, "CreateSolidColorBrush")
+    brush
+  end
+
+  # The brush and the HRESULT of making it.
+  def try_brush(target : Void*) : Tuple(Void*, Int32)
+    # D2D1_ANTIALIAS_MODE_ALIASED for shapes; text keeps its own (ClearType/grayscale).
+    com(Proc(Void*, UInt32, Nil), slot(target, 32)).call(target, ALIASED)
+    brush = null
+    c = LibD2D::ColorF.new
+    c.a = 1_f32
+    # ID2D1RenderTarget::CreateSolidColorBrush
+    create = com(Proc(Void*, LibD2D::ColorF*, Void*, Void**, Int32), slot(target, 8))
+    hr = create.call(target, pointerof(c), null, pointerof(brush))
+    {brush, hr}
+  end
+
+  def target_props(format : UInt32, alpha : UInt32) : LibD2D::RenderTargetProps
+    p = LibD2D::RenderTargetProps.new
+    p.format = format
+    p.alpha_mode = alpha
+    p.dpi_x = 96_f32 * @density
+    p.dpi_y = 96_f32 * @density
+    p
+  end
+
+  def color_f(c : Color) : LibD2D::ColorF
+    cf = LibD2D::ColorF.new
+    cf.r = c.r / 255_f32
+    cf.g = c.g / 255_f32
+    cf.b = c.b / 255_f32
+    cf.a = c.a / 255_f32
+    cf
+  end
+
+  def color(c : Color) : Nil
+    cf = color_f(c)
+    # ID2D1SolidColorBrush::SetColor
+    com(Proc(Void*, LibD2D::ColorF*, Nil), slot(@brush, 8)).call(@brush, pointerof(cf))
+  end
+
+  def rectf(l : Float32, t : Float32, r : Float32, b : Float32) : LibD2D::RectF
+    x = LibD2D::RectF.new
+    x.left = l
+    x.top = t
+    x.right = r
+    x.bottom = b
+    x
+  end
+
+  @device : D2dDevice
+  # The window drawn into, from attach on.
+  @hwnd : Void*
+  @swap : Void*
+  # The translucent swap chain change_surface went from, until drop_old.
+  @old_swap : Void* = null
+  # The window's own swap chain while the visual is there, and whether a whole frame of it, not only leave_pixel's
+  # pixel, may still be what Windows shows of it.
+  @flat : Void*
+  @flat_shown : Bool
+  # Between change_surface and drop_old.
+  @changing : Bool
+  # The colour of leave_pixel's pixel.
+  @under : Color
+  # The DirectComposition device, its target on the window and the visual of the swap chain;
+  # null unless translucent.
+  @comp_device : Void*
+  @comp_target : Void*
+  @comp_visual : Void*
+  @translucent : Bool
+  # The visual shows the swap chain of the device before this one (@old_swap) until the next frame.
+  @moving : Bool
+  # The swap chain's back buffer, the context's target.
+  @bitmap : Void*
+  # The picture draw_still lays over a frame, an ID2D1Bitmap1; null for none.
+  @still : Void*
+  # The device context drawing into the window.
+  @ctx : Void*
+  @ctx_brush : Void*
+  # Swap chain size in device pixels.
+  @pw : Int32
+  @ph : Int32
+  @target : Void*
+  @brush : Void*
+  @w : Float32
+  @h : Float32
+  @clips : Array(Rect)
+  @lose_device : Bool
+  # The id of the device's watch on this target; 0 while there is none.
+  @watch : Int32
+  @presented : Bool
+  # draw_alpha's render target and its brush.
+  @dc_target : Void*
+  @dc_brush : Void*
+  # The gradient brushes of this frame and their colours, from then to.
+  @grad_colors : Array(Color)
+  @grad_brushes : Array(Void*)
+  # The window's bitmaps of pictures, by the picture's serial, and the order they were last drawn in.
+  # The bitmaps of upstream's images, which the target in use made.
+  @photos : ImageCache
+  # Whether the target draws edges smooth now.
+  @smooth : Bool = false
+  @images : Hash(Int32, Void*)
+  @image_order : KeptImages
+end
+
+# Which pictures a canvas keeps, by serial: at most `most` of them and `most_bytes` in all,
+# the one drawn longest ago going first. One drawn in this frame stays whatever they come
+# to, so no frame makes a bitmap twice.
+pub class KeptImages
+  getter bytes : Int64
+
+  def initialize(@most : Int32, @most_bytes : Int64)
+    @bytes = 0_i64
+    @frame = 0_i64
+    @order = [] of Int32
+    @kept = {} of Int32 => Tuple(Int64, Int64)
+  end
+
+  pub def next_frame : Nil
+    @frame += 1_i64
+  end
+
+  # A picture that is kept is drawn.
+  pub def use(serial : Int32) : Nil
+    k = @kept[serial]?
+    return if k.nil? || k[1] == @frame
+    @kept[serial] = {k[0], @frame}
+    @order.delete(serial)
+    @order << serial
+  end
+
+  # A picture that is not kept yet is drawn; returns the serials of those that go for it.
+  pub def add(serial : Int32, bytes : Int64) : Array(Int32)
+    @kept[serial] = {bytes, @frame}
+    @order << serial
+    @bytes += bytes
+    gone = [] of Int32
+    while @order.size > @most || @bytes > @most_bytes
+      old = @order[0]
+      k = @kept[old]
+      break if k[1] == @frame
+      @order.shift
+      @kept.delete(old)
+      @bytes -= k[0]
+      gone << old
+    end
+    gone
+  end
+
+  pub def drop(serial : Int32) : Nil
+    k = @kept.delete(serial)
+    return if k.nil?
+    @order.delete(serial)
+    @bytes -= k[0]
+  end
+
+  pub def clear : Nil
+    @order.clear
+    @kept.clear
+    @bytes = 0_i64
+  end
+
+  @most : Int32
+  @most_bytes : Int64
+  @frame : Int64
+  # The serials, the one drawn longest ago first.
+  @order : Array(Int32)
+  # The bytes of each and the frame it was last drawn in.
+  @kept : Hash(Int32, Tuple(Int64, Int64))
+end
+
+# A 32-bit DIB in a memory DC, kept to be drawn into again and again (draw_alpha); its
+# pixels are premultiplied 0xAARRGGBB, rows top to bottom, as UpdateLayeredWindow
+# takes them from `dc`.
+pub class AlphaBitmap
+  getter dc : Void*
+  getter width : Int32
+  getter height : Int32
+
+  # Check ok?: the DC or the DIB may not be made.
+  def initialize(width : Int32, height : Int32)
+    @width = width < 1 ? 1 : width
+    @height = height < 1 ? 1 : height
+    @bits = null
+    @dib = null
+    @old = null
+    screen = LibWin.GetDC(null)
+    @dc = LibWin.CreateCompatibleDC(screen)
+    LibWin.ReleaseDC(null, screen)
+    return if @dc.address == 0
+    bmi = LibWin::BitmapInfoHeader.new
+    bmi.size = 40_u32
+    bmi.width = @width
+    bmi.height = -@height
+    bmi.planes = 1_u16
+    bmi.bit_count = 32_u16
+    bits = null
+    @dib = LibWin.CreateDIBSection(@dc, pointerof(bmi), 0_u32, pointerof(bits), null, 0_u32)
+    if @dib.address == 0
+      LibWin.DeleteDC(@dc)
+      @dc = null
+      return
+    end
+    @bits = bits
+    @old = LibWin.SelectObject(@dc, @dib)
+  end
+
+  pub def ok? : Bool
+    @dc.address != 0
+  end
+
+  # The pixel at x, y; 0 outside the bitmap.
+  pub def pixel(x : Int32, y : Int32) : UInt32
+    return 0_u32 unless ok? && x >= 0 && y >= 0 && x < @width && y < @height
+    @bits.as(UInt32*)[y * @width + x]
+  end
+
+  pub def close : Nil
+    return unless ok?
+    LibWin.SelectObject(@dc, @old)
+    LibWin.DeleteObject(@dib)
+    LibWin.DeleteDC(@dc)
+    @dc = null
+  end
+
+  @bits : Void*
+  @dib : Void*
+  @old : Void*
+end

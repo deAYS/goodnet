@@ -1,0 +1,221 @@
+# Ctrl+K from a page, in a real window with local pages (https://gn.test/ and https://gn2.test/,
+# no network, no real input): the shim's accelerator handling runs through its test hook and the
+# trusted key reaches the page through DevTools Input.dispatchKeyEvent.
+# - the letters: no handler (body, input, textarea and contenteditable focused) U; preventDefault
+#   H; stopPropagation on body S; stopImmediatePropagation on a later window capture S; a handler
+#   in a closed shadow root H; a gn2.test iframe with focus, with a handler H and without U;
+# - U and S open the bar, as only a prevented key is the page's, and no bar opens late after H;
+# - a page busy for 1.5 s: the bar opens at the 75 ms deadline, once, and the late letter does
+#   nothing; during a navigation (no document) it opens at once;
+# - Ctrl+Alt+K, an auto-repeat and Win+Ctrl+K make no press; Ctrl+Shift+K is kept from the page
+#   and opens the bar through the table;
+# - a page that posts letters of its own (no nonce) opens nothing, nor does a letter with the
+#   right nonce when no press is waiting, a second letter for one press, or more than 20 in a
+#   second (the one after them is dropped and the deadline decides); a background tab's press
+#   and letter are dropped.
+# A press lost for want of the engine's focus is made once more; that may happen to one of the
+# 20 "many" presses at most and to none after them. The time from press to verdict is printed.
+# The nonce, poisoned frames and frames in frames are in ctrl_k_frames_test, moving on and the
+# window's own wiring in ctrl_k_moveon_test.
+# Prints `ctrl_k_page ok` and exits 0, or the reason and 1.
+
+module tests/app/ctrl_k_page_test
+
+import src/app/native::{tick_ms}
+import src/web/web_view::{WebView}
+import tests/support/key_rig::{Seen, watch, bar_open?, shut, press, go, focus_page, js, letter_of, us_list}
+import tests/support/private_rig::{Rig}
+import tests/support/record_rig::{HOST, Folders, make_app}
+import tests/support/view_seams::{test_key}
+
+HOST2 = "https://gn2.test/"
+
+def expect(ok : Bool, what : String) : Nil
+  Rig.expect(ok, what)
+end
+
+def make_pages(f : Folders) : Nil
+  f.page("b.html", "<!doctype html><title>b</title>")
+  f.page("plain.html", "<!doctype html><title>plain</title><body><input id=i><textarea id=t></textarea><div id=c contenteditable>x</div>")
+  f.page("prevent.html", "<!doctype html><title>prevent</title><body><input id=i><script>window.k=0;document.addEventListener('keydown',e=>{if(e.ctrlKey&&e.key==='k'){window.k++;e.preventDefault()}})</script>")
+  f.page("stop.html", "<!doctype html><title>stop</title><body><input id=i><script>window.k=0;document.body.addEventListener('keydown',e=>{window.k++;e.stopPropagation()})</script>")
+  f.page("stopimm.html", "<!doctype html><title>stopimm</title><body><input id=i><script>window.k=0;addEventListener('keydown',e=>{window.k++;e.stopImmediatePropagation()},true)</script>")
+  f.page("shadow.html", "<!doctype html><title>shadow</title><body><div id=h></div><script>window.k=0;const r=h.attachShadow({mode:'closed'});r.innerHTML='<input>';r.firstChild.addEventListener('keydown',e=>{window.k++;e.preventDefault()});r.firstChild.focus()</script>")
+  f.page("outer-handler.html", "<!doctype html><title>outer-handler</title><body><iframe id=f src='#{HOST2}inner-handler.html'></iframe><script>window.k=0;onmessage=e=>{if(e.data==='k')window.k++}</script>")
+  f.page("outer-plain.html", "<!doctype html><title>outer-plain</title><body><iframe id=f src='#{HOST2}inner-plain.html'></iframe><script>window.k=0;onmessage=e=>{if(e.data==='k')window.k++}</script>")
+  f.page("inner-handler.html", "<!doctype html><title>inner</title><body><input id=i><script>document.addEventListener('keydown',e=>{if(e.ctrlKey&&e.key==='k'){parent.postMessage('k','*');e.preventDefault()}})</script>")
+  f.page("inner-plain.html", "<!doctype html><title>inner</title><body><input id=i>")
+  f.page("fake.html", "<!doctype html><title>fake</title><body><script>const w=chrome.webview;for(const m of ['goodnet-key:x:U','goodnet-key::U','goodnet-key:U','goodnet-key:x:H','goodnet-key:x:UU','goodnet-key:','goodnet-click:x:0:00','goodnet-busy:x:u'])w?.postMessage(m);for(let i=0;i<2000;i++)w?.postMessage('goodnet-key:'+i+':U');window.k=0;addEventListener('keydown',e=>{window.k++})</script>")
+end
+
+def main : Int32
+  Rig.name = "ctrl_k_page"
+  f = Folders.new("ctrl-k-page")
+  make_pages(f)
+  app = make_app(f)
+  WebView.map_host("gn2.test", f.pages)
+  bw = app.open(HOST + "plain.html")
+  t = bw.active_tab
+  Rig.pump(bw, "the first page", 30000) { !t.page.nil? && t.committed == HOST + "plain.html" && !t.loading && t.last_nav_ok == true }
+  seen = Seen.new
+  watch(bw, t, seen)
+  v = Rig.page_of(t)
+  focus_page(bw, t)
+
+  # No handler: U with each kind of focus, and the bar opens from the letter well before the deadline.
+  times = [] of Int32
+  ["document.body.focus()", "i.focus()", "t.focus()", "c.focus()"].each do |focus|
+    js(bw, t, "#{focus}; document.activeElement.tagName")
+    l = letter_of(bw, t, seen, "plain with #{focus}")
+    expect(l == 'U', "plain with #{focus}: the letter was #{l}")
+    times << test_key(v, 2)
+  end
+  expect(times.all? { |us| us > 0 }, "no press had a verdict time: #{times}")
+  puts "no handler (body, input, textarea, contenteditable): U, bar opened; #{us_list(times)}"
+  presses = seen.presses
+  expect(presses.size >= 4 && presses.all? { |p| p[1] }, "presses #{presses}")
+
+  # Many presses for the latency. A press lost for want of the engine's focus may be made
+  # again, but at most one of the 20 and none after them.
+  js(bw, t, "i.focus(); 1")
+  more = [] of Int32
+  tried = seen.retries
+  20.times do
+    expect(letter_of(bw, t, seen, "plain, many") == 'U', "plain, many: not U")
+    more << test_key(v, 2)
+  end
+  expect(seen.retries - tried <= 1, "#{seen.retries - tried} of the 20 presses needed a retry")
+  puts "press to verdict: #{us_list(more)}; retries in the 20: #{seen.retries - tried}"
+  after_many = seen.retries
+  expect(more.sorted[more.size // 2] < 75_000, "the median verdict took #{more.sorted[more.size // 2]} us")
+
+  # Pages that use the key, or only stop it.
+  [{"prevent.html", 'H'}, {"stop.html", 'S'}, {"stopimm.html", 'S'}].each do |c|
+    go(bw, t, seen, c[0])
+    js(bw, t, "i.focus(); 1")
+    l = letter_of(bw, t, seen, c[0])
+    expect(l == c[1], "#{c[0]}: the letter was #{l}")
+    got = js(bw, t, "window.k")
+    puts "#{c[0]}: #{l}, #{l == 'H' ? "no bar" : "the bar"} (the page's handler ran #{got} time)"
+  end
+  go(bw, t, seen, "shadow.html")
+  expect(letter_of(bw, t, seen, "shadow") == 'H', "a closed shadow root's handler was not seen")
+  puts "closed shadow root with a handler: H"
+
+  # A cross-site iframe has the focus: its own script answers.
+  go(bw, t, seen, "outer-handler.html")
+  Rig.settle(bw, 400)
+  js(bw, t, "frames[0].focus(); 1")
+  l = letter_of(bw, t, seen, "iframe with a handler")
+  expect(l == 'H', "iframe with a handler: #{l}")
+  Rig.settle(bw, 200)
+  puts "cross-site iframe with a handler, focused: H and no bar"
+  go(bw, t, seen, "outer-plain.html")
+  Rig.settle(bw, 400)
+  js(bw, t, "frames[0].focus(); 1")
+  l = letter_of(bw, t, seen, "iframe without a handler")
+  expect(l == 'U', "iframe without a handler: #{l}")
+  puts "cross-site iframe without one: U and the bar opened"
+
+  # A busy page: no letter for 1.5 s, the deadline opens the bar once.
+  go(bw, t, seen, "plain.html")
+  js(bw, t, "i.focus(); 1")
+  js(bw, t, "setTimeout(() => { const e = Date.now() + 1500; while (Date.now() < e); }, 0); 1")
+  Rig.settle(bw, 100)
+  start = tick_ms
+  press(Rig.page_of(t))
+  Rig.pump(bw, "the bar at the deadline", 1000) { bar_open?(bw) }
+  at = tick_ms - start
+  expect(seen.letters.empty?, "the letter came before the busy page was free: #{seen.letters}")
+  shut(bw)
+  Rig.settle(bw, 2200)
+  expect(!bar_open?(bw), "the bar opened again after the busy page answered (letters #{seen.letters})")
+  puts "busy page (1.5 s): the bar opened after #{at} ms by the deadline and only once; late letters #{seen.letters}"
+
+  # No document: the press opens the bar at once, and a letter after it does nothing.
+  seen.letters.clear
+  seen.presses.clear
+  test_key(Rig.page_of(t), 0, 16)
+  Rig.pump(bw, "the bar at once", 3000) { bar_open?(bw) }
+  expect(seen.presses.last[1] == false, "a press during a navigation said it had a document")
+  test_key(Rig.page_of(t), 1, 'H'.ord)
+  Rig.settle(bw, 200)
+  expect(bar_open?(bw), "the bar closed")
+  shut(bw)
+  puts "during a navigation the bar opens at once"
+
+  # Presses that are not Ctrl+K alone.
+  n = seen.presses.size
+  letters = seen.letters.size
+  press(Rig.page_of(t), 1)
+  press(Rig.page_of(t), 2)
+  press(Rig.page_of(t), 8)
+  Rig.settle(bw, 300)
+  expect(seen.presses.size == n && seen.letters.size == letters && !bar_open?(bw), "Ctrl+Alt+K, a repeat or Win+Ctrl+K made a press")
+  puts "Ctrl+Alt+K, an auto-repeat and Win+Ctrl+K: nothing"
+
+  # Ctrl+Shift+K is kept from the page and opens the bar through the table.
+  kept = test_key(Rig.page_of(t), 0, 4)
+  expect(kept == 1, "Ctrl+Shift+K was not kept from the page")
+  Rig.pump(bw, "the bar from Ctrl+Shift+K", 3000) { bar_open?(bw) }
+  expect(seen.presses.size == n, "Ctrl+Shift+K made a press")
+  shut(bw)
+  puts "Ctrl+Shift+K: kept from the page, bar opened"
+
+  # A page's own letters: no press and no nonce.
+  go(bw, t, seen, "fake.html")
+  Rig.settle(bw, 400)
+  expect(seen.letters.empty? && seen.presses.empty? && !bar_open?(bw), "a page's own letters reached the window (#{seen.letters})")
+  puts "a page posting letters (2000 of them) without the nonce: nothing"
+
+  # Letters with the right nonce but no press, a second one for a press, more than 20 in a second.
+  go(bw, t, seen, "plain.html")
+  Rig.settle(bw, 1100)
+  v = Rig.page_of(t)
+  test_key(v, 1, 'U'.ord)
+  Rig.settle(bw, 200)
+  expect(seen.letters.empty? && !bar_open?(bw), "a letter with no press opened the bar")
+  press(v, 0, false)
+  Rig.pump(bw, "the press", 3000) { seen.presses.size == 1 }
+  test_key(v, 1, 'H'.ord)
+  test_key(v, 1, 'U'.ord)
+  Rig.settle(bw, 300)
+  expect(seen.letters == ['H'] && !bar_open?(bw), "one press took more than one letter (#{seen.letters}) or opened")
+  puts "a letter with no press and a second letter for a press: dropped"
+  Rig.settle(bw, 1100)
+  60.times { test_key(v, 1, 'U'.ord) }
+  seen.letters.clear
+  press(v, 0, false)
+  test_key(v, 1, 'U'.ord)
+  Rig.settle(bw, 30)
+  expect(seen.letters.empty?, "a letter after the flood counted")
+  Rig.pump(bw, "the deadline after the flood", 3000) { bar_open?(bw) }
+  shut(bw)
+  puts "more than 20 letters in a second: dropped"
+
+  # A background tab: its press and letter are dropped.
+  bg = bw.new_tab(HOST + "b.html", active: false)
+  bw.pages.ensure(bg)
+  Rig.pump(bw, "the background page", 30000) { !bg.page.nil? && !bg.loading && bg.last_nav_ok == true }
+  bseen = Seen.new
+  watch(bw, bg, bseen)
+  bv = Rig.page_of(bg)
+  press(bv, 0, false)
+  Rig.pump(bw, "the background press", 3000) { bseen.presses.size == 1 }
+  test_key(bv, 1, 'U'.ord)
+  Rig.settle(bw, 300)
+  expect(!bar_open?(bw) && seen.letters.empty?, "a background tab opened the bar")
+  puts "a background tab's press and letter: dropped"
+
+  expect(seen.retries == after_many, "#{seen.retries - after_many} presses after the 20 needed a retry")
+  puts "presses made again for want of the page's focus: #{seen.retries} (the first of the page only)"
+
+  app.quit
+  bw.window.after(10000) { Rig.fail("the window did not close"); nil }
+  app.run
+  Rig.remove(f.root)
+  puts "ctrl_k_page ok"
+  0
+end
+
+exit main

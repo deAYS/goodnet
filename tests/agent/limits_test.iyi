@@ -1,0 +1,227 @@
+# What a hostile or broken client can do to the server through the whole path (pipe, access
+# switch, MCP host), with the loop stubbed and served by hand:
+# - a message of exactly 4 MB is read, one byte over is answered with a "too large" error
+#   (no id) and the connection goes on with the next line;
+# - text that is not valid UTF-8 is answered with an error and the connection goes on;
+# - 1000 tools/list in one go (the client reading nothing meanwhile) are all answered, and
+#   another connection is answered while they wait;
+# - more bytes waiting for a client than the cap allows drops that connection only.
+# Prints `limits ok` and exits 0, or the reason and 1.
+
+@[Unsafe("reads raw bytes from the test's pipe clients")]
+module tests/agent/limits_test
+
+import std/json::{JSON, Any}
+import std/random::{Random}
+import std/time::{Time}
+import src/agent/access::{AgentAccess}
+import src/agent/mcp::{McpHost, MAX_MESSAGE_BYTES}
+import src/agent/pipe::{PipeClient}
+import src/agent/program::{Program}
+
+def fail(why : String) : NoReturn
+  puts "limits FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def serve(access : AgentAccess, ms : Int32, &cond : -> Bool) : Bool
+  waited = 0
+  while waited < ms
+    return true if cond.call
+    if s = access.server
+      s.service
+    end
+    sleep(2)
+    waited += 2
+  end
+  cond.call
+end
+
+# Writes pieces of the text one by one, serving between them: this thread does both.
+def feed(access : AgentAccess, c : PipeClient, piece : String, count : Int32 = 1) : Nil
+  count.times do
+    c.write(piece)
+    if s = access.server
+      s.service
+    end
+  end
+end
+
+def bytes_of(s : String) : Array(UInt8)
+  a = [] of UInt8
+  s.bytesize.times { |i| a << s.byte_at(i) }
+  a
+end
+
+# What a client has read of the pipe, in lines. A read waits for bytes, so it is only made
+# after the server has been served and has queued some.
+class Reader
+  getter total : Int32 = 0
+  getter lines : Array(String) = [] of String
+
+  def initialize(@c : PipeClient)
+    @buf = Pointer(UInt8).malloc(65536_u64)
+    @acc = [] of UInt8
+  end
+
+  def fill : Nil
+    n = @c.read(@buf, 65536)
+    return if n <= 0
+    i = 0
+    while i < n
+      b = @buf[i]
+      if b == 10_u8
+        @lines << String.new(@acc)
+        @total += 1
+        @acc = [] of UInt8
+      else
+        @acc << b
+      end
+      i += 1
+    end
+  end
+
+  def line(access : AgentAccess) : String
+    while @lines.empty?
+      serve(access, 60) { false }
+      fill
+    end
+    @lines.shift
+  end
+end
+
+def reply(access : AgentAccess, r : Reader) : Any
+  line = r.line(access)
+  JSON.parse?(line) || fail("not JSON: #{line[0, 100]}")
+end
+
+def main : Int32
+  name = "goodnet-test-limits-#{Random.rand(1_000_000_000)}"
+  access = AgentAccess.new(name)
+  access.watcher = ->(h : UInt64, f : Proc(Nil)) { true }
+  host = McpHost.attach(access)
+  host.identify = ->(pid : UInt32) : Program? { Program.new("C:\\Tools\\Agent.exe", "Acme Ltd", "AB12CD") }
+  handled = [0]
+  inner = access.on_message
+  access.on_message = ->(conn : Int32, line : String) { handled[0] += 1; (f = inner) ? f.call(conn, line) : nil }
+  expect access.enable, "the switch turns on"
+
+  a = PipeClient.connect(name) || fail("no client")
+  ra = Reader.new(a)
+  expect serve(access, 3000) { access.peers.size == 1 }, "the client did not connect"
+
+  # Exactly the cap is read; one over is refused and the line after it is read.
+  head = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":{\"pad\":\""
+  head2 = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\",\"params\":{\"pad\":\""
+  tail = "\"}}"
+  fill = MAX_MESSAGE_BYTES - head.bytesize - tail.bytesize
+  piece = "x" * 32768
+  whole = fill // 32768
+  rest = fill - whole * 32768
+  feed(access, a, head)
+  feed(access, a, piece, whole)
+  feed(access, a, "x" * rest)
+  feed(access, a, tail + "\n")
+  r = reply(access, ra)
+  expect r["id"].as_i == 1 && !r["result"]?.nil?, "a message of exactly 4 MB was not answered: #{r.to_json}"
+  feed(access, a, head2)
+  feed(access, a, piece, whole)
+  feed(access, a, "x" * (rest + 1))
+  feed(access, a, tail + "\n")
+  feed(access, a, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}\n")
+  r = reply(access, ra)
+  expect r["id"].raw.nil? && r["error"]["code"].as_i == -32600 && r["error"]["message"].as_s.includes?("too large"), "one byte over the cap got #{r.to_json}"
+  r = reply(access, ra)
+  expect r["id"].as_i == 3 && !r["result"]?.nil?, "the connection did not go on after the long line: #{r.to_json}"
+  puts "cap: 4 MB read, one over refused, connection goes on"
+
+  # Not valid UTF-8.
+  junk = String.new(bytes_of("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"ping\",\"params\":{\"x\":\"") + [0xFF_u8, 0xFE_u8, 0xC3_u8] + bytes_of("\"}}\n"))
+  a.write(junk)
+  r = reply(access, ra)
+  expect !r["result"]?.nil? || !r["error"]?.nil?, "invalid UTF-8 inside a string got no JSON-RPC answer: #{r.to_json}"
+  a.write(String.new([0xFF_u8, 0xFE_u8, 0x0A_u8]))
+  r = reply(access, ra)
+  expect r["error"]["code"].as_i == -32700, "invalid UTF-8 as a message was #{r.to_json}"
+  a.write("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"ping\"}\n")
+  r = reply(access, ra)
+  expect r["id"].as_i == 5 && !r["result"]?.nil?, "after invalid UTF-8 the next message was not answered"
+  puts "utf-8: refused with an error, connection goes on"
+
+  # A first line that lies about who started the relay: no process id at all, one below zero,
+  # one no process can have. None of them ends goodnet, and the connection goes on.
+  ["-5 C:\\Tools\\a.exe", "-2147483648 x", "99999999999999999999 x", " x", "x", "", "0x10 y"].each do |said|
+    l = PipeClient.connect(name) || fail("no client for a false first line")
+    rl = Reader.new(l)
+    expect serve(access, 3000) { access.peers.size == 2 }, "the client with a false first line did not connect"
+    l.write("goodnet-hello 1 #{said}\n{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"ping\"}\n")
+    r = reply(access, rl)
+    r = reply(access, rl) if r["id"].raw.nil?
+    expect r["id"].as_i == 6 && !r["result"]?.nil?, "after the first line #{said.inspect} a message got #{r.to_json}"
+    expect access.peers.values.all? { |p| p.parent_pid == 0_u32 }, "the first line #{said.inspect} gave a process id"
+    l.close
+    expect serve(access, 3000) { access.peers.size == 1 }, "the client with a false first line did not go"
+  end
+  puts "first line: a false process id counts as none, connection goes on"
+
+  # A flood of tools/list from a client that reads nothing meanwhile.
+  flood = String.build do |b|
+    1000.times { |i| b << "{\"jsonrpc\":\"2.0\",\"id\":" << (100 + i) << ",\"method\":\"tools/list\"}
+" }
+  end
+  base = handled[0]
+  a.write(flood)
+  expect serve(access, 15000) { handled[0] - base >= 1000 }, "only #{handled[0] - base} of 1000 lists were taken"
+  started = Time.monotonic
+  b = PipeClient.connect(name) || fail("no second client")
+  rb = Reader.new(b)
+  expect serve(access, 3000) { access.peers.size == 2 }, "the second client did not connect during the flood"
+  b.write("{\"jsonrpc\":\"2.0\",\"id\":\"b\",\"method\":\"ping\"}
+")
+  r = reply(access, rb)
+  ms = (Time.monotonic - started).total_milliseconds
+  expect r["id"].as_s == "b" && !r["result"]?.nil?, "the second client was not answered: #{r.to_json}"
+  expect ms < 3000.0, "the second client waited #{ms.round} ms behind the flood"
+  t0 = Time.monotonic
+  while ra.total < 1000
+    expect (Time.monotonic - t0).total_seconds < 20.0, "only #{ra.total} of 1000 answers came back"
+    serve(access, 30) { false }
+    ra.fill
+  end
+  ok = ra.lines.size == 1000
+  ra.lines.each_with_index do |l, i|
+    d = JSON.parse?(l)
+    ok = false if d.nil? || d["id"].as_i != 100 + i || d["result"]?.nil?
+  end
+  expect ok, "the 1000 answers were not all right and in order"
+  ra.lines.clear
+  b.close
+  puts "flood: 1000 lists answered, another connection answered meanwhile"
+
+  # Too much queued for a client that reads nothing: that connection drops, the others stay.
+  expect serve(access, 3000) { access.peers.size == 1 }, "the second client's connection did not end"
+  c = PipeClient.connect(name) || fail("no third client")
+  expect serve(access, 3000) { access.peers.size == 2 }, "the third client did not connect"
+  victim = access.peers.keys.max
+  big = "q" * 1_000_000
+  sent = 0
+  while sent < 100 && access.send(victim, big)
+    sent += 1
+  end
+  expect sent > 60 && sent < 100, "#{sent} MB were queued before the drop"
+  expect serve(access, 3000) { !access.peers.has_key?(victim) }, "the connection with too much queued stayed"
+  expect access.peers.size == 1, "another connection was dropped with it"
+  a.write("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"ping\"}\n")
+  r = reply(access, ra)
+  expect r["id"].as_i == 6, "the first connection stopped answering: #{r.to_json[0, 200]}"
+  c.close
+  access.disable
+  puts "limits ok"
+  0
+end
+
+exit main

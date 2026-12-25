@@ -1,0 +1,3235 @@
+# The page views behind a window's tabs: each is made in the window's browser
+# environment once that is known, and its events become the tab's state. Only the
+# active tab's view is shown and kept in place, and with it that of the other half of its pair; the others are hidden and
+# are moved when they are shown again.
+
+module src/tabs/tab_pages
+
+import github.com/tuntii/kilim/kilim/animation::{Motion}
+import github.com/tuntii/kilim/kilim/win_window::{WinWindow}
+import github.com/tuntii/kilim/kilim/canvas::{Image}
+import github.com/tuntii/kilim/kilim/geom::{Rect}
+import src/agent/environment::{agent_downloads_dir}
+import src/app/native::{tick_ms, goodnet_log}
+import src/nav/icon_links::{icon_addresses, ICON_LINKS_JS}
+import src/nav/url_parts::{host_of, origin_of, title_host_of, web_url?, source_title?, VIEW_SOURCE}
+import src/session/url_filter::{title_without_secrets}
+import src/permissions/decisions::{held?}
+import src/permissions/request::{PagePermission}
+import src/tabs/page_pane::{PagePane, script_text}
+import src/tabs/picture_line::{PictureLine}
+import src/app/guests::{Guests}
+import src/tabs/page_place::{PageLook, look_call, look_of, back_call, kept_call}
+import src/tabs/page_dialogs::{PageDialog, DialogKind, ASK_BEFORE_CLOSE, dialog_from_frame?}
+import src/store/history_store::{Transition}
+import src/store/recorder::{Recorder}
+import std/json::{JSON, Any}
+import src/tabs/find_frames::{FindFrames}
+import src/tabs/find_script::{find_call}
+import src/store/hidden_parts::{HiddenParts, hide_site}
+import src/store/page_news::{PageNews, news_key}
+import src/store/site_volumes::{SiteVolumes}
+import src/tabs/tab_news::{TabNews, NewsPlace}
+import src/tabs/tab_volume::{VolumeStop, VOLUME_AS_IS, volume_site, volume_most, volume_stop_of}
+import src/tabs/tab::{Tab, NavNote, MutedReason, TabFocus, Woken, BUSY_LIVE, BUSY_CALL, BUSY_MEDIA, BUSY_EDITED, BUSY_FILES}
+import src/tabs/tab_history::{Move}
+import src/tabs/tab_rest::{faded, UPLOAD_MS}
+import src/suggest/shortcuts::{PrivateVisits}
+import src/store/shortcut_art::{ShortcutArt}
+import src/tabs/load_error::{ERROR_NAME_JS, LoadError, error_kind, said_by}
+import src/tabs/tab_list::{TabList}
+import src/web/web_view::{NewWindowRequest, NavKind, ProcessFailure, StoreSaid, WebEnv, WebView}
+import src/web/network::{Network}
+import src/web/page_context::{PageContext}
+import src/web/page_mover::{PageMover}
+import src/web/page_frame::{PageCut}
+import src/web/shim::{Hwnd, stage_create, stage_destroy, move_clock}
+
+pub PLAIN_PAGE = "data:text/html,"
+
+# The agent stage's window, and the size an agent tab's page has there: a page the user is not
+# looking at has a fixed, known viewport.
+pub STAGE_W = 1920
+pub STAGE_H = 1200
+pub AGENT_VIEW_W = 1280
+pub AGENT_VIEW_H = 800
+
+# A page that raised this many dialogs within DIALOG_BURST_MS is offered a stop.
+pub DIALOG_BURST = 3
+pub DIALOG_BURST_MS = 10000
+# How long a page may take to answer a leave check before it counts as let go (a page
+# that objects answers within a few milliseconds; one that hangs never does).
+pub ASK_MS = 5000
+# A page's new window whose address the engine refused (a data: address) starts no navigation: it is
+# given this long to start one.
+WINDOW_START_MS = 1000
+# How long the user's way to another page may take before the page they leave is looked at: one that
+# hangs would hold a page of its own site for good, since both need its process. It then has the
+# time of a DevTools call (3 s) to answer.
+pub HANG_MS = 4000
+# How long the engine's error page has to say what went wrong before its number does.
+WHY_MS = 700
+# What a DevTools call the page did not answer in time gives (ERROR_TIMEOUT as an HRESULT).
+DEV_TIMED_OUT = -2147023436
+
+# A tab's page icon is 16 units square; its image is asked for at most once in
+# FAVICON_MS, and one with a side above FAVICON_SIDE is not used.
+pub FAVICON_UNITS = 16
+pub FAVICON_MS = 250_i64
+pub FAVICON_SIDE = 256
+
+# How long to wait before asking for a tab's icon again: 0 when it was never asked for or
+# FAVICON_MS have passed since (last and now in tick_ms).
+pub def favicon_wait(last : Int64?, now : Int64) : Int64
+  return 0_i64 unless last
+  wait = last + FAVICON_MS - now
+  wait > 0 ? wait : 0_i64
+end
+
+# A staged agent view with no tool call on it for this long (milliseconds) is hidden to the
+# engine, and shown again at the next call; the windows look once in AGENT_IDLE_CHECK_MS, and
+# only while such a view is shown.
+pub AGENT_IDLE_MS = 60_000_i64
+pub AGENT_IDLE_CHECK_MS = 5_000
+
+# A page gives back the RAM it holds once no page of the window was hidden for this long
+# (milliseconds): it goes on running, and a user who flips through the tabs does not make it do it.
+pub REST_AFTER_MS = 5_000
+# It does so once more after this long: the engine clears the page's script heap in the first
+# minute, which brings all of it back into RAM (76 MB of 212 in the measured page, then 2 MB).
+pub REST_AGAIN_MS = 60_000
+
+# How long a page may take to say what closing its view would lose (TabPages#look).
+pub LOOK_MS = 600
+
+# A tab the user left for this long is gone back to when it is shown again.
+AWAY_MS = 10_000_i64
+# How long the page after another of its site has to say which parts are hidden on it.
+HIDES_WAIT_MS = 600
+# How often the windows look for tabs to unload, and only while a hidden tab has a view.
+pub SLEEP_CHECK_MS = 60_000_i64
+
+# The page's part of picture in picture on a tab switch fixed here: no page data goes into it.
+# It puts the largest video that plays with sound (not paused, muted or at zero volume, not
+# barred from picture in picture, and at least 200 x 112 CSS pixels on the page) into picture
+# in picture, and answers false when there is no such video or a picture is out already. It
+# is sent with a user gesture of goodnet's own, as the DevTools protocol allows.
+PIP_START_JS = "(async () => { if (document.pictureInPictureElement || !document.pictureInPictureEnabled) return false; let best = null; let area = 0; for (const v of document.querySelectorAll('video')) { const r = v.getBoundingClientRect(); if (v.paused || v.muted || !(v.volume > 0) || v.disablePictureInPicture || r.width < 200 || r.height < 112 || r.width * r.height <= area) continue; best = v; area = r.width * r.height; } if (!best) return false; await best.requestPictureInPicture(); return true; })()"
+# Leaves picture in picture when a picture is out; answers false when none is (the user closed it).
+PIP_LEAVE_JS = "(async () => { if (!document.pictureInPictureElement) return false; await document.exitPictureInPicture(); return true; })()"
+
+SELECTION_JS = "(function(){var a=document.activeElement;return a&&(/^(input|textarea|iframe)$/i.test(a.tagName)||a.shadowRoot)?'':String(getSelection()).slice(0,400)})()"
+
+# The mark on a place that was found: how long it stands, and the steps of its fading.
+MARK_MS = 1200
+MARK_FADES = 5
+MARK_STEP_MS = 40
+MARK_RGB = "\"r\":255,\"g\":170,\"b\":40"
+
+# The name of the isolated world the picture in picture scripts run in. An isolated world has its
+# own JavaScript globals and built-ins: the page's wrappers (of querySelectorAll, the video's
+# methods, the layout) do not run in it, and the DOM it works on is the page's own.
+PIP_WORLD_NAME = "goodnet picture in picture"
+
+# The Runtime.evaluate parameters that run a fixed script in the page (in its isolated world when
+# context is its id) and wait for its answer.
+def pip_call(js : String, gesture : Bool, context : Int32) : String
+  head = "{\"expression\":\"#{js}\",\"awaitPromise\":true,\"returnByValue\":true,"
+  head = head + "\"contextId\":#{context}," if context > 0
+  head + "\"userGesture\":" + (gesture ? "true}" : "false}")
+end
+
+# The main frame's id and loader id in a Page.getFrameTree answer; nil when they are not there.
+def pip_main_frame(json : String) : Tuple(String, String)?
+  doc = JSON.parse?(json)
+  h = doc ? doc.as_h? : nil
+  t = h ? h["frameTree"]? : nil
+  th = t ? t.as_h? : nil
+  f = th ? th["frame"]? : nil
+  fh = f ? f.as_h? : nil
+  return nil unless fh
+  id = fh["id"]?
+  loader = fh["loaderId"]?
+  ids = id ? id.as_s? : nil
+  loaders = loader ? loader.as_s? : nil
+  return nil unless ids && loaders
+  {ids, loaders}
+end
+
+# The execution context id in a Page.createIsolatedWorld answer; 0 when it is not there.
+def pip_context(json : String) : Int32
+  doc = JSON.parse?(json)
+  h = doc ? doc.as_h? : nil
+  v = h ? h["executionContextId"]? : nil
+  n = v ? v.as_i64? : nil
+  n ? n.to_i : 0
+end
+
+# Whether a Runtime.evaluate answer says the script returned true (a picture was started or left).
+def pip_answer?(json : String) : Bool
+  doc = JSON.parse?(json)
+  h = doc ? doc.as_h? : nil
+  r = h ? h["result"]? : nil
+  rh = r ? r.as_h? : nil
+  v = rh ? rh["value"]? : nil
+  v ? v.as_bool? == true : false
+end
+
+# The place a page found, [x, y, width, height] in its window; nil when the answer is none.
+def place_of(answer : String) : Array(Float64)?
+  doc = JSON.parse?(answer)
+  list = doc ? doc.as_a? : nil
+  return nil unless list && list.size == 4
+  at = [] of Float64
+  list.each do |v|
+    whole = v.as_i64?
+    n = whole ? whole.to_f64 : v.as_f?
+    at << n if n && n.abs < 100_000
+  end
+  at.size == 4 ? at : nil
+end
+
+# A page's title as the frame shows it: the placeholder's is none, and neither is one of which nothing would be seen.
+pub def shown_title(title : String) : String
+  return "" if title == PLAIN_PAGE
+  title.each_char { |c| return title if seen?(c) }
+  ""
+end
+
+# A tab's title as the frame shows it: a page whose title cannot be seen is named by its host.
+pub def tab_title(t : Tab) : String
+  title = shown_title(t.title)
+  title.empty? && !t.title.empty? && t.title != PLAIN_PAGE ? title_host_of(t.committed) : title
+end
+
+# Whether the character leaves a mark: not a space or a control character, nor one of those that take no room or are
+# drawn as nothing (soft hyphen, joiners, direction marks, fillers, variation selectors, tags).
+def seen?(c : Char) : Bool
+  o = c.ord
+  return o > 32 && o != 127 if o < 128
+  !(o <= 0xA0 || o == 0xAD || o == 0x34F || o == 0x61C || o == 0x1680 || (o >= 0x115F && o <= 0x1160) || (o >= 0x17B4 && o <= 0x17B5) ||
+    (o >= 0x180B && o <= 0x180F) || (o >= 0x2000 && o <= 0x200F) || (o >= 0x2028 && o <= 0x202F) || (o >= 0x205F && o <= 0x206F) ||
+    o == 0x2800 || o == 0x3000 || o == 0x3164 || (o >= 0xFE00 && o <= 0xFE0F) || o == 0xFEFF || o == 0xFFA0 || (o >= 0xE0000 && o <= 0xE0FFF))
+end
+
+pub class TabPages
+  @env : WebEnv?
+  @ready : Proc(Tab, WebView?, Nil)?
+  @settled : Proc(Tab, Nil)?
+  @address : Proc(Tab, Nil)?
+  @nav_started : Proc(Tab, Nil)? = nil
+  @objected : Proc(Tab, Nil)? = nil
+  @restored : Proc(Tab, Nil)? = nil
+  # Told when a tab's page asks for its context menu: the tab, the point (physical pixels of the window), whether
+  # the keyboard asked, the context, and the answer to give once.
+  @on_page_menu : Proc(Tab, Int32, Int32, Bool, PageContext, Proc(Int32, Nil), Nil)? = nil
+  # Told when the Web Store's own button on a tab's page asked for an extension, by its ID.
+  @on_store_add : Proc(Tab, String, Nil)? = nil
+  # Told of goodnet's own button on a Web Store page (see WebView#on_store_button); without a block the pages have none.
+  @on_store_button : Proc(Tab, StoreSaid, String, Nil)? = nil
+  # The new-window requests waiting for their tab's view, by tab id.
+  @adopting : Hash(Int32, NewWindowRequest)
+  # The pages' colour where they paint nothing (0xAARRGGBB) and their colour scheme
+  # (0 system, 1 light, 2 dark).
+  getter background : UInt32 = 0xFF808080_u32
+  getter scheme : Int32 = 0
+  # The script that gives each goodnet page the interface font and size (src/frame/ui_size); run on
+  # a goodnet page when it loads and on every goodnet page when it changes.
+  getter text_script : String = ""
+  # The script that gives each goodnet page the palette's colours (src/frame/page_palette), run the same way.
+  getter palette_script : String = ""
+  # Every dialog of these pages is answered at once, for a window without a card: with a no, and
+  # a page's leave check with Leave, so the page goes where it was going.
+  property cancel_dialogs : Bool = false
+  # Whether a video playing with sound goes into picture in picture when the user switches away
+  # from its tab (the setting "Picture in picture when you switch tabs"); applied live.
+  property pip_on_switch : Bool = true
+  # The icons of this window's shortcuts: nil in a private window. The icon of any page's host is
+  # kept (see keep_icon), so a site that becomes a tile later has one.
+  property art : ShortcutArt? = nil
+  # The time the icon requests are paced by, in tick_ms; tests replace it.
+  property clock : Proc(Int64) = -> { tick_ms }
+  # A page that stopped working is hidden, so the window can show its own card instead of
+  # the browser's error page.
+  property hide_crashed : Bool = true
+  # Where the page of the active tab is; with a pair in view one half of it, and the other half in `second`, which is made when
+  # it is first needed. Which half is in which follows from where their views are already (seat).
+  getter main : PagePane
+  getter second : PagePane? = nil
+  # The tab whose page is in the second one now, nil while there is one page in view.
+  getter in_second : Tab? = nil
+  # The two tabs in view, none while it is one.
+  @in_view : Array(Tab) = [] of Tab
+  # The pane whose window a tab's view is in; the first one for a tab not named here.
+  @homes : Hash(Int32, PagePane) = {} of Int32 => PagePane
+  @first : PagePane
+  # The agent stage (made when an agent tab first needs it, destroyed with the last agent view).
+  @stage : Hwnd? = nil
+  # A view was made already: one that cannot be made later is a crashed tab, not a start
+  # that failed.
+  @viewed : Bool = false
+  # The timer that looks for tabs to put to sleep, or -1 while no hidden tab has a view.
+  @sleep_timer : Int32 = -1
+  @rest_check : Proc(Nil)? = nil
+  # The timers after which hidden pages give their RAM back, the first and the second time, or -1,
+  # and their times (tests shorten them).
+  @rest_timer : Int32 = -1
+  @rest_again_timer : Int32 = -1
+  property rest_ms : Int32 = REST_AFTER_MS
+  property rest_again_ms : Int32 = REST_AGAIN_MS
+  # The timer that looks for staged agent views to hide, or -1 while none is shown.
+  @agent_timer : Int32 = -1
+  @sleeping : Proc(Tab, Nil)? = nil
+  @picture_back : Proc(Tab, Nil)? = nil
+  # Tells whether something outside the tabs (a popup window) needs the tab's page.
+  @needed : Proc(Tab, Bool)? = nil
+  # Counts the marks on places that were found, and the tab of the last one.
+  @marks : Int32 = 0
+  @marked : Int32 = 0
+
+  # The window's pages are private: its environment is the private one, and a view that
+  # does not report itself private is closed before anything is loaded in it.
+  getter private : Bool = false
+  @unsafe : Proc(Tab, Nil)? = nil
+  # Where the places of normal tabs go; nil for a private window, which is never given one.
+  @recorder : Recorder? = nil
+  # The volumes the user keeps for sites; nil for a private window, which neither has nor changes them.
+  @site_volumes : SiteVolumes? = nil
+
+  pub def site_volumes=(v : SiteVolumes?) : Nil
+    @site_volumes = v unless @private
+  end
+  # The parts of pages the user has hidden: those of the normal windows, or a private window's own.
+  property hidden_parts : HiddenParts? = nil
+  # Told where the part is that is being chosen, or shown for a moment: its boxes in pixels of the page; none when it is gone.
+  @on_hide_boxes : Proc(Tab, Array(Rect), Nil)? = nil
+
+  pub def on_hide_boxes(&fn : Tab, Array(Rect) -> Nil) : Nil
+    @on_hide_boxes = fn
+  end
+  # The pages the user has marked to be told what is new on them; nil for a private window.
+  getter page_news : PageNews? = nil
+
+  pub def page_news=(n : PageNews?) : Nil
+    @page_news = n unless @private
+  end
+
+  # Whether the user is at the tab's page: its tab is shown, and its window is the one in front.
+  property user_at : Proc(Tab, Bool) = ->(_t : Tab) { false }
+  # The tab whose page was told so.
+  @told_there : Tab? = nil
+
+  pub def site_volumes : SiteVolumes?
+    @site_volumes
+  end
+  # Where a private window's committed pages are noted for its own shortcuts; nil for a normal one.
+  @private_visits : PrivateVisits? = nil
+
+  def initialize(@window : WinWindow, @list : TabList)
+    @env = nil
+    @ready = nil
+    @settled = nil
+    @address = nil
+    @adopting = {} of Int32 => NewWindowRequest
+    @main = PagePane.new(@window, @background, -> { nil.as(Tab?) })
+    @first = @main
+    @main.tab = -> { main_tab }
+  end
+
+  # The environment views are made in; the window is given it and does not own it.
+  pub def env=(e : WebEnv?) : Nil
+    @env = e
+  end
+
+  pub def env : WebEnv?
+    @env
+  end
+
+  pub def private=(on : Bool) : Nil
+    @private = on
+  end
+
+  # A normal window's pages tell the recorder about the places their normal tabs go to.
+  pub def recorder=(r : Recorder?) : Nil
+    @recorder = r unless @private
+  end
+
+  # A private window's pages are noted here for its shortcuts, in memory only.
+  pub def private_visits=(v : PrivateVisits?) : Nil
+    @private_visits = v
+  end
+
+  # Told when a view of private pages was not private (it is closed and nothing was loaded).
+  # Without it the tab's ready callback gets nil.
+  pub def on_unsafe(&fn : Tab -> Nil) : Nil
+    @unsafe = fn
+  end
+
+  # The tab whose page is in the main pane.
+  def main_tab : Tab?
+    a = @list.active
+    s = @in_second
+    a && s && a == s ? a.mate : a
+  end
+
+  pub def pane_of(tab : Tab) : PagePane
+    s = @second
+    s && tab == @in_second ? s : @main
+  end
+
+  def home_of(tab : Tab) : PagePane
+    @homes[tab.id]? || @first
+  end
+
+  def panes : Array(PagePane)
+    s = @second
+    s ? [@main, s] : [@main]
+  end
+
+  # Decides which pane each page is in as the tab is about to be shown, before anything moves: a view that is in a pane's window
+  # stays there, so that a page in view is not taken from one window to the other. True when it is one of two.
+  pub def seat(to : Tab) : Bool
+    mate = to.mate
+    s = @second
+    if mate.nil?
+      swap if s && home_of(to) == s && !to.agent_tab?
+      @in_second = nil
+      panes.each { |p| p.one_of_two = false }
+      return false
+    end
+    unless s
+      s = PagePane.new(@window, @background, -> { @in_second })
+      s.filled = @main.filled
+      s.cut = @cut
+      s.under = @under
+      s.waits = @waits
+      @second = s
+    end
+    @in_second = home_of(to) == s ? to : mate
+    panes.each { |p| p.one_of_two = true }
+    true
+  end
+
+  # The two panes change what they are; what is in them stays. One that was not in view comes where the other was.
+  def swap : Nil
+    s = @second
+    return unless s
+    r = @main.rect
+    @second = @main
+    @main = s
+    @main.tab = -> { main_tab }
+    @main.out = false
+    if r && @in_view.empty?
+      @main.place(r[0], r[1], r[2], r[3], (o = @second) ? o.radius : 0)
+    end
+    if o = @second
+      o.tab = -> { @in_second }
+    end
+  end
+
+  @cut : PageCut = PageCut.new
+
+  # Takes the tab's view into the window of its pane. One that is being made goes there once it is.
+  def settle_in(tab : Tab) : Nil
+    pane = pane_of(tab)
+    return if home_of(tab) == pane
+    if p = tab.page
+      return unless p.reparent(pane.parent_hwnd)
+    elsif tab.creating
+      return
+    end
+    @homes[tab.id] = pane
+    tab.placed = nil
+  end
+
+  pub def mover : PageMover
+    @main.mover
+  end
+
+  # The page frame's native window, for tests that look at what it shows; nil without one.
+  pub def frame_handle : Hwnd?
+    @main.handle
+  end
+
+  # A mouse message that came to the window while a page was on its way (src/web/page_mover): the page has it. False when it is
+  # not for a page.
+  pub def mouse(msg : UInt32, wp : UInt64, lp : Int64) : Bool
+    panes.any? { |p| p.mouse(msg, wp, lp) }
+  end
+
+  # Keeps a part of the page's area for the window to draw on.
+  pub def cut=(c : PageCut) : Nil
+    @cut = c
+    panes.each { |p| p.cut = c }
+  end
+
+  # Shows the page frame, or hides it while the window shows a card over the page.
+  pub def frame_visible=(on : Bool) : Nil
+    @main.frame_visible = on
+  end
+
+  # Whether the page stands beside the window's edge, where it draws and is not seen.
+  pub def aside=(on : Bool) : Nil
+    @main.aside = on
+  end
+
+  # Whether the pages in view lie under a peek (PagePane#under=).
+  @under : Bool = false
+
+  pub def under? : Bool
+    @under
+  end
+
+  pub def under=(on : Bool) : Nil
+    @under = on
+    panes.each { |p| p.under = on }
+  end
+
+  # Whether the pages wait beside the window's edge for the end of its opening (PagePane#waits=).
+  @waits : Bool = false
+
+  pub def waits=(on : Bool) : Nil
+    @waits = on
+    panes.each { |p| p.waits = on }
+  end
+
+  # A press or a turn of the wheel for a page that was not in its place yet; true when one has it.
+  pub def hand_over(msg : UInt32, wp : UInt64, lp : Int64) : Bool
+    panes.any? { |p| p.hand_over(msg, wp, lp) }
+  end
+
+  # Which of the two pages has room: one that has none is not seen, and draws nothing.
+  pub def room(main : Bool, second : Bool) : Nil
+    [{@main, main}, {@second, second}].each do |x|
+      pane, seen = x
+      next if pane.nil? || pane.out? == !seen
+      pane.out = !seen
+      t = pane.tab.call
+      if t && (p = t.page)
+        p.visible = seen && !@unseen && !(t.crashed && @hide_crashed)
+      end
+    end
+  end
+
+  # The divider between the two pages is pulled (PagePane#loosen). drawn: told when more of a page is there than was.
+  pub def loosen(widest : Int32, lead : Int32, step : Int32, drawn : Proc(Nil)) : Nil
+    panes.each do |p|
+      p.on_drawn = drawn
+      p.loosen(widest, lead, step)
+    end
+  end
+
+  pub def rest_pulled : Nil
+    panes.each { |p| p.rest_here }
+  end
+
+  pub def tighten : Nil
+    panes.each { |p| p.tighten }
+  end
+
+  # Both pages stand where they were put, in one picture.
+  pub def show_pulled : Nil
+    if p = panes.find { |x| x.mover.pulled? }
+      p.mover.show
+    end
+  end
+
+  # Runs a change that sends both pages on their way, which then begin at one time.
+  pub def at_once(&fn : -> Nil) : Nil
+    all = panes.map { |p| p.mover }
+    all.each { |m| m.hold }
+    fn.call
+    at = move_clock
+    all.each { |m| m.let_go(at) }
+  end
+
+  # The environment the tab's view is made in: an agent's tab has its agent's own, which is
+  # never the window's (nil, so no view, once that is gone); any other tab the window's.
+  def env_for(tab : Tab) : WebEnv?
+    return @env if @private
+    tab.agent_tab? ? tab.env : @env
+  end
+
+  # Makes the tab's view unless it has one or the environment is not known yet.
+  pub def ensure(tab : Tab) : Nil
+    return if tab.page || tab.creating || tab.new_page
+    env = env_for(tab)
+    return unless env
+    pane = pane_of(tab)
+    @homes[tab.id] = pane if @second
+    parent = pane.parent_hwnd
+    # An agent's tab the user is not looking at is made on the stage.
+    if tab.agent_tab? && tab != @list.active
+      if s = stage
+        parent = s
+        tab.staged = true
+      end
+    end
+    v = WebView.create(env, parent) { |made_view| made(tab, made_view); nil }
+    # A creation that failed at once is over already.
+    tab.creating = v unless v.closed?
+  end
+
+  # The agent stage, made on first use; nil when it cannot be made. Where the views of agent
+  # tabs the user is not looking at stay, shown to the engine so that they paint.
+  pub def stage : Hwnd?
+    @stage ||= stage_create(STAGE_W, STAGE_H)
+  end
+
+  pub def stage? : Bool
+    !@stage.nil?
+  end
+
+  # Moves the agent tab's view onto the stage, visible there. False when it cannot be.
+  def to_stage(tab : Tab) : Bool
+    return true if tab.staged
+    p = tab.page
+    s = stage
+    return false unless p && s
+    return false unless p.reparent(s)
+    tab.staged = true
+    tab.placed = nil
+    p.place(0, 0, AGENT_VIEW_W, AGENT_VIEW_H)
+    p.visible = true
+    tab.dormant = false
+    tab.touched = @clock.call
+    refresh_agent_timer
+    true
+  end
+
+  # Moves the agent tab's view into the page frame, ready to be placed and shown. A view
+  # still being made on the stage stays staged: it is moved when it is made.
+  def to_frame(tab : Tab) : Nil
+    return unless tab.staged
+    if p = tab.page
+      return unless p.reparent(@main.parent_hwnd)
+    elsif tab.creating
+      return
+    end
+    tab.staged = false
+    tab.dormant = false
+    tab.placed = nil
+    @homes[tab.id] = @main if @second
+    refresh_agent_timer
+  end
+
+  # A tool is about to work on the agent's tab: a staged view that was hidden for being idle
+  # is shown to the engine again first, and the idle time starts again.
+  pub def touch(tab : Tab) : Nil
+    tab.touched = @clock.call
+    return unless tab.dormant
+    tab.dormant = false
+    if (p = tab.page) && tab.staged && !p.closed?
+      p.visible = true
+    end
+    refresh_agent_timer
+  end
+
+  # Hides to the engine the staged agent views no tool has worked on for AGENT_IDLE_MS (by
+  # the clock's time): a page nobody uses stops painting and its timers slow down.
+  pub def idle_agents(now : Int64 = @clock.call) : Nil
+    @list.tabs.each do |t|
+      next unless t.agent_tab? && t.staged && !t.dormant
+      p = t.page
+      next unless p && !p.closed?
+      next if now - t.touched < AGENT_IDLE_MS
+      p.visible = false
+      t.dormant = true
+      rest_soon(again: true)
+    end
+    refresh_agent_timer
+  end
+
+  # The timer that looks for idle agent views runs while one is shown on the stage.
+  pub def refresh_agent_timer : Nil
+    need = @list.tabs.any? { |t| t.agent_tab? && t.staged && !t.dormant && !t.page.nil? }
+    if need && @agent_timer < 0
+      @agent_timer = @window.every(AGENT_IDLE_CHECK_MS) { idle_agents; nil }
+    elsif !need && @agent_timer >= 0
+      @window.cancel_timer(@agent_timer)
+      @agent_timer = -1
+    end
+  end
+
+  pub def agent_timer? : Bool
+    @agent_timer >= 0
+  end
+
+  # The stage goes with the last agent view.
+  def release_stage : Nil
+    s = @stage
+    return unless s
+    busy = @list.tabs.any? do |t|
+      next false unless t.agent_tab?
+      p = t.page
+      c = t.creating
+      (!p.nil? && !p.closed?) || (!c.nil? && !c.closed?)
+    end
+    return if busy
+    @stage = nil
+    stage_destroy(s)
+  end
+
+  # A tab for a page's new window: its view is made at once, hidden unless the
+  # tab is active, and loads the request instead of navigating. The page waits for its
+  # answer meanwhile. Without an environment, or for a tab that has a view, the request
+  # is blocked. Until its page commits, the tab's address is empty: the opener can script
+  # the new window's first, empty document. Until the page gives a title, the tab is
+  # titled "Loading <host>" with the requested host.
+  pub def adopt(tab : Tab, req : NewWindowRequest) : Nil
+    env = env_for(tab)
+    if env.nil? || tab.page || tab.creating
+      req.block
+      return
+    end
+    @adopting[tab.id] = req
+    tab.typed_url = ""
+    host = host_of(req.url)
+    tab.title = host.empty? ? "Loading" : "Loading #{host}"
+    tab.loading_title = true
+    pane = pane_of(tab)
+    @homes[tab.id] = pane if @second
+    parent = pane.parent_hwnd
+    # A window an agent's page opened is made on the stage, like the agent's other tabs.
+    if tab.agent_tab? && tab != @list.active
+      if s = stage
+        parent = s
+        tab.staged = true
+      end
+    end
+    v = WebView.create(env, parent) { |made_view| made(tab, made_view); nil }
+    v.visible = false unless @list.shown?(tab) || tab.staged
+    tab.creating = v unless v.closed?
+  end
+
+  # Told when a tab's view is ready, once it is placed and navigated; nil when it could
+  # not be made.
+  pub def on_ready(&fn : Tab, WebView? -> Nil) : Nil
+    @ready = fn
+  end
+
+  # Asked before a tab sleeps: true keeps its view.
+  pub def on_needed(&fn : Tab -> Bool) : Nil
+    @needed = fn
+  end
+
+  # Told before a tab's view is closed to let it sleep.
+  pub def on_sleeping(&fn : Tab -> Nil) : Nil
+    @sleeping = fn
+  end
+
+  # Told when a tab without a URL has loaded its plain placeholder.
+  pub def on_settled(&fn : Tab -> Nil) : Nil
+    @settled = fn
+  end
+
+  # Told each time a tab's page reports its address (a source change or a navigation's
+  # end), whether or not tab.url changed.
+  pub def on_address(&fn : Tab -> Nil) : Nil
+    @address = fn
+  end
+
+  # Told when a new tab's typed address became a download with nothing committed: the tab is a new tab again.
+  pub def on_restored(&fn : Tab -> Nil) : Nil
+    @restored = fn
+  end
+
+  # Told when a navigation of a tab's page starts, or its process ended: the requests it
+  # held are blocked.
+  pub def on_nav_start(&fn : Tab -> Nil) : Nil
+    @nav_started = fn
+  end
+
+  # Told when the page of a tab being asked whether it may be left raises its leave dialog.
+  pub def on_objected(&fn : Tab -> Nil) : Nil
+    @objected = fn
+  end
+
+  # Told when the user pressed "Back to tab" in the engine's small window with a video of the tab.
+  # A page of a tab began to share the screen.
+  property on_screen_shared : Proc(Tab, Nil)? = nil
+
+  pub def on_picture_back(&fn : Tab -> Nil) : Nil
+    @picture_back = fn
+  end
+
+  # Told when a tab's page asks for its context menu (see @on_page_menu). Without a block, or for an agent's
+  # tab, WebView2's own menu stays.
+  pub def on_page_menu(&fn : Tab, Int32, Int32, Bool, PageContext, Proc(Int32, Nil) -> Nil) : Nil
+    @on_page_menu = fn
+  end
+
+  pub def on_store_add(&fn : Tab, String -> Nil) : Nil
+    @on_store_add = fn
+  end
+
+  pub def on_store_button(&fn : Tab, StoreSaid, String -> Nil) : Nil
+    @on_store_button = fn
+  end
+
+  # Sets the interface font and size script, and runs it on every goodnet page now.
+  pub def text_script=(js : String) : Nil
+    @text_script = js
+    run_on_goodnet(js)
+  end
+
+  # Sets the palette script, and runs it on every goodnet page now.
+  pub def palette_script=(js : String) : Nil
+    @palette_script = js
+    run_on_goodnet(js)
+  end
+
+  def run_on_goodnet(js : String) : Nil
+    @list.tabs.each do |tab|
+      if (p = tab.page) && tab.url.starts_with?("goodnet:")
+        p.run_script(js) { |r| nil }
+      end
+    end
+  end
+
+  # Sets every page's background and colour scheme, and those of pages made later.
+  pub def dress(background : UInt32, scheme : Int32) : Nil
+    @background = background
+    @scheme = scheme
+    panes.each { |p| p.background = background }
+    @list.tabs.each do |tab|
+      if p = tab.page
+        p.background = background
+        p.color_scheme = scheme
+      end
+    end
+  end
+
+  # Physical pixels, in the window's client coordinates (PagePane#place).
+  pub def place(x : Int32, y : Int32, w : Int32, h : Int32, radius : Int32? = nil) : Nil
+    @main.place(x, y, w, h, radius)
+  end
+
+  # Whether the active tab's page is there to be seen; with a pair, the one in the main pane.
+  pub def site_shown? : Bool
+    @main.site_shown?
+  end
+
+  pub def glide(x : Int32, y : Int32, w : Int32, h : Int32, radius : Int32, ms : Int32) : Bool
+    @main.glide(x, y, w, h, radius, ms)
+  end
+
+  pub def ready(x : Int32, y : Int32, w : Int32, h : Int32, radius : Int32) : Nil
+    @main.ready(x, y, w, h, radius)
+  end
+
+  # Shows the tab's view, made first if it has none, at the window's page rect.
+  pub def show(tab : Tab) : Nil
+    look_ends(tab)
+    self.ensure(tab)
+    to_frame(tab) if tab.agent_tab?
+    settle_in(tab)
+    pane = pane_of(tab)
+    pane.put(tab)
+    if p = tab.page
+      if pane.out?
+        # One that was in view elsewhere and came where there is no room for it.
+        p.visible = false if p.visible?
+      else
+        p.visible = true unless tab.crashed && @hide_crashed
+      end
+    elsif c = tab.creating
+      c.visible = true
+    end
+  end
+
+  # Whether nobody can see the window: the pages in view are hidden to the engine then, so they draw nothing.
+  getter unseen : Bool = false
+
+  pub def unseen=(on : Bool) : Nil
+    return if on == @unseen
+    tab = @list.active
+    return unless tab
+    if on
+      return if tab.page.nil? || !can_rest?(tab)
+      in_view.each do |t|
+        if p = t.page
+          p.visible = false
+        end
+      end
+      @unseen = true
+      rest_soon(again: true)
+      return
+    end
+    @unseen = false
+    in_view.each do |t|
+      p = t.page
+      p.visible = true unless p.nil? || (t.crashed && @hide_crashed) || pane_of(t).out?
+    end
+  end
+
+  # The tabs whose pages are in view: the active one, and the other half of its pair.
+  pub def in_view : Array(Tab)
+    a = @list.active
+    return [] of Tab if a.nil?
+    (m = a.mate) ? [a, m] : [a]
+  end
+
+  # The window came on screen. The engine takes a page that was made before that (a private window's first) for one nobody
+  # sees and does not look again, so nothing on it would move: it is told anew.
+  pub def window_shown : Nil
+    in_view.each do |t|
+      p = t.page
+      next if p.nil? || p.closed? || @unseen || !p.visible?
+      p.visible = false
+      p.visible = true
+    end
+  end
+
+  # What the page frame shows now, for a display of this density.
+  pub def picture(density : Float32) : Image?
+    @main.picture(density)
+  end
+
+  # Whether the shown page can go without being seen: not while it loads, is in a call, records, has a picture out, or an
+  # agent looks at it. Sound goes on in a hidden page.
+  # Of a pair both have to be able to.
+  pub def can_rest?(tab : Tab) : Bool
+    m = tab.mate
+    rests?(tab) && (m.nil? || m.page.nil? || pane_of(m).out? || rests?(m))
+  end
+
+  def rests?(tab : Tab) : Bool
+    p = tab.page
+    return false if p.nil? || p.closed? || !p.visible?
+    !tab.loading && !tab.crashed && !tab.pip? && tab.busy & BUSY_LIVE == 0 && !tab.agent_tab? && tab.shared_with.nil?
+  end
+
+  # Hides the tab's view, or the one being made.
+  pub def hide(tab : Tab) : Nil
+    # An agent's page the user leaves goes back to the stage and keeps painting there.
+    if tab.agent_tab? && to_stage(tab)
+      return
+    end
+    if p = tab.page
+      p.visible = false
+      rest_soon(again: true)
+    elsif c = tab.creating
+      c.visible = false
+    end
+  end
+
+  # The hidden pages give their RAM back in REST_AFTER_MS. again: a page was hidden just now, so
+  # the time starts again.
+  pub def rest_soon(again : Bool = false) : Nil
+    if @rest_timer >= 0
+      return unless again
+      @window.cancel_timer(@rest_timer)
+    end
+    @rest_timer = @window.after(@rest_ms) { @rest_timer = -1; rest_hidden; nil }
+  end
+
+  # Every page nobody sees gives its RAM back. One that loads, sounds, records or is in a call
+  # needs it: it is asked again once that is over (wire).
+  pub def rest_hidden : Nil
+    again = false
+    @list.tabs.each do |t|
+      p = t.page
+      next if p.nil? || p.closed? || p.visible? || p.given > 1
+      next if t.loading || t.audible || t.crashed || t.busy & BUSY_LIVE != 0
+      p.give_memory_back if p.given == 0 || tick_ms - p.given_at >= @rest_again_ms
+      again = true if p.given == 1
+    end
+    return unless again && @rest_again_timer < 0
+    @rest_again_timer = @window.after(@rest_again_ms) { @rest_again_timer = -1; rest_hidden; nil }
+  end
+
+  def busy_told(tab : Tab, bits : Int32) : Nil
+    tab.busy = bits
+    apply_mute(tab) if Guests.on?
+    tab.files_at = @clock.call if bits & BUSY_FILES != 0
+  end
+
+  # What the page did ended: if nobody sees it, it gives its RAM back soon.
+  def rest_after(v : WebView, over : Bool) : Nil
+    rest_soon if over && !v.visible?
+  end
+
+  # A tab switch in this window: the tab the user came back to leaves the picture goodnet put it
+  # in; the tab left goes into one when its video plays with sound. Nothing when the tab is
+  # closing, which is the one left.
+  pub def pip_switch(from : Tab?, to : Tab, closing : Bool) : Nil
+    return if from && from.mate == to
+    pip_back(to)
+    if m = to.mate
+      pip_back(m)
+    end
+    return if from.nil? || closing || from == to
+    pip_away(from, from.mate)
+  end
+
+  # The tab the user leaves: its largest video that plays with sound goes into picture in
+  # picture, asked for by goodnet itself (a user gesture of its own, sent to the page). Not for an
+  # agent's tab, a tab that has a picture out, one that is closing, being asked whether it may
+  # go, or being put to sleep (a sleep check comes first, and the picture keeps the tab awake).
+  # mate: the other half of its pair, which is left with it. There is one small window, so its video goes there only when this
+  # tab, the one the user was in, has none for it.
+  def pip_away(tab : Tab, mate : Tab? = nil) : Nil
+    return unless @pip_on_switch
+    return if picture_out?(tab) || (!mate.nil? && picture_out?(mate))
+    p = tab.page
+    unless p && !p.closed? && picture_wanted?(tab)
+      pip_away(mate) if mate
+      return
+    end
+    in_line do |over|
+      # The user may be back by now, or the page gone.
+      if @list.shown?(tab) || tab.page != p || p.closed?
+        over.call
+      else
+        pip_run(tab, PIP_START_JS, true, ->(hr : Int32, json : String) do
+          none = hr != 0 || !pip_answer?(json)
+          pip_started(tab, hr, json)
+          over.call
+          pip_away(mate) if mate && none
+          nil
+        end)
+      end
+      nil
+    end
+  end
+
+  # The other half of a pair that was split is left as a tab is that the user goes away from.
+  pub def split_off(tab : Tab) : Nil
+    pip_away(tab) unless @list.shown?(tab)
+  end
+
+  # One that is on its way back may go out again after that.
+  def picture_out?(tab : Tab) : Bool
+    tab.pip? && !tab.pip_leaving
+  end
+
+  def picture_wanted?(tab : Tab) : Bool
+    return false unless tab.audible && tab.creating.nil?
+    # Guests see the page shown and no other.
+    return false if Guests.on?
+    # A tab the user muted is one they do not want to hear: its video stays in the tab.
+    return false if tab.muted == MutedReason::User || tab.muted == MutedReason::Hush
+    !tab.agent_tab? && !tab.crashed && !tab.leaving && !tab.probing
+  end
+
+  # Runs a fixed picture in picture script in the tab's page, in its isolated world. The
+  # document's world is made when there is none, or when the page navigated since it was made.
+  # done gets the evaluate's HRESULT and answer (-1 and "" when the page or its world could not be
+  # reached). A world the engine dropped (its devtools session ended) is made again next time.
+  def pip_run(tab : Tab, js : String, gesture : Bool, done : Proc(Int32, String, Nil)) : Nil
+    if f = @picture_test
+      return f.call(tab, gesture, done)
+    end
+    p = tab.page
+    return unless p && !p.closed?
+    p.dev_call("Page.getFrameTree", "{}") do |hr, json|
+      frame = hr == 0 ? pip_main_frame(json) : nil
+      if frame.nil? || tab.page != p || p.closed?
+        done.call(-1, "")
+      else
+        fid = frame[0]
+        loader = frame[1]
+        if tab.pip_world != 0 && tab.pip_world_loader == loader
+          pip_send(tab, p, tab.pip_world, js, gesture, done)
+        else
+          tab.pip_world = 0
+          p.dev_call("Page.createIsolatedWorld", "{\"frameId\":\"#{fid}\",\"worldName\":\"#{PIP_WORLD_NAME}\"}") do |wr, wjson|
+            ctx = wr == 0 ? pip_context(wjson) : 0
+            if ctx > 0 && tab.page == p && !p.closed?
+              tab.pip_world = ctx
+              tab.pip_world_loader = loader
+              pip_send(tab, p, ctx, js, gesture, done)
+            else
+              done.call(-1, "")
+            end
+            nil
+          end
+        end
+      end
+      nil
+    end
+  end
+
+  def pip_send(tab : Tab, p : WebView, ctx : Int32, js : String, gesture : Bool, done : Proc(Int32, String, Nil)) : Nil
+    p.dev_call("Runtime.evaluate", pip_call(js, gesture, ctx)) do |hr, json|
+      tab.pip_world = 0 if hr != 0 || json.includes?("exceptionDetails")
+      done.call(hr, json)
+      nil
+    end
+  end
+
+  # Looks for the text in the tab's page and gives done the script's answer (src/tabs/find_script), "" when there is
+  # none. The page sees nothing of it: it runs where the picture in picture scripts do. A page that does not answer
+  # may never call back.
+  pub def find_text(tab : Tab, text : String, done : Proc(String, Nil)) : Nil
+    find_run(tab, find_call(text), ->(answer : String) {
+      f = answer.starts_with?("{\"count\":0,") ? far_frames(tab) : nil
+      f ? f.find(text, ->(far : String) { done.call(far.empty? ? answer : far); nil }) : done.call(answer)
+      nil
+    })
+  end
+
+  # The frames of other sites in the tab's page, which are asked when the page itself has not got a text.
+  def far_frames(tab : Tab) : FindFrames?
+    p = tab.page
+    return nil if p.nil? || p.closed?
+    FindFrames.new(p, ->(ms : Int32, fn : Proc(Nil)) { @window.after(ms) { fn.call; nil }; nil })
+  end
+
+  # Brings the place of the text that has this line round it into view, else the first one, and marks it for a moment.
+  # done tells whether there was one.
+  pub def show_text(tab : Tab, text : String, line : String, &done : Bool -> Nil) : Nil
+    find_run(tab, find_call(text, line), ->(answer : String) {
+      at = place_of(answer)
+      f = at.nil? ? far_frames(tab) : nil
+      shown = ->(place : Array(Float64)?) {
+        mark_place(tab, place) if place
+        done.call(!place.nil?)
+        nil
+      }
+      f ? f.show(text, line, ->(s : String) { place_of(s) }, shown) : shown.call(at)
+      nil
+    })
+  end
+
+  # Gives done the text the user has selected in the tab's page, "" for none; never what is in a field, which may be
+  # a password.
+  pub def selection(tab : Tab, done : Proc(String, Nil)) : Nil
+    find_run(tab, SELECTION_JS, done)
+  end
+
+  # A world the engine dropped fails once and is made again.
+  def find_run(tab : Tab, js : String, done : Proc(String, Nil), again : Bool = true) : Nil
+    pip_run(tab, js, false, ->(hr : Int32, json : String) {
+      answer = script_text(json)
+      if answer.nil? && again && hr != -1
+        find_run(tab, js, done, false)
+      else
+        done.call(answer || "")
+      end
+      nil
+    })
+  end
+
+  # ---- a look into a sleeping tab ----
+
+  # Makes the page of a sleeping tab so that its text can be read: out of sight, without sound, and no visit of the
+  # user's.
+  pub def look_in(tab : Tab) : Nil
+    return if tab.page || tab.creating || @list.shown?(tab)
+    tab.looked_in = true
+    self.ensure(tab)
+    tab.looked_in = false if tab.page.nil? && tab.creating.nil?
+  end
+
+  # How far the page made for the look is.
+  pub def look_state(tab : Tab) : Woken
+    return Woken::Gone if @list.find(tab.id).nil? || tab.crashed || tab.new_page
+    p = tab.page
+    return tab.creating ? Woken::Loading : Woken::Gone if p.nil?
+    return Woken::Gone if p.closed?
+    tab.loading || tab.restarted || !tab.typed_url.nil? ? Woken::Loading : Woken::Ready
+  end
+
+  # The look is over. The page stays, still silent, when it is worth going to (keep), and sleeps after a while as any
+  # other; one that plays, and any other, sleeps again at once. Nothing for a tab the user went to meanwhile.
+  pub def look_over(tab : Tab, keep : Bool) : Nil
+    return unless tab.looked_in && !@list.shown?(tab)
+    if keep && !tab.look_plays && tab.page
+      note_hidden(tab, true)
+      return
+    end
+    place = tab.place
+    drop_view(tab, nil)
+    tab.place = place
+  end
+
+  # The user goes to the tab: its page sounds as any other from now on.
+  def look_ends(tab : Tab) : Nil
+    return unless tab.looked_in
+    tab.looked_in = false
+    apply_mute(tab)
+    tab.audible = tab.look_plays
+    tab.look_plays = false
+    bring_place(tab, tab.committed) if tab.page && !tab.loading && !tab.restarted
+  end
+
+  pub def sounds(tab : Tab, on : Bool) : Nil
+    if tab.looked_in
+      tab.look_plays = on
+    else
+      tab.audible = on
+    end
+    # Something else may play now, that can be louder or cannot.
+    if on
+      tab.volume_stop = VolumeStop::None unless tab.volume_stop.reload?
+      ask_volume(tab)
+    end
+  end
+
+  # The engine itself draws the mark over the page, so the page cannot tell that there is one.
+  def mark_place(tab : Tab, at : Array(Float64)) : Nil
+    p = tab.page
+    return unless p && !p.closed?
+    @marks += 1
+    mine = @marks
+    p.dev_call("DOM.enable", "{}") { |_hr, _json| nil }
+    p.dev_call("Overlay.enable", "{}") { |_hr, _json| nil }
+    draw_mark(p, at, 1.0)
+    fades = Motion.level.full? ? MARK_FADES : 0
+    fades.times do |i|
+      @window.after(MARK_MS + (i + 1) * MARK_STEP_MS) do
+        draw_mark(p, at, 1.0 - (i + 1).to_f64 / (fades + 1)) unless p.closed? || mine != @marks
+        nil
+      end
+    end
+    @window.after(MARK_MS + (fades + 1) * MARK_STEP_MS) do
+      # A mark drawn since on the same page has its own end.
+      p.dev_call("Overlay.disable", "{}") { |_hr, _json| nil } unless p.closed? || (mine != @marks && @marked == tab.id)
+      nil
+    end
+    @marked = tab.id
+  end
+
+  # The page measures in its own units, the engine draws in those of the view.
+  def draw_mark(p : WebView, at : Array(Float64), strength : Float64) : Nil
+    x, y, w, h = at[0] * p.zoom, at[1] * p.zoom, at[2] * p.zoom, at[3] * p.zoom
+    box = "\"x\":#{x.floor.to_i - 3},\"y\":#{y.floor.to_i - 2},\"width\":#{w.ceil.to_i + 6},\"height\":#{h.ceil.to_i + 4}"
+    p.dev_call("Overlay.highlightRect", "{#{box},\"color\":{#{MARK_RGB},\"a\":#{(0.35 * strength).round(3)}},\"outlineColor\":{#{MARK_RGB},\"a\":#{strength.round(3)}}}") { |_hr, _json| nil }
+  end
+
+  # The engine's answer to the request: a picture goodnet started is remembered for the tab. When
+  # the user is back already, it leaves at once.
+  def pip_started(tab : Tab, hr : Int32, json : String) : Nil
+    return unless hr == 0 && pip_answer?(json)
+    tab.pip_by_us = true
+    pip_back(tab) if @list.shown?(tab)
+  end
+
+  # The user asked for the tab from its picture, which is gone already.
+  def came_back(tab : Tab) : Nil
+    tab.pip_by_us = false
+    return if tab.agent_tab? || tab.leaving
+    if f = @picture_back
+      f.call(tab)
+    end
+  end
+
+  # The tab is back: the picture goodnet started leaves, if it is still out. One the user closed
+  # is gone, and the page answers false, so nothing is done.
+  def pip_back(tab : Tab) : Nil
+    return unless tab.pip_by_us
+    tab.pip_by_us = false
+    p = tab.page
+    return unless p && !p.closed?
+    tab.pip_leaving = true
+    in_line do |over|
+      if tab.page != p || p.closed?
+        tab.pip_leaving = false
+        over.call
+      else
+        pip_run(tab, PIP_LEAVE_JS, false, ->(hr : Int32, json : String) { tab.pip_leaving = false; over.call; nil })
+      end
+      nil
+    end
+  end
+
+  # A test answers here for the pages that are asked for their pictures, so that no window with one comes: the tab, whether the
+  # picture is to begin, and what the answer is given to.
+  property picture_test : Proc(Tab, Bool, Proc(Int32, String, Nil), Nil)? = nil
+
+  # The pages' pictures come and go one after another (PictureLine).
+  def in_line(&job : Proc(Nil) -> Nil) : Nil
+    PictureLine.add(->(ms : Int32, fn : Proc(Nil)) { @window.after(ms) { fn.call; nil }; nil }) { |over| job.call(over); nil }
+  end
+
+  # Shows to's view, then hides from's, so there is no moment without a page. A
+  # tab without a view starts making it after the hide: started first, it slows the
+  # hide down by a frame or so. later: it is not made at all (the page area shows the
+  # background until `ensure`).
+  pub def switch(from : Tab?, to : Tab, later : Bool = false) : Nil
+    follow_guests if Guests.on?
+    return switch_two(from, to, later) unless @in_view.empty? && to.mate.nil?
+    @main.mover.stop
+    @main.switched_at = tick_ms
+    made = !to.page.nil? || !to.creating.nil?
+    if later && !made
+      hide(from) if from
+      return
+    end
+    show(to) if made
+    hide(from) if from
+    show(to) unless made
+    if s = @second
+      s.frame_visible = false
+    end
+  end
+
+  # The same where two pages are in view before it, or after it. From one half to the other nothing is shown or hidden.
+  def switch_two(from : Tab?, to : Tab, later : Bool) : Nil
+    was = @in_view.empty? ? [from].compact : @in_view
+    now = in_view
+    now = [to] if now.empty?
+    @in_view = now.size == 2 ? now : [] of Tab
+    return if now.size == was.size && now.all? { |t| was.includes?(t) }
+    panes.each do |p|
+      t = p.tab.call
+      # A page that stays may be on its way to its new place.
+      next if t && was.includes?(t)
+      p.mover.stop
+      p.switched_at = tick_ms if t
+    end
+    have = now.select { |t| !t.page.nil? || !t.creating.nil? }
+    have.each { |t| show(t) }
+    was.each { |t| hide(t) unless now.includes?(t) || !@list.tabs.includes?(t) }
+    now.each { |t| show(t) unless later || have.includes?(t) }
+    if s = @second
+      s.frame_visible = false if now.size == 1
+    end
+  end
+
+  # The active tab became one of two, or is alone again: its page stays, the other half's comes into view or goes.
+  pub def pair_changed : Nil
+    follow_guests if Guests.on?
+    if a = @list.active
+      switch_two(a, a, false)
+    end
+    # The page that came into view may have its video in the small window.
+    in_view.each { |t| pip_back(t) }
+  end
+
+  # The tab opens a URL the user gave (or its view opens it once made). The URL is the
+  # tab's address until its navigation commits a page or ends.
+  pub def open(tab : Tab, url : String, how : Transition = Transition::Link) : Nil
+    tab.forget_dismissed
+    tab.arrived_by = how
+    fresh = tab.new_page
+    tab.new_page = false
+    placeholder = tab.settling
+    tab.settling = false
+    # The user's URL wins over a page's request still waiting for the view.
+    if req = @adopting.delete(tab.id)
+      req.block
+      tab.title = ""
+    end
+    tab.typed_url = url
+    tab.typed_id = 0
+    tab.typed_blank = fresh
+    tab.stopped = false
+    tab.waking = nil
+    tab.url = url
+    recovered(tab)
+    if p = tab.page
+      # The placeholder's navigation, the page's first, may not have reported its start.
+      tab.typed_after = placeholder && p.started == 0 ? -1 : p.started
+      p.allow_goodnet(url)
+      p.allow_extension(url) if url == tab.extension_url
+      p.navigate(url)
+      watch_hang(tab)
+    else
+      tab.pending = url
+      self.ensure(tab) if fresh
+    end
+  end
+
+  # Closes the tab's view, or the one being made, whose request is blocked. The tab keeps
+  # the closed view.
+  pub def close(tab : Tab) : Nil
+    pane_of(tab).mover.stop if home_of(tab) == pane_of(tab)
+    @homes.delete(tab.id)
+    if rec = @recorder
+      rec.closed(tab.id)
+    end
+    abandon(tab)
+    if tab.favicon_timer >= 0
+      @window.cancel_timer(tab.favicon_timer)
+      tab.favicon_timer = -1
+    end
+    if c = tab.creating
+      c.close
+    end
+    tab.awaited = nil
+    if p = tab.page
+      p.close
+    end
+    release_stage if tab.agent_tab?
+  end
+
+  pub def close_all : Nil
+    @list.tabs.each { |t| close(t) }
+    release_stage
+  end
+
+  # Whether the tab's page can be asked: it has a live page that has shown a document and
+  # did not let go already.
+  pub def askable?(tab : Tab) : Bool
+    p = tab.page
+    return false unless ASK_BEFORE_CLOSE && p && !p.closed? && !tab.let_go && !tab.crashed
+    # An agent's page is not asked: its tab closes with its session or when the agent says.
+    return false if tab.agent_tab?
+    !tab.committed.empty? && tab.committed != "about:blank"
+  end
+
+  # Asks the tab's page whether it may be left. The block gets true once
+  # the page let go (it did not object; close its view), false once its visitor chose to
+  # stay on its leave dialog, which is in the tab's dialogs and told to on_objected. A
+  # page that does not answer within ASK_MS counts as let go; one whose leave dialog is up
+  # is waited for as long as its visitor takes. Returns false, without calling the block,
+  # for a tab that cannot be asked. Not for a tab being asked already (asking?): the block
+  # of that ask would never run.
+  pub def ask(tab : Tab, &done : Bool -> Nil) : Bool
+    return false unless askable?(tab)
+    p = tab.page
+    return false unless p
+    stop_probe(tab)
+    # The page asks already, as a navigation is taking it away: its visitor's answer to
+    # that dialog is the answer.
+    if d = tab.dialogs.find { |x| x.kind == DialogKind::Leave }
+      await(tab, d, done)
+      return true
+    end
+    # A page held by an alert or a confirm cannot run its leave handler, and would cost
+    # the whole wait: what it holds is answered no first.
+    tab.dialogs.dup.each { |x| x.answer(false) }
+    cancel_ask_timer(tab)
+    tab.ask_timer = @window.after(ASK_MS) do
+      tab.ask_timer = -1
+      p.stop_asking
+      tab.let_go = true
+      done.call(true)
+      nil
+    end
+    p.ask_leave do |left|
+      cancel_ask_timer(tab)
+      tab.let_go = true if left
+      done.call(left)
+      nil
+    end
+    true
+  end
+
+  # done gets the answer to a leave dialog that no ask raised: true for Leave, or when the
+  # page went with it, false for Stay. It never runs once the tab's view is closed.
+  def await(tab : Tab, d : PageDialog, done : Proc(Bool, Nil)) : Nil
+    tab.leaving = false
+    tab.awaited = d
+    d.on_done do |x|
+      waited = tab.awaited == x
+      tab.awaited = nil
+      dialog_done(tab, x)
+      if waited
+        left = x.accepted || x.dropped?
+        tab.let_go = true if left
+        done.call(left)
+      end
+      nil
+    end
+  end
+
+  # Whether the tab's page is being asked now, its leave dialog up or not yet raised. It
+  # is not asked again: the ask under way gives the answer.
+  pub def asking?(tab : Tab) : Bool
+    p = tab.page
+    !tab.awaited.nil? || (!p.nil? && p.asking?)
+  end
+
+  pub def cancel_ask_timer(tab : Tab) : Nil
+    return if tab.ask_timer < 0
+    @window.cancel_timer(tab.ask_timer)
+    tab.ask_timer = -1
+  end
+
+  # Whether the tab shows its attention dot: its page is not in view and a dialog of its
+  # page waits. Call after the active tab changes too.
+  pub def attend(tab : Tab) : Nil
+    tab.attention = !tab.leaving && !tab.dialogs.empty? && !@list.shown?(tab)
+  end
+
+  # The page asked for its context menu: the window's page menu opens at the point, where the page's view
+  # sits at the page rect's corner. An agent's tab, or a window with no page menu, keeps WebView2's own menu.
+  def context_menu_arrived(tab : Tab, c : PageContext, answer : Proc(Int32, Nil)) : Nil
+    if (f = @on_page_menu) && !tab.agent_tab?
+      r = pane_of(tab).rect
+      x = r ? r[0] + c.x : c.x
+      y = r ? r[1] + c.y : c.y
+      f.call(tab, x, y, c.keyboard, c, answer)
+      return
+    end
+    answer.call(-1)
+  end
+
+  # The page asked for a permission. It waits on the tab for its card; an agent's page, and a request past
+  # the queue or from a site dismissed too often, are denied now, and that is not kept for the site.
+  def permission_arrived(tab : Tab, p : PagePermission) : Nil
+    if tab.agent_tab? || !held?(tab.permissions.size) || tab.nagged?(p.origin, p.kind)
+      p.dismiss
+      return nil
+    end
+    tab.add_permission(p)
+    nil
+  end
+
+  # The page raised a dialog. It waits in the tab's dialogs until answered; a page the user
+  # stopped gets a no at once, and one that asks too often is offered a stop.
+  def dialog_arrived(tab : Tab, d : PageDialog) : Nil
+    if @cancel_dialogs
+      d.answer(d.kind == DialogKind::Leave)
+      return
+    end
+    if tab.agent_tab?
+      agent_dialog(tab, d)
+      return
+    end
+    if d.kind == DialogKind::Leave && tab.probing && !tab.leaving
+      d.answer(false)
+      return
+    end
+    if d.kind == DialogKind::Leave
+      cancel_ask_timer(tab)
+    elsif tab.dialogs_stopped
+      d.answer(false)
+      return
+    else
+      note_dialog(tab, d)
+    end
+    d.frame = dialog_from_frame?(tab.committed, d.origin)
+    d.on_done { |x| dialog_done(tab, x); nil }
+    tab.add_dialog(d)
+    attend(tab)
+    if d.kind == DialogKind::Leave && tab.leaving
+      if f = @objected
+        f.call(tab)
+      end
+    end
+  end
+
+  # A dialog of the tab was answered, or its page left it behind.
+  def dialog_done(tab : Tab, d : PageDialog) : Nil
+    tab.remove_dialog(d)
+    attend(tab)
+    stayed(tab, d)
+  end
+
+  # A dialog of an agent's page is never shown to the user: it waits for the agent, who
+  # answers it with handle_dialog. A leave check is answered Leave at once.
+  def agent_dialog(tab : Tab, d : PageDialog) : Nil
+    if d.kind == DialogKind::Leave
+      d.answer(true)
+      return
+    end
+    d.frame = dialog_from_frame?(tab.committed, d.origin)
+    d.on_done { |x| tab.release(x); nil }
+    tab.hold(d)
+  end
+
+  # The visitor kept the page on its leave dialog: the page's own tries to leave are over. While
+  # no tab close was asking, the typed navigation that raised the dialog went nowhere.
+  def stayed(tab : Tab, d : PageDialog) : Nil
+    return unless d.kind == DialogKind::Leave && !d.accepted && !d.dropped?
+    if p = tab.page
+      p.keep
+    end
+    drop_typed(tab) if tab.typed_url && !tab.leaving
+  end
+
+  def note_dialog(tab : Tab, d : PageDialog) : Nil
+    now = tick_ms
+    times = tab.dialog_times
+    while times.size > 0 && now - times[0] > DIALOG_BURST_MS
+      times.shift
+    end
+    times << now
+    while times.size > 2 * DIALOG_BURST
+      times.shift
+    end
+    return if times.size < DIALOG_BURST
+    d.spam = true
+    d.on_stop { |_x| stop_dialogs(tab); nil }
+  end
+
+  # The page asks no more until it navigates: what it has waiting is cancelled.
+  def stop_dialogs(tab : Tab) : Nil
+    tab.dialogs_stopped = true
+    tab.dialogs.dup.each { |x| x.answer(false) unless x.kind == DialogKind::Leave }
+  end
+
+  # The tabs whose views are being made for requests of the tab's page.
+  pub def adopting_from(opener : Tab) : Array(Tab)
+    p = opener.page
+    return [] of Tab unless p
+    @list.tabs.select do |t|
+      req = @adopting[t.id]?
+      !req.nil? && req.view == p
+    end
+  end
+
+  # Blocks the request the tab's view is being made for, if any: the view, once made,
+  # shows an empty new tab.
+  pub def abandon(tab : Tab) : Nil
+    req = @adopting.delete(tab.id)
+    return unless req
+    req.block
+    tab.typed_url = nil
+    tab.title = ""
+  end
+
+  def made(tab : Tab, v : WebView?) : Nil
+    req = @adopting.delete(tab.id)
+    unless v
+      tab.creating = nil
+      req.block if req
+      if @viewed
+        tab.crashed = true
+        return
+      end
+      if f = @ready
+        f.call(tab, nil)
+      end
+      return
+    end
+    tab.creating = nil
+    if @private && !v.private?
+      v.close
+      req.block if req
+      if f = @unsafe
+        f.call(tab)
+      elsif f = @ready
+        f.call(tab, nil)
+      end
+      return
+    end
+    tab.page = v
+    v.watched = !tab.secrets.nil?
+    tab.asleep = false
+    @viewed = true
+    panes.each { |p| p.filled = true }
+    wire(tab, v)
+    # Before the page has a size, so it never shows WebView2's own white; a view made
+    # for a tab that is not active is hidden before it is placed.
+    v.background = @background
+    v.color_scheme = @scheme
+    # A new view is at 100 %; the tab's zoom is given before its page. The factor is the view's
+    # whole zoom, whatever the engine had for the site, so nothing is zoomed twice.
+    v.zoom = tab.zoom_percent.to_f64 / 100.0 unless tab.zoom_percent == 100
+    # An agent's tab starts muted, unless the user chose.
+    if tab.agent_tab? && tab.muted.nil? && !tab.sound_chosen
+      tab.muted = MutedReason::Agent
+    end
+    v.muted = true if silent?(tab)
+    if tab.agent_tab?
+      tab.touched = @clock.call
+      # What an agent's page downloads goes to its own folder and is never opened.
+      v.download_dir = tab.downloads.empty? ? agent_downloads_dir : tab.downloads
+      # Every navigation of its page and frames is checked by the shim, redirects included.
+      v.agent_rules(tab.allow_local)
+      v.on_refused { |url| tab.refused_url = url; nil }
+    end
+    if at = tab.pending || (tab.url.empty? ? nil : tab.url)
+      aim_volume(tab, at)
+    end
+    if tab.agent_tab?
+      # The tab the user is looking at is in the frame; any other lives on the stage.
+      if tab == @list.active
+        to_frame(tab)
+      elsif !to_stage(tab)
+        v.visible = false
+      elsif tab.staged
+        # Made on the stage: it has its size there (to_stage did nothing for a view that began there).
+        v.place(0, 0, AGENT_VIEW_W, AGENT_VIEW_H)
+        v.visible = true
+      end
+    else
+      settle_in(tab) if @list.shown?(tab)
+      v.visible = false if !@list.shown?(tab) || pane_of(tab).out?
+    end
+    pane = pane_of(tab)
+    if r = pane.rect
+      unless tab.staged
+        tab.placed = r
+        pane.place_view(v, r)
+      end
+    end
+    panes.each { |p| p.sync_frame }
+    first = tab.pending || (tab.url.empty? ? nil : tab.url)
+    tab.waking = tab.restarted && first ? tab.url : nil
+    unless req && open_request(tab, v, req)
+      if first
+        tab.typed_url = first
+        tab.typed_id = 0
+        tab.typed_after = v.started
+        v.allow_goodnet(first)
+        v.allow_extension(first) if first == tab.extension_url
+        bring_kept(tab, v, first)
+        # A tab that showed a page's source shows it again: its address is the page's.
+        v.navigate(source_title?(tab.title, first) ? VIEW_SOURCE + first : first)
+      else
+        # Chromium paints its own #121212 on the initial blank document when the scheme
+        # is dark; a plain data page shows the view's background instead.
+        tab.settling = true
+        v.navigate(PLAIN_PAGE)
+      end
+    end
+    if f = @ready
+      f.call(tab, v)
+    end
+    tab.pending = nil
+    refresh_sleep_timer
+    refresh_agent_timer
+  end
+
+  # Gives the view's events to this window's handling of the tab; the callbacks a window
+  # set before are replaced.
+  def wire(tab : Tab, v : WebView) : Nil
+    v.on_failed { |failure| failed(tab, failure); nil }
+    v.on_source { |s| source_changed(tab, s); nil }
+    v.on_title { |t| title_arrived(tab, v, t); nil }
+    v.on_nav_kind { |id, kind, posted, user, redirected, url| tab.history.nav_start(id, kind, posted); nav_noted(tab, id, kind, user, redirected, url); nil }
+    v.on_same_document { |url| same_document(tab, url); settle_news(tab, false); nil }
+    v.on_nav_start { |id| nav_start(tab, id); nil }
+    v.on_commit { |url, id| tab.error_page = v.error_page; commit(tab, url, id); error_committed(tab); settle_volume(tab); settle_hides(tab); settle_news(tab, true); names_page(tab, true, true); nil }
+    # One that ended with no new page (a download) leaves the page there its volume, for the frames it still makes.
+    v.on_nav_done { |ok, url, id, status| text_on_load(v, url); nav_done(tab, ok, url, id, status); why_not(tab, v, status) unless ok || id < v.started; v.set_volume(tab.volume, true) if id >= v.started && !tab.agent_tab?; names_page(tab, false, ok && status < 400) if id >= v.started; nil }
+    v.on_history { |back, forward| history(tab, back, forward); nil }
+    v.on_zoom { |f| tab.zoom_percent = (f * 100).round.to_i; nil }
+    v.on_loading { |on| tab.loading = on && !tab.settling; rest_after(v, !on); nil }
+    v.on_kept do |json|
+      if s = tab.secrets
+        # Of a page or a frame that may be on its way out.
+        s.take([json], true)
+      end
+      nil
+    end
+    v.on_dialog { |d| dialog_arrived(tab, d); nil }
+    v.on_permission { |p| permission_arrived(tab, p); nil }
+    v.on_permission_gone { |id| tab.drop_permission(id); nil }
+    v.on_context_menu { |c, answer| context_menu_arrived(tab, c, answer); nil }
+    v.on_audio { |on| sounds(tab, on); rest_after(v, !on); nil }
+    v.on_volume { |bits| volume_told(tab, bits); nil }
+    if names_told = @on_names
+      v.on_names { |frame, text| names_told.call(tab, frame, text); nil }
+      v.names = @names
+    end
+    if names_keyed = @on_names_key
+      v.on_names_key { |vk| names_keyed.call(tab, vk); nil }
+    end
+    v.on_hide_told { |json| hide_told(tab, json); nil }
+    v.on_news_told { |json| news_told(tab, json); nil }
+    if (h = @hidden_parts) && !tab.agent_tab?
+      v.hide_book = h.book
+    end
+    v.on_top { |rgb| tab.site_colour = rgb unless tab.internal?; nil }
+    v.on_busy { |bits| busy_told(tab, bits); rest_after(v, bits & BUSY_LIVE == 0); nil }
+    v.on_full_screen { |on| tab.page_full = on; nil }
+    v.on_picture_back { came_back(tab); nil }
+    v.on_screen_shared do
+      if f = @on_screen_shared
+        f.call(tab) unless tab.agent_tab?
+      end
+      nil
+    end
+    v.on_store_add do |id|
+      if f = @on_store_add
+        f.call(tab, id)
+      end
+      nil
+    end
+    if told = @on_store_button
+      v.on_store_button { |said, id| told.call(tab, said, id); nil } unless tab.agent_tab?
+    end
+    v.on_favicon_changed { favicon_changed(tab); nil }
+    v.on_favicon { |img| favicon_arrived(tab, img); nil }
+  end
+
+  # What hears of the fields for a name and of sign-ins in the pages (src/frame/names_list): the tab, the frame and the words
+  # (WebView#on_names), the keys of its list, and that a new document is shown (true) or its navigation ended, with a page or not.
+  # Nobody does in a private window.
+  @on_names : Proc(Tab, Int32, String, Nil)? = nil
+  @on_names_key : Proc(Tab, Int32, Nil)? = nil
+  @on_names_page : Proc(Tab, Bool, Bool, Nil)? = nil
+  @names : Bool = false
+
+  pub def on_names(&fn : Tab, Int32, String -> Nil) : Nil
+    @on_names = fn unless @private
+  end
+
+  pub def on_names_key(&fn : Tab, Int32 -> Nil) : Nil
+    @on_names_key = fn unless @private
+  end
+
+  pub def on_names_page(&fn : Tab, Bool, Bool -> Nil) : Nil
+    @on_names_page = fn unless @private
+  end
+
+  # Whether the pages tell of them now.
+  pub def names=(on : Bool) : Nil
+    return if @private || on == @names
+    @names = on
+    @list.tabs.each do |t|
+      if p = t.page
+        p.names = on
+      end
+    end
+  end
+
+  def names_page(tab : Tab, arrived : Bool, ok : Bool) : Nil
+    if f = @on_names_page
+      f.call(tab, arrived, ok)
+    end
+  end
+
+  # Whether the tab may go to another window: it has no view being made, no dialog held,
+  # is not being asked whether it may be left, waits for no new window's view, is not an
+  # agent's and has not crashed, and no picture of its page is out in its own window. One
+  # with no view (asleep) moves as it is.
+  pub def movable?(tab : Tab) : Bool
+    return false unless tab.creating.nil?
+    return false if tab.pip?
+    return false if tab.agent_tab? || tab.crashed
+    return false if tab.leaving || tab.probing || tab.ask_timer >= 0 || asking?(tab)
+    return false if !tab.dialogs.empty? || !tab.held.empty?
+    return false if @adopting.has_key?(tab.id) || !adopting_from(tab).empty?
+    true
+  end
+
+  # Forgets the tab here: its timers stop and its place is dropped. Its view stays alive
+  # where it is, for the window that takes the tab (nil for a tab with none).
+  pub def release(tab : Tab) : WebView?
+    panes.each { |p| p.mover.stop }
+    @homes.delete(tab.id)
+    @in_view = [] of Tab if @in_view.includes?(tab)
+    cancel_ask_timer(tab)
+    if tab.favicon_timer >= 0
+      @window.cancel_timer(tab.favicon_timer)
+      tab.favicon_timer = -1
+    end
+    tab.placed = nil
+    tab.hidden_at = nil
+    tab.clear_blocked
+    refresh_sleep_timer
+    p = tab.page
+    p && !p.closed? ? p : nil
+  end
+
+  # Takes the tab's view from another window: this window's handling of its events, its
+  # page frame as parent, then the page rect, and the engine told the parent moved. Its
+  # visibility stays as it is, so the page is not hidden on the way. A view that cannot
+  # move is closed and the tab sleeps, to be made again here when it is shown.
+  pub def receive(tab : Tab, v : WebView?) : Nil
+    if v.nil?
+      tab.page = nil
+      return
+    end
+    unless v.reparent(@main.parent_hwnd)
+      v.close
+      tab.page = nil
+      forget_page(tab)
+      tab.restarted = true
+      tab.asleep = true
+      return
+    end
+    tab.page = v
+    @viewed = true
+    @homes[tab.id] = @main if @second
+    panes.each { |p| p.filled = true }
+    wire(tab, v)
+    v.background = @background
+    v.color_scheme = @scheme
+    v.muted = silent?(tab)
+    if r = @main.rect
+      @main.place_view(v, r)
+      tab.placed = r
+    end
+    v.parent_moved
+    panes.each { |p| p.sync_frame }
+    refresh_sleep_timer
+  end
+
+  # How many tabs have a view.
+  pub def view_count : Int32
+    @list.tabs.count { |t| !t.page.nil? }
+  end
+
+  # The tab stopped being the active one now, or is the active one.
+  pub def note_hidden(tab : Tab, hidden : Bool) : Nil
+    now = @clock.call
+    was = tab.hidden_at
+    # A tab only passed by on the way to another one is not gone back to.
+    if !hidden && was && now - was >= AWAY_MS
+      tab.returns = faded(tab.returns, now - tab.returned_at) + 1.0
+      tab.returned_at = now
+    end
+    tab.hidden_at = hidden ? now : nil
+    refresh_sleep_timer
+  end
+
+  # Whether goodnet may close the tab's view by itself: it is not the active tab, its
+  # view is made and not being made, it plays no sound, holds no dialog, is not being
+  # asked whether it may be left, is not loading, shows no answer to a form (which a new view would not
+  # have), and no new window it asked for waits
+  # for its view. WebView2 does not tell whether a page uses a device, a connection or a
+  # download, so the shim sees the calls: HID, USB, serial and Bluetooth devices, camera,
+  # microphone and screen capture, WebRTC connections, text the user edited, files the user gave, and
+  # downloads going on and a picture in picture window open (tab.busy). Not seen: Web
+  # Workers and service workers (their sockets, locks and timers).
+  pub def sleepable?(tab : Tab) : Bool
+    m = tab.mate
+    !tab.edited? && restful?(tab) && (m.nil? || m.page.nil? || !m.edited?)
+  end
+
+  # The same, but for a field the user changed in the page itself: whether that is a loss is found out
+  # by a look at the page.
+  # Of a pair both have to be: they go together.
+  pub def restful?(tab : Tab) : Bool
+    m = tab.mate
+    restful_alone?(tab) && (m.nil? || (m.page.nil? && m.creating.nil?) || restful_alone?(m))
+  end
+
+  def restful_alone?(tab : Tab) : Bool
+    return false if tab.pip?
+    return false if @list.shown?(tab) || !tab.creating.nil?
+    # An agent's tabs and the ones shared with it never sleep while the session lives.
+    return false if tab.agent_tab? || !tab.shared_with.nil?
+    p = tab.page
+    return false unless p && !p.closed?
+    return false if tab.busy & ~(BUSY_EDITED | BUSY_FILES) != 0 || tab.audible || tab.crashed || tab.loading || tab.leaving || tab.ask_timer >= 0
+    return false if tab.posted || (tab.busy & BUSY_FILES != 0 && @clock.call - tab.files_at < UPLOAD_MS)
+    return false if !tab.dialogs.empty? || p.asking? || @adopting.has_key?(tab.id)
+    return false unless web_url?(tab.committed) || own_page?(tab.committed)
+    if f = @needed
+      return false if f.call(tab)
+    end
+    return false if @list.tabs.any? { |t| t.opener_id == tab.id && t != tab.mate && (!t.page.nil? || !t.creating.nil?) }
+    adopting_from(tab).empty?
+  end
+
+  # Whether the address is a page of goodnet's that is the same when it is opened again; the practice page is not.
+  def own_page?(url : String) : Bool
+    url.starts_with?("goodnet://") && !url.starts_with?("goodnet://practice")
+  end
+
+  # Whether the user can have the tab unloaded: it has a page, and an address that opens it again.
+  pub def unloadable?(tab : Tab) : Bool
+    p = tab.page
+    return false if p.nil? || p.closed? || tab.crashed || tab.agent_tab? || tab.leaving || !tab.awaited.nil?
+    at = tab.committed.empty? ? (tab.typed_url || "") : tab.committed
+    web_url?(at) || at.starts_with?("goodnet://") || at.starts_with?("file:///") || (!at.empty? && at == tab.extension_url)
+  end
+
+  # Looks at the tab's page for what closing its view would lose, and where it stands. done gets nil
+  # when the page does not say within LOOK_MS (it hangs, or a dialog of it is up).
+  pub def look(tab : Tab, done : Proc(PageLook?, Nil)) : Nil
+    waits = [true]
+    finish = ->(seen : PageLook?) {
+      if waits[0]
+        waits[0] = false
+        done.call(seen)
+      end
+      nil
+    }
+    timer = @window.after(LOOK_MS) { finish.call(nil); nil }
+    pip_run(tab, look_call, false, ->(_hr : Int32, json : String) {
+      @window.cancel_timer(timer) if waits[0]
+      finish.call(look_of(script_text(json) || ""))
+      nil
+    })
+  end
+
+  # Looks at the tab's page, asks it whether it may be left, and puts the tab to sleep once it
+  # let go. A page where the user typed something, one that objects, or one that does not answer within
+  # ASK_MS, keeps its view and its place, and shows nothing. The block gets whether the tab slept.
+  # False, without calling the block, for a tab that may not sleep.
+  pub def sleep_soon(tab : Tab, &done : Bool -> Nil) : Bool
+    return false unless restful?(tab) && !tab.probing
+    p = tab.page
+    return false unless p
+    tab.probing = true
+    look(tab, ->(seen : PageLook?) {
+      if !tab.probing || tab.page != p || !restful?(tab) || (tab.edited? && (seen.nil? || seen.typed))
+        tab.probing = false if tab.page == p
+        done.call(false)
+      else
+        ask_to_sleep(tab, p, seen, done)
+      end
+      nil
+    })
+    true
+  end
+
+  def ask_to_sleep(tab : Tab, p : WebView, seen : PageLook?, done : Proc(Bool, Nil)) : Nil
+    cancel_ask_timer(tab)
+    tab.ask_timer = @window.after(ASK_MS) do
+      tab.ask_timer = -1
+      tab.probing = false
+      p.stop_asking
+      done.call(false)
+      nil
+    end
+    p.ask_leave do |left|
+      cancel_ask_timer(tab)
+      tab.probing = false
+      slept = left && restful?(tab)
+      drop_view(tab, seen) if slept
+      done.call(slept)
+      nil
+    end
+  end
+
+  # Ends a sleep check under way; the page is not asked any more.
+  pub def stop_probe(tab : Tab) : Nil
+    return unless tab.probing
+    tab.probing = false
+    cancel_ask_timer(tab)
+    if p = tab.page
+      p.stop_asking
+    end
+  end
+
+  # Closes the tab's view at once, unless goodnet may not do that by itself.
+  pub def put_to_sleep(tab : Tab) : Bool
+    return false unless sleepable?(tab)
+    drop_view(tab, nil)
+    true
+  end
+
+  # The user has the tab unloaded, and nothing is left to ask. seen: where its page stands.
+  pub def unload(tab : Tab, seen : PageLook?) : Bool
+    return false if !unloadable?(tab) || @list.shown?(tab)
+    stop_probe(tab)
+    cancel_ask_timer(tab)
+    drop_view(tab, seen)
+    true
+  end
+
+  # Closes the tab's view, keeping its id, title, icon, committed address and draft; the
+  # view is made again, opening the committed address, when the tab is shown.
+  def drop_view(tab : Tab, seen : PageLook?) : Nil
+    if tab.typed_url && !tab.committed.empty?
+      draft = tab.draft
+      tab.url = tab.committed
+      tab.draft = draft
+      tab.typed_url = nil
+    end
+    tab.place = seen.nil? || seen.plain? || tab.committed.empty? ? nil : {tab.committed, seen}
+    if f = @sleeping
+      f.call(tab)
+    end
+    close(tab)
+    tab.page = nil
+    tab.creating = nil
+    forget_page(tab)
+    tab.typed_url = nil
+    tab.pip_by_us = false
+    tab.pip_leaving = false
+    tab.let_go = false
+    tab.restarted = true
+    tab.asleep = true
+    tab.looked_in = false
+    tab.look_plays = false
+    refresh_sleep_timer
+  end
+
+  # The page made again gets what the page before it kept for the tab, before its first script. What does so is taken
+  # away once the page is there (bring_place): another page that starts with nothing is to have nothing.
+  def bring_kept(tab : Tab, v : WebView, url : String) : Nil
+    place = tab.place
+    return if place.nil? || place[0] != url || place[1].kept.empty?
+    v.dev_call("Page.enable", "{}") { |_hr, _json| nil }
+    v.dev_call("Page.addScriptToEvaluateOnNewDocument", "{\"worldName\":\"#{PIP_WORLD_NAME}\",\"source\":\"#{kept_call(place[1])}\"}") do |hr, json|
+      doc = hr == 0 ? JSON.parse?(json) : nil
+      h = doc ? doc.as_h? : nil
+      id = h && (i = h["identifier"]?) ? i.as_s? : nil
+      tab.kept_script = id if tab.page == v
+      nil
+    end
+  end
+
+  def end_kept(tab : Tab) : Nil
+    id = tab.kept_script
+    p = tab.page
+    return if id.nil? || p.nil? || p.closed?
+    tab.kept_script = nil
+    p.dev_call("Page.removeScriptToEvaluateOnNewDocument", "{\"identifier\":\"#{id}\"}") { |_hr, _json| nil }
+    p.dev_call("Page.disable", "{}") { |_hr, _json| nil }
+  end
+
+  # The page made again is at the address the tab was unloaded with: it goes to where it stood, once the
+  # user goes there.
+  def bring_place(tab : Tab, url : String) : Nil
+    end_kept(tab)
+    place = tab.place
+    return if place.nil? || tab.looked_in
+    tab.place = nil
+    pip_run(tab, back_call(place[1]), false, ->(_hr : Int32, _json : String) { nil }) if place[0] == url
+  end
+
+  # What looks for tabs to unload, called once in SLEEP_CHECK_MS while a hidden tab has a view; the app sets it.
+  pub def on_rest_check(&fn : -> Nil) : Nil
+    @rest_check = fn
+  end
+
+  # The timer that looks for sleepers runs while a tab that is not shown has a view.
+  pub def refresh_sleep_timer : Nil
+    need = @list.tabs.any? { |t| !@list.shown?(t) && (!t.page.nil? || !t.creating.nil?) }
+    if need && @sleep_timer < 0
+      @sleep_timer = @window.every(SLEEP_CHECK_MS.to_i32) do
+        if f = @rest_check
+          f.call
+        end
+        nil
+      end
+    elsif !need && @sleep_timer >= 0
+      @window.cancel_timer(@sleep_timer)
+      @sleep_timer = -1
+    end
+  end
+
+  # Whether the sleep timer is set.
+  pub def sleep_timer? : Bool
+    @sleep_timer >= 0
+  end
+
+  # The user mutes the tab's page, or lets it sound again. A tab without a view yet is
+  # muted when its view is made.
+  pub def mute(tab : Tab, on : Bool) : Nil
+    tab.sound_chosen = true
+    tab.spared = true if !on && tab.muted == MutedReason::Hush
+    set_muted(tab, on ? MutedReason::User : nil)
+  end
+
+  # "Mute other tabs" silences the tab, or brings its sound back.
+  pub def hush(tab : Tab, on : Bool) : Nil
+    set_muted(tab, on ? MutedReason::Hush : nil)
+  end
+
+  def set_muted(tab : Tab, reason : MutedReason?) : Nil
+    tab.muted = reason
+    apply_mute(tab)
+  end
+
+  # Whether nothing of the tab's page is heard. While guests are watching only the pages in view are, and a call: who shares the
+  # screen in one and shows another tab must go on hearing the others. That is nothing the tab keeps, so a mute and a volume of
+  # the user's are as they were afterwards.
+  pub def silent?(tab : Tab) : Bool
+    !tab.muted.nil? || tab.looked_in || @hushed || (Guests.on? && !in_call?(tab) && (@out_of_sight || !in_view.includes?(tab)))
+  end
+
+  def in_call?(tab : Tab) : Bool
+    tab.busy & (BUSY_CALL | BUSY_MEDIA) != 0
+  end
+
+  def apply_mute(tab : Tab) : Nil
+    p = tab.page
+    return if p.nil?
+    on = silent?(tab)
+    p.muted = on unless p.muted? == on
+  end
+
+  # The window is down in the task bar.
+  @out_of_sight : Bool = false
+
+  pub def out_of_sight=(on : Bool) : Nil
+    return if on == @out_of_sight
+    @out_of_sight = on
+    follow_guests if Guests.on?
+  end
+
+  # The pages are those of a peek whose tab is not shown: nobody could find what sounds.
+  @hushed : Bool = false
+
+  pub def hushed=(on : Bool) : Nil
+    @hushed = on
+    follow_guests
+  end
+
+  # Guests came or went, or other pages are in view while they watch.
+  pub def follow_guests : Nil
+    @list.tabs.each { |t| apply_mute(t) }
+  end
+
+  # The volume a page of the address has in the tab: what the user set there for its site, else what they keep for the site
+  # (not in a private window), else 100 %.
+  def volume_for(tab : Tab, url : String) : Int32
+    return VOLUME_AS_IS if tab.agent_tab? || url.downcase.starts_with?("goodnet:")
+    site = volume_site(url)
+    return VOLUME_AS_IS if site.nil?
+    own = tab.volumes[site]?
+    return own if own
+    kept = @site_volumes
+    kept ? (kept[site] || VOLUME_AS_IS) : VOLUME_AS_IS
+  end
+
+  # A page of the address is on its way: it has its volume from its start.
+  def aim_volume(tab : Tab, url : String) : Nil
+    p = tab.page
+    return if p.nil? || tab.agent_tab?
+    p.set_volume(volume_for(tab, url), true)
+  end
+
+  # A document is there: it has the volume of its site, however the way to it went.
+  def settle_volume(tab : Tab) : Nil
+    return if tab.settling || tab.agent_tab?
+    tab.volume_set = false
+    tab.volume_stop = VolumeStop::None
+    tab.volume = volume_for(tab, tab.committed)
+    if p = tab.page
+      p.set_volume(tab.volume)
+    end
+    kept = @site_volumes
+    site = volume_site(tab.committed)
+    kept.used(site) if kept && site && tab.volume != VOLUME_AS_IS
+  end
+
+  # The user gives the tab's page a volume, as loud as it can be made; the tab keeps it for the page's site, and so does
+  # goodnet when they said so.
+  pub def set_volume(tab : Tab, percent : Int32) : Nil
+    return unless tab.volumed?
+    site = volume_site(tab.committed)
+    return if site.nil?
+    percent = percent.clamp(0, volume_most(tab.volume_stop))
+    tab.volumes[site] = percent
+    tab.volume_set = true
+    kept = @site_volumes
+    kept.keep(site, percent) if kept && kept[site]
+    # Where only a reload helps the page is silent, or as it is.
+    now = tab.volume_stop.reload? && percent != 0 ? VOLUME_AS_IS : percent
+    tab.volume_asked if now != percent
+    tab.volume = now
+    if p = tab.page
+      p.set_volume(now)
+    end
+  end
+
+  # The tab's page is loaded anew to have the volume the user asked for from its start.
+  pub def reload_for_volume(tab : Tab) : Nil
+    return unless tab.volumed?
+    if p = tab.page
+      p.set_volume(volume_for(tab, tab.committed), true)
+      reload(tab)
+    end
+  end
+
+  # Whether the volume of the tab's page is kept for its site; false where nothing is kept (a private window).
+  pub def volume_kept?(tab : Tab) : Bool
+    kept = @site_volumes
+    site = volume_site(tab.committed)
+    !kept.nil? && !site.nil? && !kept[site].nil?
+  end
+
+  # Keeps the volume the page is at for its site, or no longer.
+  pub def keep_volume(tab : Tab, on : Bool) : Nil
+    kept = @site_volumes
+    site = volume_site(tab.committed)
+    return if kept.nil? || site.nil? || tab.agent_tab?
+    asked = tab.asked_volume
+    on ? kept.keep(site, asked) : kept.drop(site)
+    # Without this tab's own a page opened next would fall back to 100 % now.
+    tab.volumes[site] = asked unless on
+  end
+
+  # A document is there: what the one before had hidden goes from the address box unless the new one says the same soon, so that the
+  # words there do not flicker on the way through a site.
+  def settle_hides(tab : Tab) : Nil
+    if f = @on_hide_boxes
+      f.call(tab, [] of Rect)
+    end
+    return if tab.hides.empty?
+    h = @hidden_parts
+    site = hide_site(tab.committed)
+    if h.nil? || site.nil? || h.of(site).empty?
+      tab.hides = [] of Int32
+      return
+    end
+    here = tab.documents
+    tab.hides_told = -1
+    @window.after(HIDES_WAIT_MS) do
+      tab.hides = [] of Int32 if tab.documents == here && tab.hides_told != here
+      nil
+    end
+  end
+
+  # What the script of the hidden parts tells: which rules hide something on the page now, or where the chosen part is.
+  def hide_told(tab : Tab, json : String) : Nil
+    doc = JSON.parse?(json)
+    h = doc ? doc.as_h? : nil
+    return if h.nil?
+    if list = h["hidden"]?
+      ids = [] of Int32
+      (list.as_a? || [] of Any).each { |v| (n = v.as_i64?) ? ids << n.to_i32 : nil }
+      tab.hides_told = tab.documents
+      tab.hides = ids
+      if (parts = @hidden_parts) && (site = hide_site(tab.committed))
+        parts.found(site, ids)
+      end
+      return
+    end
+    f = @on_hide_boxes
+    f.call(tab, (at = h["at"]?) ? boxes_of(at) : [] of Rect) if f
+  end
+
+  # The places of a script's answer, [[x, y, width, height], …], in pixels of the page.
+  pub def boxes_of(v : Any) : Array(Rect)
+    out = [] of Rect
+    (v.as_a? || [] of Any).each do |one|
+      n = [] of Float32
+      (one.as_a? || [] of Any).each { |x| (i = x.as_i64?) ? n << i.clamp(-1_000_000_i64, 1_000_000_i64).to_f32 : nil }
+      out << Rect.new(n[0], n[1], n[2], n[3]) if n.size == 4 && n[2] > 0 && n[3] > 0
+    end
+    out
+  end
+
+  # ---- What is new on a marked page (native/wvshim/news_script.h) ----
+
+  # Whether the page of the tab can be marked: one that can lose parts can, but in a private window.
+  pub def news_here?(tab : Tab) : Bool
+    !@page_news.nil? && !tab.private? && tab.hideable?
+  end
+
+  # A document is there, or the page moved to another address by itself: one that is marked gets the script, another none.
+  pub def settle_news(tab : Tab, fresh : Bool) : Nil
+    list = @page_news
+    return if list.nil?
+    m = news_here?(tab) ? list.of(tab.committed) : nil
+    n = tab.news
+    if m.nil?
+      return if n.nil?
+      if p = tab.page
+        p.news_end unless fresh
+      end
+      @told_there = nil if @told_there == tab
+      tab.news = nil
+      return
+    end
+    # An address that only follows the place in the page.
+    return if !fresh && n && n.key == m.key
+    begin_news(tab, m.key, m.kept, !fresh)
+  end
+
+  # The script begins in the page: with what is kept of it, or, with "", by marking it.
+  def begin_news(tab : Tab, key : String, kept : String, moved : Bool, &done : String -> Nil) : Nil
+    p = tab.page
+    return if p.nil?
+    tab.news = TabNews.new(key)
+    there = @user_at.call(tab)
+    @told_there = tab if there
+    list = @page_news
+    now = list ? list.now : 0_i64
+    p.news_call("begin(#{kept.empty? ? "null" : kept}, #{now}, #{there}, #{Motion.level.full?}, #{moved})") { |said| done.call(said); nil }
+  end
+
+  def begin_news(tab : Tab, key : String, kept : String, moved : Bool) : Nil
+    begin_news(tab, key, kept, moved) { |_said| nil }
+  end
+
+  # Marks the page of the tab; done gets whether there was something on it to mark.
+  pub def mark_news(tab : Tab, &done : Bool -> Nil) : Nil
+    list = @page_news
+    m = list && news_here?(tab) ? list.mark(tab.committed) : nil
+    if list.nil? || m.nil?
+      done.call(false)
+      return
+    end
+    key = m.key
+    begin_news(tab, key, "", false) do |said|
+      if said.empty?
+        list.stop(key)
+        end_news(tab)
+      end
+      done.call(!said.empty?)
+      nil
+    end
+  end
+
+  # A page is marked no longer, or marked again ("" for any): the tab follows when it shows that one.
+  pub def news_follow(tab : Tab, key : String) : Nil
+    list = @page_news
+    return if list.nil?
+    n = tab.news
+    if n
+      return unless key.empty? || n.key == key
+      m = list.by_key(n.key)
+      if m.nil?
+        end_news(tab)
+      elsif key.empty? && m.kept.empty?
+        # Its marks were cleared: what the script knows of the visits before goes with them.
+        begin_news(tab, n.key, "", false)
+      end
+      return
+    end
+    return if key.empty? || !news_here?(tab) || news_key(tab.committed) != key
+    m = list.by_key(key)
+    begin_news(tab, key, m.kept, false) if m && !m.kept.empty?
+  end
+
+  def end_news(tab : Tab) : Nil
+    if p = tab.page
+      p.news_end
+    end
+    @told_there = nil if @told_there == tab
+    tab.news = nil
+  end
+
+  # What the script tells: what is new, the places of it that are in view, or what is to be kept of the page.
+  def news_told(tab : Tab, json : String) : Nil
+    n = tab.news
+    list = @page_news
+    return if n.nil? || list.nil?
+    if json.starts_with?("{\"keep\":")
+      list.keep(n.key, json[8, json.bytesize - 9])
+      return
+    end
+    doc = JSON.parse?(json)
+    h = doc ? doc.as_h? : nil
+    return if h.nil?
+    if v = h["news"]?
+      said = v.as_h?
+      tab.news_changed if said && n.take(said)
+    elsif v = h["at"]?
+      n.places = places_of(v)
+      if f = @on_news_places
+        f.call(tab)
+      end
+    end
+  end
+
+  # Told that the places of what is new in the tab's page are others now.
+  @on_news_places : Proc(Tab, Nil)? = nil
+
+  pub def on_news_places(&fn : Tab -> Nil) : Nil
+    @on_news_places = fn
+  end
+
+  def places_of(v : Any) : Array(NewsPlace)
+    found = [] of NewsPlace
+    (v.as_a? || [] of Any).each do |one|
+      n = [] of Float32
+      (one.as_a? || [] of Any).each { |x| (i = x.as_i64?) ? n << i.clamp(-1_000_000_i64, 1_000_000_i64).to_f32 : nil }
+      found << NewsPlace.new(n[0], n[1], n[2], n[3], n[4] == 1_f32, n[5] == 1_f32) if n.size == 6 && n[2] > 0 && n[3] > 0
+    end
+    found
+  end
+
+  # The user came to the page shown, or went away.
+  pub def news_presence(tab : Tab) : Nil
+    there = @user_at.call(tab) && !tab.news.nil?
+    was = @told_there
+    if was && (was != tab || !there)
+      @told_there = nil
+      tell_there(was, false)
+    end
+    if there && @told_there.nil?
+      @told_there = tab
+      tell_there(tab, true)
+      if (list = @page_news) && (n = tab.news)
+        list.looked_at(n.key)
+      end
+    end
+  end
+
+  def tell_there(tab : Tab, on : Bool) : Nil
+    p = tab.page
+    list = @page_news
+    return if p.nil? || tab.news.nil? || list.nil?
+    p.news_call("here(#{on}, #{list.now})") { |_said| nil }
+  end
+
+  # Goes to the next part that is new (1), or the one before (-1).
+  pub def news_go(tab : Tab, d : Int32) : Nil
+    p = tab.page
+    n = tab.news
+    return if p.nil? || n.nil?
+    p.news_call("go(#{d}, #{Motion.level.full?})") do |said|
+      doc = JSON.parse?(said)
+      h = doc ? doc.as_h? : nil
+      tab.news_changed if h && tab.news == n && n.take(h)
+      nil
+    end
+  end
+
+  # Asks the script of the hidden parts in the tab's page (native/wvshim/hide_script.h); done gets its answer, "" for none.
+  pub def hide_call(tab : Tab, call : String, &done : String -> Nil) : Nil
+    p = tab.page
+    if p.nil? || !tab.hideable?
+      done.call("")
+      return
+    end
+    p.hide_call(call) { |said| done.call(said); nil }
+  end
+
+  # Hides the part that was chosen in the tab's page from now on; done gets its id and site, nil when it cannot be kept.
+  pub def hide_chosen(tab : Tab, &done : Tuple(String, Int32)? -> Nil) : Nil
+    hide_call(tab, "keep()") do |said|
+      parts = @hidden_parts
+      site = hide_site(tab.committed)
+      p = parts && site ? parts.add(site, said) : nil
+      done.call(p && site ? {site, p.id} : nil)
+      nil
+    end
+  end
+
+  # Asks the page again what of its sound can be louder.
+  pub def ask_volume(tab : Tab) : Nil
+    p = tab.page
+    p.ask_volume if p && tab.volume != VOLUME_AS_IS
+  end
+
+  # The page answered to its volume. More than it can give, asked for just now by the user, is taken back: the tab is at 100 %
+  # then, and the card says why. A volume that came with the page stays asked for, as what plays next may be able to. A page with
+  # a sound that cannot be reached is as it was, and has the volume after a reload.
+  pub def volume_told(tab : Tab, bits : Int32) : Nil
+    stop = volume_stop_of(bits)
+    return if stop.nil? || tab.volume_stop.reload?
+    if stop.reload?
+      return if tab.volume == VOLUME_AS_IS
+      tab.volume_stop = stop
+      # Keeps what was asked for, and has the page as it was.
+      set_volume(tab, tab.volume)
+      return
+    end
+    return if tab.volume <= VOLUME_AS_IS
+    tab.volume_stop = stop
+    set_volume(tab, VOLUME_AS_IS) if tab.volume_set && volume_most(stop) == VOLUME_AS_IS
+  end
+
+  # The page's icon changed. It is asked for at once unless it was asked for within
+  # FAVICON_MS, and then once the time is up; changes meanwhile make no more requests, as
+  # the request reads the icon the page has by then.
+  pub def favicon_changed(tab : Tab) : Nil
+    return if tab.page.nil? || tab.favicon_timer >= 0
+    wait = favicon_wait(tab.favicon_at, @clock.call)
+    if wait <= 0
+      ask_favicon(tab)
+    else
+      tab.favicon_timer = @window.after(wait.to_i) do
+        tab.favicon_timer = -1
+        ask_favicon(tab)
+        nil
+      end
+    end
+  end
+
+  def ask_favicon(tab : Tab) : Nil
+    p = tab.page
+    return unless p
+    tab.favicon_at = @clock.call
+    tab.favicon_asked = tab.favicon_epoch
+    px = (FAVICON_UNITS * @window.density).round.to_i
+    p.request_favicon(px < FAVICON_UNITS ? FAVICON_UNITS : px)
+  end
+
+  # The page's icon came, or the page has none (nil). One asked for before the page's
+  # last new document, or one too big, is not used.
+  pub def favicon_arrived(tab : Tab, img : Image?) : Nil
+    return unless tab.favicon_asked == tab.favicon_epoch
+    if img
+      return unless img.ok? && img.width <= FAVICON_SIDE && img.height <= FAVICON_SIDE
+      tab.set_favicon(img, origin_of(tab.committed))
+      keep_icon(tab, img)
+    else
+      tab.set_favicon(nil)
+    end
+  end
+
+  # A new document committed: an icon of another origin (any icon of a page without one)
+  # goes until the new page's arrives; one of the same origin stays, so a reload or a move
+  # within the site does not flicker.
+  def new_document(tab : Tab, url : String) : Nil
+    tab.busy = 0
+    tab.favicon_epoch += 1
+    return unless tab.favicon
+    o = origin_of(url)
+    tab.set_favicon(nil) if o.empty? || o != tab.favicon_origin
+  end
+
+  # The icon of a page's host is kept (see art), from a page whose certificate is fine, in a normal
+  # tab; a host that is not an http or https one names no file and keeps none.
+  def keep_icon(tab : Tab, img : Image) : Nil
+    a = @art
+    return unless a && !@private && !tab.agent_tab? && !tab.internal?
+    host = host_of(tab.committed)
+    v = tab.page
+    return unless v && v.trusted?(tab.committed)
+    a.keep_icon(host, img)
+    if a.look_for?(host)
+      page = tab.committed
+      v.run_script(ICON_LINKS_JS) { |json| next_icon(tab, v, a, host, icon_addresses(json, page, a.side), 0, nil); nil }
+    end
+    nil
+  end
+
+  # Loads the page's own icons one after the other until one is as large as icons are kept, and keeps the largest. It
+  # ends when the tab has left the host.
+  def next_icon(tab : Tab, v : WebView, a : ShortcutArt, host : String, addresses : Array(String), at : Int32, best : Image?) : Nil
+    have = best ? best.width : 0
+    if have >= a.side || at >= addresses.size
+      a.keep_icon(host, best) if best
+      return
+    end
+    return unless host_of(tab.committed) == host
+    v.load_icon(addresses[at], a.side) do |img|
+      better = !img.nil? && img.width > have ? img : best
+      next_icon(tab, v, a, host, addresses, at + 1, better)
+      nil
+    end
+  end
+
+  # A process of the tab's page failed. The page's own process: the tab is crashed and its
+  # view hidden (it would show the browser's error page). The whole browser: the app
+  # restarts it and calls rebuild. A page that stopped answering is only logged.
+  def failed(tab : Tab, failure : ProcessFailure) : Nil
+    tab.clear_permissions if failure.browser? || failure.render?
+    case failure
+    when ProcessFailure::Render
+      tab.crashed = true
+      if rec = @recorder
+        rec.lost(tab.id)
+      end
+      tab.audible = false
+      tab.busy = 0
+      tab.page_full = false
+      tab.hides = [] of Int32
+      tab.news = nil
+      # The windows the page asked for are not made: the shim answered its requests.
+      adopting_from(tab).each { |t| abandon(t) }
+      if f = @nav_started
+        f.call(tab)
+      end
+      if p = tab.page
+        p.visible = false if @hide_crashed
+      end
+    when ProcessFailure::Unresponsive
+      goodnet_log("goodnet: a page stopped responding", tab.private?)
+    end
+  end
+
+  # The user reloads the tab's page.
+  pub def reload(tab : Tab, fresh : Bool = false) : Nil
+    p = tab.page
+    return unless p
+    tab.forget_dismissed
+    if fresh
+      p.reload_fresh
+    else
+      p.reload
+    end
+    watch_hang(tab)
+  end
+
+  # The user leaves the tab's page or reloads it. Should nothing have committed after HANG_MS and
+  # the page then not answer, with no dialog of it waiting for the user, its view is made again, at
+  # the address the user gave or else its own. A page that answers may only be waiting for a slow
+  # site. A script is no proof of a hang: the engine runs none while a navigation is under way.
+  def watch_hang(tab : Tab) : Nil
+    p = tab.page
+    return if p.nil? || p.closed? || tab.committed.empty? || tab.agent_tab?
+    documents = tab.documents
+    @window.after(HANG_MS) do
+      if waits?(tab, p, documents)
+        p.dev_call("Runtime.evaluate", "{\"expression\":\"0\"}") do |hr, _json|
+          hung(tab) if hr == DEV_TIMED_OUT && waits?(tab, p, documents)
+          nil
+        end
+      end
+      nil
+    end
+  end
+
+  # Whether the tab still shows the document it had, on its way to another one.
+  def waits?(tab : Tab, p : WebView, documents : Int32) : Bool
+    tab.page == p && !p.closed? && tab.documents == documents && tab.loading && tab.dialogs.empty? && !tab.crashed && !tab.leaving
+  end
+
+  def hung(tab : Tab) : Nil
+    goodnet_log("goodnet: a page that does not answer was made again", tab.private?)
+    # The new view's first page takes the place shown: an address the user gave is a new one.
+    typed = tab.typed_url
+    tab.history.visit(typed) if typed && !typed.empty? && typed != tab.committed
+    remake(tab)
+  end
+
+  # Reloads the crashed tab's page; if that fails, or the tab has none, its view is made
+  # again. The tab is no longer crashed, and shown again if it is the active one.
+  pub def reload_crashed(tab : Tab) : Nil
+    return unless tab.crashed
+    p = tab.page
+    if p && p.reload
+      recovered(tab)
+      return
+    end
+    remake(tab)
+  end
+
+  # Closes the tab's view and makes another, which opens the address the tab was given or its page's.
+  def remake(tab : Tab) : Nil
+    close(tab)
+    tab.page = nil
+    tab.creating = nil
+    tab.crashed = false
+    forget_page(tab)
+    self.ensure(tab)
+  end
+
+  # The tab's page works again: it is shown again if the tab is the active one.
+  def recovered(tab : Tab) : Nil
+    return unless tab.crashed
+    tab.crashed = false
+    if p = tab.page
+      p.visible = true if @list.shown?(tab) && !pane_of(tab).out?
+    end
+  end
+
+  # The tab's own state about the page it had, which a new view starts without. The zoom is
+  # the tab's and stays (made gives it to the new view). The URL it opens is the one typed,
+  # or else the committed one: tab.url is the shown address, cut to a length.
+  def forget_page(tab : Tab) : Nil
+    t = tab.typed_url
+    tab.pending = (t && !t.empty?) ? t : (tab.committed.empty? || tab.committed == "about:blank" ? nil : tab.committed)
+    tab.typed_id = 0
+    tab.nav_committed = false
+    tab.seen_source = ""
+    tab.settling = false
+    tab.waking = nil
+    tab.loading = false
+    tab.history.engine_reset
+    tab.set_history(tab.history.can_back?, tab.history.can_forward?)
+    tab.audible = false
+    tab.busy = 0
+    tab.page_full = false
+    tab.placed = nil
+    tab.clear_blocked
+    tab.clear_permissions
+    tab.error_page = false
+    tab.load_error = nil
+    tab.dialogs.dup.each { |d| d.drop }
+    tab.held.dup.each { |d| d.drop }
+  end
+
+  # The browser restarted: every tab's view is gone with it. The tabs keep their ids,
+  # addresses and typed text; each gets a view in env when it is next shown (ensure).
+  pub def rebuild(env : WebEnv) : Nil
+    # An agent's tabs live in their own environment, which this restart did not touch.
+    mine = @list.tabs.reject { |t| t.agent_tab? }
+    mine.each { |tab| abandon(tab) }
+    @adopting.each_value { |req| req.block }
+    @adopting.clear
+    mine.each do |tab|
+      cancel_ask_timer(tab)
+      close(tab)
+      tab.page = nil
+      tab.creating = nil
+      tab.crashed = false
+      forget_page(tab)
+      tab.restarted = true
+    end
+    @env = env
+  end
+
+  # An agent's tab becomes the user's: its view in the agent's environment is closed and the
+  # tab opens its committed address in the window's own environment when it is shown, as
+  # a tab that slept does.
+  pub def hand_over(tab : Tab) : Nil
+    return unless tab.agent_tab?
+    abandon(tab)
+    cancel_ask_timer(tab)
+    close(tab)
+    tab.page = nil
+    tab.creating = nil
+    tab.crashed = false
+    tab.typed_url = nil
+    forget_page(tab)
+    # The agent's places stay with the agent: the tab keeps the one it shows.
+    if cur = tab.history.current
+      tab.history.load([cur], 0)
+    end
+    tab.set_history(tab.history.can_back?, tab.history.can_forward?)
+    # The page that opens the address again is the agent's visit, not the user's.
+    tab.left_by_agent = tab.committed.empty? ? nil : tab.committed
+    tab.restarted = true
+    tab.asleep = true
+    tab.env = nil
+    tab.opened_by = nil
+    # It is the user's tab now: nothing of the stage stays on it, and its sound is the user's.
+    tab.staged = false
+    tab.dormant = false
+    tab.placed = nil
+    tab.muted = nil if tab.muted == MutedReason::Agent
+    refresh_sleep_timer
+    refresh_agent_timer
+  end
+
+  # Loads the request into the tab's new view; false when it was blocked meanwhile (its
+  # page closed or navigated), and the tab is an empty new one.
+  def open_request(tab : Tab, v : WebView, req : NewWindowRequest) : Bool
+    tab.typed_id = 0
+    tab.typed_after = v.started
+    if req.open_in(v)
+      @window.after(WINDOW_START_MS) do
+        nothing_came(tab) if tab.page == v && !v.closed? && !tab.loading && v.started == tab.typed_after
+        nil
+      end
+      return true
+    end
+    tab.typed_url = nil
+    tab.title = ""
+    false
+  end
+
+  # A page's new window that has committed nothing and is not going to: its first, empty document stays,
+  # which the page that asked for it can write to. The tab says what it is, about:blank, and no
+  # longer that it loads the address asked for.
+  def nothing_came(tab : Tab) : Nil
+    return unless tab.committed.empty?
+    if tab.loading_title
+      tab.loading_title = false
+      tab.title = ""
+    end
+    tab.typed_url = nil
+    tab.typed_id = 0
+    tab.committed = "about:blank"
+    show_address(tab, tab.committed)
+  end
+
+  # WebView2 reports no URL for data: pages.
+  def show_address(tab : Tab, url : String) : Nil
+    tab.url = url unless url.empty?
+    if f = @address
+      f.call(tab)
+    end
+  end
+
+  # A navigation started: what it is is kept until its page commits, and the recorder hears
+  # that the tab's page is being replaced (a redirect of the same navigation is not that).
+  def nav_noted(tab : Tab, id : Int32, kind : NavKind, user : Bool, redirected : Bool, url : String) : Nil
+    return if tab.settling
+    aim_volume(tab, url)
+    again = tab.navs.has_key?(id)
+    tab.note_nav(id, kind, user, url)
+    rec = @recorder
+    return if rec.nil? || redirected || again || !tab.recordable?
+    rec.replaced(tab.id, users_own?(tab, id, kind, user))
+  end
+
+  # Whether a navigation that started is the user's own: a started gesture, a reload or a move
+  # through the list, or the address the user typed. What a page does by itself is not.
+  def users_own?(tab : Tab, id : Int32, kind : NavKind, user : Bool) : Bool
+    return true if user
+    return true unless kind.new_document?
+    typed_now = !tab.typed_url.nil? && tab.typed_id == 0
+    typed_now && !earlier?(tab, id)
+  end
+
+  # A navigation started after the typed URL was opened ends the typed URL's claim: it
+  # never committed or completed. The windows the page had blocked are forgotten.
+  def nav_start(tab : Tab, id : Int32) : Nil
+    if f = @nav_started
+      f.call(tab)
+    end
+    tab.clear_blocked
+    tab.clear_permissions
+    return if tab.settling
+    tab.nav_committed = false
+    tab.seen_source = ""
+    if tab.typed_url && !earlier?(tab, id)
+      if tab.typed_id == 0
+        tab.typed_id = id
+      elsif id > tab.typed_id
+        drop_typed(tab)
+      end
+    end
+  end
+
+  # While a typed URL stands, the page's sources do not replace it. A source is the
+  # committed address only once its navigation has committed (a same-document change).
+  def source_changed(tab : Tab, url : String) : Nil
+    return if tab.settling
+    if tab.nav_committed
+      tab.committed = url
+    else
+      tab.seen_source = url
+    end
+    show_address(tab, tab.typed_url ? "" : url)
+  end
+
+  # A page committed: its address is the tab's from here, "" for a data: page. One
+  # committed by a navigation that started before the typed URL was opened leaves the
+  # typed URL standing.
+  def commit(tab : Tab, url : String, id : Int32) : Nil
+    recovered(tab)
+    # What waits here was asked by the page this one replaces.
+    tab.clear_permissions
+    tab.documents += 1
+    # Whether goodnet's button stands on a store page is the new document's to say.
+    tab.store_place = nil
+    # The shim started the page's list again at this commit, settling or not.
+    tab.busy = 0
+    return if tab.settling
+    note = tab.nav_committed_by(id)
+    feed_commit(tab, url, id)
+    new_document(tab, url)
+    # A new document may ask again; a hash change does not get here.
+    tab.dialogs_stopped = false
+    tab.dialog_times.clear
+    # The page made again after the engine restarted keeps what was typed.
+    tab.draft = nil unless tab.restarted
+    tab.restarted = false
+    if tab.typed_url && earlier?(tab, id)
+      tab.committed = url
+      return
+    end
+    # A data: page reports no URL; the URL typed for it is its address.
+    shown = url.empty? ? (tab.typed_url || "") : url
+    tab.typed_url = nil
+    tab.typed_id = 0
+    tab.nav_committed = true
+    tab.committed = shown
+    tab.url = shown
+    # A page in the tab, however its navigation started, ends the new tab.
+    tab.new_page = false
+    # The toolbar over goodnet's own pages has the theme's colours; what the page before had is no longer true.
+    tab.site_colour = nil if tab.internal?
+    show_address(tab, shown)
+    record_commit(tab, shown, id, note)
+    bring_place(tab, shown)
+  end
+
+  # The committed page is a visit of the tab if it is a new document the tab's kind allows
+  # and its address passes the filter; the next page starts as a link again. id is the
+  # navigation's, which its end carries too.
+  def record_commit(tab : Tab, url : String, id : Int32, note : NavNote?) : Nil
+    taken = false
+    # The first page after a hand-over that is the address the agent left is not recorded;
+    # whatever the user does after it is.
+    left = tab.left_by_agent
+    tab.left_by_agent = nil
+    handed = !left.nil? && left == url
+    if !handed && !tab.looked_in && (rec = @recorder) && tab.recordable? && (note.nil? || note.kind.new_document?)
+      if v = tab.visit_for_history(url, rec.now, note ? note.first : nil)
+        rec.take(v, id)
+        taken = true
+      end
+    end
+    if !taken && (rec = @recorder)
+      rec.moved_on(tab.id)
+    end
+    if (pv = @private_visits) && tab.private? && !tab.looked_in && !tab.posted && (note.nil? || note.kind.new_document?)
+      pv.note(url, tab.title, @clock.call)
+    end
+    tab.arrived_by = Transition::Link
+  end
+
+  # The page the tab shows is a visit from now on, though it was none as it came: a page peeked at that the user stays with.
+  # One that has not committed yet is taken as it does, and one that still loads is written if it ends well.
+  pub def record_shown(tab : Tab) : Nil
+    url = tab.committed
+    p = tab.page
+    return if url.empty? || p.nil? || tab.error_page || tab.crashed || tab.looked_in
+    return unless tab.loading ? tab.nav_committed : tab.last_nav_ok == true
+    if (rec = @recorder) && tab.recordable?
+      if v = tab.visit_for_history(url, rec.now, nil, tab.title)
+        rec.take(v, tab.loading ? p.started : 0, !tab.loading)
+      end
+    end
+    if (pv = @private_visits) && tab.private? && !tab.posted
+      pv.note(url, tab.title, @clock.call)
+    end
+  end
+
+  # The engine's own error page is the tab's page now: what went wrong is asked once it is there. One that comes again for the same
+  # address changes nothing until then.
+  def error_committed(tab : Tab) : Nil
+    e = tab.load_error
+    if !tab.error_page
+      tab.load_error = nil
+    elsif e.nil? || e.url != tab.committed
+      tab.load_error = LoadError.new(tab.committed)
+    end
+  end
+
+  # Asks the engine's error page what went wrong; without an answer its number says it. Where the engine asks something itself
+  # its page is shown.
+  def why_not(tab : Tab, v : WebView, status : Int32) : Nil
+    e = tab.load_error
+    return if e.nil? || !tab.error_page
+    documents = tab.documents
+    told = false
+    tell = ->(name : String) do
+      if !told && tab.documents == documents && tab.page == v
+        told = true
+        # Just after the network came back names are not found yet.
+        kind = error_kind(name, status, e.url, Network.online? && e.tries == 0)
+        kind = nil unless v.trusted?(e.url)
+        e.kind = kind
+        e.name = name.empty? && status >= 400 ? "HTTP #{status}" : name
+        tab.load_error = kind ? e : nil
+      end
+      nil
+    end
+    v.run_script(ERROR_NAME_JS) { |json| tell.call(said_by(json)); nil }
+    @window.after(WHY_MS) { tell.call(""); nil }
+  end
+
+  # Back to the committed address; the typed URL's navigation did nothing.
+  def drop_typed(tab : Tab) : Nil
+    tab.typed_url = nil
+    tab.typed_id = 0
+    tab.typed_blank = false
+    tab.arrived_by = Transition::Link
+    tab.url = tab.committed
+    show_address(tab, tab.committed)
+  end
+
+  # The end of a navigation that started before the typed URL was opened leaves the
+  # typed URL standing. The typed URL's own navigation ending with it still standing
+  # committed no page: it stayed on the page (a fragment, whose source change was
+  # recorded), became a download, was cancelled or failed. The address is the committed
+  # one again, "" when nothing was committed.
+  # A goodnet page that has loaded takes the interface font and size, and the palette's colours.
+  def text_on_load(v : WebView, url : String) : Nil
+    return unless url.starts_with?("goodnet:")
+    js = @text_script + @palette_script
+    v.run_script(js) { |r| nil } unless js.empty?
+  end
+
+  def nav_done(tab : Tab, ok : Bool, url : String, id : Int32 = 0x7FFFFFFF, status : Int32 = 0) : Nil
+    if tab.settling
+      tab.settling = false
+      if f = @settled
+        f.call(tab)
+      end
+      return
+    end
+    # An earlier navigation that ends late, after a newer one started, says nothing about the
+    # page under way.
+    p = tab.page
+    late = p ? id < p.started : false
+    tab.last_nav_ok = ok unless late
+    if (rec = @recorder) && tab.recordable?
+      rec.ended(tab.id, id, ok, status)
+    end
+    if v = tab.page
+      v.after_reads { tab.history.step_ended(id) }
+    else
+      tab.history.step_ended(id)
+    end
+    typed = tab.typed_url
+    if typed && earlier?(tab, id)
+      show_address(tab, typed)
+    elsif typed && tab.stopped && !ok
+      tab.stopped = false
+      tab.waking = nil
+      show_address(tab, typed)
+    elsif typed
+      # A fragment change stays on the page; its source was seen but not committed.
+      tab.committed = url if ok && !url.empty? && url == tab.seen_source
+      tab.waking = nil
+      # A new tab's typed address that ended with nothing committed (a download, which WebView2 may
+      # end as a failure) is a new tab again.
+      blank = tab.typed_blank && tab.committed.empty?
+      own = tab.restarted && !tab.committed.empty? && typed == tab.committed
+      tab.own_ended = own ? id : 0
+      if ok && own
+        own_downloaded(tab)
+      else
+        drop_typed(tab)
+        restore_blank(tab) if blank
+        nothing_came(tab) if typed.empty?
+      end
+    elsif ok && tab.restarted && id == tab.own_ended
+      own_downloaded(tab)
+    else
+      # A new tab page has no address: the blank page a download leaves is not one.
+      show_address(tab, ok && !tab.new_page ? url : "")
+      tab.waking = nil
+    end
+    # A page without a title is not one that still loads.
+    if tab.loading_title && !late && !tab.committed.empty?
+      tab.loading_title = false
+      tab.title = ""
+    end
+  end
+
+  # A tab made again (a restored one) whose own address became a download is a new tab: kept, the
+  # address would download again at every start. The shim reports a download as an end that went
+  # well with nothing committed, and WebView2 may report the same navigation as failed before it;
+  # a failure alone (no network, a stop) keeps the address.
+  def own_downloaded(tab : Tab) : Nil
+    tab.own_ended = 0
+    tab.committed = ""
+    tab.title = ""
+    tab.set_favicon(nil)
+    drop_typed(tab)
+    restore_blank(tab)
+  end
+
+  # The tab shows the new tab page again, its address box focused and empty.
+  def restore_blank(tab : Tab) : Nil
+    tab.new_page = true
+    tab.focus = TabFocus::Address
+    if f = @restored
+      f.call(tab)
+    end
+  end
+
+  # Whether the navigation started before the typed URL was opened.
+  def earlier?(tab : Tab, id : Int32) : Bool
+    after = tab.typed_after
+    if after < 0
+      p = tab.page
+      after = p ? p.first_started : 0
+    end
+    id <= after
+  end
+
+  # The engine's own flags are not used: Back and Forward follow the tab's list. Its
+  # index moving with no new address (two places of the same address) moves the list.
+  def history(tab : Tab, back : Bool, forward : Bool) : Nil
+    return if tab.settling
+    read_then(tab) do |c, list|
+      # The blank page shown while a view starts is no place of the tab.
+      if (l = list) && l[c] != PLAIN_PAGE
+        tab.history.engine_moved(c, l[c], l)
+      end
+      tab.refresh_history
+    end
+  end
+
+  # Runs the block with the engine's list as it stands now, after the reads asked
+  # before; with no list (nil) when there is no page to ask or it could not say.
+  def read_then(tab : Tab, &fn : Int32, Array(String)? -> Nil) : Nil
+    p = tab.page
+    return if p.nil? || p.closed?
+    unless p.read_history { |c, list| fn.call(c, list) }
+      fn.call(0, nil)
+    end
+  end
+
+  # A page committed: its address is a place of the tab's list ("" for a data: page, whose
+  # address is the one typed).
+  def feed_commit(tab : Tab, url : String, id : Int32) : Nil
+    place = url.empty? ? (tab.typed_url || "") : url
+    if place.empty?
+      read_then(tab) { |c, list| name_data_page(tab, c, list) }
+      return
+    end
+    tab.posted = tab.history.posted?(id)
+    read_then(tab) do |c, list|
+      tab.history.commit(id, place, c, list)
+      tab.refresh_history
+    end
+  end
+
+  # A data: page came with no address typed for it (Back, Forward or Reload): the engine's list has it.
+  def name_data_page(tab : Tab, c : Int32, list : Array(String)?) : Nil
+    url = list ? list[c]? : nil
+    return unless url && url.starts_with?("data:") && tab.committed.empty? && tab.typed_url.nil?
+    tab.committed = url
+    show_address(tab, url)
+  end
+
+  # The address changed with no new document. The title is the previous page's, so the visit
+  # has none until the page's own title event comes.
+  def same_document(tab : Tab, url : String) : Nil
+    return if tab.settling || url.empty?
+    if (rec = @recorder) && tab.recordable?
+      if v = tab.visit_for_history(url, rec.now, nil, "")
+        rec.take(v, 0, true)
+      end
+    end
+    read_then(tab) do |c, list|
+      tab.history.same_document(url, c, list)
+      tab.refresh_history
+    end
+  end
+
+  # The title is the tab's at once and the entry's once the places read before it are in
+  # the list.
+  def title_arrived(tab : Tab, v : WebView, title : String) : Nil
+    tab.loading_title = false
+    tab.title = title_without_secrets(title)
+    return if tab.settling
+    if (rec = @recorder) && tab.recordable?
+      tab.source? ? rec.not_a_visit(tab.id, tab.committed) : rec.retitled(tab.id, tab.title)
+    end
+    v.after_reads do
+      tab.history.retitle(tab.title)
+      tab.refresh_history
+    end
+  end
+
+  # Back or Forward from the tab's own list: the page engine goes when its list holds
+  # the same places, else the tab navigates to the address of the entry. False when
+  # there is none to go to or the tab has no page.
+  # Goes to the place d places from the one shown (below 0 is behind) at once: by the engine's own list where it has the
+  # place, which keeps what the page had there, else to its address.
+  pub def go_places(tab : Tab, d : Int32) : Bool
+    return go(tab, d < 0) if d == 1 || d == -1
+    v = tab.page
+    h = tab.history
+    i = h.index + d
+    return false if v.nil? || v.closed? || tab.crashed || d == 0 || i < 0 || i >= h.entries.size
+    e = h.entries[i]
+    step = -> {
+      if url = h.jump(d)
+        h.step_from(v.started)
+        v.allow_goodnet(url)
+        h.step_failed unless v.navigate(url)
+      end
+      nil
+    }
+    # A place reached by a form is asked for plainly, as by Back.
+    asked = !e.posted && v.dev_call("Page.getNavigationHistory", "{}") do |_hr, json|
+      if id = engine_place(json, d, e.url)
+        v.dev_call("Page.navigateToHistoryEntry", "{\"entryId\":#{id}}") { |_h, _j| nil }
+      else
+        step.call
+      end
+      nil
+    end
+    step.call unless asked
+    true
+  end
+
+  # The engine's number of the place d places from its own current one, when that place has the address; else nil.
+  def engine_place(json : String, d : Int32, url : String) : Int64?
+    doc = JSON.parse?(json)
+    top = doc ? doc.as_h? : nil
+    return nil if top.nil?
+    at = top["currentIndex"]?
+    list = top["entries"]?
+    c = at ? at.as_i64? : nil
+    all = list ? list.as_a? : nil
+    return nil if c.nil? || all.nil?
+    i = c.to_i32 + d
+    return nil if i < 0 || i >= all.size
+    place = all[i].as_h?
+    return nil if place.nil?
+    there = place["url"]?
+    id = place["id"]?
+    return nil unless there && id && there.as_s? == url
+    id.as_i64?
+  end
+
+  pub def go(tab : Tab, back : Bool) : Bool
+    v = tab.page
+    return false if v.nil? || v.closed? || tab.crashed
+    h = tab.history
+    return false unless back ? h.can_back? : h.can_forward?
+    press = ->(c : Int32, list : Array(String)?) {
+      case h.plan(back, c, list)
+      when Move::Engine
+        back ? v.back : v.forward
+      when Move::Step
+        if url = h.step_target(back)
+          h.step_from(v.started)
+          v.allow_goodnet(url)
+          h.step_failed unless v.navigate(url)
+        end
+      end
+      nil
+    }
+    unless v.read_history { |c, list| press.call(c, list) }
+      press.call(0, nil)
+    end
+    true
+  end
+end

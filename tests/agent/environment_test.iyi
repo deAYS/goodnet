@@ -1,0 +1,333 @@
+# The agent's environment and its cleanup, without a browser (the environment is made by a
+# stand-in): nothing is made until it is first asked for; its folder has goodnet's prefix
+# and lives under the root it is given; ending an environment that was never made is
+# immediate; an end waits for the browser's exit and then deletes the folder, or, when the
+# exit does not come in time, lets go of it and deletes the folder anyway; a browser that
+# stops while the session lives is reported once and its folder goes, one that went with its last
+# page is made anew for the next; a folder that cannot be
+# deleted (a process is working in it) is written to the list in the temp folder and a later
+# sweep deletes it; the list only ever names goodnet's own agent folders directly under the
+# root, and an entry that names anything else is never touched (it stays listed while it exists).
+# Prints `environment ok` and exits 0, or the reason and 1.
+
+module tests/agent/environment_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/random::{Random}
+import std/time::{Time}
+import src/agent/environment::{AgentEnvironment, EnvState, FOLDER_PREFIX, LIST_NAME, LOCK_NAME, EXIT_WAIT_MS, own_folder?, pending_folders, remember_folder, remove_tree, sweep, held?, agent_downloads_dir}
+import src/agent/reaper::{Reaper}
+import src/app/native::{lock_file, unlock_file}
+import src/web/shim::{downloads_folder}
+import src/web/web_view::{WebEnv}
+
+def fail(why : String) : NoReturn
+  puts "environment FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def children(root : String) : Array(String)
+  Dir.children(root).reject { |n| n == LIST_NAME }
+end
+
+# An environment whose "browser" is a stand-in: it is made at once, and the test says when
+# it exits. waits collects what the environment asked to be run later.
+def standin(root : String, waits : Array(Tuple(Int32, Proc(Nil))), real : Bool = false) : AgentEnvironment
+  e = AgentEnvironment.new(root)
+  e.maker = ->(dir : String, done : Proc(WebEnv?, String?, Nil)) { File.write(File.join(dir, "Local State"), "x"); done.call(WebEnv.new(nil), nil); nil }
+  e.after = ->(ms : Int32, f : Proc(Nil)) { waits << {ms, f}; nil }
+  unless real
+    e.deleter = ->(folder : String, done : Proc(Bool, Nil)) { done.call(remove_tree(folder)); nil }
+  end
+  e
+end
+
+def lazy(root : String) : Nil
+  waits = [] of Tuple(Int32, Proc(Nil))
+  e = standin(root, waits)
+  expect(e.state.idle? && e.folder.empty? && children(root).empty?, "something was made before the first ask")
+  ended = [] of Bool
+  e.end { |d| ended << d; nil }
+  expect(ended == [true] && e.state.closed? && children(root).empty?, "ending a never-made environment")
+  puts "nothing is made until the environment is first asked for; ending a never-made one is immediate"
+end
+
+def lifecycle(root : String) : Nil
+  waits = [] of Tuple(Int32, Proc(Nil))
+  e = standin(root, waits)
+  got = [] of WebEnv?
+  e.ensure { |x| got << x; nil }
+  e.ensure { |x| got << x; nil }
+  expect(got.size == 2 && !got[0].nil? && got[0] == got[1] && e.ready?, "ensure gave #{got.size} answers")
+  expect(File.dirname(e.folder) == root && File.basename(e.folder).starts_with?(FOLDER_PREFIX) && Dir.exists?(e.folder), "the folder is #{e.folder}")
+  expect(own_folder?(root, e.folder), "its own folder is not recognised")
+  # The end waits for the browser's exit.
+  ended = [] of Bool
+  folder = e.folder
+  env = got[0]
+  fail("no environment") unless env
+  e.end { |d| ended << d; nil }
+  expect(e.state.ending? && ended.empty? && Dir.exists?(folder), "the folder went before the browser exited")
+  expect(waits.size == 1 && waits[0][0] == EXIT_WAIT_MS, "no time limit on the wait: #{waits.map { |w| w[0] }}")
+  e.exited(env, false)
+  expect(ended == [true] && e.state.closed? && !Dir.exists?(folder), "the exit did not delete the folder: #{ended}, #{Dir.exists?(folder)}")
+  expect(pending_folders(root).empty?, "a deleted folder is on the list")
+  # The limit: no exit comes.
+  waits2 = [] of Tuple(Int32, Proc(Nil))
+  f = standin(root, waits2)
+  f.ensure { |_x| nil }
+  folder2 = f.folder
+  ended2 = [] of Bool
+  f.end { |d| ended2 << d; nil }
+  waits2[0][1].call
+  expect(ended2 == [true] && !Dir.exists?(folder2), "the time limit did not delete the folder")
+  # A browser that stops by itself while the session lives.
+  waits3 = [] of Tuple(Int32, Proc(Nil))
+  g = standin(root, waits3)
+  told = [0]
+  g.on_failure = -> { told[0] += 1; nil }
+  seen = [] of WebEnv?
+  g.ensure { |x| seen << x; nil }
+  folder3 = g.folder
+  env3 = seen[0]
+  fail("no environment") if env3.nil?
+  g.exited(env3, true)
+  expect(told[0] == 1 && g.state.closed? && !Dir.exists?(folder3), "a stopped browser: told #{told[0]}, folder #{Dir.exists?(folder3)}")
+  ended3 = [] of Bool
+  g.end { |d| ended3 << d; nil }
+  expect(ended3 == [true], "ending after a failure")
+  # A browser that could not start.
+  h = AgentEnvironment.new(root)
+  h.maker = ->(dir : String, done : Proc(WebEnv?, String?, Nil)) { done.call(nil, "no runtime"); nil }
+  answers = [] of WebEnv?
+  h.ensure { |x| answers << x; nil }
+  expect(answers.size == 1 && answers[0].nil? && h.state.failed? && children(root).empty?, "a browser that could not start: #{answers.size} #{h.state}")
+  late = [] of WebEnv?
+  h.ensure { |x| late << x; nil }
+  expect(late.size == 1 && late[0].nil?, "ensure after a failure gave an environment")
+  puts "an end waits for the browser's exit, then deletes the folder; a stopped or unstartable browser is told once and leaves no folder"
+end
+
+# A browser that goes with its last page while the session lives is not a failure: the next page
+# makes it anew in the same folder, and the end deletes the folder whether it is there or not.
+def resting(root : String) : Nil
+  waits = [] of Tuple(Int32, Proc(Nil))
+  e = standin(root, waits)
+  told = [0]
+  rested = [0]
+  e.on_failure = -> { told[0] += 1; nil }
+  e.on_rest = -> { rested[0] += 1; nil }
+  seen = [] of WebEnv?
+  e.ensure { |x| seen << x; nil }
+  folder = e.folder
+  first = seen[0] || fail("no environment")
+  e.exited(first, false)
+  expect(told[0] == 0 && rested[0] == 1 && e.state.idle? && Dir.exists?(folder), "a browser that went with its last page: failed #{told[0]} times, rested #{rested[0]}, #{e.state}")
+  expect(sweep(root) == [folder] && Dir.exists?(folder), "another goodnet's start deleted the folder of a resting session")
+  e.ensure { |x| seen << x; nil }
+  second = seen[1] || fail("no environment after a rest")
+  expect(second != first && e.ready? && e.folder == folder, "after a rest: #{e.state}, #{e.folder}")
+  e.exited(second, false)
+  ended = [] of Bool
+  e.end { |d| ended << d; nil }
+  expect(ended == [true] && e.state.closed? && !Dir.exists?(folder) && pending_folders(root).empty?, "the end of a resting session: #{ended}, folder #{Dir.exists?(folder)}")
+  f = standin(root, waits)
+  f.ensure { |x| seen << x; nil }
+  folder2 = f.folder
+  f.exited(seen[2] || fail("no environment"), false)
+  f.abandon
+  expect(!Dir.exists?(folder2), "a session that rested when goodnet closed left its folder")
+  puts "a browser that goes with its last page is made anew in the same folder; the end deletes it"
+end
+
+def leftovers(root : String) : Nil
+  waits = [] of Tuple(Int32, Proc(Nil))
+  e = standin(root, waits)
+  e.ensure { |_x| nil }
+  folder = e.folder
+  # A folder a process is working in cannot be deleted.
+  File.write(File.join(folder, "locked.db"), "data")
+  back = Dir.current
+  Dir.cd(folder)
+  ended = [] of Bool
+  e.end { |d| ended << d; nil }
+  waits[0][1].call
+  # The delete is tried again a little later, a few times; the file stays open.
+  while ended.empty? && !waits.empty? && waits.size > 1
+    w = waits.pop
+    w[1].call
+  end
+  expect(ended == [false], "the end said #{ended} for a folder it could not delete")
+  expect(Dir.exists?(folder) && pending_folders(root) == [folder], "the folder is not on the list: #{pending_folders(root)}")
+  expect(sweep(root) == [folder] && Dir.exists?(folder), "a sweep deleted a folder in use")
+  Dir.cd(back)
+  expect(sweep(root).empty? && !Dir.exists?(folder), "a sweep did not delete the folder once nothing used it")
+  expect(pending_folders(root).empty? && !File.exists?(File.join(root, LIST_NAME)), "the list is not gone when empty")
+  puts "a folder that cannot be deleted is listed and a later sweep deletes it"
+end
+
+def foreign(root : String) : Nil
+  outside = File.join(root, "keep-me")
+  Dir.mkdir_p(File.join(outside, "inner"))
+  File.write(File.join(outside, "file.txt"), "mine")
+  other = File.join(root, "other")
+  Dir.mkdir_p(other)
+  nested = File.join([root, "other", "#{FOLDER_PREFIX}1"])
+  Dir.mkdir_p(nested)
+  File.write(File.join(root, LIST_NAME), "#{outside}\n#{File.join(root, "..")}\n#{nested}\n\n#{FOLDER_PREFIX}1\n#{root}\n")
+  expect(!own_folder?(root, outside) && !own_folder?(root, nested) && !own_folder?(root, root) && !own_folder?(root, File.join(root, "..")), "own_folder? takes a stranger")
+  expect(!own_folder?(root, File.join(root, FOLDER_PREFIX)) && !own_folder?(root, ""), "own_folder? takes a bare prefix")
+  expect(sweep(root).empty?, "a sweep over strangers left something")
+  expect(File.exists?(File.join(outside, "file.txt")) && Dir.exists?(nested) && Dir.exists?(root), "a sweep touched what is not goodnet's agent folder")
+  kept = pending_folders(root)
+  expect(kept.size == 4 && kept.includes?(outside) && kept.includes?(nested) && kept.includes?(root), "the strangers that exist left the list: #{kept}")
+  # Capitals, the kind of slash and a trailing slash do not matter.
+  mine = File.join(root, "#{FOLDER_PREFIX}Case")
+  expect(own_folder?(root.upcase, mine.split('\\').join("/")) && own_folder?(root, mine + "\\") && own_folder?(root, mine.upcase), "own_folder? is picky about the spelling of its own folder")
+  File.delete(File.join(root, LIST_NAME))
+  puts "a sweep deletes only goodnet's own agent folders directly under the root"
+end
+
+def tree(root : String) : Nil
+  top = File.join(root, "#{FOLDER_PREFIX}tree")
+  Dir.mkdir_p(File.join([top, "a", "b"]))
+  File.write(File.join([top, "a", "b", "f.txt"]), "x")
+  File.write(File.join(top, "g.txt"), "y")
+  elsewhere = File.join(root, "target")
+  Dir.mkdir_p(elsewhere)
+  File.write(File.join(elsewhere, "precious.txt"), "z")
+  expect(remove_tree(top) && !Dir.exists?(top), "the tree stayed")
+  expect(File.exists?(File.join(elsewhere, "precious.txt")), "a neighbour was touched")
+  expect(remove_tree(top), "a path that is not there is not gone")
+  puts "a tree is removed whole"
+end
+
+# A folder of the size of a browser profile: many small files in many folders.
+def profile(top : String, dirs : Int32 = 60, files : Int32 = 25) : Nil
+  dirs.times do |i|
+    d = File.join([top, "Default", "Cache", "d#{i}"])
+    Dir.mkdir_p(d)
+    files.times { |j| File.write(File.join(d, "f#{j}"), "x" * 200) }
+  end
+end
+
+def ms_since(t : Time::Span) : Float64
+  (Time.monotonic - t).total_milliseconds
+end
+
+# Runs what the environment asked to be run later, until the end is told.
+def drain(waits : Array(Tuple(Int32, Proc(Nil))), ended : Array(Bool)) : Nil
+  start = Time.monotonic
+  while ended.empty?
+    expect(ms_since(start) < 30000, "the end did not finish in 30 s")
+    if waits.empty?
+      sleep(5)
+    else
+      w = waits.shift
+      sleep(5)
+      w[1].call
+    end
+  end
+end
+
+# A made folder is listed and locked at once; a sweep leaves the folder a live session
+# holds, and deletes the one a crash left (Windows lets the lock go with the process, the
+# list entry stays); a clean end takes the folder off the list.
+def crashes(root : String) : Nil
+  waits = [] of Tuple(Int32, Proc(Nil))
+  e = standin(root, waits)
+  got = [] of WebEnv?
+  e.ensure { |x| got << x; nil }
+  live = e.folder
+  env = got[0]
+  fail("no environment") unless env
+  expect(pending_folders(root) == [live], "a made folder is not on the list at once: #{pending_folders(root)}")
+  expect(File.exists?(File.join(live, LOCK_NAME)) && held?(live), "the lock file is not held while the session lives")
+  # Another session whose process is alive, then dead.
+  dead = File.join(root, "#{FOLDER_PREFIX}crashed")
+  profile(dead, 3, 3)
+  remember_folder(root, dead)
+  h = lock_file(File.join(dead, LOCK_NAME))
+  expect(h != 0_u64, "the lock file could not be made")
+  left = sweep(root)
+  expect(left.size == 2 && left.includes?(live) && left.includes?(dead) && Dir.exists?(dead) && Dir.exists?(live), "a sweep took a folder that is held: #{left}")
+  expect(pending_folders(root).size == 2, "a held folder left the list")
+  unlock_file(h)
+  left = sweep(root)
+  expect(left == [live] && !Dir.exists?(dead) && Dir.exists?(live) && pending_folders(root) == [live], "the crashed folder was not deleted, or the live one was: #{left}")
+  # A crash before the lock file was made, deleted by the background sweep.
+  early = File.join(root, "#{FOLDER_PREFIX}early")
+  profile(early, 10, 10)
+  remember_folder(root, early)
+  expect(sweep(root, true) == [live], "a background sweep took a folder that is held")
+  start = Time.monotonic
+  while Dir.exists?(early)
+    expect(ms_since(start) < 30000, "the background sweep did not delete the folder")
+    sleep(5)
+  end
+  expect(Dir.exists?(live) && sweep(root) == [live] && pending_folders(root) == [live], "a later sweep did not drop what the thread deleted")
+  # The clean end.
+  ended = [] of Bool
+  e.end { |d| ended << d; nil }
+  e.exited(env, false)
+  expect(ended == [true] && !Dir.exists?(live) && pending_folders(root).empty?, "a clean end left the folder or its note: #{ended} #{pending_folders(root)}")
+  puts "a made folder is listed and locked at once; a sweep keeps the one a live session holds, deletes a crashed one; a clean end clears the note"
+end
+
+# The end with its thread: the folder goes, off the window's thread, and the window's
+# share of the time is the start of the thread. A tree with a read-only file, and a path
+# the thread cannot take, are handled.
+def background(root : String) : Nil
+  waits = [] of Tuple(Int32, Proc(Nil))
+  e = standin(root, waits, true)
+  got = [] of WebEnv?
+  e.ensure { |x| got << x; nil }
+  folder = e.folder
+  env = got[0]
+  fail("no environment") unless env
+  profile(folder)
+  File.chmod(File.join([folder, "Default", "Cache", "d0", "f0"]), 0o444)
+  ended = [] of Bool
+  e.end { |d| ended << d; nil }
+  t = Time.monotonic
+  e.exited(env, false)
+  after = ms_since(t)
+  drain(waits, ended)
+  total = ms_since(t)
+  expect(ended == [true] && !Dir.exists?(folder) && pending_folders(root).empty?, "the thread did not delete the folder: #{ended}")
+  other = File.join(root, "#{FOLDER_PREFIX}sync")
+  profile(other)
+  t = Time.monotonic
+  expect(remove_tree(other), "remove_tree")
+  before = ms_since(t)
+  puts "the end on the window's thread: #{before.round(1)} ms deleting in place (before), #{after.round(1)} ms starting the thread (after); the thread took #{total.round(1)} ms"
+  expect(after < before || before < 5.0, "starting the thread cost as much as deleting: #{after} against #{before}")
+  expect(Reaper.start("C:\\" + "x" * 1200).nil?, "a path that is too long was taken")
+  puts "the folder is deleted by a thread of its own, a read-only file included"
+end
+
+def main : Int32
+  root = File.join(Dir.tempdir, "goodnet-envtest-#{Random.rand(1_000_000_000)}")
+  Dir.mkdir_p(root)
+  lazy(root)
+  crashes(root)
+  background(root)
+  lifecycle(root)
+  resting(root)
+  leftovers(root)
+  foreign(root)
+  tree(root)
+  d = agent_downloads_dir
+  known = downloads_folder
+  expect(!known.nil? && d == File.join(known, "goodnet agent"), "the downloads folder is #{d}, Windows says #{known.inspect}")
+  remove_tree(root)
+  puts "environment ok"
+  0
+end
+
+exit main

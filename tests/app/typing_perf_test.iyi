@@ -1,0 +1,168 @@
+# What typing costs the window with a store of 100,000 addresses and 5,000 bookmarks: 20 keys
+# 20 ms apart are typed into the box of a real window (kilim's own events, nothing sent to the
+# system). For each key the time on the UI thread from the key to the popup drawn, and then the
+# longest frame while the store's answer is drawn, are printed; the 16 ms budget is reported as met
+# or not and only 10 times it is asserted. No list may be drawn for older text: every history,
+# bookmark and tab row drawn must match the text the box held when it was drawn. The time from
+# the last key to the final rows is printed too (50 ms budget, 500 ms asserted). Prints
+# `typing perf ok` and exits 0, or the reason and 1.
+
+module tests/app/typing_perf_test
+
+import github.com/tuntii/kilim/kilim/clock::{Clock}
+import github.com/tuntii/kilim/kilim/event::*
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import github.com/tuntii/kilim/kilim/win_window::{WinApp}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/frame/suggest_popup::{SuggestPopup}
+import src/suggest/ranker::{Row, RowKind, group_of}
+import tests/support/private_rig::{Rig}
+import tests/support/record_rig::{HOST, Folders, make_app}
+import tests/support/store_rig::{NOW}
+import tests/support/store_seams::{test_fill}
+
+BUDGET_MS = 16.0
+FINAL_BUDGET_MS = 50.0
+TEXT = "katomiranelosuvipade"
+GAP_MS = 20.0
+
+def expect(ok : Bool, what : String) : Nil
+  Rig.expect(ok, what)
+end
+
+def now : Float64
+  Clock.now_ms
+end
+
+# Rows of kinds that come from what was typed match it; the others (search, go to) need not.
+def stale(rows : Array(Row), text : String) : String?
+  rows.each do |r|
+    next unless r.kind == RowKind::History || r.kind == RowKind::Bookmark || r.kind == RowKind::SwitchTab
+    return r.url if group_of(text, r.url, r.title).nil?
+  end
+  nil
+end
+
+def main : Int32
+  Rig.name = "typing_perf"
+  f = Folders.new("suggest-perf")
+  f.page("start.html", "<!doctype html><title>start</title>")
+  expect(test_fill(f.store, 7_u32, 100000, 300000, 0, NOW) == 0, "the seeded log was not made")
+  app = make_app(f)
+  bw = app.open(HOST + "start.html")
+  t = bw.active_tab
+  Rig.pump(bw, "the first page") { !t.page.nil? && !t.loading && t.last_nav_ok == true && app.store.open? }
+  expect(app.store.stats.urls >= 100000, "the store has #{app.store.stats.urls} addresses")
+
+  # 5,000 bookmarks, named from the same syllables as the store's words.
+  syl = ["ka", "to", "mi", "ra", "ne", "lo", "su", "vi", "pa", "de", "ho", "zu", "fe", "ti", "mo", "ga"]
+  5000.times do |i|
+    a = syl[i % 16]
+    b = syl[(i // 16) % 16]
+    c = syl[(i // 256) % 16]
+    n = app.bookmarks.add("https://#{a}#{b}#{c}#{i}.test/#{b}#{c}/page", "#{a}#{b} #{c}#{a} notes #{i}")
+    expect(!n.nil?, "bookmark #{i} was not added")
+  end
+  # The bookmarks file is written a second after the last change; that is not typing.
+  Rig.settle(bw, 2500)
+
+  # One key before the run, so the folded bookmarks and the first popup are not part of it.
+  bw.window.ui.focus(bw.address_box)
+  bw.address_box.select_all
+  bw.window.inject TextInput.new("z")
+  Rig.settle(bw, 400)
+  bw.window.inject KeyDown.new(Key::Escape, Mods.new)
+  bw.address_box.text = ""
+  bw.window.ui.focus(bw.address_box)
+  if p = bw.suggest_popup
+    p.close
+  end
+  Rig.settle(bw, 200)
+
+  HeldKeys.fake = [] of Int32
+  ui = [] of Float64
+  frames = [] of Float64
+  stale_seen = [] of String
+  popup : SuggestPopup? = nil
+  last_sets = 0
+  last_key = 0.0
+  final_at = 0.0
+  final_rows : Array(Row)? = nil
+  text = ""
+  bw.window.ui.focus(bw.address_box)
+  chars = [] of Char
+  TEXT.each_char { |ch| chars << ch }
+  chars.each_with_index do |ch, i|
+    text += ch.to_s
+    started = now
+    last_key = started
+    bw.window.inject TextInput.new(ch.to_s)
+    WinApp.step
+    ui << now - started
+    pop = bw.suggest_popup
+    expect(!pop.nil?, "no popup after #{text.inspect}")
+    popup = pop
+    last_sets = pop.sets if pop
+    if pop
+      expect(bw.address_text == text, "the box holds #{bw.address_text.inspect}, want #{text.inspect}")
+      if s = stale(pop.rows, text)
+        stale_seen << "#{text}: #{s}"
+      end
+    end
+    longest = 0.0
+    sync_sets = pop ? pop.sets : -1
+    while now - started < GAP_MS
+      s0 = now
+      WinApp.step
+      took = now - s0
+      longest = took if took > longest
+      if pop
+        if pop.drawn_for != text
+          stale_seen << "#{text}: drawn for #{pop.drawn_for}"
+        end
+        if bad = stale(pop.rows, text)
+          stale_seen << "#{text}: #{bad}"
+        end
+        if i == TEXT.size - 1 && final_rows.nil? && pop.sets > sync_sets
+          final_rows = pop.rows
+          final_at = now
+        end
+      end
+      sleep(1)
+    end
+    frames << longest
+  end
+  # The final text's own answer, if it had not arrived inside the gap.
+  deadline = now + 1000.0
+  while final_rows.nil? && now < deadline
+    WinApp.step
+    pop = bw.suggest_popup
+    if pop && pop.sets > last_sets
+      final_rows = pop.rows
+      final_at = now
+    end
+    sleep(1)
+  end
+  expect(stale_seen.empty?, "a list for other text was drawn: #{stale_seen.first(3)}")
+  to_final = final_rows.nil? ? 0.0 : final_at - last_key
+
+  worst = ui.max
+  worst_frame = frames.max
+  puts "per key, the key to the popup drawn (ms): #{ui.map { |m| m.round(1) }}"
+  puts "per key, the longest frame while the answer is drawn (ms): #{frames.map { |m| m.round(1) }}"
+  puts "UI part: worst #{worst.round(1)} ms, median #{ui.sorted[ui.size // 2].round(1)} ms; answer frame worst #{worst_frame.round(1)} ms; the budget is #{BUDGET_MS} ms: #{worst <= BUDGET_MS && worst_frame <= BUDGET_MS ? "met" : "NOT met"}"
+  puts "the last key to the final rows: #{to_final.round(1)} ms (budget #{FINAL_BUDGET_MS} ms)"
+  expect(worst < BUDGET_MS * 10.0, "a key took #{worst} ms on the UI thread")
+  expect(worst_frame < BUDGET_MS * 10.0, "a frame took #{worst_frame} ms")
+  expect(to_final < FINAL_BUDGET_MS * 10.0, "the final rows took #{to_final} ms")
+
+  app.live.dup.each { |w| w.tabs.tabs.dup.each { |x| w.close_tab(x.id, ask: false) } }
+  bw.window.after(10000) { Rig.fail("the window did not close"); nil }
+  app.run
+  Rig.remove(f.root)
+  puts "typing perf ok"
+  0
+end
+
+exit main

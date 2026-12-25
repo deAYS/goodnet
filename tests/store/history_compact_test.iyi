@@ -1,0 +1,596 @@
+# Compaction of the history log: old visits dropped when idle and a limit is set, never when busy,
+# at the start or with no limit, once a day; a log another program reads after the swap is waited for;
+# 1,000 visits written while a compaction runs are all there after it and after a reopen; a kill during a write and during a compaction leaves a store that opens; a removal
+# whose compaction was cut short is cleaned at the next idle; a swap that fails leaves the old
+# file or the new one, never none; closing during a compaction; more than 525,000 visits go
+# down to 500,000; a removal leaves no copy of the address in any file, also when it comes
+# during a compaction; clearing a range of time; more than 20,000 new addresses; the last
+# download row of an id wins; a visit's source and the address it came from are kept; queries
+# during a compaction answer; a damaged copy (.bad) stays through a scheduled clean-up and goes
+# with a removal. Prints `history compact ok` and exits 0, or the reason and 1.
+
+module tests/store/history_compact_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/time::{Time}
+import src/store/history_store::{HistoryStore, HistoryRow, OpenResult, QueryMode, Transition, StoreStats}
+import src/store/history_store::{VisitSource}
+import tests/support/store_seams::{test_clock, test_stall, test_abandon, test_ahead, test_replace_fail, test_scan, test_scanned?}
+import tests/support/session_rig::{temp_folder, remove_folder}
+import tests/support/store_rig::{NOW, DAY, expect, wait, settle, open_in, ask, urls_of, read_bytes, write_bytes, walk, seeded, copy_log, folder_files, contains?, acl_entries, Walked, log_record, le32, text_bytes, records, u32_at, Rec}
+
+URLS = 3000
+VISITS = 20000
+
+def open_at(dir : String, at : Int64) : HistoryStore
+  test_clock(at)
+  store = HistoryStore.new(dir)
+  store.clock = -> { at }
+  open_in(store)
+  store
+end
+
+def compacted(store : HistoryStore, n : Int32, ms : Int32 = 20000) : Bool
+  wait(ms) { store.stats.compactions >= n }
+end
+
+# The log with one more visit of each address, made yesterday: no address is old, only visits are.
+def with_fresh_visits(original : Array(UInt8)) : Array(UInt8)
+  bytes = original.dup
+  yesterday = ((NOW - DAY) // 1000_i64).to_u32
+  URLS.times do |i|
+    log_record(2_u8, le32((i + 1).to_u32) + le32(yesterday) + [0_u8, 1_u8] + le32(0_u32)).each { |x| bytes << x }
+  end
+  bytes
+end
+
+def check_scheduled(source : String) : Nil
+  original = with_fresh_visits(read_bytes(File.join(source, "history.log")))
+  w = walk(original)
+  total = VISITS + URLS
+  dir = copy_log(source, "compact-sched")
+  write_bytes(File.join(dir, "history.log"), original)
+  store = open_at(dir, NOW)
+  expect(store.stats.visits == total && store.stats.urls == URLS, "the store has #{store.stats.visits} visits and #{store.stats.urls} addresses")
+  before = ask(store, "", QueryMode::Recent).rows.map { |r| {r.url, r.visits, r.typed, r.last_visit_ms} }
+
+  # Busy: nothing, however late.
+  test_clock(NOW + 61_000_i64)
+  test_ahead(61_000_i64)
+  store.idle = false
+  settle(2500)
+  expect(store.stats.compactions == 0, "a compaction started while keys were being pressed")
+  puts "busy: no compaction"
+
+  # Idle with no limit: no visit goes for its age, though more than a fifth of them are old.
+  store.keep_days = 0
+  store.idle = true
+  settle(2500)
+  expect(store.stats.compactions == 0 && store.stats.visits == total, "with no limit #{store.stats.compactions} compactions left #{store.stats.visits} of #{total} visits")
+  puts "idle with no limit: every visit stays"
+
+  store.keep_days = 90
+  expect(compacted(store, 1), "no compaction when idle")
+  cutoff = ((NOW + 61_000_i64 - 90_i64 * DAY) // 1000_i64).to_u32
+  expected = w.visit_times.count { |t| t >= cutoff }
+  s = store.stats
+  expect(s.visits == expected && s.urls == URLS, "after the compaction: #{s.visits} visits (expected #{expected}) and #{s.urls} addresses")
+  after = ask(store, "", QueryMode::Recent).rows.map { |r| {r.url, r.visits, r.typed, r.last_visit_ms} }
+  expect(before == after, "the counters of the newest addresses changed")
+  expect(read_bytes(File.join(dir, "history.log.bak")) == original, ".bak is not the old file")
+  expect(!File.exists?(File.join(dir, "history.log.new")), "a .new file is left")
+  expect(acl_entries(File.join(dir, "history.log")) == 1 && acl_entries(File.join(dir, "history.log.bak")) == 1, "the swapped files have #{acl_entries(File.join(dir, "history.log"))} and #{acl_entries(File.join(dir, "history.log.bak"))} entries")
+  puts "90 days, idle at 61 s: #{total - expected} old visits dropped, #{URLS} addresses and their counters kept, .bak holds the old file (took #{s.compaction_us // 1000} ms)"
+
+  # The same day: nothing more, with old visits again; a day later: once more. The addresses have a
+  # new visit each, so only their old visits go.
+  20.times { |i| store.visit("https://old.test/#{i}", "Old", NOW, Transition::Link) }
+  200.times { |i| store.visit("https://old.test/#{i % 20}", "Old", NOW - 100_i64 * DAY, Transition::Link) }
+  6000.times { |i| store.visit("https://old.test/#{i % 20}", "Old", NOW - 100_i64 * DAY - i.to_i64, Transition::Link) }
+  expect(wait { store.stats.visits >= s.visits + 6220 }, "the old visits were not written")
+  test_clock(NOW + 62_000_i64)
+  store.idle = true
+  settle(2500)
+  expect(store.stats.compactions == 1, "a second compaction began on the same day")
+  test_clock(NOW + 61_000_i64 + 25_i64 * 3_600_000_i64)
+  store.idle = true
+  expect(compacted(store, 2), "no compaction a day later")
+  puts "once a day: the second trigger waited"
+  store.close
+  test_ahead(0_i64)
+
+  again = open_at(dir, NOW + 200_000_i64)
+  expect(again.stats.urls == URLS + 20 && again.open?, "reopened with #{again.stats.urls} addresses")
+  again.close
+  remove_folder(dir)
+end
+
+def check_not_at_start(source : String) : Nil
+  dir = copy_log(source, "compact-start")
+  store = open_at(dir, NOW)
+  store.keep_days = 90
+  store.idle = true
+  settle(2500)
+  expect(store.stats.compactions == 0, "a compaction began in the first 60 seconds")
+  puts "the first 60 seconds: none"
+  store.close
+  remove_folder(dir)
+end
+
+def check_carry_over(source : String) : Nil
+  dir = copy_log(source, "compact-carry")
+  store = open_at(dir, NOW)
+  test_stall(300)
+  done = [] of Bool
+  store.compact(0_i64, 0_i64, 0_i64, false, false, false, 0) { |ok| done << ok; nil }
+  1000.times { |i| store.visit("https://during.test/n#{i}", "During #{i}", NOW + i.to_i64 * 1000_i64, Transition::Link) }
+
+  # Queries while the compaction waits.
+  times = [] of Float64
+  while done.empty?
+    t0 = Time.monotonic
+    a = ask(store, "dur")
+    times << (Time.monotonic - t0).total_milliseconds
+    expect(a.calls == 1, "a query during the compaction did not answer")
+    settle(5)
+  end
+  test_stall(0)
+  expect(done[0], "the compaction failed")
+  sorted = times.sorted
+  p95 = sorted[(sorted.size * 95) // 100]
+  puts "queries during a compaction: #{times.size} asked, p95 #{p95.round(2)} ms"
+  expect(p95 < 50.0, "a query during the compaction took #{p95} ms at p95")
+
+  expect(wait { store.stats.visits == VISITS + 1000 && store.stats.urls == URLS + 1000 }, "after the compaction: #{store.stats.visits} visits, #{store.stats.urls} addresses")
+  a = ask(store, "https://during.test/n999")
+  expect(urls_of(a).includes?("https://during.test/n999"), "the last visit made during the compaction is not found")
+  store.close
+  again = open_at(dir, NOW)
+  expect(again.stats.visits == VISITS + 1000 && again.stats.urls == URLS + 1000, "after a reopen: #{again.stats.visits} visits, #{again.stats.urls} addresses")
+  expect(!ask(again, "https://during.test/n0").rows.empty?, "the first visit made during the compaction is gone after a reopen")
+  puts "1000 visits written during a compaction: all there after it and after a reopen"
+  again.close
+  remove_folder(dir)
+end
+
+def check_kill(source : String) : Nil
+  [1, 2, 3].each do |stage|
+    dir = copy_log(source, "compact-kill#{stage}")
+    store = open_at(dir, NOW)
+    50.times { |i| store.visit("https://before.test/#{i}", "Before", NOW + i.to_i64 * 1000_i64, Transition::Link) }
+    expect(wait { store.stats.visits == VISITS + 50 }, "the first 50 visits were not written")
+    path = File.join(dir, "history.log")
+    if stage == 1
+      test_abandon(1)
+      store.visit("https://half.test/", "Half a record", NOW, Transition::Link)
+      settle(300)
+    else
+      test_abandon(stage)
+      store.compact(0_i64, 0_i64, 0_i64, false, false, false, 0) { |_ok| nil }
+      settle(1000)
+    end
+    expect(test_abandon(0) == 0, "stage #{stage} did not happen")
+    if stage == 2
+      expect(File.exists?(path + ".new") && !File.exists?(path + ".bak"), "stage 2 did not leave its new file beside the old one: #{Dir.children(dir)}")
+    elsif stage == 3
+      expect(!File.exists?(path + ".new") && !File.exists?(path + ".bak"), "stage 3 did not swap without a backup: #{Dir.children(dir)}")
+    end
+    store.close
+    again = open_at(dir, NOW)
+    r = again.result
+    s = again.stats
+    expect(s.visits == VISITS + 50 && s.urls == URLS + 50, "stage #{stage}: after the kill #{s.visits} visits and #{s.urls} addresses, opened as #{r}")
+    expect(r == (stage == 1 ? OpenResult::TornTail : OpenResult::Ok), "stage #{stage}: opened as #{r}")
+    expect(!File.exists?(path + ".new"), "stage #{stage}: a .new file is left")
+    again.close
+    puts "killed at stage #{stage}: the store opens with every visit written before"
+    remove_folder(dir)
+  end
+end
+
+# A removal whose compaction was cut short is cleaned at the next idle of the next run.
+def check_removal_retried : Nil
+  dir = temp_folder("compact-retry")
+  store = open_at(dir, NOW)
+  store.visit("https://gone-marker.test/x", "GoneMarkerTitle", NOW - 5000_i64, Transition::Link)
+  store.visit("https://stay.test/", "Stay", NOW - 4000_i64, Transition::Link)
+  expect(wait { store.stats.visits == 2 }, "the visits were not written")
+  first = [] of Bool
+  store.compact(0_i64, 0_i64, 0_i64, false, false, false, 0) { |ok| first << ok; nil }
+  expect(wait { !first.empty? } && first[0], "the first compaction failed")
+  test_abandon(2)
+  store.remove("https://gone-marker.test/x") { |_ok| nil }
+  settle(1000)
+  expect(test_abandon(0) == 0, "the removal's compaction was not cut short")
+  store.close
+  path = File.join(dir, "history.log")
+  expect(contains?(read_bytes(path + ".bak"), "gone-marker"), "the backup did not hold the address before the retry")
+  again = open_at(dir, NOW)
+  expect(ask(again, "gone").rows.empty?, "the removed address came back")
+  expect(again.stats.compactions == 0, "a compaction ran before the first idle")
+  again.idle = true
+  expect(compacted(again, 1), "no clean-up compaction at the first idle")
+  again.close
+  folder_files(dir).each do |name, bytes|
+    expect(!contains?(bytes, "gone-marker") && !contains?(bytes, "GoneMarkerTitle"), "#{name} still holds the removed address")
+  end
+  expect(!File.exists?(path + ".bak") && !File.exists?(path + ".bad"), "a backup is left: #{Dir.children(dir)}")
+  puts "a removal cut short by a kill is cleaned at the next idle: no file holds it"
+  remove_folder(dir)
+end
+
+# A damaged copy (.bad) stays through the scheduled clean-up and goes with a removal the user asked for.
+def check_bad_copy : Nil
+  dir = temp_folder("compact-bad")
+  store = open_at(dir, NOW)
+  store.visit("https://gone-bad.test/x", "GoneBad", NOW - 5000_i64, Transition::Link)
+  store.visit("https://stay-bad.test/", "StayBad", NOW - 4000_i64, Transition::Link)
+  expect(wait { store.stats.visits == 2 }, "the visits were not written")
+  first = [] of Bool
+  store.compact(0_i64, 0_i64, 0_i64, false, false, false, 0) { |ok| first << ok; nil }
+  expect(wait { !first.empty? } && first[0], "the first compaction failed")
+  test_abandon(2)
+  store.remove("https://gone-bad.test/x") { |_ok| nil }
+  settle(1000)
+  expect(test_abandon(0) == 0, "the removal's compaction was not cut short")
+  store.close
+  path = File.join(dir, "history.log")
+  write_bytes(path + ".bad", read_bytes(path))
+  again = open_at(dir, NOW)
+  again.idle = true
+  expect(compacted(again, 1), "no clean-up compaction at the first idle")
+  expect(File.exists?(path + ".bad"), "the scheduled clean-up removed the damaged copy")
+  removed = [] of Bool
+  again.remove("https://stay-bad.test/") { |ok| removed << ok; nil }
+  expect(wait { !removed.empty? } && removed[0], "the removal failed")
+  expect(!File.exists?(path + ".bad"), "the removal the user asked for left the damaged copy")
+  again.close
+  remove_folder(dir)
+  puts "a damaged copy stays through a scheduled clean-up and goes with a removal"
+end
+
+# ReplaceFileW failing: after moving the old file to .bak, or with nothing moved.
+def check_swap_fails(source : String) : Nil
+  [{1177, "the new file could not take the name"}, {5, "access denied"}].each do |c|
+    code, what = c
+    dir = copy_log(source, "compact-swap#{code}")
+    path = File.join(dir, "history.log")
+    store = open_at(dir, NOW)
+    store.visit("https://before-swap.test/", "Before", NOW, Transition::Link)
+    expect(wait { store.stats.visits == VISITS + 1 }, "#{what}: the visit was not written")
+    test_replace_fail(code)
+    done = [] of Bool
+    store.compact(0_i64, 0_i64, 0_i64, false, false, false, 0) { |ok| done << ok; nil }
+    expect(wait { !done.empty? }, "#{what}: the compaction did not end")
+    expect(done[0] == (code == 1177), "#{what}: the compaction said #{done[0]}")
+    expect(File.exists?(path) && !File.exists?(path + ".new"), "#{what}: the folder holds #{Dir.children(dir)}")
+    expect(code != 1177 || File.exists?(path + ".bak"), "#{what}: the old file is not the backup")
+    store.visit("https://after-swap.test/", "After", NOW, Transition::Link)
+    expect(wait { store.stats.visits == VISITS + 2 }, "#{what}: the visit after the swap was not written")
+    store.close
+    again = open_at(dir, NOW)
+    expect(again.result == OpenResult::Ok && again.stats.visits == VISITS + 2 && again.stats.urls == URLS + 2, "#{what}: reopened as #{again.result} with #{again.stats.visits} visits")
+    expect(!ask(again, "after-swap").rows.empty?, "#{what}: the visit after the swap is lost")
+    again.close
+    puts "a swap that fails (#{what}): the store goes on with a whole file"
+    remove_folder(dir)
+  end
+  test_replace_fail(0)
+end
+
+# Another program reads the log right after the swap, as a virus scanner does: let go
+# after a moment, the store waits for it and goes on; held on, the store says that it stops
+# writing, and what was written is whole.
+def check_scanned : Nil
+  dir = temp_folder("compact-scanned")
+  store = open_at(dir, NOW)
+  notes = [] of Int32
+  store.on_note { |n| notes << n; nil }
+  store.visit("https://before-scan.test/", "Before", NOW, Transition::Link)
+  expect(wait { store.stats.visits == 1 }, "the first visit was not written")
+
+  done = compact_scanned(store)
+  settle(50)
+  expect(done.empty? && notes.empty?, "the store did not wait for the file: the compaction said #{done}, the notes are #{notes}")
+  test_scan(false)
+  expect(wait { !done.empty? } && done[0], "a file held for a moment after the swap stopped the store")
+  store.visit("https://after-scan.test/", "After", NOW, Transition::Link)
+  expect(wait { store.stats.visits == 2 }, "the visit after the scan was not taken")
+
+  done = compact_scanned(store)
+  expect(wait { !done.empty? && !notes.empty? }, "a file held on gave no answer or no note")
+  expect(!done[0] && notes == [2], "a file held on: the compaction said #{done[0]}, the notes are #{notes}")
+  expect(ask(store, "after-scan").rows.size == 1, "the store does not answer once it stopped writing")
+  test_scan(false)
+  store.close
+  again = open_at(dir, NOW)
+  expect(again.result == OpenResult::Ok && again.stats.visits == 2 && again.stats.urls == 2, "reopened as #{again.result} with #{again.stats.visits} visits")
+  again.close
+  puts "a log another program reads after the swap: waited for, or told; nothing written is lost"
+  remove_folder(dir)
+end
+
+# Starts a compaction and waits until the log it swapped in is held as a scanner would.
+def compact_scanned(store : HistoryStore) : Array(Bool)
+  done = [] of Bool
+  test_scan(true)
+  store.compact(0_i64, 0_i64, 0_i64, false, false, false, 0) { |ok| done << ok; nil }
+  expect(wait { test_scanned? }, "the log was not swapped and held")
+  done
+end
+
+def check_close_during(source : String) : Nil
+  dir = copy_log(source, "compact-close")
+  path = File.join(dir, "history.log")
+  store = open_at(dir, NOW)
+  test_stall(300)
+  store.compact(0_i64, 0_i64, 0_i64, false, false, false, 0) { |_ok| nil }
+  store.visit("https://closing.test/", "Closing", NOW, Transition::Link)
+  settle(100)
+  store.close
+  test_stall(0)
+  expect(!File.exists?(path + ".new") && !File.exists?(path + ".bak"), "closing left #{Dir.children(dir)}")
+  again = open_at(dir, NOW)
+  expect(again.result == OpenResult::Ok && again.stats.visits == VISITS + 1, "after a close during a compaction: #{again.result}, #{again.stats.visits} visits")
+  again.close
+  puts "closing during a compaction: it is let go, nothing lost"
+
+  # A removal's compaction is finished by the close.
+  again = open_at(dir, NOW)
+  test_stall(300)
+  again.remove("https://closing.test/") { |_ok| nil }
+  settle(100)
+  again.close
+  test_stall(0)
+  folder_files(dir).each do |name, bytes|
+    expect(!contains?(bytes, "closing.test"), "#{name} still holds the address removed before the close")
+  end
+  last = open_at(dir, NOW)
+  expect(last.result == OpenResult::Ok && last.stats.urls == URLS, "after the close: #{last.result}, #{last.stats.urls} addresses")
+  last.close
+  puts "closing during a removal's compaction: it finishes, the address is in no file"
+  remove_folder(dir)
+end
+
+def check_removal_during(source : String) : Nil
+  dir = copy_log(source, "compact-remove-during")
+  store = open_at(dir, NOW)
+  store.visit("https://during-marker.test/", "DuringMarkerTitle", NOW - 1000_i64, Transition::Link)
+  expect(wait { store.stats.visits == VISITS + 1 }, "the visit was not written")
+  test_stall(300)
+  first = [] of Bool
+  store.compact(0_i64, 0_i64, 0_i64, false, false, false, 0) { |ok| first << ok; nil }
+  settle(50)
+  removed = [] of Bool
+  store.remove("https://during-marker.test/") { |ok| removed << ok; nil }
+  expect(wait { !first.empty? && !removed.empty? }, "the compaction and the removal did not end")
+  test_stall(0)
+  expect(first[0] && removed[0], "the compaction said #{first[0]}, the removal #{removed[0]}")
+  expect(ask(store, "during-marker").rows.empty? && store.stats.urls == URLS, "the removed address is still found")
+  store.close
+  folder_files(dir).each do |name, bytes|
+    expect(!contains?(bytes, "during-marker") && !contains?(bytes, "DuringMarkerTitle"), "#{name} still holds the address removed during a compaction")
+  end
+  again = open_at(dir, NOW)
+  expect(again.stats.urls == URLS && again.stats.visits == VISITS && ask(again, "during-marker").rows.empty?, "after a reopen: #{again.stats.urls} addresses, #{again.stats.visits} visits")
+  again.close
+  puts "a removal during a compaction: gone from memory and from every file"
+  remove_folder(dir)
+end
+
+def check_many_new : Nil
+  dir = temp_folder("compact-many")
+  store = open_at(dir, NOW)
+  n = 20_500
+  n.times { |i| store.visit("https://many#{i % 97}.test/page#{i}", "Many word#{i} title", NOW - 1000_i64, Transition::Link) }
+  expect(wait(60000) { store.stats.urls == n }, "#{store.stats.urls} of #{n} addresses written")
+  expect(wait(30000) { store.stats.index_builds >= 1 }, "the index was not rebuilt after #{n} new addresses")
+  # Visits go on while it builds, and after.
+  store.visit("https://late.test/", "Latecomer", NOW, Transition::Link)
+  expect(wait { store.stats.urls == n + 1 }, "a visit after the rebuild was not written")
+  ["word0", "word10249", "word20499", "latecomer"].each do |w|
+    rows = ask(store, w).rows
+    expect(!rows.empty? && rows[0].match_group == 3, "#{w} was not found as a word: #{rows.map { |r| {r.url, r.match_group} }}")
+  end
+  expect(ask(store, "many5.test").rows.size == 8, "the host prefix of the new addresses does not find them")
+  store.close
+  again = open_at(dir, NOW)
+  expect(again.stats.urls == n + 1 && !ask(again, "word20499").rows.empty?, "after a reopen: #{again.stats.urls} addresses")
+  again.close
+  puts "#{n} new addresses: the index is rebuilt off the worker and finds old and new"
+  remove_folder(dir)
+end
+
+def downloads_of(bytes : Array(UInt8)) : Hash(UInt32, Array(Array(UInt8)))
+  found = {} of UInt32 => Array(Array(UInt8))
+  records(bytes).each do |r|
+    next unless r.type == 4_u8
+    id = u32_at(r.payload, 0)
+    found[id] = [] of Array(UInt8) unless found.has_key?(id)
+    found[id] << r.payload[4, r.payload.size - 4]
+  end
+  found
+end
+
+def check_downloads(source : String) : Nil
+  dir = copy_log(source, "compact-downloads")
+  path = File.join(dir, "history.log")
+  latest3 = text_bytes("row three, the last")
+  latest7 = text_bytes("row seven, the last")
+  bytes = read_bytes(path)
+  bytes = bytes + log_record(4_u8, le32(3_u32) + text_bytes("row three, between"))
+  bytes = bytes + log_record(4_u8, le32(3_u32) + latest3)
+  bytes = bytes + log_record(4_u8, le32(7_u32) + latest7)
+  write_bytes(path, bytes)
+  store = open_at(dir, NOW)
+  expect(store.stats.downloads == 50, "the store has #{store.stats.downloads} downloads")
+  done = [] of Bool
+  store.compact(0_i64, 0_i64, 0_i64, false, false, false, 0) { |ok| done << ok; nil }
+  expect(wait { !done.empty? } && done[0], "the compaction failed")
+  store.close
+  rows = downloads_of(read_bytes(path))
+  expect(rows.size == 50 && rows.values.all? { |list| list.size == 1 }, "the new file has #{rows.size} download ids, some more than once")
+  expect(rows[3_u32][0] == latest3 && rows[7_u32][0] == latest7, "a download's row is not its last one")
+  again = open_at(dir, NOW)
+  expect(again.stats.downloads == 50, "after a reopen: #{again.stats.downloads} downloads")
+  again.close
+  puts "downloads: the last row of an id wins, and only it is written by a compaction"
+  remove_folder(dir)
+end
+
+# The (source, from id) of each visit record of a log, by address id.
+def visit_fields(bytes : Array(UInt8)) : Array(Tuple(UInt32, UInt8, UInt32))
+  records(bytes).select { |r| r.type == 2_u8 || r.type == 3_u8 }.map { |r| {u32_at(r.payload, 0), r.payload[9], u32_at(r.payload, 10)} }
+end
+
+# Dropping addresses last visited long ago: memory after the compaction is what a reopen reads.
+def check_drop_addresses : Nil
+  dir = temp_folder("compact-drop")
+  store = open_at(dir, NOW)
+  store.visit("https://stale.test/a", "Stale", NOW - 10 * DAY, Transition::Link)
+  store.visit("https://stale.test/b", "Stale too", NOW - 9 * DAY, Transition::Typed)
+  store.visit("https://fresh.test/", "Fresh", NOW - 20 * DAY, Transition::Link)
+  store.visit("https://fresh.test/", "Fresh", NOW - 1 * DAY, Transition::Typed)
+  store.visit("https://fresh.test/x", "Fresh x", NOW - 2 * DAY, Transition::Link)
+  expect(wait { store.stats.visits == 5 }, "the visits were not written")
+  done = [] of Bool
+  store.compact(NOW - 5 * DAY, 0_i64, 0_i64, true, true, false, 0) { |ok| done << ok; nil }
+  expect(wait { !done.empty? } && done[0], "the compaction failed")
+  live = ask(store, "", QueryMode::Recent).rows.map { |r| {r.url, r.visits, r.typed, r.last_visit_ms, r.host_visits} }
+  expect(live.map { |r| r[0] } == ["https://fresh.test/", "https://fresh.test/x"], "after dropping old addresses: #{live}")
+  expect(store.stats.urls == 2 && store.stats.visits == 2, "after dropping: #{store.stats.urls} addresses, #{store.stats.visits} visits")
+  expect(ask(store, "stale").rows.empty?, "a dropped address is still found")
+  store.close
+  again = open_at(dir, NOW)
+  after = ask(again, "", QueryMode::Recent).rows.map { |r| {r.url, r.visits, r.typed, r.last_visit_ms, r.host_visits} }
+  expect(live == after, "memory after the compaction was #{live}, a reopen reads #{after}")
+  again.close
+  folder_files(dir).each do |name, bytes|
+    expect(!contains?(bytes, "stale.test"), "#{name} still holds a dropped address")
+  end
+  puts "dropping old addresses: memory after it is what a reopen reads, and no file holds them"
+  remove_folder(dir)
+end
+
+def check_source_and_from : Nil
+  dir = temp_folder("compact-from")
+  path = File.join(dir, "history.log")
+  store = open_at(dir, NOW)
+  store.visit("https://first.test/", "First", NOW - 3000_i64, Transition::Typed)
+  store.visit("https://second.test/", "Second", NOW - 2000_i64, Transition::Link, VisitSource::Imported, "https://first.test/")
+  store.visit("https://third.test/", "Third", NOW - 1000_i64, Transition::Link, VisitSource::Browsed, "https://unknown.test/")
+  expect(wait { store.stats.visits == 3 }, "the visits were not written")
+  first_id = ask(store, "first").rows[0].id.to_u32
+  second_id = ask(store, "second").rows[0].id.to_u32
+  third_id = ask(store, "third").rows[0].id.to_u32
+  want = [{first_id, 1_u8, 0_u32}, {second_id, 2_u8, first_id}, {third_id, 1_u8, 0_u32}]
+  store.close
+  expect(visit_fields(read_bytes(path)) == want, "the visits were written as #{visit_fields(read_bytes(path))}, not #{want}")
+  again = open_at(dir, NOW)
+  done = [] of Bool
+  again.compact(0_i64, 0_i64, 0_i64, false, false, false, 0) { |ok| done << ok; nil }
+  expect(wait { !done.empty? } && done[0], "the compaction failed")
+  again.close
+  expect(visit_fields(read_bytes(path)) == want, "after a compaction the visits are #{visit_fields(read_bytes(path))}")
+  puts "a visit's source and the address it came from are kept, also by a compaction"
+  remove_folder(dir)
+end
+
+def check_cap : Nil
+  source = seeded("compact-cap-source", 5000, 525_001)
+  original = read_bytes(File.join(source, "history.log"))
+  times = walk(original).visit_times
+  expect(times.size == 525_001, "the seeded log has #{times.size} visits")
+  # With no limit the old visits (more than a fifth) count as any other: only the cap acts.
+  store = open_at(source, NOW)
+  store.keep_days = 0
+  expect(store.stats.visits == 525_001, "the store has #{store.stats.visits} visits")
+  test_clock(NOW + 61_000_i64)
+  test_ahead(61_000_i64)
+  store.idle = true
+  expect(compacted(store, 1, 60000), "no compaction for 525,001 visits")
+  expect(store.stats.visits == 500_000, "the cap left #{store.stats.visits} visits")
+  store.close
+  test_ahead(0_i64)
+  kept = walk(read_bytes(File.join(source, "history.log")))
+  oldest = times.sorted[25_001]
+  expect(kept.visits == 500_000 && kept.visit_times.min == oldest, "the oldest kept visit is #{kept.visit_times.min}, not #{oldest}")
+  puts "525,001 visits: 500,000 kept, the oldest 25,001 gone"
+  remove_folder(source)
+end
+
+def check_removal : Nil
+  dir = temp_folder("compact-remove")
+  store = open_at(dir, NOW)
+  store.visit("https://secret-marker.test/zzz-unique-9", "SecretMarkerTitle", NOW - 5000_i64, Transition::Link)
+  store.visit("https://keep.test/a", "Keep", NOW - 4000_i64, Transition::Link)
+  store.visit("https://keep.test/b", "Keep too", NOW - 3000_i64, Transition::Link)
+  expect(wait { store.stats.visits == 3 }, "the visits were not written")
+  first = [] of Bool
+  store.compact(0_i64, 0_i64, 0_i64, false, false, false, 0) { |ok| first << ok; nil }
+  expect(wait { !first.empty? } && first[0], "the first compaction failed")
+  path = File.join(dir, "history.log")
+  expect(File.exists?(path + ".bak") && contains?(read_bytes(path + ".bak"), "secret-marker"), ".bak does not hold the address before the removal")
+  write_bytes(path + ".bad", read_bytes(path))
+  removed = [] of Bool
+  store.remove("https://secret-marker.test/zzz-unique-9") { |ok| removed << ok; nil }
+  expect(wait { !removed.empty? } && removed[0], "the removal failed")
+  expect(ask(store, "secret").rows.empty?, "the removed address is still found")
+  expect(ask(store, "keep").rows.size == 2, "the other addresses are not all there")
+  store.close
+  folder_files(dir).each do |name, bytes|
+    expect(!contains?(bytes, "secret-marker") && !contains?(bytes, "SecretMarkerTitle"), "#{name} still holds the removed address")
+  end
+  expect(!File.exists?(path + ".bak") && !File.exists?(path + ".bad"), "a backup of the old file is left: #{Dir.children(dir)}")
+  again = open_at(dir, NOW)
+  expect(again.stats.urls == 2 && ask(again, "secret").rows.empty?, "the removed address came back after a reopen")
+  puts "removal: the address is in no file of the folder, no .bak and no .bad"
+  again.close
+  remove_folder(dir)
+end
+
+def check_clear : Nil
+  dir = temp_folder("compact-clear")
+  store = open_at(dir, NOW)
+  store.visit("https://only-old.test/", "Only old", NOW - 3 * DAY, Transition::Link)
+  store.visit("https://both.test/", "Both", NOW - 3 * DAY, Transition::Link)
+  store.visit("https://both.test/", "Both", NOW - 1 * DAY, Transition::Typed)
+  store.visit("https://recent.test/", "Recent", NOW - 1 * DAY, Transition::Link)
+  expect(wait { store.stats.visits == 4 }, "the visits were not written")
+  done = [] of Bool
+  store.compact(0_i64, NOW - 4 * DAY, NOW - 2 * DAY, false, false, true, 0) { |ok| done << ok; nil }
+  expect(wait { !done.empty? } && done[0], "the clear failed")
+  expect(ask(store, "only-old").rows.empty?, "an address with all its visits in the range is still there")
+  both = ask(store, "both").rows
+  expect(both.size == 1 && both[0].visits == 1 && both[0].typed == 1 && both[0].last_visit_ms == (NOW - 1 * DAY) // 1000 * 1000, "the address with a visit left: #{both.map { |r| {r.visits, r.typed, r.last_visit_ms} }}")
+  expect(store.stats.urls == 2 && store.stats.visits == 2, "after the clear: #{store.stats.urls} addresses, #{store.stats.visits} visits")
+  store.close
+  again = open_at(dir, NOW)
+  expect(again.stats.urls == 2 && again.stats.visits == 2, "after a reopen: #{again.stats.urls} addresses, #{again.stats.visits} visits")
+  puts "clearing a range: the address left with no visit is dropped, the other keeps its later visit"
+  again.close
+  remove_folder(dir)
+end
+
+source = seeded("compact-source", URLS, VISITS, 50)
+check_scheduled(source)
+check_not_at_start(source)
+check_carry_over(source)
+check_kill(source)
+check_swap_fails(source)
+check_close_during(source)
+check_removal_during(source)
+check_downloads(source)
+remove_folder(source)
+check_scanned
+check_removal
+check_removal_retried
+check_bad_copy
+check_clear
+check_drop_addresses
+check_source_and_from
+check_many_new
+check_cap
+test_clock(0_i64)
+puts "history compact ok"

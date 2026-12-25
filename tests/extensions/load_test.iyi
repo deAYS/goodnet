@@ -1,0 +1,195 @@
+# The start after the first paint, in a temporary profile with test-signed packages: the installed
+# extension is added to the normal profile and listed under the store's ID; turning it off removes it
+# live, and turning it on loads it again; an ID the engine reports that is not the store's turns it
+# off. The time from the first paint to the last load is printed and held to ten times the plan's
+# 3 s. An extension removed while the install bar's check of it runs is gone from the list that is told, and no other
+# check answers that bar. One the engine refuses to load is not recorded as on. Prints `load ok` and exits 0, or the reason and 1.
+
+module tests/extensions/load_test
+
+import src/app/native::{tick_ms}
+import src/app/extensions_host::{ExtensionsHost}
+import src/extensions/check_answer::{CheckAnswer, CheckResult}
+import src/extensions/index::{ExtRecord}
+import src/extensions/startup::{wrong_id_line}
+import src/extensions/store::{ExtensionStore}
+import tests/support/extension_rig::{developer_id, package_for, make_env, listing, record_of, StepQueue}
+import tests/support/fetch_seams::{reset_fetch, answer_body, fetch_urls}
+import tests/support/crx_fixture::{use_publisher, build}
+import tests/support/zip_writer::{zip_part, zip_of}
+import tests/support/session_rig::{temp_folder, remove_folder}
+import tests/support/store_rig::{expect, wait}
+
+# Ten times the plan's budget: every extension running within 3 s of the first paint.
+START_CEILING_MS = 30000
+
+# An ID no package has: the store's ID of developer key 0 never has these letters.
+NO_SUCH_ID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+# An extension removed while the install bar's check of it runs: whoever is told of the change finds it gone from the
+# list, and the line of the next extension's check does not go to that bar.
+def removed_in_check : Nil
+  dir = temp_folder("ext-load-check")
+  root = dir + "\\extensions"
+  store = ExtensionStore.new(root)
+  a = developer_id(0)
+  b = developer_id(1)
+  expect(store.install_bytes(package_for(0, "Alpha", "1.0.0"), a).is_a?(ExtRecord), "Alpha is refused")
+  expect(store.install_bytes(package_for(1, "Bravo", "2.0.0"), b).is_a?(ExtRecord), "Bravo is refused")
+  env = make_env(dir + "\\profile", true)
+  queue = StepQueue.new
+  # The checks at start and the ones here are answered by the script: nothing newer.
+  reset_fetch
+  [a, b].each { |id| answer_body(nothing_newer(id)) }
+  host = ExtensionsHost.new(env, root, ->(ms : Int32, f : Proc(Nil)) { queue.later(ms, f); nil }, -> { tick_ms })
+  host.start
+  expect(wait(60000) { queue.run_due; host.finished? && fetch_urls.size == 2 && !host.checking? }, "the start did not finish")
+  seen = [] of Array(String)
+  host.on_change { seen << host.records.map { |r| r.name }; nil }
+  reset_fetch
+  answer_body(nothing_newer(a))
+  said = [] of CheckAnswer?
+  expect(host.check_for(a, ->(got : CheckAnswer?) { said << got; nil }), "the check did not start")
+  gone = [] of Bool
+  host.remove_extension(a, ->(ok : Bool) { gone << ok; nil })
+  # The queue stands still meanwhile, so the check is looked at only once Alpha is gone.
+  expect(wait(60000) { !gone.empty? }, "the remove did not answer")
+  expect(gone == [true] && seen.last == ["Bravo"], "after the remove (#{gone}) the list told is #{seen.last}")
+  expect(wait(15000) { queue.run_due; !host.checking? }, "the check did not end")
+  answer_body(nothing_newer(b))
+  bravo = [] of CheckAnswer?
+  expect(host.check_for(b, ->(got : CheckAnswer?) { bravo << got; nil }), "Bravo's check did not start")
+  expect(wait(15000) { queue.run_due; !host.checking? }, "Bravo's check did not end")
+  expect(said == [nil] of CheckAnswer?, "the bar of the removed extension was told #{said.size} times")
+  expect(bravo.size == 1 && bravo[0].as(CheckAnswer).result == CheckResult::Current, "Bravo's check gave #{bravo.size} answers")
+  puts "removed during a check: the change tells a list without it, and no other check answers its bar"
+  env.release
+  remove_folder(dir)
+end
+
+# An extension the engine refuses to load is not recorded as on: not while it loads, and not after.
+def refused_load : Nil
+  dir = temp_folder("ext-refused")
+  root = dir + "\\extensions"
+  id = developer_id(0)
+  manifest = "{\"manifest_version\":3,\"name\":\"Broken\",\"version\":\"1.0.0\",\"key\":\"not-the-key\",\"content_scripts\":[{\"matches\":[\"no pattern\"],\"js\":[\"a.js\"]}]}"
+  expect(use_publisher(1), "the test publisher key is not accepted")
+  store = ExtensionStore.new(root)
+  made = store.install_bytes(build(zip_of([zip_part("manifest.json", manifest), zip_part("a.js", "1")]), 0, 1), id)
+  expect(made.is_a?(ExtRecord), "Broken is refused: #{made}")
+  expect(store.set_enabled(id, false), "Broken cannot be turned off")
+  env = make_env(dir + "\\profile", true)
+  queue = StepQueue.new
+  host = ExtensionsHost.new(env, root, ->(ms : Int32, f : Proc(Nil)) { queue.later(ms, f); nil }, -> { tick_ms })
+  host.start
+  expect(wait(60000) { queue.run_due; host.finished? }, "the start did not finish")
+  on = [] of Bool
+  host.set_enabled(id, true) { |ok| on << ok; nil }
+  expect(on.empty? && !record_of(root, id).as(ExtRecord).enabled, "it is recorded as on before the engine answered (#{on})")
+  expect(wait(60000) { queue.run_due; !on.empty? }, "turning Broken on did not answer")
+  expect(on == [false] && host.loaded.empty? && !record_of(root, id).as(ExtRecord).enabled, "an extension that did not load (#{on}) is recorded as on")
+  env.release
+  remove_folder(dir)
+  puts "an extension the engine refuses stays off"
+end
+
+def nothing_newer(id : String) : String
+  "<gupdate><app appid=\"#{id}\"><updatecheck status=\"noupdate\"/></app></gupdate>"
+end
+
+def main : Int32
+  dir = temp_folder("ext-load")
+  root = dir + "\\extensions"
+  store = ExtensionStore.new(root)
+  id = developer_id(0)
+  made = store.install_bytes(package_for(0, "Alpha", "1.0.0"), id)
+  expect(made.is_a?(ExtRecord), "the test package is refused: #{made}")
+
+  env = make_env(dir + "\\profile", true)
+  queue = StepQueue.new
+  host = ExtensionsHost.new(env, root, ->(ms : Int32, f : Proc(Nil)) { queue.later(ms, f); nil }, -> { tick_ms })
+  host.start
+  expect(wait(60000) { queue.run_due; host.finished? }, "the start did not finish")
+  expect(host.lines.empty?, "the start said #{host.lines}")
+  expect(host.loaded == [id], "the start loaded #{host.loaded}")
+  puts "extensions loaded #{host.elapsed_ms} ms after the first paint"
+  expect(host.elapsed_ms < START_CEILING_MS, "the start took #{host.elapsed_ms} ms")
+
+  # The engine lists it, under the store's ID and enabled.
+  listed = listing(env, queue)
+  expect(listed.size == 1 && listed[0].id == id && listed[0].enabled, "the listing is #{listed.map { |e| e.id }}")
+  puts "listed under the store's ID"
+
+  # Off removes it from the profile, and the record is disabled.
+  off = [] of Bool
+  host.set_enabled(id, false) do |ok|
+    off << ok
+    nil
+  end
+  expect(wait(60000) { queue.run_due; !off.empty? }, "turning off did not answer")
+  expect(off == [true], "turning off said #{off}")
+  expect(listing(env, queue).empty?, "the extension is still listed after it was turned off")
+  rec = record_of(root, id)
+  expect(rec.is_a?(ExtRecord) && !rec.as(ExtRecord).enabled, "the record is still enabled")
+  puts "turning off removes it live"
+
+  # On loads it again.
+  on = [] of Bool
+  host.set_enabled(id, true) do |ok|
+    on << ok
+    nil
+  end
+  expect(wait(60000) { queue.run_due; !on.empty? }, "turning on did not answer")
+  expect(on == [true], "turning on said #{on}")
+  again = listing(env, queue)
+  expect(again.size == 1 && again[0].id == id, "after turning on the listing is #{again.map { |e| e.id }}")
+  puts "turning on loads it live"
+
+  # Off while it is still being loaded: a quick on and off leaves it off, whatever the engine does last.
+  answers = [] of Bool
+  host.set_enabled(id, false) { |ok| answers << ok; nil }
+  expect(wait(60000) { queue.run_due; answers.size == 1 }, "turning off did not answer")
+  host.set_enabled(id, true) { |ok| answers << ok; nil }
+  host.set_enabled(id, false) { |ok| answers << ok; nil }
+  expect(wait(60000) { queue.run_due; answers.size == 3 }, "the quick on and off did not both answer")
+  expect(listing(env, queue).empty?, "an extension turned off while it loaded runs all the same")
+  expect(host.loaded.empty?, "an extension turned off while it loaded counts as loaded")
+  # Removed while it is still being loaded.
+  gone = [] of Bool
+  host.set_enabled(id, true) { |ok| answers << ok; nil }
+  host.remove_extension(id, ->(ok : Bool) { gone << ok; nil })
+  expect(wait(60000) { queue.run_due; answers.size == 4 && gone.size == 1 }, "the remove during a load did not answer")
+  expect(listing(env, queue).empty? && host.loaded.empty?, "an extension removed while it loaded runs all the same")
+  expect(record_of(root, id).nil?, "an extension removed while it loaded is still installed")
+  puts "off or removed while it loads: it does not run"
+  env.release
+
+  # An ID the engine reports that is not the store's: the extension is removed and disabled.
+  dir2 = temp_folder("ext-load-id")
+  root2 = dir2 + "\\extensions"
+  store2 = ExtensionStore.new(root2)
+  expect(store2.install_bytes(package_for(1, "Bravo", "2.0.0"), developer_id(1)).is_a?(ExtRecord), "Bravo is refused")
+  env2 = make_env(dir2 + "\\profile", true)
+  queue2 = StepQueue.new
+  wrong = ExtensionsHost.new(env2, root2, ->(ms : Int32, f : Proc(Nil)) { queue2.later(ms, f); nil }, -> { tick_ms })
+  wrong.test_expected_id = NO_SUCH_ID
+  wrong.start
+  expect(wait(60000) { queue2.run_due; wrong.finished? }, "the wrong-ID start did not finish")
+  expect(wrong.lines == [wrong_id_line("Bravo")], "the wrong-ID start said #{wrong.lines}")
+  expect(wrong.loaded.empty?, "a wrong-ID extension counts as loaded")
+  expect(listing(env2, queue2).empty?, "a wrong-ID extension is still listed")
+  bravo = record_of(root2, developer_id(1))
+  expect(bravo.is_a?(ExtRecord) && !bravo.as(ExtRecord).enabled, "a wrong-ID record is still enabled")
+  puts "an ID the engine does not give the store turns the extension off"
+  env2.release
+
+  removed_in_check
+  refused_load
+
+  remove_folder(dir)
+  remove_folder(dir2)
+  puts "load ok"
+  0
+end
+
+exit main

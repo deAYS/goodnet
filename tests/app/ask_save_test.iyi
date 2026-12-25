@@ -1,0 +1,144 @@
+# "Ask where to save each file", with the real engine and a local server (127.0.0.1, no other
+# network; as download_route_test). With the setting on, a download waits for the save dialog
+# before it starts: the dialog is asked with the engine's suggested name, and nothing is a row or
+# a file until it answers. A chosen path is where the file is saved, with its row and mark; a
+# cancel starts nothing (no row, no file). A download the user starts by a click asks every time.
+# An automatic one (no click) asks once for its origin in a minute: the next automatic downloads from
+# that origin wait for the answer and are saved in its folder under their own names, with no dialog.
+# One dialog is on screen at a time and five wait at most: a sixth is cancelled, with no row. The
+# hidden view of a retry never asks. The dialogs still waiting at quit are cancelled, and a late
+# answer starts nothing. The setting off again starts a download at once in the downloads folder.
+# The dialog is replaced by app.save_chooser, which keeps the name and the answer; no dialog is
+# ever shown (quiet mode).
+# Prints `ask save ok` and exits 0, or the reason and 1.
+
+module tests/app/ask_save_test
+
+import std/json::{Any}
+import std/dir::{Dir}
+import std/file::{File}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/downloads/download_list::{Download, DlState}
+import tests/support/download_seams::{read_mark}
+import tests/support/download_server::{DownloadServer, pct}
+import tests/support/page_click::{PageClick}
+import tests/support/private_rig::{Rig}
+import tests/support/record_rig::{HOST, Folders, make_app}
+
+def expect(ok : Bool, what : String) : Nil
+  Rig.expect(ok, what)
+end
+
+def attachment(name : String, size : Int32 = 20000) : String
+  "/size/#{size}?h=" + pct("attachment; filename=\"#{name}\"")
+end
+
+def finished(bw : BrowserWindow, app : GoodnetApp, count : Int32, what : String) : Download
+  Rig.pump(bw, what, 30000) { app.downloads.size >= count && app.downloads.rows.size >= count && !app.downloads.rows[count - 1].running? }
+  app.downloads.rows[count - 1]
+end
+
+def main : Int32
+  Rig.name = "ask_save"
+  f = Folders.new("asksave")
+  dl = File.join(f.root, "downloads")
+  picked = File.join(f.root, "picked")
+  Dir.mkdir_p(dl)
+  Dir.mkdir_p(picked)
+  f.page("start.html", "<!doctype html><title>start</title>")
+  app = make_app(f, "", dl)
+  bw = app.open(HOST + "start.html")
+  t = bw.active_tab
+  Rig.pump(bw, "the first page", 60000) { !t.page.nil? && !t.loading && t.last_nav_ok == true && app.store.open? && app.downloads.size == 0 }
+
+  # The dialog is replaced: each question keeps its name and its answer.
+  asked = [] of String
+  answers = [] of Proc(String?, Nil)
+  app.save_chooser = ->(_w : BrowserWindow, name : String, answer : Proc(String?, Nil)) { asked << name; answers << answer; nil }
+  srv = DownloadServer.new
+  group do |g|
+    srv.start(g)
+    app.choose_setting("ask_where_to_save", Any.new(true))
+    bw.submit(srv.url("/page.html"))
+    Rig.pump(bw, "the link page", 30000) { t.committed == srv.url("/page.html") && !t.loading }
+
+    # A click is the user's: its download waits for the dialog, with no row and no file until the answer.
+    PageClick.click(bw, t, "left", "the link")
+    Rig.pump(bw, "the save dialog for ref.bin", 30000) { asked.size == 1 }
+    expect(asked[0] == "ref.bin", "the dialog was asked with #{asked[0]}")
+    Rig.settle(bw, 400)
+    expect(app.downloads.size == 0 && !File.exists?(File.join(dl, "ref.bin")), "a download started before its answer")
+    chosen = File.join(picked, "chosen.txt")
+    answers[0].call(chosen)
+    d = finished(bw, app, 1, "the chosen download")
+    expect(d.state == DlState::Complete && d.path == chosen && d.filename == "chosen.txt", "the chosen download is #{d.state} at #{d.path}")
+    expect(File.exists?(chosen) && File.size(chosen) == 3000 && !File.exists?(File.join(dl, "ref.bin")), "the file is not at the chosen path")
+    mark = read_mark(chosen) || ""
+    expect(mark.includes?("ZoneId=3"), "the chosen file has no mark: #{mark.inspect}")
+    puts "the dialog waits, and a chosen path is where the file goes, with its row and mark"
+
+    # An automatic download (no click) is asked once for its origin. The next one from the origin
+    # waits for that answer and is saved in its folder, with no dialog of its own.
+    Rig.settle(bw, 5500)
+    bw.submit(srv.url(attachment("c.txt")))
+    Rig.pump(bw, "the save dialog for c.txt", 30000) { asked.size == 2 }
+    expect(asked[1] == "c.txt", "the automatic dialog was asked with #{asked[1]}")
+    bw.submit(srv.url(attachment("d.txt")))
+    Rig.settle(bw, 800)
+    expect(asked.size == 2, "an automatic download from the same origin was asked again")
+    answers[1].call(File.join(picked, "auto.txt"))
+    finished(bw, app, 2, "the automatic download")
+    e = finished(bw, app, 3, "the download that followed the answer")
+    expect(e.state == DlState::Complete && e.path == File.join(picked, "d.txt") && File.size(File.join(picked, "d.txt")) == 20000, "the follower is #{e.state} at #{e.path}")
+    expect(asked.size == 2, "the follower was asked")
+    puts "an automatic download asks once for its origin; the next one follows the answer's folder"
+
+    # A sixth save dialog waiting is cancelled: one is on screen, five wait, the rest start nothing.
+    6.times { PageClick.click(bw, t, "left", "the link") }
+    Rig.pump(bw, "the first of the waiting save dialogs", 30000) { asked.size == 3 }
+    Rig.settle(bw, 400)
+    expect(asked.size == 3, "more than one save dialog was on screen: #{asked.size}")
+    (2...7).each do |k|
+      Rig.pump(bw, "save dialog #{k}", 30000) { asked.size > k }
+      answers[k].call(nil)
+    end
+    Rig.settle(bw, 400)
+    expect(asked.size == 7 && app.downloads.size == 3, "the sixth dialog was asked or a cancelled one started: #{asked.size} asked, #{app.downloads.size} rows")
+    puts "one dialog at a time, five waiting, a sixth cancelled with no row"
+
+    # The hidden view of a retry never asks: the file is saved at once, in the downloads folder.
+    expect(app.retry_download(srv.url(attachment("r.txt"))), "the retry was refused")
+    Rig.pump(bw, "the retry's file", 30000) { File.exists?(File.join(dl, "r.txt")) && File.size(File.join(dl, "r.txt")) == 20000 }
+    expect(asked.size == 7, "the retry asked where to save")
+    puts "a retry saves at once, with no dialog"
+
+    # The setting off: a download starts at once, in the downloads folder, with no dialog.
+    app.choose_setting("ask_where_to_save", Any.new(false))
+    bw.submit(srv.url(attachment("f.txt")))
+    Rig.pump(bw, "the download with the setting off", 30000) { File.exists?(File.join(dl, "f.txt")) && File.size(File.join(dl, "f.txt")) == 20000 }
+    expect(asked.size == 7, "with the setting off a download was asked")
+    app.choose_setting("ask_where_to_save", Any.new(true))
+    puts "with the setting off a download starts at once, without a dialog"
+
+    # A dialog still waiting at quit is cancelled: its late answer starts nothing.
+    PageClick.click(bw, t, "left", "the link")
+    Rig.pump(bw, "the dialog before quit", 30000) { asked.size == 8 }
+    PageClick.click(bw, t, "left", "the link")
+    Rig.settle(bw, 400)
+    expect(asked.size == 8, "a second dialog was on screen")
+    srv.stop
+  end
+
+  app.quit
+  Rig.pump(bw, "the window to close", 30000) { bw.window.closed? }
+  answers[7].call(File.join(picked, "late.txt"))
+  Rig.settle(bw, 800)
+  expect(!File.exists?(File.join(picked, "late.txt")), "a dialog answered after quit started a download")
+  puts "at quit the waiting dialogs are cancelled, and a late answer starts nothing"
+  Rig.remove(f.root)
+  puts "ask save ok"
+  0
+end
+
+exit main

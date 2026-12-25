@@ -1,0 +1,229 @@
+# How much goodnet animates. Follow Windows, the default, maps Windows' animation
+# effects and Remote Desktop to a level, both read through the test's own values and
+# never this PC's: effects off gives Off, on in a Remote Desktop session Reduced, on
+# otherwise Full. Under Follow Windows a WM_SETTINGCHANGE reads them again, once for
+# all windows, and so does a session change; a chosen level wins over Windows and
+# WM_SETTINGCHANGE then changes nothing. The Animation commands (the command bar's, and
+# the Settings page's setting) set the level at once, and lowering the level ends a
+# running layout slide at once.
+# Prints `motion setting ok` and exits 0, or the reason and 1.
+
+@[Unsafe("sends window messages through the Win32 API")]
+module tests/app/motion_setting_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/process::{Process}
+import std/random::{Random}
+import github.com/tuntii/kilim/kilim/win32::*
+import github.com/tuntii/kilim/kilim/animation::{Motion, MotionLevel}
+import src/app/app::{GoodnetApp, motion_for}
+import src/app/browser_window::{BrowserWindow}
+import src/app/shortcuts::{Command}
+import src/frame/layout::{LayoutMode}
+import src/frame/palette::{ThemeChoice}
+
+WM_SETTINGCHANGE_T     = 0x001A_u32
+WM_WTSSESSION_CHANGE_T = 0x02B1_u32
+WTS_REMOTE_DISCONNECT  = 4_u64
+
+# Windows as the app sees it, set by the test; reads counts the animation effects reads.
+class System
+  property animates : Bool = true
+  property remote : Bool = false
+  property reads : Int32 = 0
+end
+
+def fail(why : String) : NoReturn
+  puts "motion setting FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def now_ms : Int64
+  LibWin.GetTickCount64.unsafe_to_i64
+end
+
+# Steps the loop until cond holds, up to 30 s.
+def pump(bw : BrowserWindow, what : String, &cond : -> Bool) : Nil
+  start = now_ms
+  until cond.call
+    fail("still waiting for #{what} after 30 s") if now_ms - start > 30000
+    bw.window.step
+    sleep(10)
+  end
+end
+
+def setting_change(bw : BrowserWindow) : Nil
+  LibWin.SendMessageW(bw.window.handle, WM_SETTINGCHANGE_T, 0_u64, 0_i64)
+end
+
+# Every top-level window hears a WM_SETTINGCHANGE.
+def broadcast(windows : Array(BrowserWindow)) : Nil
+  windows.each { |bw| setting_change(bw) }
+end
+
+def app_for(dir : String, sys : System) : GoodnetApp
+  GoodnetApp.new(dir, ThemeChoice::Light, -> { false }, -> { sys.remote }, -> { false }, -> { sys.reads += 1; sys.animates })
+end
+
+# The level a new app sets at start under Follow Windows.
+def at_start(dir : String) : Nil
+  before = Motion.level
+  expect(motion_for(false, false).off? && motion_for(false, true).off?, "effects off do not map to Off")
+  expect(motion_for(true, true).reduced?, "effects on in a remote session do not map to Reduced")
+  expect(motion_for(true, false).full?, "effects on locally do not map to Full")
+  sys = System.new
+  sys.animates = false
+  Motion.level = MotionLevel::Full
+  app_for(dir, sys)
+  expect(Motion.level.off?, "effects off: the level is #{Motion.level}, want Off")
+  sys.animates = true
+  sys.remote = true
+  app_for(dir, sys)
+  expect(Motion.level.reduced?, "remote, effects on: the level is #{Motion.level}, want Reduced")
+  sys.remote = false
+  app = app_for(dir, sys)
+  expect(Motion.level.full?, "local, effects on: the level is #{Motion.level}, want Full")
+  expect(app.motion_choice.nil?, "a new app does not follow Windows")
+  Motion.level = before
+  puts "start: effects off Off, remote Reduced, local Full"
+end
+
+# Follow Windows, read afresh, with Windows as given; each test starts from here.
+def follow(app : GoodnetApp, sys : System, animates : Bool, remote : Bool) : Nil
+  sys.animates = animates
+  sys.remote = remote
+  app.motion_choice = nil
+end
+
+# Back to Windows' defaults and the level the test found.
+def restore(app : GoodnetApp, sys : System, level : MotionLevel) : Nil
+  follow(app, sys, true, false)
+  Motion.level = level
+end
+
+# WM_SETTINGCHANGE and a session change read Windows again under Follow Windows, once
+# for every window together.
+def follows(app : GoodnetApp, sys : System, windows : Array(BrowserWindow)) : Nil
+  before = Motion.level
+  follow(app, sys, true, false)
+  expect(Motion.level.full?, "Follow Windows, effects on: the level is #{Motion.level}, want Full")
+  sys.reads = 0
+  sys.animates = false
+  broadcast(windows)
+  expect(Motion.level.off?, "WM_SETTINGCHANGE, effects off: the level is #{Motion.level}, want Off")
+  expect(sys.reads == 1, "#{windows.size} windows read the effects #{sys.reads} times for one change")
+  sys.animates = true
+  sys.remote = true
+  broadcast(windows)
+  expect(Motion.level.reduced?, "WM_SETTINGCHANGE in a remote session: the level is #{Motion.level}, want Reduced")
+  sys.remote = false
+  windows.each { |bw| LibWin.SendMessageW(bw.window.handle, WM_WTSSESSION_CHANGE_T, WTS_REMOTE_DISCONNECT, 1_i64) }
+  expect(Motion.level.full?, "the remote session ended: the level is #{Motion.level}, want Full")
+  restore(app, sys, before)
+  puts "Follow Windows: WM_SETTINGCHANGE and session changes read Windows again, once for #{windows.size} windows"
+end
+
+# The window that reads WM_SETTINGCHANGE closing hands the reading to the next one.
+def handover(app : GoodnetApp, sys : System, windows : Array(BrowserWindow)) : Nil
+  before = Motion.level
+  follow(app, sys, true, false)
+  LibWin.SendMessageW(windows[0].window.handle, WM_CLOSE, 0_u64, 0_i64)
+  expect(app.window_count == 1, "closing a window left #{app.window_count} windows")
+  sys.reads = 0
+  sys.animates = false
+  broadcast(windows)
+  expect(sys.reads == 1, "after the first window closed, the effects were read #{sys.reads} times for one change")
+  expect(Motion.level.off?, "after the first window closed, WM_SETTINGCHANGE gave #{Motion.level}, want Off")
+  restore(app, sys, before)
+end
+
+# The Animation commands set the level at once, and a chosen level wins over Windows.
+def commands(app : GoodnetApp, sys : System, windows : Array(BrowserWindow)) : Nil
+  before = Motion.level
+  bw = windows[0]
+  follow(app, sys, true, false)
+
+  # Reduced, chosen at Full.
+  bw.command(Command::MotionReduced)
+  expect(Motion.level.reduced? && app.motion_choice == MotionLevel::Reduced, "choosing Reduced left the level #{Motion.level}")
+
+  # A chosen level wins over Windows, and WM_SETTINGCHANGE leaves it.
+  sys.reads = 0
+  sys.animates = false
+  broadcast(windows)
+  expect(Motion.level.reduced?, "WM_SETTINGCHANGE changed the chosen Reduced to #{Motion.level}")
+  expect(sys.reads == 0, "WM_SETTINGCHANGE read the effects under a chosen level")
+
+  # Off, then Full; a remote session does not change a chosen Full.
+  bw.command(Command::MotionOff)
+  expect(Motion.level.off? && app.motion_choice == MotionLevel::Off, "choosing Off left the level #{Motion.level}")
+  bw.command(Command::MotionFull)
+  expect(Motion.level.full? && app.motion_choice == MotionLevel::Full, "choosing Full left the level #{Motion.level}")
+  sys.animates = true
+  sys.remote = true
+  broadcast(windows)
+  expect(Motion.level.full?, "a remote session changed the chosen Full to #{Motion.level}")
+
+  # Follow Windows again reads Windows as it is now.
+  bw.command(Command::MotionSystem)
+  expect(app.motion_choice.nil? && Motion.level.reduced?, "Follow Windows in a remote session gave #{Motion.level}, want Reduced")
+  sys.remote = false
+  broadcast(windows)
+  expect(Motion.level.full?, "Follow Windows: WM_SETTINGCHANGE gave #{Motion.level}, want Full")
+  restore(app, sys, before)
+  puts "commands: Follow Windows, Full, Reduced and Off set the level; a chosen one wins over Windows"
+end
+
+# Lowering the level ends what moves.
+def lowering(app : GoodnetApp, sys : System, bw : BrowserWindow) : Nil
+  before = Motion.level
+  app.motion_choice = MotionLevel::Full
+  bw.layout = LayoutMode::Compact
+  expect(bw.window.animating?, "the layout does not slide at Full")
+  app.motion_choice = MotionLevel::Reduced
+  expect(!bw.window.animating?, "the slide goes on at Reduced")
+  expect(bw.toolbar.parent == bw.title_bar, "the toolbar is not in the title row after the slide ended")
+  bw.layout = LayoutMode::Standard
+  restore(app, sys, before)
+  puts "lowering the level ends the layout slide at once"
+end
+
+def main : Int32
+  before = Motion.level
+  dir = File.join(Dir.tempdir, "goodnet-test-#{Random.rand(1_000_000_000)}")
+  at_start(dir)
+
+  # Opened at Off, so the first window plays no opening.
+  sys = System.new
+  sys.animates = false
+  app = app_for(dir, sys)
+  bw = app.open
+  other = app.open
+  windows = [bw, other]
+  pump(bw, "the page") { !bw.page.nil? }
+  pump(bw, "layout") { bw.toolbar.more.bounds.w > 0 }
+  follows(app, sys, windows)
+  commands(app, sys, windows)
+  lowering(app, sys, bw)
+  handover(app, sys, windows)
+
+  Motion.level = before
+  windows.each { |w| LibWin.PostMessageW(w.window.handle, WM_CLOSE, 0_u64, 0_i64) }
+  app.run
+  tries = 0
+  while Dir.exists?(dir) && tries < 40
+    Process.run("cmd.exe", ["/c", "rd", "/s", "/q", dir])
+    sleep(250) if Dir.exists?(dir)
+    tries += 1
+  end
+  puts "temp folder left behind: #{dir}" if Dir.exists?(dir)
+  puts "motion setting ok"
+  0
+end
+
+exit main

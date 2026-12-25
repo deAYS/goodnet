@@ -1,0 +1,355 @@
+# The ranking table: typed text, what the store, the bookmarks and the open tabs hold, and the
+# first rows the box shows (what Enter does comes first). Each case runs on its own store in a
+# temporary folder. Every case also checks what holds for any text: at most 8 rows, at most 3
+# tab rows, no address twice. Prints `ranking_table ok (N cases)` and exits 0, or the reason
+# and 1.
+
+module tests/suggest/ranking_table_test
+
+import std/time::{Time}
+import src/search/engines::{ENGINES}
+import src/store/history_store::{Transition}
+import src/suggest/address_rules::{classify}
+import src/suggest/ranker::{Row, RowKind, MAX_ROWS, MAX_TAB_ROWS, rank}
+import tests/support/store_rig::{expect, ask}
+import tests/support/suggest_rig::{World, describe, described}
+
+class Tally
+  property cases : Int32 = 0
+end
+
+TALLY = Tally.new
+WIKI = "https://en.wikipedia.org/w/index.php?search=%s"
+
+def invariants(name : String, rows : Array(Row)) : Nil
+  expect(rows.size <= MAX_ROWS, "#{name}: #{rows.size} rows")
+  expect(rows.count { |r| r.kind == RowKind::SwitchTab } <= MAX_TAB_ROWS, "#{name}: too many tab rows")
+  seen = {} of String => Bool
+  rows.each do |r|
+    next if r.kind == RowKind::Search || r.kind == RowKind::Refused || r.kind == RowKind::SearchShortcut
+    key = r.url.ends_with?("/") ? r.url[0, r.url.bytesize - 1] : r.url
+    expect(!seen.has_key?(key), "#{name}: #{r.url} twice in #{described(rows)}")
+    seen[key] = true
+  end
+end
+
+def kase(name : String, text : String, want : Array(String), last : String? = nil, size : Int32? = nil, &setup : World -> Nil) : Nil
+  w = World.new("rank")
+  setup.call(w)
+  rows = w.rows(text)
+  got = described(rows)
+  invariants(name, rows)
+  expect(got.first(want.size) == want, "#{name}: #{text.inspect} gave #{got}, want #{want} first")
+  if l = last
+    expect(got.last == l, "#{name}: the last row is #{got.last.inspect}, want #{l.inspect} (#{got})")
+  end
+  if n = size
+    expect(rows.size == n, "#{name}: #{rows.size} rows, want #{n} (#{got})")
+  end
+  w.close
+  TALLY.cases += 1
+end
+
+def aliases : Nil
+  kase("alias beats a visited host", "hn", ["Bookmark https://news.ycombinator.com/"], "Search") do |w|
+    w.visit("https://hn.test/", "HN", 50)
+    w.bookmark("Hacker News", "https://news.ycombinator.com/", "hn")
+  end
+  kase("alias in capitals", "HN", ["Bookmark https://news.ycombinator.com/"]) do |w|
+    w.bookmark("Hacker News", "https://news.ycombinator.com/", "hn")
+  end
+  kase("alias with a trailing space", "hn ", ["Bookmark https://news.ycombinator.com/"]) do |w|
+    w.bookmark("Hacker News", "https://news.ycombinator.com/", "hn")
+  end
+  kase("alias and more text is no alias", "hn foo", ["Search"], "Search", 1) do |w|
+    w.bookmark("Hacker News", "https://news.ycombinator.com/", "hn")
+  end
+  kase("alias beats the host prefix", "gx7", ["Bookmark https://gitea.test/", "History https://gx7-host.test/"]) do |w|
+    w.visit("https://gx7-host.test/", "GTK", 9)
+    w.bookmark("Gitea", "https://gitea.test/", "gx7")
+  end
+  kase("shortcut with text", "w typography", ["Shortcut https://en.wikipedia.org/w/index.php?search=typography"], "Search") do |w|
+    w.bookmark("Wikipedia", WIKI, "w")
+  end
+  kase("a shortcut with text beats a visited host", "w typo", ["Shortcut https://en.wikipedia.org/w/index.php?search=typo"], "Search", 2) do |w|
+    w.bookmark("Wikipedia", WIKI, "w")
+    w.visit("https://w.test/", "W", 9)
+  end
+  kase("shortcut alone is no search", "w", ["Shortcut https://en.wikipedia.org/w/index.php?search="], "Search") do |w|
+    w.bookmark("Wikipedia", WIKI, "w")
+  end
+  kase("shortcut text is encoded", "w a&b", ["Shortcut https://en.wikipedia.org/w/index.php?search=a%26b"]) do |w|
+    w.bookmark("Wikipedia", WIKI, "w")
+  end
+  kase("engine keyword with text", "g cats", ["Shortcut https://www.google.com/search?q=cats"], "Search") do |w|
+  end
+  kase("engine keyword alone", "ddg", ["Shortcut https://duckduckgo.com/?q="]) do |w|
+  end
+  kase("shortcut alias that is not one", "wx cats", ["Search"], "Search", 1) do |w|
+    w.bookmark("Wikipedia", WIKI, "w")
+  end
+end
+
+def hosts : Nil
+  kase("frecency decides inside a group", "git", ["History https://gitlab.com/", "History https://github.com/", "History https://docs.test/howto"]) do |w|
+    w.visit("https://github.com/", "GitHub", 2)
+    w.visit("https://gitlab.com/", "GitLab", 20)
+    w.visit("https://docs.test/howto", "Using git well", 1)
+  end
+  kase("www. in the text", "www.git", ["History https://github.com/"]) do |w|
+    w.visit("https://github.com/", "GitHub", 1)
+  end
+  kase("a scheme in the text", "https://git", ["History https://github.com/"]) do |w|
+    w.visit("https://github.com/", "GitHub", 1)
+  end
+  kase("a scheme that differs", "http://git", ["GoTo http://git"], nil, 1) do |w|
+    w.visit("https://github.com/", "GitHub", 1)
+  end
+  kase("a www. host answers without it", "goo", ["History https://www.google.com/"], "Search") do |w|
+    w.visit("https://www.google.com/", "Google", 2)
+  end
+  kase("a port in the host", "localhost:30", ["History http://localhost:3000/"], "GoTo http://localhost:30") do |w|
+    w.visit("http://localhost:3000/", "Local", 2)
+  end
+  kase("no host match searches first", "exa", ["Search", "History https://sub.test/exam"], "History https://sub.test/exam") do |w|
+    w.visit("https://sub.test/exam", "Exam", 3)
+  end
+  kase("a host match stays first", "exa", ["History https://example.com/"], "Search") do |w|
+    w.visit("https://example.com/", "Example", 1)
+  end
+  kase("a title word", "git", ["Search", "History https://docs.test/x"]) do |w|
+    w.visit("https://docs.test/x", "Using git well", 1)
+  end
+  kase("a piece of the address from 3 characters", "igi", ["Search", "History https://example.com/digital"]) do |w|
+    w.visit("https://example.com/digital", "Digital", 1)
+  end
+  kase("a piece under 3 characters is nothing", "gi", ["Search"], "Search", 1) do |w|
+    w.visit("https://example.com/digital", "Digital", 1)
+  end
+  kase("a full address is also found", "https://example.com/page", ["History https://example.com/page"], nil, 1) do |w|
+    w.visit("https://example.com/page", "Page", 2)
+  end
+  kase("a deep address visited more still opens the host", "git", ["History https://github.com/"], "Search") do |w|
+    w.visit("https://github.com/user/repo", "Repo", 8)
+    w.visit("https://github.com/", "GitHub", 1)
+  end
+  kase("a deep address alone opens the host", "git", ["History https://github.com/", "History https://github.com/user/repo"], "Search", 3) do |w|
+    w.visit("https://github.com/user/repo", "Repo", 3)
+  end
+  kase("the host's name with a scheme opens the host", "https://git", ["History https://github.com/"]) do |w|
+    w.visit("https://github.com/user/repo", "Repo", 3)
+  end
+  kase("a host typed in full opens the host", "github.com", ["History https://github.com/", "History https://github.com/user/repo"], nil, 2) do |w|
+    w.visit("https://github.com/user/repo", "Repo", 3)
+  end
+  kase("localhost with a port against a deep row", "localhost:3000", ["History http://localhost:3000/", "History http://localhost:3000/app/dash"], nil, 2) do |w|
+    w.visit("http://localhost:3000/app/dash", "Dash", 4)
+  end
+  kase("text past the host keeps the ordinary rows", "github.com/u", ["GoTo https://github.com/u", "History https://github.com/user/repo"], nil, 2) do |w|
+    w.visit("https://github.com/user/repo", "Repo", 3)
+  end
+  kase("a deep address of another host stays what it is", "docs", ["Search", "History https://x.test/docs/start"], nil, 2) do |w|
+    w.visit("https://x.test/docs/start", "Start", 3)
+  end
+  kase("many hosts make 8 rows", "many", ["History https://many1.test/"], "Search", 8) do |w|
+    20.times { |i| w.visit("https://many#{i + 1}.test/", "Many", 1) }
+  end
+end
+
+def addresses : Nil
+  kase("an unknown address", "example.com", ["GoTo https://example.com"]) do |w|
+  end
+  kase("a visited address", "example.com", ["History https://example.com/"], nil, 1) do |w|
+    w.visit("https://example.com/", "Example", 1)
+  end
+  kase("an address with a space", "example.com/a b", ["GoTo https://example.com/a%20b"]) do |w|
+  end
+  kase("localhost with a port", "localhost:3000", ["GoTo http://localhost:3000"]) do |w|
+  end
+  kase("an IPv4 address", "192.168.1.1", ["GoTo http://192.168.1.1"]) do |w|
+  end
+  kase("a one-word host with a port", "nas:5000", ["GoTo http://nas:5000"]) do |w|
+  end
+  kase("a word is a search", "foo", ["Search"], "Search", 1) do |w|
+  end
+  kase("a word that is a visited host", "foo", ["History https://foo/"], nil, 1) do |w|
+    w.visit("https://foo/", "Foo", 1)
+  end
+  kase("a word that is a bookmarked host", "foo", ["Bookmark https://foo/"], nil, 1) do |w|
+    w.bookmark("Foo", "https://foo/")
+  end
+  kase("a word that is an open tab's host", "foo", ["Tab https://foo/"], nil, 1) do |w|
+    w.tab("https://foo/", "Foo")
+  end
+  kase("a refused script address", "javascript:alert(1)", ["Refused"], nil, 1) do |w|
+  end
+  kase("a refused data address", "data:text/html,x", ["Refused"], nil, 1) do |w|
+  end
+  kase("nothing typed", "", [] of String, nil, 0) do |w|
+    w.bookmark("Foo", "https://foo/")
+  end
+end
+
+def tabs_and_bookmarks : Nil
+  kase("an open address shows once", "t.test", ["Tab https://t.test/a"], "GoTo https://t.test", 2) do |w|
+    w.tab("https://t.test/a", "Tea")
+    w.visit("https://t.test/a", "Tea", 3)
+  end
+  kase("a full address open in a tab", "https://example.com/page", ["Tab https://example.com/page"], nil, 1) do |w|
+    w.tab("https://example.com/page", "Page")
+  end
+  kase("a full address open in a tab with a trailing slash", "https://example.com/page", ["Tab https://example.com/page/"], nil, 1) do |w|
+    w.tab("https://example.com/page/", "Page")
+  end
+  kase("the start of a full address open in a tab", "https://example.com/pa", ["Tab https://example.com/page", "GoTo https://example.com/pa"], nil, 2) do |w|
+    w.tab("https://example.com/page", "Page")
+  end
+  kase("a host with a scheme open in a tab", "https://example.com", ["Tab https://example.com/"], nil, 1) do |w|
+    w.tab("https://example.com/", "Home")
+  end
+  kase("a full address of another scheme is not the tab", "http://example.com/pa", ["GoTo http://example.com/pa"], nil, 1) do |w|
+    w.tab("https://example.com/page", "Page")
+  end
+  kase("a trailing slash is the same address", "s.test", ["Tab https://s.test"], nil, 1) do |w|
+    w.tab("https://s.test", "S")
+    w.visit("https://s.test/", "S", 3)
+  end
+  kase("5 open tabs give 3", "tab", ["Tab https://tab1.test/", "Tab https://tab2.test/", "Tab https://tab3.test/", "Search"], nil, 4) do |w|
+    5.times { |i| w.tab("https://tab#{i + 1}.test/", "Tab") }
+  end
+  kase("tabs past 3 stay as history", "tab", ["Tab https://tab1.test/", "Tab https://tab2.test/", "Tab https://tab3.test/", "History https://tab4.test/", "History https://tab5.test/", "Search"], nil, 6) do |w|
+    5.times do |i|
+      w.tab("https://tab#{i + 1}.test/", "Tab")
+      w.visit("https://tab#{i + 1}.test/", "Tab", 1)
+    end
+  end
+  kase("a bookmark named like a command", "close", ["Search", "Bookmark https://b.test/"]) do |w|
+    w.bookmark("Close all tabs", "https://b.test/")
+  end
+  kase("a bookmark by host", "mail", ["Bookmark https://mail.example.org/"], "Search") do |w|
+    w.bookmark("Post", "https://mail.example.org/")
+  end
+  kase("a bookmark by title", "typo", ["Search", "Bookmark https://type.test/hb"]) do |w|
+    w.bookmark("Typography handbook", "https://type.test/hb")
+  end
+  kase("a tab by title", "quart", ["Search", "Tab https://q.test/"]) do |w|
+    w.tab("https://q.test/", "Quarterly report")
+  end
+  kase("a bookmark counts 1.5", "site", ["Bookmark https://site-b.test/", "History https://site-a.test/"]) do |w|
+    w.visit("https://site-a.test/", "A", 4)
+    w.visit("https://site-b.test/", "B", 3)
+    w.bookmark("B", "https://site-b.test/")
+  end
+  # The open address has fewer visits than the other, so only the weight can put it first.
+  kase("an open tab counts 1.25", "site", ["Tab https://site-c.test/", "History https://site-d.test/"]) do |w|
+    w.visit("https://site-c.test/", "C", 8)
+    w.visit("https://site-d.test/", "D", 9)
+    w.tab("https://site-c.test/", "C")
+  end
+  kase("an open tab counts no more than 1.25", "site", ["History https://site-f.test/", "Tab https://site-e.test/"]) do |w|
+    w.visit("https://site-e.test/", "E", 8)
+    w.visit("https://site-f.test/", "F", 11)
+    w.tab("https://site-e.test/", "E")
+  end
+  kase("a typed visit counts 2", "host-", ["History https://host-b.test/", "History https://host-a.test/"]) do |w|
+    w.visit("https://host-a.test/", "A", 3)
+    w.visit("https://host-b.test/", "B", 2, Transition::Typed)
+  end
+  kase("old visits count less", "page-", ["History https://page-new.test/", "History https://page-old.test/"]) do |w|
+    w.visit("https://page-old.test/", "Old", 3, Transition::Link, 60)
+    w.visit("https://page-new.test/", "New", 1)
+  end
+end
+
+def windows : Nil
+  kase("a private window offers only its own tabs", "pw", ["Tab https://pw1.test/", "Search"], nil, 2) do |w|
+    w.private_window = true
+    w.window_id = 1
+    w.tab("https://pw1.test/", "One", true, false, 1)
+    w.tab("https://pw2.test/", "Two", true, false, 2)
+  end
+  kase("the other private window offers its own", "pw", ["Tab https://pw2.test/", "Search"], nil, 2) do |w|
+    w.private_window = true
+    w.window_id = 2
+    w.tab("https://pw1.test/", "One", true, false, 1)
+    w.tab("https://pw2.test/", "Two", true, false, 2)
+  end
+  kase("a normal window offers the tabs of every normal window", "nw", ["Tab https://nw1.test/", "Tab https://nw2.test/", "Search"], nil, 3) do |w|
+    w.tab("https://nw1.test/", "One", false, false, 1)
+    w.tab("https://nw2.test/", "Two", false, false, 2)
+  end
+  kase("a private window offers its own tabs", "p.test", ["Tab https://p.test/"], nil, 1) do |w|
+    w.private_window = true
+    w.tab("https://n.test/", "N")
+    w.tab("https://p.test/", "P", true)
+  end
+  kase("a private window offers no normal tab", "n.test", ["GoTo https://n.test"], nil, 1) do |w|
+    w.private_window = true
+    w.tab("https://n.test/", "N")
+  end
+  kase("a normal window offers no private tab", "p.test", ["GoTo https://p.test"], nil, 1) do |w|
+    w.tab("https://p.test/", "P", true)
+  end
+  kase("an agent tab is never offered", "a.test", ["GoTo https://a.test"], nil, 1) do |w|
+    w.tab("https://a.test/", "A", false, true)
+  end
+  kase("a private window sees history", "h.test", ["History https://h.test/"]) do |w|
+    w.private_window = true
+    w.visit("https://h.test/", "H", 2)
+  end
+  kase("a private window sees bookmarks", "bk", ["Bookmark https://bk.test/"]) do |w|
+    w.private_window = true
+    w.bookmark("BK", "https://bk.test/")
+  end
+end
+
+def merged : Nil
+  w = World.new("rank-merge")
+  w.visit("https://merge.test/", "Merge", 3)
+  w.bookmark("Merge", "https://merge.test/")
+  base = ask(w.store, "merge").rows[0].frecency
+  rows = w.rows("merge")
+  expect(described(rows).first == "Bookmark https://merge.test/", "merge: #{described(rows)}")
+  expect(rows.count { |r| r.url == "https://merge.test/" } == 1, "merge: the address twice")
+  expect((rows[0].score - base * 1.5).abs < 1e-6, "merge: score #{rows[0].score}, 1.5 times #{base}")
+  w.close
+  TALLY.cases += 1
+
+  w = World.new("rank-engine")
+  rows = w.rows("zzq")
+  expect(rows.size == 1 && rows[0].kind == RowKind::Search && rows[0].engine == "DuckDuckGo" && rows[0].title == "zzq", "the search row carries the engine's name")
+  w.close
+  TALLY.cases += 1
+end
+
+# Equal scores order by bookmark, tab, history, then the shorter address.
+def ties : Nil
+  engine = ENGINES[0]
+  none = [] of Tuple(Int32, Int32)
+  rows = [
+    Row.new(RowKind::History, "L", "https://hh.test/longer/path", nil, 3, 7.5),
+    Row.new(RowKind::History, "S", "https://hh.test/", nil, 3, 7.5),
+    Row.new(RowKind::SwitchTab, "T", "https://tt.test/", nil, 3, 6.0, none, 5),
+    Row.new(RowKind::Bookmark, "B", "https://bb.test/a/long/path", nil, 3, 5.0),
+  ]
+  got = described(rank("zzz", rows, classify("zzz", ->(h : String) { false }, engine), engine))
+  want = ["Search", "Bookmark https://bb.test/a/long/path", "Tab https://tt.test/", "History https://hh.test/", "History https://hh.test/longer/path"]
+  expect(got == want, "ties: #{got}")
+  TALLY.cases += 1
+end
+
+def main : Int32
+  started = Time.monotonic
+  aliases
+  hosts
+  addresses
+  tabs_and_bookmarks
+  windows
+  merged
+  ties
+  expect(TALLY.cases >= 40, "only #{TALLY.cases} cases")
+  puts "ranking_table ok (#{TALLY.cases} cases, #{(Time.monotonic - started).total_milliseconds.to_i} ms)"
+  0
+end
+
+exit main

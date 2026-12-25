@@ -1,0 +1,496 @@
+# The browser environment of an agent session: its own WebView2 profile in a data folder
+# under the temp folder, so what the agent's tabs store (cookies, sign-ins, cache) never
+# meets the user's. It is made when the session opens its first tab (never at startup) and
+# deleted when the session ends: its views are closed by then, the environment waits for
+# its browser to exit, and the folder is removed on a thread of its own (src/agent/reaper),
+# so the window never waits for the disk.
+#
+# The folder is written to a short list in the temp folder as soon as it is made and taken
+# off the list when it is gone, so a crash or a kill leaves a note and the next start
+# deletes the folder; so does a folder that could not be removed yet (a file is still
+# locked). A lock file inside the folder, open with no sharing for the session's life, tells
+# a start that the folder belongs to a goodnet that is still running: it deletes the lock
+# file first and leaves the folder alone when it cannot.
+
+module src/agent/environment
+
+import std/dir::{Dir}
+import std/env::{ENV}
+import std/file::{File}
+import std/random::{Random}
+import src/agent/reaper::{Reaper}
+import src/app/native::{delete_file, make_dir, lock_file, unlock_file}
+import src/web/shim::{downloads_folder}
+import src/web/web_view::{WebEnv}
+
+pub FOLDER_PREFIX = "goodnet-agent-"
+pub LIST_NAME = "goodnet-agent-cleanup"
+# How long the end waits for the browser to exit, in milliseconds, before the folder is
+# left for the next start; and how often and how long apart it tries to delete the folder.
+pub EXIT_WAIT_MS = 10000
+pub DELETE_TRIES = 4
+pub DELETE_GAP_MS = 500
+# The file kept open inside the folder while its session lives.
+pub LOCK_NAME = "goodnet-agent.lock"
+# How often the end looks whether the thread that deletes the folder is done.
+pub REAP_POLL_MS = 25
+# The deletes that run on threads of their own: their memory stays until a later sweep sees
+# them done.
+RUNNING = [] of Reaper
+
+# The folder the agent profiles live in: the user's temp folder.
+pub def temp_root : String
+  ENV["TEMP"]? || Dir.tempdir
+end
+
+# Where an agent's downloads go: a folder of their own in the user's Downloads folder (the
+# one Windows names, which the user may have moved), apart from their own files. Nothing in it
+# is ever opened by goodnet.
+pub def agent_downloads_dir : String
+  if base = downloads_folder
+    return File.join(base, "goodnet agent")
+  end
+  home = ENV["USERPROFILE"]? || temp_root
+  File.join(home, "Downloads", "goodnet agent")
+end
+
+# A path as compared: backslashes, no trailing separator, lower case (Windows names do not
+# tell capitals apart).
+def same_form(path : String) : String
+  parts = [] of String
+  path.split('/').each { |a| a.split('\\').each { |x| parts << x unless x.empty? } }
+  parts.join("\\").downcase
+end
+
+# Whether the path is one of goodnet's own folders with this prefix (an agent's, by default)
+# directly under root. Capitals and the kind of slash do not matter.
+pub def own_folder?(root : String, path : String, prefix : String = FOLDER_PREFIX) : Bool
+  return false if path.empty? || path.includes?("..")
+  parts = same_form(path).split('\\')
+  return false if parts.size < 2
+  name = parts.last
+  prefix_form = same_form(prefix)
+  parts[0, parts.size - 1].join("\\") == same_form(root) && name.starts_with?(prefix_form) && name.size > prefix_form.size
+end
+
+# Removes the folder and everything under it, never following a link out of it. True when
+# it is gone. Never raises; what is locked stays.
+pub def remove_tree(path : String) : Bool
+  return true unless Dir.exists?(path)
+  if File.symlink?(path)
+    return Dir.delete?(path) || delete_file(path)
+  end
+  Dir.children(path).each do |name|
+    child = File.join(path, name)
+    if File.symlink?(child)
+      Dir.delete?(child) || delete_file(child)
+    elsif Dir.exists?(child)
+      remove_tree(child)
+    else
+      delete_file(child)
+    end
+  end
+  Dir.delete?(path)
+end
+
+def list_path(root : String, list : String = LIST_NAME) : String
+  File.join(root, list)
+end
+
+# The folders written to the list under root.
+pub def pending_folders(root : String, list : String = LIST_NAME) : Array(String)
+  path = list_path(root, list)
+  return [] of String unless File.exists?(path)
+  text = File.read?(path)
+  return [] of String unless text.is_a?(String)
+  text.split('\n').map { |l| l.strip }.reject { |l| l.empty? }
+end
+
+def write_list(root : String, folders : Array(String), list : String = LIST_NAME) : Nil
+  path = list_path(root, list)
+  if folders.empty?
+    delete_file(path) if File.exists?(path)
+  else
+    File.write?(path, folders.join("\n") + "\n")
+  end
+  nil
+end
+
+# Notes a folder that could not be removed, to be tried at the next start.
+pub def remember_folder(root : String, folder : String, list : String = LIST_NAME) : Nil
+  folders = pending_folders(root, list)
+  folders << folder unless folders.includes?(folder)
+  write_list(root, folders, list)
+end
+
+# Takes a folder off the list.
+pub def forget_folder(root : String, folder : String, list : String = LIST_NAME) : Nil
+  folders = pending_folders(root, list)
+  return unless folders.includes?(folder)
+  write_list(root, folders.reject { |f| f == folder }, list)
+end
+
+# Whether a goodnet that is still running holds the folder: its lock file cannot be deleted.
+# A folder with no lock file (an older one, or one whose lock could not be made) is free.
+pub def held?(folder : String, lock_name : String = LOCK_NAME) : Bool
+  lock = File.join(folder, lock_name)
+  File.exists?(lock) && !delete_file(lock)
+end
+
+# Tries again the folders on the list (only goodnet's own agent folders under root; anything
+# else written there is never touched, and stays on the list while it exists). A folder a running goodnet holds
+# (see held?) is left alone and stays on the list. Returns the folders still there. With
+# background the folders are deleted on threads this call does not wait for, and stay on
+# the list until a later start finds them gone.
+pub def sweep(root : String = temp_root, background : Bool = false, prefix : String = FOLDER_PREFIX, list : String = LIST_NAME, lock_name : String = LOCK_NAME) : Array(String)
+  RUNNING.delete_if { |r| r.done? }
+  keep = [] of String
+  still = [] of String
+  pending_folders(root, list).each do |f|
+    unless own_folder?(root, f, prefix)
+      keep << f if Dir.exists?(f)
+      next
+    end
+    next unless Dir.exists?(f)
+    if held?(f, lock_name)
+      keep << f
+      still << f
+      next
+    end
+    if background && !File.symlink?(f)
+      r = Reaper.start(f)
+      if r
+        RUNNING << r
+        keep << f
+        next
+      end
+    end
+    unless remove_tree(f)
+      keep << f
+      still << f
+    end
+  end
+  write_list(root, keep, list)
+  still
+end
+
+pub enum EnvState
+  Idle
+  Making
+  Ready
+  Ending
+  Closed
+  Failed
+end
+
+pub class AgentEnvironment
+  getter root : String
+  # The data folder; "" until the environment is first asked for.
+  getter folder : String = ""
+  getter state : EnvState = EnvState::Idle
+  getter env : WebEnv?
+  # The last end did not see the browser exit within EXIT_WAIT_MS and went on without it.
+  getter timed_out : Bool = false
+  # Told once when the browser stopped by itself while the session was live; the
+  # environment is unusable from then on and its folder is deleted like a normal end.
+  property on_failure : Proc(Nil)? = nil
+  # Told when the browser exited because its last page was closed while the session goes on (see
+  # rests?): the next page makes it anew.
+  property on_rest : Proc(Nil)? = nil
+  # Runs a block after some milliseconds (a window's timer); without one the end does not
+  # time out and does not retry a delete.
+  property after : Proc(Int32, Proc(Nil), Nil)? = nil
+  # How the environment is made in a folder; tests replace it.
+  property maker : Proc(String, Proc(WebEnv?, String?, Nil), Nil) = ->(dir : String, done : Proc(WebEnv?, String?, Nil)) { WebEnv.create(dir, false, true) { |e, err| done.call(e, err); nil }; nil }
+  # How a folder is deleted off the window's thread: the block is told whether it is gone.
+  # Tests replace it; unset, a thread of its own deletes it (src/agent/reaper).
+  property deleter : Proc(String, Proc(Bool, Nil), Nil)? = nil
+  # Whether its pages may reach this PC and its network; also for a browser made later.
+  getter allow_local : Bool = false
+  @waiting : Array(Proc(WebEnv?, Nil)) = [] of Proc(WebEnv?, Nil)
+  # The open lock file's handle, 0 when there is none.
+  @lock : UInt64 = 0_u64
+  # A delete of the folder is going on.
+  @deleting : Bool = false
+  # The thread that deletes the folder; kept so its memory is.
+  @reaper : Reaper? = nil
+  @done : Proc(Bool, Nil)? = nil
+  # Bumped at each end, so a timer of an earlier one does nothing.
+  @round : Int32 = 0
+
+  # The prefix of the folders, the list that names them and the lock file inside each; an
+  # agent's by default.
+  def initialize(@root : String = temp_root, @prefix : String = FOLDER_PREFIX, @list_name : String = LIST_NAME, @lock_name : String = LOCK_NAME)
+    @env = nil
+  end
+
+  pub def allow_local=(on : Bool) : Bool
+    @allow_local = on
+    if e = @env
+      e.agent_local(on)
+    end
+    on
+  end
+
+  # What the environment says about itself, for the log; a private one says nothing.
+  def note(text : String) : Nil
+    STDERR.puts text
+  end
+
+  # Called with the folder just before it is deleted.
+  def scrub(folder : String) : Nil
+  end
+
+  # The environment, made on the first call; the block gets it (at once when it exists),
+  # or nil when it could not be made or the session is over. After a rest it is made again, in
+  # the same folder.
+  pub def ensure(&ready : WebEnv? -> Nil) : Nil
+    case @state
+    when EnvState::Ready
+      ready.call(@env)
+    when EnvState::Idle
+      @waiting << ready
+      start
+    when EnvState::Making
+      @waiting << ready
+    else
+      ready.call(nil)
+    end
+  end
+
+  pub def ready? : Bool
+    @state.ready?
+  end
+
+  def start : Nil
+    @state = EnvState::Making
+    unless @folder.empty?
+      # The browser of an earlier page left; its folder is still held by this session.
+      @maker.call(@folder, ->(e : WebEnv?, err : String?) { made(e, err); nil })
+      return
+    end
+    @folder = File.join(@root, "#{@prefix}#{Random.rand(1_000_000_000)}#{Random.rand(1_000_000_000)}")
+    unless make_dir(@folder)
+      note "goodnet: the agent's data folder could not be made"
+      @state = EnvState::Failed
+      tell(nil)
+      return
+    end
+    # Listed at once, so a crash or a kill leaves a note for the next start; the lock file
+    # tells that start the folder is in use.
+    remember_folder(@root, @folder, @list_name)
+    @lock = lock_file(File.join(@folder, @lock_name))
+    @maker.call(@folder, ->(e : WebEnv?, err : String?) { made(e, err); nil })
+  end
+
+  def made(e : WebEnv?, err : String?) : Nil
+    if e.nil?
+      note "goodnet: the agent's browser could not start: #{err}"
+      @state = EnvState::Failed
+      lost_folder
+      tell(nil)
+      finish_end(true) if @done
+      return
+    end
+    if @state.ending?
+      # The session ended while the browser was starting: nothing opened in it, so it is let
+      # go at once, and the folder is deleted (a few tries, the browser takes a moment to
+      # exit).
+      e.release
+      delete_folder(@round)
+      return
+    end
+    @env = e
+    e.agent_local(true) if @allow_local
+    e.on_exit { |failed| exited(e, failed); nil }
+    @state = EnvState::Ready
+    tell(e)
+  end
+
+  def tell(e : WebEnv?) : Nil
+    list = @waiting
+    @waiting = [] of Proc(WebEnv?, Nil)
+    list.each { |f| f.call(e) }
+  end
+
+  # Whether a browser that went by itself, not failed, may be made again for the next page. It goes
+  # when its last page is closed.
+  def rests?(failed : Bool) : Bool
+    !failed
+  end
+
+  # The browser exited: while the session lives that is a failure, or a rest until the next page;
+  # while it ends it is the wait being over.
+  pub def exited(e : WebEnv, failed : Bool) : Nil
+    return unless @env == e
+    case @state
+    when EnvState::Ready
+      e.release
+      @env = nil
+      if rests?(failed)
+        @state = EnvState::Idle
+        if f = @on_rest
+          f.call
+        end
+        return
+      end
+      @state = EnvState::Failed
+      delete_folder(@round)
+      if f = @on_failure
+        f.call
+      end
+    when EnvState::Ending
+      e.release
+      @env = nil
+      delete_folder(@round)
+    end
+  end
+
+  # Ends the environment: the caller closed every view already. The environment is kept
+  # until its browser exits, then released and its folder deleted; the block is told
+  # whether the folder is gone. An environment that was never made is over at once.
+  pub def end(&done : Bool -> Nil) : Nil
+    case @state
+    when EnvState::Idle
+      if @folder.empty?
+        @state = EnvState::Closed
+        done.call(true)
+      else
+        @done = done
+        @state = EnvState::Ending
+        delete_folder(@round)
+      end
+    when EnvState::Closed
+      done.call(true)
+    when EnvState::Failed
+      # Its browser is gone; a folder may still wait for its delete (or be going now).
+      @done = done
+      @state = EnvState::Ending
+      delete_folder(@round) unless @deleting
+    when EnvState::Making, EnvState::Ending
+      @done = done
+      @state = EnvState::Ending
+    else
+      @done = done
+      @state = EnvState::Ending
+      wait_for_exit
+    end
+  end
+
+  # The program is closing and nothing will run again: the environment is let go and the
+  # folder deleted if it can be; what is left is written for the next start.
+  pub def abandon : Nil
+    @round += 1
+    @done = nil
+    if e = @env
+      e.release
+      @env = nil
+    end
+    unless @folder.empty?
+      unlock
+      scrub(@folder)
+      if remove_tree(@folder)
+        forget_folder(@root, @folder, @list_name)
+      else
+        remember_folder(@root, @folder, @list_name)
+      end
+    end
+    @state = EnvState::Closed
+  end
+
+  def wait_for_exit : Nil
+    @round += 1
+    round = @round
+    if a = @after
+      a.call(EXIT_WAIT_MS, -> {
+        if @round == round && @state.ending? && !@env.nil?
+          note "goodnet: the agent's browser did not exit in time"
+          @timed_out = true
+          if e = @env
+            e.release
+            @env = nil
+          end
+          delete_folder(round)
+        end
+        nil
+      })
+    end
+  end
+
+  # Lets go of the lock file, so the folder can be deleted.
+  def unlock : Nil
+    unlock_file(@lock)
+    @lock = 0_u64
+  end
+
+  # A folder whose environment never came: it holds nothing but the lock file, and goes at
+  # once.
+  def lost_folder : Nil
+    return if @folder.empty?
+    unlock
+    forget_folder(@root, @folder, @list_name) if remove_tree(@folder)
+  end
+
+  # Deletes the folder on a thread of its own, trying a few times a little apart (the
+  # browser's last files can stay locked for a moment), and ends the end. The folder stays
+  # on the list until it is gone.
+  def delete_folder(round : Int32, tries : Int32 = 0) : Nil
+    return if round != @round
+    unlock
+    @deleting = true
+    scrub(@folder)
+    reap(@folder) do |gone|
+      next if round != @round
+      @deleting = false
+      if gone
+        forget_folder(@root, @folder, @list_name)
+        finish_end(true)
+      else
+        a = @after
+        if a && tries + 1 < DELETE_TRIES
+          @deleting = true
+          a.call(DELETE_GAP_MS, -> { delete_folder(round, tries + 1); nil })
+        else
+          remember_folder(@root, @folder, @list_name)
+          finish_end(false)
+        end
+      end
+      nil
+    end
+  end
+
+  # Removes the folder without the caller waiting: on a thread of its own, looked at every
+  # REAP_POLL_MS, and the block is told whether it is gone. Without a way to wait later
+  # (no window), or when no thread can be had, the caller waits and deletes it itself.
+  def reap(folder : String, &done : Bool -> Nil) : Nil
+    if d = @deleter
+      d.call(folder, done)
+      return
+    end
+    a = @after
+    r = (a && !File.symlink?(folder)) ? Reaper.start(folder) : nil
+    unless r
+      done.call(remove_tree(folder))
+      return
+    end
+    @reaper = r
+    look(r, a, done)
+  end
+
+  def look(r : Reaper, a : Proc(Int32, Proc(Nil), Nil)?, done : Proc(Bool, Nil)) : Nil
+    if r.done?
+      @reaper = nil
+      done.call(r.outcome.gone?)
+    elsif a
+      a.call(REAP_POLL_MS, -> { look(r, a, done); nil })
+    end
+  end
+
+  def finish_end(deleted : Bool) : Nil
+    @state = EnvState::Closed
+    if f = @done
+      @done = nil
+      f.call(deleted)
+    end
+  end
+end

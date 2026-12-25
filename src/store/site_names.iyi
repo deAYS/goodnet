@@ -1,0 +1,219 @@
+# The user names and mail addresses the user signed in with, by the host they were used on, in names.json of the data folder: at most
+# NAMES_MOST of a host, HOSTS_MOST hosts, and one not used for a year goes. Never a password. Only what went through as a sign-in
+# comes here (src/tabs/sign_in). Only normal windows have it: a private window and an agent's tab neither read nor change it.
+#
+# A host has the names of the hosts it is part of too, as it has their cookies: login.example.com those of example.com, but not the
+# other way round. "www." is no host of its own.
+
+module src/store/site_names
+
+import std/file::{File}
+import std/json::{JSON, Any}
+import src/settings/file_swap::{FileSwap}
+import src/tabs/sign_in::{names_host, name_like?}
+
+pub NAMES_MOST = 5
+pub HOSTS_MOST = 500
+pub NAMES_UNUSED_MS = 365_i64 * 86_400_000_i64
+# A change waits this long to be written.
+SAVE_MS = 1000
+
+struct KeptName
+  getter name : String
+  # When it was first and last used, in ms since 1970.
+  getter since : Int64
+  getter used : Int64
+
+  def initialize(@name : String, @since : Int64, @used : Int64)
+  end
+end
+
+pub class SiteNames
+  # By host, the one used last first.
+  @kept : Hash(String, Array(KeptName)) = {} of String => Array(KeptName)
+  @path : String
+  @later : Proc(Int32, Proc(Nil), Nil)
+  @now : Proc(Int64)
+  @dirty : Bool = false
+  @waits : Bool = false
+  # A file that is there and could not be read is not written over.
+  @locked : Bool = false
+
+  # path "" keeps them in memory only.
+  def initialize(@path : String, @later : Proc(Int32, Proc(Nil), Nil), @now : Proc(Int64))
+    load unless @path.empty?
+  end
+
+  # The host and those it is part of, the nearest first. An address in numbers and a name without a dot are part of none.
+  def self.line_of(host : String) : Array(String)
+    list = [host]
+    named = false
+    host.each_char { |c| named = true unless c == '.' || c == ':' || (c >= '0' && c <= '9') }
+    return list if !named || host.starts_with?("[")
+    rest = host
+    while dot = rest.index('.')
+      rest = rest[dot + 1, rest.bytesize - dot - 1]
+      break unless rest.includes?(".")
+      list << rest
+    end
+    list
+  end
+
+  # The names to offer on the host: its own first, then those of the hosts it is part of.
+  pub def names_for(host : String) : Array(String)
+    found = [] of String
+    SiteNames.line_of(host).each do |h|
+      list = @kept[h]?
+      next if list.nil?
+      list.each { |k| found << k.name unless found.any? { |f| same?(f, k.name) } }
+    end
+    found.first(NAMES_MOST)
+  end
+
+  pub def any?(host : String) : Bool
+    SiteNames.line_of(host).any? { |h| @kept.has_key?(h) }
+  end
+
+  pub def size : Int32
+    @kept.size
+  end
+
+  # A name is one, however its letters are written.
+  def same?(a : String, b : String) : Bool
+    a.downcase == b.downcase
+  end
+
+  # A sign-in with the name went through on the host.
+  pub def keep(host : String, name : String) : Nil
+    now = @now.call
+    old = @kept[host]? || [] of KeptName
+    was = old.find { |k| same?(k.name, name) }
+    list = [KeptName.new(name, was ? was.since : now, now)]
+    old.each { |k| list << k unless same?(k.name, name) }
+    @kept[host] = list.first(NAMES_MOST)
+    trim(now)
+    changed
+  end
+
+  # Forgets the name on the host and on those it is part of: it is not offered there again.
+  pub def forget(host : String, name : String) : Nil
+    SiteNames.line_of(host).each do |h|
+      list = @kept[h]?
+      next if list.nil?
+      left = list.reject { |k| same?(k.name, name) }
+      next if left.size == list.size
+      left.empty? ? @kept.delete(h) : (@kept[h] = left)
+      changed
+    end
+  end
+
+  # Forgets those that were first used from from_ms to to_ms, and of the others that they were used then.
+  pub def clear(from_ms : Int64, to_ms : Int64) : Nil
+    return if @kept.empty?
+    all = {} of String => Array(KeptName)
+    @kept.each do |host, list|
+      left = list.reject { |k| k.since >= from_ms && k.since <= to_ms }
+      left = left.map { |k| k.used >= from_ms && k.used <= to_ms ? KeptName.new(k.name, k.since, k.since) : k }
+      all[host] = left unless left.empty?
+    end
+    @kept = all
+    @dirty = true
+    save
+  end
+
+  def trim(now : Int64) : Nil
+    all = {} of String => Array(KeptName)
+    @kept.each do |host, list|
+      left = list.reject { |k| now - k.used > NAMES_UNUSED_MS }
+      all[host] = left unless left.empty?
+    end
+    @kept = all
+    while @kept.size > HOSTS_MOST
+      oldest = ""
+      at = 0_i64
+      @kept.each do |host, list|
+        used = list[0].used
+        if oldest.empty? || used < at
+          oldest = host
+          at = used
+        end
+      end
+      @kept.delete(oldest)
+    end
+  end
+
+  def changed : Nil
+    @dirty = true
+    return if @waits
+    @waits = true
+    @later.call(SAVE_MS, -> { @waits = false; save; nil })
+  end
+
+  # Writes what changed, at once.
+  pub def save : Nil
+    return if !@dirty || @path.empty? || @locked
+    @dirty = false
+    tmp = @path + ".tmp"
+    # A write that fails is tried again with the next change.
+    if File.write?(tmp, to_json).nil?
+      @dirty = true unless FileSwap.replace(tmp, @path)
+    else
+      @dirty = true
+    end
+  end
+
+  def load : Nil
+    text = FileSwap.read_text(@path)
+    unless text.is_a?(String)
+      @locked = !File.info?(@path).nil?
+      return
+    end
+    doc = JSON.parse?(text)
+    root = doc ? doc.as_h? : nil
+    part = root ? root["hosts"]? : nil
+    hosts = part ? part.as_h? : nil
+    return if hosts.nil?
+    now = @now.call
+    hosts.each do |host, v|
+      list = v.as_a?
+      next if list.nil? || names_host("https://#{host}/") != host
+      found = [] of KeptName
+      list.each do |x|
+        h = x.as_h?
+        next if h.nil?
+        name = (n = h["name"]?) ? n.as_s? : nil
+        since = number(h, "since")
+        used = number(h, "used")
+        next if name.nil? || since.nil? || used.nil? || !name_like?(name) || found.any? { |k| same?(k.name, name) }
+        # A clock that was ahead does not make one stay for ever.
+        found << KeptName.new(name, since > now ? now : since, used > now ? now : used)
+      end
+      found = found.sorted_by { |k| -k.used }.first(NAMES_MOST)
+      @kept[host] = found unless found.empty?
+    end
+    trim(now)
+  end
+
+  def number(h : Hash(String, Any), name : String) : Int64?
+    v = h[name]?
+    v ? v.as_i64? : nil
+  end
+
+  def to_json : String
+    String.build do |b|
+      b << "{\"hosts\":{"
+      first = true
+      @kept.each do |host, list|
+        b << ',' unless first
+        first = false
+        b << '"' << host << "\":["
+        list.each_with_index do |k, i|
+          b << ',' if i > 0
+          b << "{\"name\":" << Any.new(k.name).to_json << ",\"since\":" << k.since << ",\"used\":" << k.used << '}'
+        end
+        b << ']'
+      end
+      b << "}}\n"
+    end
+  end
+end

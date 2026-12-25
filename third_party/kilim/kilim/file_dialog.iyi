@@ -1,0 +1,179 @@
+# The system's file and folder dialogs: the methods every window shares, what they ask
+# the backend for, and the filter texts and paths of each platform (pure functions).
+
+module kilim/file_dialog
+
+import std/enumerable
+import std/list::{List}
+import kilim/ui::{Ui}
+
+pub enum FileAsk
+  Open
+  OpenMany
+  Save
+  Folder
+end
+
+# One entry of the dialog's type menu; exts without the dot, "*" alone for every file.
+pub struct FileType
+  getter name : String
+  getter exts : List(String)
+
+  def initialize(@name : String, @exts : List(String))
+  end
+
+  # As IFileDialog takes it: "*.png;*.jpg".
+  pub def windows_spec : String
+    @exts.to_a.map { |e| e == "*" ? "*.*" : "*.#{e}" }.join(";")
+  end
+
+  # As kdialog takes it; KDE matches without case.
+  pub def globs : String
+    @exts.to_a.map { |e| e == "*" ? "*" : "*.#{e}" }.join(" ")
+  end
+
+  # For GTK, which matches case too: "*.[pP][nN][gG]".
+  pub def any_case_globs : Array(String)
+    @exts.to_a.map { |e| e == "*" ? "*" : "*.#{any_case(e)}" }
+  end
+
+  def any_case(ext : String) : String
+    String.build do |s|
+      ext.each_char { |c| c.letter? ? (s << '[' << c.to_s.downcase << c.to_s.upcase << ']') : (s << c) }
+    end
+  end
+end
+
+# What a dialog is asked for; "" where the caller set nothing. Share, so it can go to
+# the thread the Windows dialog runs on.
+pub struct FileRequest
+  getter ask : FileAsk
+  getter title : String
+  getter types : List(FileType)
+  getter folder : String
+  getter name : String
+
+  def initialize(@ask : FileAsk, @title : String, @types : List(FileType), @folder : String, @name : String)
+  end
+
+  # The extension a name typed without one gets: that of the type picked in the dialog,
+  # or of the first when the system does not say. "" when that is every file.
+  pub def default_ext(picked : String = "") : String
+    type = @types.to_a.find { |t| t.name == picked } || @types[0]?
+    return "" unless type
+    type.exts[0] == "*" ? "" : type.exts[0]
+  end
+end
+
+# "png", ".png" and "*.png" are the same type; "*", or no extension at all, is every file.
+pub def file_types(types : Hash(String, Array(String))) : List(FileType)
+  l = [] of FileType
+  types.each do |name, exts|
+    clean = exts.map { |e| e.lchop('*').lchop('.') }
+    all = clean.empty? || clean.any? { |e| e.empty? || e == "*" }
+    l << FileType.new(name, List(String).new(all ? ["*"] : clean))
+  end
+  List(FileType).new(l)
+end
+
+# The path of a file:// URI, as xdg-desktop-portal gives them; nil for any other URI.
+pub def file_uri_path(uri : String) : String?
+  return nil unless uri.starts_with?("file://")
+  start = uri.byte_index("/", 7)
+  start ? unescape(uri[start, uri.bytesize]) : nil
+end
+
+# %C3%A7 -> ç. A % that starts no such pair stays.
+pub def unescape(s : String) : String
+  bytes = [] of UInt8
+  i = 0
+  while i < s.bytesize
+    b = s.byte_at(i)
+    hi = b == 37_u8 ? hex_digit(s, i + 1) : -1
+    lo = b == 37_u8 ? hex_digit(s, i + 2) : -1
+    if hi >= 0 && lo >= 0
+      bytes << (hi * 16 + lo).to_u8
+      i += 3
+    else
+      bytes << b
+      i += 1
+    end
+  end
+  String.new(bytes)
+end
+
+def hex_digit(s : String, i : Int32) : Int32
+  return -1 if i >= s.bytesize
+  c = s[i]
+  return c.ord - 48 if c.digit?
+  return -1 unless c.letter?
+  n = c.to_s.downcase[0].ord - 87
+  n < 16 ? n : -1
+end
+
+# A saved file's path with ext added when the name has none. Not when either name is a
+# file that is there (the block says): the dialog asked about overwriting the shorter one,
+# and nobody about the longer. And not under /run, Flatpak's document store, which grants
+# just the name it returned; /run/media is where some systems mount USB drives.
+pub def with_ext(path : String, ext : String, & : String -> Bool) : String
+  return path if ext.empty? || (path.starts_with?("/run/") && !path.starts_with?("/run/media/"))
+  base = path.split('/').last.split('\\').last
+  return path if base.empty? || base.includes?(".")
+  full = "#{path}.#{ext}"
+  (yield(path) || yield(full)) ? path : full
+end
+
+# The window's dialogs. Each opens at once and returns; the block runs later, on the UI
+# thread, with what the user picked, and not at all when they cancel. Until then timers
+# and drawing go on, the window takes no input, and another call does nothing.
+#
+# title: the dialog's own when not given. types: the type menu, as {"Images" => ["png", "jpg"],
+# "All files" => ["*"]}; macOS shows no names and allows all the extensions together.
+# folder: the full path to start in; without one, or if it is gone, the system picks.
+pub trait FileDialogs
+  abstract def ui : Ui
+  # Opens the platform's dialog, which answers through file_dialog_done; or why it cannot.
+  abstract def show_file_dialog(r : FileRequest) : String?
+
+  @file_answer : (Array(String) -> Nil)? = nil
+
+  # One file that exists.
+  def open_file(title : String? = nil, types : Hash(String, Array(String)) = {} of String => Array(String), folder : String? = nil, &fn : String -> Nil) : Nil
+    ask_files(FileRequest.new(FileAsk::Open, title || "", file_types(types), folder || "", ""), ->(paths : Array(String)) { fn.call(paths[0]); nil })
+  end
+
+  # One or more files that exist.
+  def open_files(title : String? = nil, types : Hash(String, Array(String)) = {} of String => Array(String), folder : String? = nil, &fn : Array(String) -> Nil) : Nil
+    ask_files(FileRequest.new(FileAsk::OpenMany, title || "", file_types(types), folder || "", ""), fn)
+  end
+
+  # Where to write a file; name is the suggested one. A name typed without an extension
+  # gets its type's. If the file is there, the user has agreed to overwrite it.
+  def save_file(name : String = "", title : String? = nil, types : Hash(String, Array(String)) = {} of String => Array(String), folder : String? = nil, &fn : String -> Nil) : Nil
+    ask_files(FileRequest.new(FileAsk::Save, title || "", file_types(types), folder || "", name), ->(paths : Array(String)) { fn.call(paths[0]); nil })
+  end
+
+  # One folder.
+  def open_folder(title : String? = nil, folder : String? = nil, &fn : String -> Nil) : Nil
+    ask_files(FileRequest.new(FileAsk::Folder, title || "", List(FileType).new([] of FileType), folder || "", ""), ->(paths : Array(String)) { fn.call(paths[0]); nil })
+  end
+
+  def ask_files(r : FileRequest, fn : Array(String) -> Nil) : Nil
+    return if @file_answer
+    @file_answer = fn
+    ui.blocked = true
+    if why = show_file_dialog(r)
+      file_dialog_done([] of String, why)
+    end
+  end
+
+  # For the backend, on the UI thread: the dialog is over. No paths: cancelled, or why
+  # there was none.
+  def file_dialog_done(paths : Array(String), why : String = "") : Nil
+    fn = @file_answer
+    @file_answer = nil
+    ui.blocked = false
+    STDERR.puts "kilim: no file dialog: #{why}" unless why.empty?
+    fn.call(paths) if fn && !paths.empty?
+  end
+end

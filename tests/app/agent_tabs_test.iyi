@@ -1,0 +1,543 @@
+# An AI agent's own tabs and the tabs the user shares with it, in a real window with real
+# pages served from a temporary folder as https://gn.test/ (no network, no real input).
+# - Nothing of the agent's is made until it opens its first tab: no environment, no data
+#   folder. Its address rules: http, https and about:blank only; file, goodnet, data, blob,
+#   javascript, extension and other pages, and addresses with control characters or spaces
+#   round them, are refused and make no environment.
+# - Its tabs open in the background (the user's tab stays active), carry an accent dot and
+#   say "Opened by <agent>" in the strip's tooltip and the spoken name, live in an
+#   environment of their own in a folder with goodnet's prefix, and never sleep. The agent
+#   profile is separate: what the user's tab stored (local storage, a cookie) is not seen
+#   by the agent's tab. Their pages' windows are blocked, and they cannot be reopened or
+#   duplicated from the menu.
+# - The agent sees only its own tabs and the shared ones; any other id looks like one that
+#   is not there, and it can neither show nor close it. It can close its own tabs but not a
+#   shared one, and show its own and shared ones.
+# - The tab menu offers "Share with <agent>" while an agent is live and "Stop sharing" for
+#   a shared tab, never for the agent's own. A shared tab carries a ring and says "Shared
+#   with <agent>". A page with password fields asks first, on a card whose Cancel is
+#   highlighted, ignoring presses in its first 400 ms; Share anyway shares it. Unsharing
+#   takes the tab out of the agent's list.
+# - A download from an agent tab goes to the agent's downloads folder under its own name and
+#   a second one is numbered.
+# - When the main browser engine stops, the agent's tabs keep their pages.
+# - Stop with tabs open asks what to do with them: Keep makes them the user's own, opened
+#   in the user's profile (what the user stored shows); Close closes them. The environment's
+#   folder is deleted once its browser exits (not by the time limit).
+# - When the agent's own browser stops, its tabs go, the bar says "The agent's pages
+#   stopped", the session stays allowed but opens nothing, and Stop ends it cleanly.
+# Prints `agent_tabs ok` and exits 0, or the reason and 1.
+
+@[Unsafe("ends only this test's own browser processes through the Win32 API")]
+module tests/app/agent_tabs_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/process::{Process}
+import std/random::{Random}
+import github.com/tuntii/kilim/kilim/geom::{Rect}
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import github.com/tuntii/kilim/kilim/win32::*
+import src/agent/agent_session::{AgentSession, STOPPED_TEXT}
+import src/agent/environment::{FOLDER_PREFIX, LIST_NAME, EnvState}
+import src/agent/mcp::{Session, Grant}
+import src/app/app::{GoodnetApp, KEEP_CLOSE, KEEP_STAY, SHARE_ANYWAY, SHARE_CANCEL}
+import src/app/browser_window::{BrowserWindow}
+import src/app/native::{tick_ms}
+import src/frame/choice_card::{ChoiceCard}
+import src/frame/palette::{ThemeChoice}
+import src/frame/tab_menu::{TabMenu, STOP_SHARING}
+import src/frame/tab_strip::{StripTab, AgentMark}
+import src/tabs/tab::{Tab}
+import src/web/web_view::{NewWindowRequest, WebView}
+
+HOST = "https://gn.test/"
+SET = HOST + "set.html"
+SHOW = HOST + "show.html"
+PLAIN = HOST + "plain.html"
+PW = HOST + "pw.html"
+BLOB = HOST + "blob.bin"
+USER_SEES = "ls=user ck=c=user"
+AGENT_SEES = "ls=none ck="
+BLOB_TEXT = "BLOB-DATA-0123456789"
+
+PAGES = [
+  {"set.html", "<!doctype html><title>set</title><script>localStorage.setItem('m', 'user'); document.cookie = 'c=user; path=/'; document.title = 'set'</script>"},
+  {"show.html", "<!doctype html><title>show</title><script>document.title = 'ls=' + (localStorage.getItem('m') || 'none') + ' ck=' + document.cookie</script>"},
+  {"plain.html", "<!doctype html><title>plain</title>"},
+  {"pw.html", "<!doctype html><title>pw</title><form><input type=password name=p></form>"},
+]
+
+PROCESS_TERMINATE = 0x0001_u32
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000_u32
+PROCESS_COMMAND_LINE = 60
+
+@[Link("kernel32")]
+lib LibAgentTabs
+  fun OpenProcess(access : UInt32, inherit : Int32, pid : UInt32) : Void*
+  fun CloseHandle(handle : Void*) : Int32
+  fun TerminateProcess(handle : Void*, code : Int32) : Int32
+  fun QueryFullProcessImageNameW(process : Void*, flags : Int32, name : UInt16*, size : Int32*) : Int32
+  fun GetLongPathNameW(short : UInt16*, long : UInt16*, size : UInt32) : UInt32
+end
+
+@[Link("ntdll")]
+lib LibNtAgent
+  fun NtQueryInformationProcess(handle : Void*, kind : Int32, info : Void*, size : UInt32, returned : UInt32*) : Int32
+end
+
+def fail(why : String) : NoReturn
+  puts "agent_tabs FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def pump(bw : BrowserWindow, what : String, ms : Int32 = 30000, &cond : -> Bool) : Nil
+  start = tick_ms
+  until cond.call
+    fail("still waiting for #{what} after #{ms // 1000} s") if tick_ms - start > ms
+    bw.window.step
+    sleep(10)
+  end
+end
+
+def settle(bw : BrowserWindow, ms : Int32) : Nil
+  start = tick_ms
+  while tick_ms - start < ms
+    bw.window.step
+    sleep(10)
+  end
+end
+
+def page_of(t : Tab) : WebView
+  p = t.page
+  fail("tab #{t.id} has no page") unless p
+  p
+end
+
+def loaded(bw : BrowserWindow, t : Tab, title : String) : Nil
+  pump(bw, "tab #{t.id} titled #{title.inspect}") { t.title == title && !t.loading && t.last_nav_ok == true }
+end
+
+def ask(bw : BrowserWindow, t : Tab, js : String, what : String) : String
+  got = [] of String
+  page_of(t).run_script(js) { |r| got << r; nil }
+  pump(bw, what, 5000) { got.size > 0 }
+  got[0]
+end
+
+def answers(bw : BrowserWindow, t : Tab, what : String) : Nil
+  expect(ask(bw, t, "6 * 7", what) == "42", "#{what}: a wrong answer")
+end
+
+def strip_tab(bw : BrowserWindow, t : Tab) : StripTab
+  st = bw.title_bar.tabs.tab_for(t.id)
+  fail("the strip has no widget for tab #{t.id}") unless st
+  st
+end
+
+def menu_labels(bw : BrowserWindow, t : Tab) : Array(String)
+  r = bw.title_bar.tabs.final_rect(t.id)
+  fail("the tab has no place") unless r
+  bw.open_tab_menu(t.id, Rect.new(r.x + 4, r.y + 4, 1_f32, 1_f32))
+  m = TabMenu.shown
+  fail("no tab menu") unless m
+  if p = m.popup
+    p.window.step
+  end
+  m.rows.map { |x| x.label }
+end
+
+def shut_menu : Nil
+  if m = TabMenu.shown
+    if p = m.popup
+      p.close
+    end
+  end
+end
+
+def run_row(bw : BrowserWindow, t : Tab, label : String) : Nil
+  menu_labels(bw, t)
+  m = TabMenu.shown
+  fail("no tab menu") unless m
+  r = m.row(label)
+  fail("no #{label} row in #{m.rows.map { |x| x.label }}") unless r
+  r.choose
+  bw.window.step
+end
+
+def card_now : ChoiceCard
+  c = ChoiceCard.shown
+  fail("no card is shown") unless c
+  c
+end
+
+def folders(root : String) : Array(String)
+  return [] of String unless Dir.exists?(root)
+  Dir.children(root).select { |n| n.starts_with?(FOLDER_PREFIX) && n != LIST_NAME }
+end
+
+def session_of(app : GoodnetApp, conn : Int32, name : String) : Session
+  s = Session.new(conn)
+  s.client_name = name
+  s.grant = Grant::Allowed
+  app.mcp.sessions[conn] = s
+  s
+end
+
+# --- ending processes (as in crash_test) ---
+
+def command_line(handle : Void*) : String
+  buf = Array(UInt16).new(8192, 0_u16)
+  got = 0_u32
+  return "" unless LibNtAgent.NtQueryInformationProcess(handle, PROCESS_COMMAND_LINE, buf.to_unsafe.as(Void*), (buf.size * 2).to_u32, pointerof(got)) >= 0
+  from_wide(buf.to_unsafe + 8, buf[0].to_i32 // 2)
+end
+
+def image_of(handle : Void*) : String
+  buf = Array(UInt16).new(1024, 0_u16)
+  size = 1024
+  return "" unless LibAgentTabs.QueryFullProcessImageNameW(handle, 0, buf.to_unsafe, pointerof(size)) != 0
+  from_wide(buf.to_unsafe, size)
+end
+
+def long_path(path : String) : String
+  src = wide(path.gsub('/', '\\'))
+  buf = Array(UInt16).new(2048, 0_u16)
+  n = LibAgentTabs.GetLongPathNameW(src.to_unsafe, buf.to_unsafe, 2048_u32)
+  text = n > 0_u32 && n < 2048_u32 ? from_wide(buf.to_unsafe, n.to_i32) : path
+  text.downcase.gsub('/', '\\')
+end
+
+def data_dir_of(command : String) : String
+  marker = "--user-data-dir="
+  at = command.downcase.index(marker)
+  return "" unless at
+  rest = command[at + marker.size, command.size - at - marker.size]
+  quoted = rest.starts_with?('"')
+  rest = rest[1, rest.size - 1] if quoted
+  stop = rest.index(quoted ? '"' : ' ')
+  long_path(stop ? rest[0, stop] : rest)
+end
+
+# Ends the browser process pid, but only when it is a WebView2 process started with this
+# user data folder; fails the test otherwise.
+def terminate(pid : UInt32, data_dir : String) : Nil
+  fail("the page has no browser process") if pid == 0_u32
+  h = LibAgentTabs.OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+  fail("process #{pid} cannot be opened") if h.address == 0
+  image = image_of(h).downcase
+  theirs = data_dir_of(command_line(h))
+  mine = long_path(data_dir)
+  unless image.ends_with?("\\msedgewebview2.exe") && !theirs.empty? && theirs.includes?(mine)
+    LibAgentTabs.CloseHandle(h)
+    fail("process #{pid} is #{image} and not this test's browser, left alone")
+  end
+  LibAgentTabs.TerminateProcess(h, 1)
+  LibAgentTabs.CloseHandle(h)
+end
+
+# --- the steps ---
+
+def refused(agent : AgentSession, root : String) : Nil
+  ["https://gn.test/a.html", "http://gn.test/", "HTTPS://GN.TEST/x", "about:blank"].each do |u|
+    expect(agent.allowed_url?(u), "#{u.inspect} is refused")
+  end
+  ["", "file:///c:/windows/win.ini", "goodnet://settings", "data:text/html,<b>x</b>", "blob:https://gn.test/1234", "javascript:alert(1)",
+   "chrome-extension://abcdefghijklmnop/page.html", "edge://settings", "chrome://version", "ftp://gn.test/x", "about:srcdoc", "about:blank#x",
+   " https://gn.test/", "https://gn.test/ ", "https://gn.test/\n", "https://gn.test/\tx", "java\nscript:alert(1)", "https:", "https://",
+   "view-source:https://gn.test/", "filesystem:https://gn.test/temporary/x", "//gn.test/x", "gn.test/x"].each do |u|
+    expect(!agent.allowed_url?(u), "#{u.inspect} is allowed")
+    expect(agent.open_tab(u).nil?, "a tab was opened for #{u.inspect}")
+  end
+  expect(agent.environment.state.idle? && folders(root).empty? && agent.tabs.empty?, "a refused address made an environment or a tab")
+  puts "only http, https and about:blank are opened; the rest, and addresses with control characters, are refused without making anything"
+end
+
+def own_tabs(app : GoodnetApp, bw : BrowserWindow, agent : AgentSession, root : String, user : Tab, shown : Tab) : Tuple(Tab, Tab)
+  a1 = agent.open_tab(SHOW)
+  fail("open_tab gave no tab") unless a1
+  expect(bw.active_tab == user, "the agent's tab took the user's view")
+  tag = a1.opened_by
+  fail("the tab has no agent") unless tag
+  expect(tag.name == "Helper" && a1.agent_note == "Opened by Helper", "the tab says #{a1.agent_note.inspect}")
+  expect(a1.spoken_name.ends_with?(", Opened by Helper"), "the spoken name is #{a1.spoken_name.inspect}")
+  st = strip_tab(bw, a1)
+  expect(st.agent_mark == AgentMark::Opened && st.tooltip == "Opened by Helper", "the strip shows #{st.agent_mark}, #{st.tooltip.inspect}")
+  expect(strip_tab(bw, user).agent_mark == AgentMark::None && strip_tab(bw, user).tooltip.empty?, "the user's tab is marked")
+  expect(agent.tabs == [a1], "the agent sees #{agent.tabs.size} tabs")
+  pump(bw, "the agent's environment", 60000) { agent.environment.ready? }
+  expect(folders(root).size == 1, "#{folders(root).size} agent folders")
+  expect(File.dirname(agent.environment.folder) == root, "the folder is #{agent.environment.folder}")
+  loaded(bw, a1, AGENT_SEES)
+  expect(a1.env == agent.environment.env && a1.env != bw.pages.env, "the agent's tab is in the user's environment")
+  expect(shown.title == USER_SEES, "the user's tab says #{shown.title.inspect}")
+  puts "the agent's first tab makes its environment (folder #{File.basename(agent.environment.folder)}), opens in the background, and does not see the user's storage: user #{shown.title.inspect}, agent #{a1.title.inspect}"
+
+  a2 = agent.open_tab(SHOW)
+  fail("no second tab") unless a2
+  loaded(bw, a2, AGENT_SEES)
+  expect(a2.env == a1.env && folders(root).size == 1 && agent.tabs == [a1, a2], "the second tab did not share the environment")
+  expect(ask(bw, a2, "localStorage.setItem('x', 'agent'); document.cookie = 'k=agent; path=/'; document.cookie", "the agent's cookie") == "\"k=agent\"", "the agent's cookies do not work")
+  expect(ask(bw, a1, "document.cookie", "the cookie of the agent's other tab") == "\"k=agent\"", "the agent's tabs do not share their profile")
+  expect(ask(bw, shown, "document.cookie", "the user's cookie") == "\"c=user\"", "the agent's cookie reached the user's profile")
+
+  # Never asleep, however long they are hidden.
+  expect(!bw.pages.sleepable?(a1) && !bw.pages.put_to_sleep(a1) && !bw.pages.unloadable?(a1), "an agent's tab may sleep")
+  expect(!bw.pages.sleep_soon(a1) { |_slept| nil } && !bw.pages.sleep_soon(a2) { |_slept| nil }, "an agent's tab was asked to sleep")
+  settle(bw, 300)
+  expect(!a1.asleep && !a1.page.nil? && !a2.asleep && !a2.page.nil?, "an agent's tab slept")
+
+  # Their menus.
+  labels = menu_labels(bw, a1)
+  shut_menu
+  expect(!labels.includes?("Duplicate") && !labels.includes?("Share with Helper") && !labels.includes?(STOP_SHARING), "the agent's own tab's menu is #{labels}")
+
+  # A page's window is no window of the user's: it is one more tab of the same agent, in the agent's
+  # environment and next to its opener (the agent tools test follows one through the engine).
+  count = bw.tabs.size
+  req = NewWindowRequest.new(PLAIN, true, false, nil, nil, 0, 0, false)
+  bw.new_window(a1, req)
+  expect(bw.tabs.size == count + 1 && bw.popups.empty?, "a window opened by an agent's page was not one more tab (#{count} -> #{bw.tabs.size})")
+  child = bw.tabs.tabs.find { |t| t.opener_id == a1.id } || fail("no tab for the agent page's window")
+  expect(child.opened_by?(agent.id) && child.agent_tab? && bw.active_tab != child, "the agent page's window is not a background tab of the agent")
+  bw.close_agent_tab(child)
+  puts "an agent's tabs share one environment of their own, never sleep, have no Duplicate or Share rows, and open their windows as tabs of the agent"
+  {a1, a2}
+end
+
+def scope(bw : BrowserWindow, agent : AgentSession, user : Tab, shown : Tab, a1 : Tab, a2 : Tab) : Nil
+  expect(agent.find_tab(user.id).nil? && agent.find_tab(shown.id).nil? && agent.find_tab(987654).nil?, "the agent finds a tab that is not its own")
+  expect(!agent.tabs.includes?(user) && !agent.tabs.includes?(shown), "the agent lists the user's tabs")
+  expect(!agent.show_tab(shown.id) && !agent.close_tab(shown.id) && !agent.show_tab(987654) && !agent.close_tab(987654), "the agent drove a tab it does not see")
+  expect(bw.active_tab == user && bw.has_tab?(shown), "the user's tabs changed")
+  expect(agent.show_tab(a2.id) && bw.active_tab == a2 && page_of(a2).visible?, "show_tab did not show the agent's tab")
+  bw.activate(user.id)
+  expect(bw.active_tab == user, "the user did not get their tab back")
+  puts "the agent sees and drives only its own tabs; any other id is the same as one that does not exist"
+end
+
+def sharing(app : GoodnetApp, bw : BrowserWindow, agent : AgentSession, shown : Tab, a1 : Tab) : Nil
+  labels = menu_labels(bw, shown)
+  expect(labels.includes?("Share with Helper") && !labels.includes?(STOP_SHARING), "the menu offers #{labels}")
+  shut_menu
+  run_row(bw, shown, "Share with Helper")
+  pump(bw, "the page to be checked and shared") { !shown.shared_with.nil? }
+  expect(ChoiceCard.shown.nil?, "a page without password fields asked first")
+  expect(agent.tabs.includes?(shown) && agent.find_tab(shown.id) == shown, "the agent does not see the shared tab")
+  st = strip_tab(bw, shown)
+  expect(st.agent_mark == AgentMark::Shared && st.tooltip == "Shared with Helper" && shown.spoken_name.ends_with?(", Shared with Helper"), "the shared tab shows #{st.agent_mark}, #{st.tooltip.inspect}, #{shown.spoken_name.inspect}")
+  labels = menu_labels(bw, shown)
+  shut_menu
+  expect(labels.includes?(STOP_SHARING) && !labels.includes?("Share with Helper"), "the shared tab's menu is #{labels}")
+  expect(!bw.pages.sleepable?(shown), "a shared tab may sleep")
+  expect(!agent.close_tab(shown.id), "the agent closed a shared tab")
+  expect(bw.has_tab?(shown), "the shared tab went")
+  expect(!agent.share(a1), "the agent's own tab was shared")
+  run_row(bw, shown, STOP_SHARING)
+  expect(shown.shared_with.nil? && !agent.tabs.includes?(shown) && agent.find_tab(shown.id).nil?, "the tab stayed shared")
+  expect(strip_tab(bw, shown).agent_mark == AgentMark::None && strip_tab(bw, shown).tooltip.empty?, "the mark stayed")
+  puts "Share with <agent> shares a tab (ring, tooltip and spoken name say so), Stop sharing takes it back, and a shared tab cannot be closed by the agent"
+end
+
+def password_page(bw : BrowserWindow, agent : AgentSession, user : Tab, clock : Array(Int64)) : Nil
+  pw = bw.new_tab(PW, active: true)
+  pump(bw, "the password page") { pw.title == "pw" && !pw.loading && pw.last_nav_ok == true }
+  bw.activate(user.id)
+  expect(ask(bw, pw, "!!document.querySelector('input[type=password]')", "the field") == "true", "the page has no password field")
+  bw.share_tab(pw, true)
+  pump(bw, "the warning card") { !ChoiceCard.shown.nil? }
+  card = card_now
+  expect(card.heading == "Share this tab with Helper?", "the card says #{card.heading.inspect}")
+  expect(card.buttons.map { |b| b.label } == [SHARE_ANYWAY, SHARE_CANCEL] && card.safe == 1, "the buttons are #{card.buttons.map { |b| b.label }}, safe #{card.safe}")
+  expect(card.paragraphs.any? { |p| p.includes?("password or payment") && p.includes?("guess") }, "the card does not say it is a heuristic: #{card.paragraphs}")
+  expect(pw.shared_with.nil?, "the tab was shared before the answer")
+  # An early press is ignored.
+  card.buttons[0].choose
+  expect(!card.answered? && pw.shared_with.nil?, "a press in the first 400 ms was an answer")
+  # Enter answers with the highlighted button, which is Cancel to begin with.
+  clock[0] += 500
+  card.choose_highlighted
+  expect(card.answered? && pw.shared_with.nil?, "Enter did not cancel")
+  pump(bw, "the card to go") { ChoiceCard.shown.nil? }
+  bw.share_tab(pw, true)
+  pump(bw, "the warning card again") { !ChoiceCard.shown.nil? }
+  card = card_now
+  clock[0] += 500
+  card.buttons[0].choose
+  expect(!pw.shared_with.nil? && agent.tabs.includes?(pw), "Share anyway did not share")
+  bw.share_tab(pw, false)
+  expect(pw.shared_with.nil?, "the tab stayed shared")
+  bw.close_tab(pw.id, ask: false)
+  puts "a page with password fields asks first on a card: Cancel is highlighted, early presses are ignored, Share anyway shares"
+end
+
+def downloads(bw : BrowserWindow, agent : AgentSession, dl : String) : Nil
+  before = bw.closed_count
+  d1 = agent.open_tab(BLOB)
+  fail("no tab for the download") unless d1
+  pump(bw, "the download", 30000) { File.exists?(File.join(dl, "blob.bin")) && File.read(File.join(dl, "blob.bin")).size == BLOB_TEXT.size }
+  expect(File.read(File.join(dl, "blob.bin")) == BLOB_TEXT, "the file says #{File.read(File.join(dl, "blob.bin")).inspect}")
+  d2 = agent.open_tab(BLOB)
+  fail("no tab for the second download") unless d2
+  pump(bw, "the second download", 30000) { File.exists?(File.join(dl, "blob (1).bin")) && File.read(File.join(dl, "blob (1).bin")).size == BLOB_TEXT.size }
+  expect(Dir.children(dl).sorted == ["blob (1).bin", "blob.bin"], "the downloads folder holds #{Dir.children(dl)}")
+  expect(agent.close_tab(d1.id) && agent.close_tab(d2.id), "the agent could not close its tabs")
+  expect(!bw.has_tab?(d1) && !bw.has_tab?(d2), "a closed agent tab is still there")
+  expect(bw.closed_count == before, "a closed agent tab can be reopened (#{bw.closed_count} closed, #{before} before)")
+  puts "downloads from an agent tab go to the agent's folder under their own names, numbered when taken; closed agent tabs are not remembered"
+end
+
+def engine_restart(app : GoodnetApp, bw : BrowserWindow, agent : AgentSession, user : Tab, shown : Tab, a1 : Tab, a2 : Tab, data : String) : Nil
+  page = page_of(a1)
+  other = page_of(a2)
+  old = bw.pages.env
+  terminate(page_of(user).browser_pid, data)
+  pump(bw, "a new environment", 30000) { bw.pages.env != old && !bw.pages.env.nil? }
+  pump(bw, "the user's page", 30000) { !user.page.nil? && !page_of(user).loading? }
+  expect(a1.page == page && a2.page == other && !page.closed? && !other.closed?, "the engine restart replaced an agent's page")
+  expect(a1.env == agent.environment.env && !a1.restarted && !a1.asleep && !a1.crashed, "the engine restart touched an agent's tab")
+  answers(bw, a1, "the agent's page after the engine restarted")
+  expect(agent.tabs == [a1, a2] && agent.environment.ready?, "the agent's tabs changed: #{agent.tabs.size}")
+  bw.activate(shown.id)
+  pump(bw, "the user's other tab", 30000) { !shown.page.nil? && shown.title == USER_SEES && !shown.loading }
+  bw.activate(user.id)
+  puts "the user's engine stopping and restarting leaves the agent's tabs and pages alone"
+end
+
+def main : Int32
+  HeldKeys.fake = [] of Int32
+  dir = File.join(Dir.tempdir, "goodnet-test-#{Random.rand(1_000_000_000)}")
+  pages = File.join(dir, "pages")
+  root = File.join(dir, "agents")
+  dl = File.join(dir, "downloads")
+  data = File.join(dir, "data")
+  Dir.mkdir_p(pages)
+  Dir.mkdir_p(root)
+  PAGES.each { |p| File.write(File.join(pages, p[0]), p[1]) }
+  File.write(File.join(pages, "blob.bin"), BLOB_TEXT)
+  WebView.map_host("gn.test", pages)
+  clock = [1_000_000_i64]
+  ChoiceCard.clock = -> { clock[0] }
+  app = GoodnetApp.new(data, ThemeChoice::Light, -> { false }, agent_root: root, agent_downloads: dl)
+  GoodnetApp.restart_window_ms = 3_600_000_i64
+  bw = app.open(SET)
+  user = bw.active_tab
+  loaded(bw, user, "set")
+  shown = bw.new_tab(SHOW)
+  loaded(bw, shown, USER_SEES)
+  bw.activate(user.id)
+  settle(bw, 300)
+  expect(folders(root).empty?, "an agent folder exists at startup")
+
+  s = session_of(app, 7, "Helper")
+  agent = app.agent_session(s)
+  expect(agent.environment.state.idle? && folders(root).empty?, "making an agent session made its environment")
+  puts "nothing of the agent's is made at startup or by its session, only by its first tab"
+  refused(agent, root)
+  a1, a2 = own_tabs(app, bw, agent, root, user, shown)
+  scope(bw, agent, user, shown, a1, a2)
+  sharing(app, bw, agent, shown, a1)
+  password_page(bw, agent, user, clock)
+  downloads(bw, agent, dl)
+  engine_restart(app, bw, agent, user, shown, a1, a2, data)
+
+  # Stop, with the tabs kept for the first agent and closed for a second.
+  folder = agent.environment.folder
+  s2 = session_of(app, 8, "Other")
+  agent2 = app.agent_session(s2)
+  b1 = agent2.open_tab(PLAIN)
+  fail("no tab for the second agent") unless b1
+  pump(bw, "the second agent's page", 60000) { b1.title == "plain" && !b1.loading }
+  folder2 = agent2.environment.folder
+  expect(folders(root).size == 2 && folder != folder2, "two agents do not have two folders: #{folders(root)}")
+  expect(agent.tabs == [a1, a2] && agent2.tabs == [b1], "one agent sees another's tabs")
+  expect(agent2.find_tab(a1.id).nil? && agent.find_tab(b1.id).nil?, "agents find each other's tabs")
+  expect(!agent.show_tab(b1.id) && !agent2.close_tab(a1.id), "an agent drove another's tab")
+  expect(!agent2.share(a1), "an agent was given another's tab")
+  app.mcp.stop
+  expect(agent.tabs.empty? && agent2.tabs.empty? && agent.ended && agent2.ended, "the agents can still see tabs after Stop")
+  expect(agent.open_tab(SHOW).nil? && agent2.open_tab(SHOW).nil?, "an agent opened a tab after Stop")
+  expect(!s.grant.allowed? && !s2.grant.allowed?, "the grants stand after Stop")
+  pump(bw, "the first question") { !ChoiceCard.shown.nil? }
+  card = card_now
+  expect(card.heading == "Close the tabs of Helper?" || card.heading == "Close the tabs of Other?", "the card says #{card.heading.inspect}")
+  expect(card.buttons.map { |b| b.label } == [KEEP_CLOSE, KEEP_STAY] && card.safe == 0, "the buttons are #{card.buttons.map { |b| b.label }}")
+  expect(bw.has_tab?(a1) && bw.has_tab?(b1), "the tabs went before the user chose")
+  first_is_helper = card.heading.ends_with?("Helper?")
+  clock[0] += 500
+  # The first one asked: keep.
+  card.buttons[1].choose
+  pump(bw, "the second question") { !ChoiceCard.shown.nil? && ChoiceCard.shown != card }
+  card2 = card_now
+  clock[0] += 500
+  card2.buttons[0].choose
+  pump(bw, "both questions answered") { ChoiceCard.shown.nil? }
+  kept, closed, kept_agent, closed_agent, kept_folder, closed_folder = first_is_helper ? {[a1, a2], [b1], agent, agent2, folder, folder2} : {[b1], [a1, a2], agent2, agent, folder2, folder}
+  kept.each do |t|
+    expect(bw.has_tab?(t) && !t.agent_tab? && t.env.nil?, "a kept tab is still an agent's")
+    expect(t.history.entries.size <= 1 && t.history.index == 0, "a kept tab holds the agent's list: #{t.history.entries.size} places at #{t.history.index}")
+    expect(strip_tab(bw, t).agent_mark == AgentMark::None && strip_tab(bw, t).tooltip.empty?, "a kept tab keeps its mark")
+  end
+  closed.each { |t| expect(!bw.has_tab?(t), "a closed tab is still there") }
+  pump(bw, "the folders to go", 40000) { folders(root).empty? }
+  # The folder is deleted on a thread of its own; the end is told when the window next looks.
+  pump(bw, "the environments to end", 10000) { kept_agent.environment.state.closed? && closed_agent.environment.state.closed? }
+  expect(!kept_agent.environment.timed_out && !closed_agent.environment.timed_out, "an environment ended by the time limit, not by its browser's exit")
+  expect(kept_agent.environment.state.closed? && closed_agent.environment.state.closed?, "an environment did not end")
+  # The kept tab opens its page in the user's profile.
+  t = kept[0]
+  bw.activate(t.id)
+  if t == b1
+    pump(bw, "the kept tab's page") { !t.page.nil? && t.title == "plain" && !t.loading }
+  else
+    pump(bw, "the kept tab's page") { !t.page.nil? && t.title == USER_SEES && !t.loading }
+  end
+  expect(t.env.nil? && !t.agent_tab?, "the kept tab is still the agent's")
+  puts "Stop with tabs open asks: Keep makes them the user's own (opened in the user's profile), Close closes them; both folders are deleted after the browser's exit"
+  bw.activate(user.id)
+  kept.each { |k| bw.close_tab(k.id, ask: false) }
+
+  # An agent whose own browser stops.
+  s3 = session_of(app, 9, "Third")
+  agent3 = app.agent_session(s3)
+  c1 = agent3.open_tab(PLAIN)
+  fail("no tab for the third agent") unless c1
+  pump(bw, "the third agent's page", 60000) { c1.title == "plain" && !c1.loading }
+  folder3 = agent3.environment.folder
+  terminate(page_of(c1).browser_pid, folder3)
+  pump(bw, "the agent's pages to be reported stopped", 30000) { agent3.failed }
+  expect(!bw.has_tab?(c1) && agent3.tabs.empty?, "a stopped agent's tab stayed")
+  expect(s3.grant.allowed? && s3.last_action == STOPPED_TEXT && STOPPED_TEXT == "The agent's pages stopped", "the session says #{s3.last_action.inspect}")
+  info = bw.agent_bar.info
+  fail("the bar went") unless info
+  expect(info.action == STOPPED_TEXT && info.detail.includes?(STOPPED_TEXT), "the bar says #{info.detail.inspect}")
+  expect(agent3.open_tab(PLAIN).nil?, "a stopped agent opened a tab")
+  pump(bw, "the stopped agent's folder to go", 40000) { !Dir.exists?(folder3) }
+  app.mcp.stop
+  settle(bw, 300)
+  expect(ChoiceCard.shown.nil? && agent3.finished? && folders(root).empty?, "ending a stopped agent asked or left a folder")
+  expect(!bw.agent_bar.on?, "the bar stayed after Stop")
+  puts "an agent's own browser stopping removes its tabs, says so on the bar, leaves the session open for Stop and leaves no folder"
+
+  bw.window.after(30000) { fail("the window did not close"); nil }
+  LibWin.SendMessageW(bw.window.handle, WM_CLOSE, 0_u64, 0_i64)
+  app.run
+  expect(folders(root).empty?, "an agent folder was left behind: #{folders(root)}")
+
+  HeldKeys.fake = nil
+  tries = 0
+  while Dir.exists?(dir) && tries < 40
+    Process.run("cmd.exe", ["/c", "rd", "/s", "/q", dir])
+    sleep(250) if Dir.exists?(dir)
+    tries += 1
+  end
+  puts "temp folder left behind: #{dir}" if Dir.exists?(dir)
+  puts "agent_tabs ok"
+  0
+end
+
+exit main

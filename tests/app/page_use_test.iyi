@@ -1,0 +1,91 @@
+# What a page uses is known while it uses it, and not after (the shim's busy bits), with real pages.
+# - A connection that is only made (as pages do to look at the PC) is no call; one that is up is, until it is
+#   closed; so is one in a frame, until the frame goes. Asking for a camera that is not given ends with the answer.
+# - A file chosen in a page is told, in a field of the page and in one that is in no document, and again for the
+#   next one. Unloading such a tab asks first, and goodnet itself lets it be.
+
+module tests/app/page_use_test
+
+import src/app/browser_window::{BrowserWindow}
+import src/frame/choice_card::{ChoiceCard}
+import src/tabs/tab::{Tab, BUSY_CALL, BUSY_FILES, BUSY_MEDIA}
+import src/tabs/unload::{LOSS_FILES}
+import std/json::{JSON}
+import tests/support/private_rig::{Rig}
+import tests/support/record_rig::{Folders, make_app}
+
+HOST = "https://gn.test/"
+CALL = "async function call(){window.a=new RTCPeerConnection();window.b=new RTCPeerConnection();a.onicecandidate=e=>e.candidate&&b.addIceCandidate(e.candidate);b.onicecandidate=e=>e.candidate&&a.addIceCandidate(e.candidate);a.createDataChannel('x');await a.setLocalDescription(await a.createOffer());await b.setRemoteDescription(a.localDescription);await b.setLocalDescription(await b.createAnswer());await a.setRemoteDescription(b.localDescription)}"
+
+# Gives the page's file field (a script that answers the field) this file, as choosing it does.
+def give(bw : BrowserWindow, t : Tab, field : String, path : String) : Nil
+  p = Rig.page_of(t)
+  waits = true
+  p.dev_call("Runtime.evaluate", "{\"expression\":\"#{field}\"}") do |_hr, json|
+    id = JSON.parse(json).as_h["result"].as_h["objectId"].as_s
+    p.dev_call("DOM.setFileInputFiles", "{\"objectId\":\"#{id}\",\"files\":[\"#{path.gsub("\\", "/")}\"]}") { |_h, _j| waits = false; nil }
+    nil
+  end
+  Rig.pump(bw, "the file to be given") { !waits }
+end
+
+def main : Int32
+  Rig.name = "page use"
+  f = Folders.new("page-use")
+  f.page("a.html", "<!doctype html><title>a</title>")
+  f.page("call.html", "<!doctype html><title>call</title><script>#{CALL}</script>")
+  f.page("outer.html", "<!doctype html><title>outer</title><iframe id=i src=call.html></iframe>")
+  f.page("file.html", "<!doctype html><title>file</title><input type=file id=in><script>window.out=document.createElement('input');out.type='file';in_=document.getElementById('in');in_.onchange=()=>{in_.value=''}</script>")
+  app = make_app(f)
+  bw = app.open(HOST + "a.html")
+  Rig.loaded(bw, bw.active_tab, "a")
+  t = bw.new_tab(HOST + "call.html")
+  Rig.loaded(bw, t, "call")
+  Rig.ask(bw, t, "new RTCPeerConnection().createDataChannel('x'); 1", "a connection that is only made")
+  Rig.settle(bw, 300)
+  Rig.expect(t.busy == 0, "a connection that is only made is told as #{t.busy}")
+  Rig.ask(bw, t, "call(); 1", "the call")
+  Rig.pump(bw, "the call to be seen") { t.busy == BUSY_CALL }
+  Rig.ask(bw, t, "a.close(); b.close(); 1", "the end of the call")
+  Rig.pump(bw, "the end of the call to be seen") { t.busy == 0 }
+  Rig.ask(bw, t, "navigator.mediaDevices.getUserMedia({}).catch(e => { window.refused = e.name }); 1", "a camera")
+  Rig.pump(bw, "the camera refused") { Rig.ask(bw, t, "window.refused || ''", "the answer") == "\"TypeError\"" && t.busy & BUSY_MEDIA == 0 }
+
+  o = bw.new_tab(HOST + "outer.html")
+  Rig.loaded(bw, o, "outer")
+  Rig.ask(bw, o, "document.getElementById('i').contentWindow.call(); 1", "the call in the frame")
+  Rig.pump(bw, "the call in the frame to be seen") { o.busy == BUSY_CALL }
+  Rig.ask(bw, o, "document.getElementById('i').remove(); 1", "the frame to go")
+  Rig.pump(bw, "the end of the frame's call") { o.busy == 0 }
+  puts "calls: told while a connection is up, in the page and in a frame"
+
+  now = [5000_i64]
+  bw.pages.clock = -> { now[0] }
+  d = bw.new_tab(HOST + "file.html")
+  Rig.loaded(bw, d, "file")
+  path = f.root + "/letter.txt"
+  File.write(path, "a letter")
+  give(bw, d, "in_", path)
+  Rig.pump(bw, "the file to be seen") { d.busy & BUSY_FILES != 0 }
+  Rig.expect(d.files_at == 5000, "the file was given at #{d.files_at}")
+  bw.activate(t.id)
+  Rig.settle(bw, 200)
+  Rig.expect(!bw.pages.sleepable?(d), "goodnet itself may unload a tab that uploads")
+  bw.unload_tab(d)
+  Rig.pump(bw, "the question") { !ChoiceCard.shown.nil? }
+  c = ChoiceCard.shown.as(ChoiceCard)
+  Rig.expect(c.paragraphs == [LOSS_FILES], "the card says #{c.paragraphs}")
+  c.choose_index(1)
+  Rig.ask(bw, d, "location.reload(); 1", "the reload")
+  Rig.pump(bw, "the page made new") { d.busy == 0 && !d.loading && d.title == "file" }
+  # A field that is in no document is known once the page opens it, which without a click shows nothing.
+  Rig.ask(bw, d, "out.click(); 1", "the hidden field")
+  now[0] = 9000_i64
+  give(bw, d, "out", path)
+  Rig.pump(bw, "the file of the hidden field to be seen") { d.busy & BUSY_FILES != 0 && d.files_at == 9000 }
+  puts "files: told for a field of the page and for one outside it"
+  puts "page use ok"
+  exit 0
+end
+
+exit main

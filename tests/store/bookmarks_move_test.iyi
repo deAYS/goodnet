@@ -1,0 +1,127 @@
+# The bookmark model's moves: a bookmark or folder placed into a folder, reordered inside one, shifted
+# one place up or down, restored from Recently deleted to the place it had, taken back by its undo,
+# and purged after 30 days. After each change the model is written and read back, and the file that
+# comes back is the same. Prints `bookmarks move ok` and exits 0, or the reason and 1.
+
+module tests/store/bookmarks_move_test
+
+import src/store/bookmark_codec::{encode, decode}
+import src/store/bookmarks::{Bookmarks, BookmarkNode, ROOT_ID, DELETED_DAYS}
+
+DAY = 86_400_000_i64
+NOW = 1_800_000_000_000_i64
+
+def fail(why : String) : NoReturn
+  puts "bookmarks move FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def put(b : Bookmarks, title : String, folder : String = ROOT_ID) : BookmarkNode
+  b.add("https://#{title}.test/", title, folder) || fail("a bookmark was refused: #{title}")
+end
+
+def put_folder(b : Bookmarks, title : String, parent : String = ROOT_ID) : BookmarkNode
+  b.add_folder(title, parent) || fail("a folder was refused: #{title}")
+end
+
+# The titles in a folder, in order.
+def titles(b : Bookmarks, folder : String) : Array(String)
+  out = [] of String
+  b.children(folder).each { |n| out << n.title }
+  out
+end
+
+# Writes the model and reads it back: the nodes and the deleted entries that come back are the ones
+# written, and a second write and read gives the same text (a read keeps only the recent folders that
+# still exist, so the first text may differ from the second in that list alone).
+def roundtrip(b : Bookmarks, what : String) : Nil
+  back = decode(encode(b))
+  once = back.bookmarks || fail("#{what}: the file does not read back (#{back.problem})")
+  fail("#{what}: the nodes read back differ") unless once.all_nodes.size == b.all_nodes.size
+  fail("#{what}: the deleted entries read back differ") unless once.deleted.size == b.deleted.size
+  first = encode(once)
+  twice = decode(first).bookmarks || fail("#{what}: the second file does not read back")
+  fail("#{what}: a second write differs") unless encode(twice) == first
+end
+
+def main : Int32
+  b = Bookmarks.new
+  b.clock = -> { NOW }
+  x = put(b, "x")
+  y = put(b, "y")
+  z = put(b, "z")
+  a = put_folder(b, "A")
+  c = put_folder(b, "C", a.id)
+  roundtrip(b, "start")
+  expect(titles(b, ROOT_ID).join(",") == "x,y,z,A", "the start is not as made: #{titles(b, ROOT_ID)}")
+
+  # A move into a folder puts the bookmark last there, and out of the folder it was in.
+  expect(b.place(z.id, a.id, ""), "a bookmark was not moved into a folder")
+  expect(titles(b, ROOT_ID).join(",") == "x,y,A", "the moved bookmark is still in its old place: #{titles(b, ROOT_ID)}")
+  expect(titles(b, a.id).join(",") == "C,z", "the bookmark is not last in its new folder: #{titles(b, a.id)}")
+  roundtrip(b, "after a move")
+
+  # A reorder inside one folder: before another row, or to the end.
+  expect(b.place(y.id, ROOT_ID, x.id), "a bookmark was not placed before another")
+  expect(titles(b, ROOT_ID).join(",") == "y,x,A", "the placed bookmark is not before the other: #{titles(b, ROOT_ID)}")
+  expect(b.place(y.id, ROOT_ID, ""), "a bookmark was not put at the end")
+  expect(titles(b, ROOT_ID).join(",") == "x,A,y", "the end placement is wrong: #{titles(b, ROOT_ID)}")
+  expect(!b.place(y.id, ROOT_ID, y.id), "a bookmark was placed before itself")
+  roundtrip(b, "after reorders")
+
+  # A folder cannot go into itself or into what it holds, and nothing changes when it is refused.
+  before_text = encode(b)
+  expect(!b.place(a.id, a.id, ""), "a folder was placed into itself")
+  expect(!b.place(a.id, c.id, ""), "a folder was placed into one of its own folders")
+  expect(!b.place(ROOT_ID, a.id, ""), "the root was moved")
+  expect(encode(b) == before_text, "a refused move changed the model")
+
+  # Shifts move one place among the siblings, and stop at the ends.
+  expect(b.shift(y.id, -1), "a bookmark was not shifted up")
+  expect(titles(b, ROOT_ID).join(",") == "x,y,A", "the shift up is wrong: #{titles(b, ROOT_ID)}")
+  expect(!b.shift(a.id, 1), "a folder shifted past the end")
+  expect(!b.shift(x.id, -1), "a bookmark shifted past the start")
+  expect(b.shift(x.id, 1), "a bookmark was not shifted down")
+  expect(titles(b, ROOT_ID).join(",") == "y,x,A", "the shift down is wrong: #{titles(b, ROOT_ID)}")
+  expect(b.shift(x.id, -1), "a bookmark was not shifted back")
+  roundtrip(b, "after shifts")
+
+  # A restore puts a deleted bookmark back at the place it had, and its undo takes it out again.
+  p = put(b, "p", a.id)
+  q = put(b, "q", a.id)
+  expect(titles(b, a.id).join(",") == "C,z,p,q", "the folder is not as expected: #{titles(b, a.id)}")
+  b.remove(z.id, NOW)
+  expect(titles(b, a.id).join(",") == "C,p,q", "the removed bookmark is still in its folder")
+  roundtrip(b, "after a delete")
+  expect(!b.restore(z.id).nil?, "the deleted bookmark was not restored")
+  expect(titles(b, a.id).join(",") == "C,z,p,q", "the restore did not return it to its place: #{titles(b, a.id)}")
+  roundtrip(b, "after a restore")
+  expect(b.undo_restore(z.id), "the restore was not undone")
+  expect(titles(b, a.id).join(",") == "C,p,q", "the undo did not take it out again: #{titles(b, a.id)}")
+  expect(b.deleted.size == 1 && b.deleted[0].node.id == z.id, "the undo did not put it back in Recently deleted")
+  roundtrip(b, "after the undo of a restore")
+
+  # A bookmark whose folder is gone comes back into Bookmarks.
+  b.remove(a.id, NOW)
+  expect(b.deleted.size == 2, "the folder and its bookmark did not go to Recently deleted")
+  r = b.restore(z.id) || fail("a bookmark whose folder is gone was not restored")
+  expect(r.parent_id == ROOT_ID, "a bookmark whose folder is gone did not come back into Bookmarks")
+  roundtrip(b, "after a restore into Bookmarks")
+
+  # Purge forgets what was deleted more than 30 days ago, and keeps what is newer.
+  expect(b.purge(NOW + 1) == 0, "a purge took what was deleted a moment ago")
+  expect(b.deleted.size == 1, "a purge that took nothing changed the list")
+  gone = b.purge(NOW + (DELETED_DAYS.to_i64 + 1) * DAY)
+  expect(gone == 1, "the purge after 31 days did not take the folder: #{gone}")
+  expect(b.deleted.empty?, "Recently deleted kept an item after 30 days")
+  roundtrip(b, "after a purge")
+
+  puts "bookmarks move ok"
+  0
+end
+
+exit main

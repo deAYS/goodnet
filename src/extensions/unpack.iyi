@@ -1,0 +1,148 @@
+# Writes the entries of a verified package's archive into a folder that is empty. Each file is
+# inflated under the caps: its bytes are counted as they come out, so a declared size cannot hide a
+# bigger one, and the inflater stops at the cap. The archive is never copied: stored bytes are
+# checksummed and written from their offset in the verified bytes, and a deflated file is fed to
+# the inflater in pieces of 64 KB taken from those bytes.
+
+@[Unsafe("reads the verified bytes at an offset through a pointer, to checksum and write a stored file without copying it; every offset is checked against the archive by zip_reader first")]
+module src/extensions/unpack
+
+import std/file::{File}
+import std/compress::{Inflater, Envelope, CompressError}
+import std/digest::{CRC32}
+import src/extensions/files::{ExtFiles}
+import src/extensions/zip_reader::{ArchiveEntry, MAX_FILE, MAX_TOTAL}
+
+PIECE = 65536_i64
+
+# Writes every entry under dest. False on the first refusal; what was written stays, for the caller
+# to remove with the folder.
+pub def unpack_archive(z : String, entries : Array(ArchiveEntry), dest : String) : Bool
+  used = 0_i64
+  i = 0
+  while i < entries.size
+    e = entries[i]
+    target = dest + "\\" + e.name.split('/').join("\\")
+    return false unless inside?(dest, target)
+    if e.directory
+      return false unless ExtFiles.make_folder(target)
+    else
+      return false unless ExtFiles.make_folder(File.dirname(target))
+      wrote = write_entry(z, e, target, MAX_TOTAL - used)
+      return false if wrote < 0_i64
+      used += wrote
+    end
+    i += 1
+  end
+  true
+end
+
+# True when target is a path under dest, with no `..` or `.` component.
+pub def inside?(dest : String, target : String) : Bool
+  prefix = dest + "\\"
+  return false unless target.starts_with?(prefix) && target.bytesize > prefix.bytesize
+  rest = target[prefix.bytesize, target.bytesize - prefix.bytesize]
+  parts = rest.split('\\')
+  k = 0
+  while k < parts.size
+    return false if parts[k] == ".." || parts[k] == "."
+    k += 1
+  end
+  true
+end
+
+# The text of manifest.json at the top of the archive, read in memory: nothing is written. nil when it
+# is missing, over the caps, or its checksum does not hold.
+pub def manifest_text(z : String, entries : Array(ArchiveEntry)) : String?
+  entry_text(z, entries, "manifest.json", MAX_FILE)
+end
+
+# The text of the archive's file named name, read in memory; nil when there is none, it is bigger than max, or
+# its checksum is wrong.
+pub def entry_text(z : String, entries : Array(ArchiveEntry), name : String, max : Int64) : String?
+  i = 0
+  while i < entries.size
+    e = entries[i]
+    if e.name == name && !e.directory
+      return nil if e.size > max
+      return stored_text(z, e) if e.method == 0
+      text = inflate_entry(z, e, MAX_FILE)
+      return nil if text.nil?
+      body = text.as(String)
+      return nil unless CRC32.checksum(body) == e.crc
+      return body
+    end
+    i += 1
+  end
+  nil
+end
+
+def stored_text(z : String, e : ArchiveEntry) : String?
+  return nil unless e.packed == e.size
+  start = e.data_at.to_i32
+  count = e.size.to_i32
+  return nil unless CRC32.update(0_u32, z.to_unsafe + start, count) == e.crc
+  z[start, count]
+end
+
+# Writes one file and returns its size, or -1 when it is refused: over the caps, not its declared
+# size, or a checksum that does not match.
+def write_entry(z : String, e : ArchiveEntry, target : String, room : Int64) : Int64
+  return -1_i64 if e.size > MAX_FILE || e.size > room
+  if e.method == 0
+    return -1_i64 unless e.packed == e.size
+    return stored_entry(z, e, target)
+  end
+  text = inflate_entry(z, e, room)
+  return -1_i64 if text.nil?
+  body = text.as(String)
+  return -1_i64 unless CRC32.checksum(body) == e.crc
+  return -1_i64 unless File.write?(target, body).nil?
+  body.bytesize.to_i64
+end
+
+# A stored file: its checksum is taken and its bytes written from the verified bytes at its offset.
+def stored_entry(z : String, e : ArchiveEntry, target : String) : Int64
+  start = e.data_at.to_i32
+  count = e.size.to_i32
+  return -1_i64 unless CRC32.update(0_u32, z.to_unsafe + start, count) == e.crc
+  handle = File.open?(target, "w")
+  return -1_i64 if handle.is_a?(Std::File::IOError)
+  file = handle.as(Std::File::FileIO)
+  written = file.write?(z.to_unsafe + start, count)
+  closed = file.close?
+  return -1_i64 unless written.nil? && closed.nil?
+  e.size
+end
+
+# The unpacked bytes of one deflated file, or nil when they do not come to its declared size, or
+# they would pass room bytes. The inflater is fed from the archive 64 KB at a time.
+def inflate_entry(z : String, e : ArchiveEntry, room : Int64) : String?
+  return nil if e.size > MAX_FILE || e.size > room
+  pos = e.data_at
+  stop = e.data_at + e.packed
+  inflater = Inflater.new(Envelope::Raw) do
+    if pos >= stop
+      nil
+    else
+      take = stop - pos
+      take = PIECE if take > PIECE
+      piece = z[pos.to_i32, take.to_i32]
+      pos = pos + take
+      piece
+    end
+  end
+  pieces = [] of String
+  total = 0_i64
+  while true
+    piece = inflater.read(65536)
+    return nil if piece.is_a?(CompressError)
+    text = piece.as(String)
+    break if text.bytesize == 0
+    total += text.bytesize.to_i64
+    return nil if total > e.size || total > room
+    pieces << text
+  end
+  return nil unless inflater.finished? && total == e.size
+  pieces.join("")
+end

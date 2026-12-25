@@ -1,0 +1,175 @@
+# The switch for agent access without a window or the app's loop (the loop is replaced by
+# a stub that the test serves by hand): when the loop cannot wait on a handle the switch
+# stays off and nothing is left; a client of another Windows session is refused; the
+# program behind a connection is read when it connects; a connection with no line in 5 s
+# is closed and its session goes; turning it off and on again at once waits (up to 1 s)
+# for the old name to go, and says "couldn't open" when it cannot.
+# Prints `access ok` and exits 0, or the reason and 1.
+
+module tests/agent/access_test
+
+import std/random::{Random}
+import std/time::{Time}
+import src/agent/access::{AgentAccess, desktop_json, code_command}
+import src/agent/mcp::{McpHost, Session, Choice, Grant}
+import src/agent/pipe::{PipeServer, PipeClient, pipe_sddl, my_sid, my_session, PIPE_INSTANCES}
+import src/agent/program::{Program}
+
+def fail(why : String) : NoReturn
+  puts "access FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+# Serves the pipe for about ms milliseconds, or until the condition holds.
+def serve(access : AgentAccess, ms : Int32, &cond : -> Bool) : Bool
+  waited = 0
+  while waited < ms
+    return true if cond.call
+    if s = access.server
+      s.service
+    end
+    sleep(2)
+    waited += 2
+  end
+  cond.call
+end
+
+def unique(what : String) : String
+  "goodnet-test-#{what}-#{Random.rand(1_000_000_000)}"
+end
+
+def main : Int32
+  # The loop cannot take a handle: the switch stays off, the ones taken are given back,
+  # and the pipe is gone.
+  name = unique("access-watch")
+  access = AgentAccess.new(name)
+  calls = [0]
+  taken = [] of UInt64
+  given = [] of UInt64
+  access.watcher = ->(h : UInt64, f : Proc(Nil)) { calls[0] += 1; ok = calls[0] != 4; taken << h if ok; ok }
+  access.unwatcher = ->(h : UInt64) { given << h; nil }
+  expect !access.enable, "the switch turned on although the loop refused a handle"
+  expect !access.on? && access.server.nil?, "a switch that failed is off"
+  fail_text = access.failure || fail("a failed switch gives no reason")
+  expect fail_text.includes?("couldn't start listening"), "the reason is #{fail_text.inspect}"
+  expect taken.size == 3 && given.sorted == taken.sorted, "the handles taken before the refusal were given back"
+  expect PipeClient.connect(name).nil?, "the pipe of a switch that failed is still there"
+  access.disable
+  expect given.size == 3, "turning off a switch that is off does nothing"
+  access.watcher = ->(h : UInt64, f : Proc(Nil)) { taken << h; true }
+  taken.clear
+  expect access.enable && access.on? && access.failure.nil?, "the switch turns on once the loop takes the handles"
+  expect taken.size == 2 * PIPE_INSTANCES + 1, "the loop waits on #{taken.size} handles"
+  given.clear
+  access.disable
+  expect given.size == taken.size && !access.on?, "turning off gives every handle back"
+  puts "watch failure: off, handles given back, no pipe"
+
+  # A client of another session is refused; one of this session is a connection.
+  name = unique("access-session")
+  access = AgentAccess.new(name)
+  access.watcher = ->(h : UInt64, f : Proc(Nil)) { true }
+  access.session_of = ->(pid : UInt32) { my_session + 7 }
+  expect access.enable, "the switch turns on"
+  stranger = PipeClient.connect(name) || fail("no client")
+  serve(access, 300) { false }
+  expect access.peers.empty?, "a client of another session became a peer"
+  expect stranger.read_line.nil?, "its connection was closed"
+  access.disable
+  access.session_of = ->(pid : UInt32) { my_session }
+  expect access.enable, "the switch turns on again"
+  friend = PipeClient.connect(name) || fail("no client")
+  expect serve(access, 3000) { access.peers.size == 1 }, "a client of this session is not a peer"
+  friend.close
+  access.disable
+  puts "session: another session refused, this one served"
+
+  # Who connects is read at once, and a connection that says nothing goes after 5 s.
+  name = unique("access-connect")
+  access = AgentAccess.new(name)
+  access.watcher = ->(h : UInt64, f : Proc(Nil)) { true }
+  host = McpHost.attach(access)
+  looked = [] of UInt32
+  host.identify = ->(pid : UInt32) : Program? { looked << pid; Program.new("C:\\Tools\\Agent.exe", "Acme Ltd", "AB12CD") }
+  expect access.enable, "the switch turns on"
+  now = 5000_i64
+  s = access.server || fail("no server")
+  s.clock = -> { now }
+  client = PipeClient.connect(name) || fail("no client")
+  expect serve(access, 3000) { access.peers.size == 1 }, "the client did not connect"
+  expect looked.size == 1 && looked[0] != 0_u32, "the program was looked up when the client connected"
+  conn = access.peers.keys[0]
+  sess = host.sessions[conn]?
+  expect !sess.nil? && !sess.program.nil? && sess.grant == Grant::Fresh, "the session has its program before any message"
+  now = 5000_i64 + 4999_i64
+  s.sweep
+  expect access.peers.size == 1, "a connection stays within 5 s"
+  now = 5000_i64 + 5000_i64
+  s.sweep
+  expect access.peers.empty? && host.sessions.empty?, "a connection with no line in 5 s is closed with its session"
+  expect client.read_line.nil?, "the client sees it closed"
+  access.disable
+  puts "connect: program read at connect, silent connection closed"
+
+  # Off takes "Always allow" back as Stop does: once it is on again the same program is asked about.
+  name = unique("access-always")
+  access = AgentAccess.new(name)
+  access.watcher = ->(h : UInt64, f : Proc(Nil)) { true }
+  host = McpHost.attach(access)
+  known = Program.new("C:\\Tools\\Agent.exe", "Acme Ltd", "AB12CD")
+  host.identify = ->(pid : UInt32) : Program? { known }
+  host.on_ask = ->(x : Session) { host.answer(x, Choice::Always); nil }
+  expect access.enable, "the switch turns on"
+  host.respond(1, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"x\"}}")
+  expect host.always?(known), "Always was not remembered"
+  access.disable
+  expect !host.always?(known), "agent access was turned off and the program is still always allowed"
+  puts "off: no program stays always allowed"
+
+  # Off and on again at once: the old name may take a moment to go.
+  name = unique("access-again")
+  access = AgentAccess.new(name)
+  access.watcher = ->(h : UInt64, f : Proc(Nil)) { true }
+  expect access.enable, "the switch turns on"
+  held = PipeClient.connect(name) || fail("no client")
+  expect serve(access, 3000) { access.peers.size == 1 }, "the client did not connect"
+  access.disable
+  started = Time.monotonic
+  ok = false
+  group do |g|
+    # The client lets go of its end 300 ms after the switch went off.
+    g.spawn { sleep(300); held.close; nil }
+    ok = access.enable
+  end
+  waited = (Time.monotonic - started).total_milliseconds
+  expect ok && access.on?, "the switch did not turn on again while the old client was still going (#{access.failure.inspect})"
+  expect waited >= 200.0 && waited < 1500.0, "turning on again took #{waited.round} ms"
+  access.disable
+
+  # A program that really holds the name: it says so in plain words, after about a second.
+  squatter = PipeServer.open(name, pipe_sddl(my_sid), ->(conn : Int32, line : String) { nil }, 0)
+  fail("the squatter could not take the name") if squatter.nil?
+  started = Time.monotonic
+  expect !access.enable, "the switch turned on over a name another program holds"
+  waited = (Time.monotonic - started).total_milliseconds
+  expect waited >= 900.0 && waited < 3000.0, "the failure came after #{waited.round} ms"
+  text = access.failure || fail("no reason")
+  expect text.includes?("couldn't open its agent pipe") && !text.downcase.includes?("another program"), "the reason is #{text.inspect}"
+  squatter.close
+  puts "again: the old name is waited for, a failure says couldn't open"
+  # What the card copies, for a path with spaces and backslashes.
+  exe = "C:\\Users\\Ann Lee\\AppData\\Local\\goodnet\\goodnet.exe"
+  want_json = "{\"mcpServers\": {\"goodnet\": {\"command\": \"C:\\\\Users\\\\Ann Lee\\\\AppData\\\\Local\\\\goodnet\\\\goodnet.exe\", \"args\": [\"--mcp\"]}}}"
+  expect desktop_json(exe) == want_json, "the JSON is #{desktop_json(exe)}"
+  want_cmd = "claude mcp add goodnet -- \"C:\\Users\\Ann Lee\\AppData\\Local\\goodnet\\goodnet.exe\" --mcp"
+  expect code_command(exe) == want_cmd, "the command is #{code_command(exe)}"
+  puts "settings: exact JSON and command for a path with spaces and backslashes"
+  puts "access ok"
+  0
+end
+
+exit main

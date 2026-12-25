@@ -1,0 +1,133 @@
+# The file calls the extension store needs and iyi's std does not give: the read-only attribute,
+# a folder move, and a removal that clears the attribute first (a read-only file cannot be
+# deleted). Links (junctions and symbolic links, the reparse points) are never followed: a link is
+# removed as itself, and its attributes are never set, since setting them would change its target.
+@[Unsafe("sets file attributes and moves or deletes files and folders (kernel32)")]
+module src/extensions/files
+
+import github.com/tuntii/kilim/kilim/win32::{wide}
+import std/dir::{Dir}
+import std/file::{File}
+import src/settings/file_swap::{FileSwap}
+
+@[Link("kernel32")]
+lib LibExtFiles
+  fun GetFileAttributesW(name : UInt16*) : Int32
+  fun SetFileAttributesW(name : UInt16*, attributes : Int32) : Int32
+  fun DeleteFileW(name : UInt16*) : Int32
+  fun RemoveDirectoryW(name : UInt16*) : Int32
+  fun CreateDirectoryW(name : UInt16*, security : Void*) : Int32
+end
+
+FILE_ATTRIBUTE_READONLY = 1
+FILE_ATTRIBUTE_DIRECTORY = 0x10
+FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+FILE_ATTRIBUTE_NORMAL = 0x80
+FILE_ATTRIBUTE_INVALID = -1
+
+pub class ExtFiles
+  # Whether a file or folder is there.
+  pub def self.here?(path : String) : Bool
+    LibExtFiles.GetFileAttributesW(wide(path).to_unsafe) != FILE_ATTRIBUTE_INVALID
+  end
+
+  # Makes the folder and the ones above it that are missing; true when it is a folder afterwards. Never
+  # raises: a file in the way, a full disk or a folder that may not be written is an answer.
+  pub def self.make_folder(path : String) : Bool
+    return true if directory?(path)
+    return false if here?(path)
+    above = File.dirname(path)
+    return false if above == path || !make_folder(above)
+    LibExtFiles.CreateDirectoryW(wide(path).to_unsafe, Pointer(Void).new(0_u64)) != 0 || directory?(path)
+  end
+
+  # What a folder holds, by name; nothing when it is not there or not a folder.
+  pub def self.names(path : String) : Array(String)
+    directory?(path) ? Dir.children(path) : [] of String
+  end
+
+  # True for a folder, also one behind a link.
+  def self.directory?(path : String) : Bool
+    attrs = LibExtFiles.GetFileAttributesW(wide(path).to_unsafe)
+    attrs != FILE_ATTRIBUTE_INVALID && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0
+  end
+
+  # True for a junction or a symbolic link. The link itself is looked at, never its target.
+  pub def self.link?(path : String) : Bool
+    attrs = LibExtFiles.GetFileAttributesW(wide(path).to_unsafe)
+    attrs != FILE_ATTRIBUTE_INVALID && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+  end
+
+  # True for a folder that is not a link.
+  pub def self.folder?(path : String) : Bool
+    attrs = LibExtFiles.GetFileAttributesW(wide(path).to_unsafe)
+    attrs != FILE_ATTRIBUTE_INVALID && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0
+  end
+
+  # Sets or clears the read-only attribute of one file or folder. False when it could not be set,
+  # and for a link, whose attributes are never set.
+  pub def self.read_only(path : String, on : Bool) : Bool
+    attrs = LibExtFiles.GetFileAttributesW(wide(path).to_unsafe)
+    return false if attrs == FILE_ATTRIBUTE_INVALID || (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    attrs = on ? (attrs | FILE_ATTRIBUTE_READONLY) : (attrs & ~FILE_ATTRIBUTE_READONLY)
+    LibExtFiles.SetFileAttributesW(wide(path).to_unsafe, attrs) != 0
+  end
+
+  # Makes a folder tree read-only: every file and folder in it, the folder itself last. Links are
+  # left alone and are not counted as failures. False when one attribute could not be set.
+  pub def self.read_only_tree(path : String) : Bool
+    attrs = LibExtFiles.GetFileAttributesW(wide(path).to_unsafe)
+    return false if attrs == FILE_ATTRIBUTE_INVALID
+    return true if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    ok = true
+    if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0
+      names(path).each do |name|
+        ok = false unless read_only_tree(path + "\\" + name)
+      end
+    end
+    ok && read_only(path, true)
+  end
+
+  # Moves a file or folder that is not there yet to a new name. A virus scanner often still has the
+  # files of a new package open, so the move is tried again for a moment. False when it failed.
+  pub def self.move(from : String, to : String) : Bool
+    FileSwap.rename(from, to, 0_u32)
+  end
+
+  # Deletes a file, read-only or not, or a link as itself. True when it is gone.
+  pub def self.remove_file(path : String) : Bool
+    attrs = LibExtFiles.GetFileAttributesW(wide(path).to_unsafe)
+    return true if attrs == FILE_ATTRIBUTE_INVALID
+    return remove_link(path, attrs) if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    read_only(path, false)
+    LibExtFiles.DeleteFileW(wide(path).to_unsafe) != 0
+  end
+
+  # Deletes a folder tree: its contents first, read-only or not, then the folder. True when
+  # everything under path is gone. A link is removed as itself: its target is not visited.
+  pub def self.remove_tree(path : String) : Bool
+    attrs = LibExtFiles.GetFileAttributesW(wide(path).to_unsafe)
+    return true if attrs == FILE_ATTRIBUTE_INVALID
+    return remove_link(path, attrs) if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    unless (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0
+      return remove_file(path)
+    end
+    ok = true
+    names(path).each do |name|
+      ok = false unless remove_tree(path + "\\" + name)
+    end
+    read_only(path, false)
+    ok && LibExtFiles.RemoveDirectoryW(wide(path).to_unsafe) != 0
+  end
+
+  # A junction or symbolic link is removed as itself. A folder link goes with RemoveDirectoryW,
+  # which removes the link and not what it points to; a file link with DeleteFileW. Its attributes
+  # are not changed, since setting them would follow the link.
+  def self.remove_link(path : String, attrs : Int32) : Bool
+    if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0
+      LibExtFiles.RemoveDirectoryW(wide(path).to_unsafe) != 0
+    else
+      LibExtFiles.DeleteFileW(wide(path).to_unsafe) != 0
+    end
+  end
+end

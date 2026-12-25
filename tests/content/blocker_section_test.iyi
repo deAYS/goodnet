@@ -1,0 +1,226 @@
+# The Block ads and trackers row of the Privacy section through the bridge (src/content/blocker_page), with stub
+# ports for the extensions the browser keeps. The row's state is absent when uBlock Origin Lite is not installed, and
+# on or off when it is; a private window reads the state and changes nothing. The add starts a real install on the
+# scripted download, and the download asks for exactly the blocker's ID. The switch is the host's enable for that
+# ID. A page message that names another ID (or any field the row does not have) is refused, and nothing starts.
+# No socket is opened. Prints `blocker section ok` and exits 0, or the reason and 1.
+
+module tests/content/blocker_section_test
+
+import std/json::{JSON, Any}
+import std/dir::{Dir}
+import std/random::{Random}
+import std/time::{Time}
+import src/content/bridge::{Bridge}
+import src/content/answer::{Answer}
+import src/content/extensions_page::{ExtensionsPage, ExtensionPorts, ExtensionRow}
+import src/content/blocker_page::{BLOCKER_ID}
+import src/extensions/store::{ExtensionStore}
+import src/extensions/install_flow::{InstallFlow}
+import src/extensions/install_note::{InstallNote}
+import tests/support/fetch_seams::{reset_fetch, answer_redirect, answer_body, fetch_urls}
+
+TOKEN = "0123456789abcdef0123456789abcdef"
+SOURCE = "goodnet://settings"
+ID_A = "abcdefghijklmnopabcdefghijklmnop"
+RUNTIME = "159.0.4402.55"
+HOST = "https://clients2.googleusercontent.com/crx/blobs/tok/pkg.crx"
+
+def fail(why : String) : NoReturn
+  puts "blocker section FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+# One install of the extensions folder under base: the browser's install flow, driven by the test's queue.
+class Install
+  getter notes : Array(InstallNote)
+  getter queue : Array(Proc(Nil))
+  getter flow : InstallFlow
+
+  def initialize(base : String)
+    @notes = [] of InstallNote
+    @queue = [] of Proc(Nil)
+    q = @queue
+    @flow = InstallFlow.new(->(ms : Int32, fn : Proc(Nil)) { q << fn; nil })
+    @store = ExtensionStore.new(base + "\\" + Random.hex(6) + "\\extensions")
+  end
+
+  # Starts the install of id as the browser's add does. true when it started.
+  def start(id : String) : Bool
+    n = @notes
+    line = @flow.start(@store, id, RUNTIME, ->(note : InstallNote) { n << note; nil })
+    line.nil?
+  end
+
+  # Runs the flow's steps until the install is over, within 15 s.
+  def drive : Nil
+    started = Time.utc.to_unix_ms
+    while @flow.busy?
+      fail("the install still runs after 15 s") if Time.utc.to_unix_ms - started > 15000_i64
+      batch = @queue.dup
+      @queue.clear
+      batch.each { |f| f.call }
+      sleep(5) if batch.empty?
+    end
+    nil
+  end
+end
+
+# The ports of the browser, stubbed: each call logs its name and its ID. The list is the rows given; the add starts
+# the install given (or answers false when none is given).
+def stub_ports(log : Array(String), rows : Array(ExtensionRow), install : Install?) : ExtensionPorts
+  ExtensionPorts.new(
+    ->(done : Proc(Array(ExtensionRow), Nil)) { log << "list"; done.call(rows); nil },
+    ->(id : String, on : Bool, done : Proc(Bool, Nil)) { log << "enable #{id} #{on}"; done.call(true); nil },
+    ->(id : String, done : Proc(Bool, Nil)) { log << "remove #{id}"; done.call(true); nil },
+    ->(id : String, on : Bool) { log << "pin #{id} #{on}"; true },
+    ->(id : String, done : Proc(String, Nil)) { log << "check #{id}"; done.call("Up to date"); true },
+    ->(id : String) { log << "options #{id}"; true },
+    ->(id : String) {
+      log << "add #{id}"
+      inst = install
+      inst.nil? ? false : inst.start(id)
+    })
+end
+
+# One browser with the rows given attached: the clock moves a second on each message.
+class Rig
+  getter log : Array(String)
+  getter bridge : Bridge
+  getter install : Install?
+
+  def initialize(rows : Array(ExtensionRow), private_view : Bool, with_install : Bool, base : String)
+    @log = [] of String
+    @now = [0_i64]
+    @install = with_install ? Install.new(base) : nil
+    ExtensionsPage.attach(stub_ports(@log, rows, @install))
+    clock = @now
+    @bridge = Bridge.standard(-> { clock[0] }, -> { private_view })
+  end
+
+  # One message from a page, as the shim forwards it: its source, its token and the message.
+  def ask(body : String) : String
+    @now[0] += 1000_i64
+    @bridge.receive(true, "#{SOURCE}\n#{TOKEN}\n#{body}")
+  end
+end
+
+# A message of a type with its fields (text, starting with a comma), with the reserved id and token.
+def msg(type : String, fields : String) : String
+  "{\"type\":\"#{type}\",\"id\":1,\"token\":\"#{TOKEN}\"#{fields}}"
+end
+
+def refused(reply : String, code : String) : Bool
+  reply.includes?("\"ok\":false") && reply.includes?("\"code\":\"#{code}\"")
+end
+
+def ok(reply : String) : Bool
+  reply.includes?("\"ok\":true")
+end
+
+# The data field of a reply, by key; nil when the reply has none.
+def data_field(reply : String, key : String) : Any?
+  doc = JSON.parse?(reply)
+  return nil if doc.nil?
+  top = doc.as_h?
+  return nil if top.nil?
+  data = top["data"]?
+  return nil if data.nil?
+  found = data.as_h?
+  return nil if found.nil?
+  found[key]?
+end
+
+def text_of(reply : String, key : String) : String
+  v = data_field(reply, key)
+  return "" if v.nil?
+  s = v.as(Any).as_s?
+  s.nil? ? "" : s
+end
+
+def bool_of(reply : String, key : String) : Bool?
+  v = data_field(reply, key)
+  return nil if v.nil?
+  v.as(Any).as_bool?
+end
+
+def row(id : String, enabled : Bool) : ExtensionRow
+  ExtensionRow.new(id, "uBlock Origin Lite", "2026.1.1", enabled, false, enabled ? "On · 40 MB" : "Off · uses no memory", nil, true)
+end
+
+def main : Int32
+  base = Dir.tempdir + "\\goodnet-test-blocker-" + Random.hex(6)
+  Dir.mkdir_p(base)
+
+  # The row's state: absent when it is not installed, on or off when it is, read from the browser's list.
+  rig = Rig.new([row(ID_A, true)], false, false, base)
+  reply = rig.ask(msg("blocker.state", ""))
+  expect(ok(reply), "the state was refused: #{reply}")
+  expect(text_of(reply, "state") == "absent", "an extension not installed is #{text_of(reply, "state")}")
+  expect(bool_of(reply, "private_window") == false, "a normal window is read as private")
+
+  rig = Rig.new([row(ID_A, true), row(BLOCKER_ID, true)], false, false, base)
+  expect(text_of(rig.ask(msg("blocker.state", "")), "state") == "on", "the installed, switched on blocker is not on")
+
+  rig = Rig.new([row(BLOCKER_ID, false)], false, false, base)
+  expect(text_of(rig.ask(msg("blocker.state", "")), "state") == "off", "the installed, switched off blocker is not off")
+
+  # A private window reads the state too, and changes nothing: its add and switch are refused.
+  rig = Rig.new([row(BLOCKER_ID, true)], true, true, base)
+  reply = rig.ask(msg("blocker.state", ""))
+  expect(ok(reply) && bool_of(reply, "private_window") == true, "a private window cannot read the state: #{reply}")
+  reply = rig.ask(msg("blocker.add", ""))
+  expect(refused(reply, "private"), "a private window's add is #{reply}")
+  reply = rig.ask(msg("blocker.enable", ",\"on\":false"))
+  expect(refused(reply, "private"), "a private window's switch is #{reply}")
+  expect(rig.log.none? { |l| l.starts_with?("add ") || l.starts_with?("enable ") }, "a private window changed something: #{rig.log.join(", ")}")
+
+  # The add starts the install for exactly the blocker's ID: the download asks for that ID, and no other.
+  rig = Rig.new([] of ExtensionRow, false, true, base)
+  reset_fetch
+  answer_redirect(HOST)
+  answer_body("not a package")
+  reply = rig.ask(msg("blocker.add", ""))
+  expect(ok(reply) && bool_of(reply, "started") == true, "the add did not start: #{reply}")
+  install = rig.install.as(Install)
+  install.drive
+  expect(rig.log == ["add #{BLOCKER_ID}"], "the add asked for #{rig.log.join(", ")}")
+  # The first request is the Store's update query, which names the ID; the second is the redirect's file, which does not.
+  urls = fetch_urls
+  expect(urls.size >= 1, "no download was asked for")
+  expect(urls[0].includes?("x=id%3D#{BLOCKER_ID}%26"), "the download asked for #{urls[0]}")
+  urls.each do |u|
+    expect(!u.includes?(ID_A), "a download asked for another ID: #{u}")
+  end
+
+  # The switch turns the blocker off or on by the host's enable, for that ID.
+  rig = Rig.new([row(BLOCKER_ID, true)], false, false, base)
+  reply = rig.ask(msg("blocker.enable", ",\"on\":false"))
+  expect(ok(reply), "the switch was refused: #{reply}")
+  expect(rig.log == ["enable #{BLOCKER_ID} false"], "the switch changed #{rig.log.join(", ")}")
+
+  # A page message that names another ID is refused, and nothing starts or changes. The row has no field for an ID.
+  rig = Rig.new([row(BLOCKER_ID, true)], false, true, base)
+  reset_fetch
+  before = fetch_urls.size
+  reply = rig.ask(msg("blocker.add", ",\"item\":\"#{ID_A}\""))
+  expect(refused(reply, "schema"), "an add for another ID was #{reply}")
+  reply = rig.ask(msg("blocker.add", ",\"entry\":\"#{ID_A}\""))
+  expect(refused(reply, "schema"), "an add with an entry was #{reply}")
+  reply = rig.ask(msg("blocker.enable", ",\"on\":false,\"item\":\"#{ID_A}\""))
+  expect(refused(reply, "schema"), "a switch for another ID was #{reply}")
+  reply = rig.ask(msg("blocker.state", ",\"item\":\"#{ID_A}\""))
+  expect(refused(reply, "schema"), "a state for another ID was #{reply}")
+  expect(rig.log.empty?, "a refused message reached the browser: #{rig.log.join(", ")}")
+  expect(fetch_urls.size == before, "a refused add asked for a download")
+
+  ExtensionsPage.attach(nil)
+  puts "blocker section ok"
+  0
+end
+
+exit main

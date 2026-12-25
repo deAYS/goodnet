@@ -1,0 +1,229 @@
+# The card under the lock in a real window (pages from https://gn.test/; no real input: injected
+# mouse events and window messages, no network):
+# - a click on the lock opens the card under it and does not focus or select the address text; the
+#   card never takes the keyboard; it is headed with the host and says "Connection is secure", and
+#   a page with no permissions says so;
+# - Escape closes it; with the address box focused, Shift+Tab reaches the lock and Enter opens it;
+# - a camera permission set in the test profile is listed, and its Reset removes it; one the engine refuses says so;
+# - a certificate error says "Certificate problem: ..." with the lock open, and a page on http says
+#   "Connection is not secure" (its address is set on the tab, as the page reports it);
+# - a goodnet page is headed "goodnet page" and has no permissions;
+# - an address that did not load has no closed lock and is not said to be secure; a certificate
+#   error stays a certificate error; the same address loaded later has its lock again;
+# - an address with a user name is headed with its host alone.
+# Prints `site card ok` and exits 0, or the reason and 1.
+
+@[Unsafe("reads the keyboard focus and sends window messages to the test windows")]
+module tests/app/site_card_test
+
+import github.com/tuntii/kilim/kilim/event::*
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import github.com/tuntii/kilim/kilim/popup::{Popup}
+import github.com/tuntii/kilim/kilim/testing::{RecordCanvas}
+import github.com/tuntii/kilim/kilim/win32
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/frame/site_card::{SiteCard, CONNECTION_SECURE, CONNECTION_INSECURE, CONNECTION_PROBLEM, CONNECTION_FAILED, GOODNET_PAGE}
+import src/frame/toolbar::{SiteState}
+import src/web/shim::{PERMISSION_ALLOW, WV_EVENT_NAV_START, WV_EVENT_COMMIT}
+import tests/support/private_rig::{Rig}
+import tests/support/record_rig::{HOST, Folders, make_app}
+
+@[Link("user32")]
+lib LibSiteCard
+  fun GetFocus : Void*
+end
+
+VK_TAB = 0x09
+VK_RETURN = 0x0D
+VK_ESCAPE = 0x1B
+VK_SHIFT = 0x10
+ORIGIN = "https://gn.test"
+# The answers of the permission calls, in the order they came.
+ANSWERS = [] of Bool
+
+def expect(ok : Bool, what : String) : Nil
+  Rig.expect(ok, what)
+end
+
+# A key down to the window, through its whole message chain (the frame, then kilim's focus).
+def press(bw : BrowserWindow, vk : Int32, held : Array(Int32) = [] of Int32) : Nil
+  HeldKeys.fake = held
+  LibWin.SendMessageW(bw.window.handle, 0x0100_u32, vk.to_u64, 1_i64)
+  HeldKeys.fake = [] of Int32
+end
+
+# A click in the middle of the lock, as a mouse gives it.
+def click_lock(bw : BrowserWindow) : Nil
+  b = bw.toolbar.lock.bounds
+  x = b.x + b.w / 2
+  y = b.y + b.h / 2
+  bw.window.inject MouseDown.new(x, y, MouseButton::Left)
+  bw.window.inject MouseUp.new(x, y, MouseButton::Left)
+end
+
+def card_of : SiteCard
+  c = SiteCard.shown
+  Rig.fail("no site card is up") if c.nil?
+  c.as(SiteCard)
+end
+
+def main : Int32
+  Rig.name = "site_card"
+  HeldKeys.fake = [] of Int32
+  f = Folders.new("site-card")
+  f.page("a.html", "<!doctype html><title>Alpha page</title>")
+  app = make_app(f)
+  bw = app.open(HOST + "a.html")
+  t = bw.active_tab
+  Rig.pump(bw, "the first page") { !t.page.nil? && !t.loading && t.last_nav_ok == true && bw.toolbar.lock.shown? }
+  expect(bw.toolbar.lock.state == SiteState::Secure, "the lock of an https page is #{bw.toolbar.lock.state}")
+
+  # A click on the lock opens the card; the address text is neither focused nor selected, and the
+  # card does not take the keyboard.
+  bw.window.ui.focus(nil)
+  click_lock(bw)
+  Rig.pump(bw, "the card opens on a click") { !SiteCard.shown.nil? }
+  card = card_of
+  expect(!bw.address_box.focused, "a click on the lock focused the address box")
+  expect(bw.address_box.selected_text.empty?, "a click on the lock selected #{bw.address_box.selected_text.inspect}")
+  p = card.popup.as(Popup)
+  expect(LibSiteCard.GetFocus != p.window.handle, "the card took the keyboard")
+  expect(card.heading == "gn.test", "the card is headed #{card.heading.inspect}")
+  expect(card.status_text == CONNECTION_SECURE, "the secure page says #{card.status_text.inspect}")
+  Rig.pump(bw, "the permissions of the site") { card.loaded }
+  expect(card.rows.empty? && !card.failed, "the site has permissions the test did not set: #{card.rows}")
+  puts "a click on the lock opens the card and leaves the address text alone; the page is secure"
+
+  # Escape closes it.
+  press(bw, VK_ESCAPE)
+  Rig.pump(bw, "Escape closes the card") { SiteCard.shown.nil? }
+  puts "Escape closes the card"
+
+  # Shift+Tab from the address box reaches the lock; Enter opens the card.
+  bw.window.ui.focus(bw.address_box)
+  press(bw, VK_TAB, [VK_SHIFT])
+  expect(bw.window.ui.focused == bw.toolbar.lock, "Shift+Tab from the address box did not reach the lock")
+  press(bw, VK_RETURN)
+  Rig.pump(bw, "Enter opens the card from the lock") { !SiteCard.shown.nil? }
+  press(bw, VK_ESCAPE)
+  Rig.pump(bw, "Escape closes the card opened by Enter") { SiteCard.shown.nil? }
+  puts "Shift+Tab reaches the lock, and Enter opens the card"
+
+  # A permission the test profile gives the site is listed, and its Reset removes it.
+  page = Rig.page_of(t)
+  ANSWERS.clear
+  hr = page.set_site_permission(ORIGIN, 2, PERMISSION_ALLOW) { |ok| ANSWERS << ok; nil }
+  Rig.fail("the permission call was refused: #{hr}") unless hr == 0
+  Rig.pump(bw, "the permission is set") { ANSWERS.size == 1 }
+  expect(ANSWERS[0], "the engine did not set the camera permission")
+  click_lock(bw)
+  Rig.pump(bw, "the card opens for the permission") { !SiteCard.shown.nil? }
+  card = card_of
+  Rig.pump(bw, "the card lists the permission") { card.loaded && !card.rows.empty? }
+  expect(card.rows.size == 1 && card.rows[0][0] == 2 && card.rows[0][1] == 1, "the card lists #{card.rows}, not the camera allowed")
+  # One the engine refuses (a kind it does not have) is said, and the setting stays listed.
+  h = card.preferred(RecordCanvas.new).h
+  card.reset(99)
+  Rig.pump(bw, "the card after a refused Reset") { card.refused && card.rows.size == 1 }
+  rc = RecordCanvas.new
+  card.draw(rc)
+  expect(card.preferred(rc).h > h && rc.calls.any? { |k| k.includes?("could not be reset") }, "a Reset the engine refused says nothing: #{rc.calls}")
+  card.resets[0].choose
+  Rig.pump(bw, "Reset removes the permission") { card.loaded && card.rows.empty? }
+  expect(card.rows.empty? && !card.refused, "Reset left #{card.rows}")
+  press(bw, VK_ESCAPE)
+  Rig.pump(bw, "Escape closes the permissions card") { SiteCard.shown.nil? }
+  puts "a camera permission is listed, and Reset removes it"
+
+  # The certificate of a resource from elsewhere: it is not loaded, and the page is as secure as it was. The same for
+  # an address on the way, left again before it came.
+  page.cert_error("https://ads.other.test/a.js")
+  bw.refresh_site
+  expect(bw.toolbar.lock.state == SiteState::Secure, "an advertisement's certificate error made the page's lock #{bw.toolbar.lock.state}")
+  n = page.started + 1
+  page.event(WV_EVENT_NAV_START, n, "")
+  page.cert_error("https://bad.test/")
+  bw.refresh_site
+  expect(bw.toolbar.lock.state == SiteState::Secure, "a certificate error on the way made the old page's lock #{bw.toolbar.lock.state}")
+  page.event(WV_EVENT_COMMIT, -n, "https://bad.test/")
+  expect(!page.trusted?("https://bad.test/"), "an address with a certificate error is said to be secure")
+  page.event(WV_EVENT_NAV_START, n + 1, "")
+  page.event(WV_EVENT_COMMIT, n + 1, HOST + "a.html")
+  bw.refresh_site
+  expect(bw.toolbar.lock.state == SiteState::Secure, "back from an address with a certificate error the lock is #{bw.toolbar.lock.state}")
+  puts "an advertisement's certificate error, or one of an address gone back from, does not mark the page"
+
+  # A certificate error: the lock is open and the card says so.
+  page.cert_error(HOST + "a.html")
+  bw.refresh_site
+  expect(bw.toolbar.lock.state == SiteState::Problem, "a certificate error left the lock #{bw.toolbar.lock.state}")
+  click_lock(bw)
+  Rig.pump(bw, "the card opens for the problem") { !SiteCard.shown.nil? }
+  expect(card_of.status_text == CONNECTION_PROBLEM, "the certificate error says #{card_of.status_text.inspect}")
+  press(bw, VK_ESCAPE)
+  Rig.pump(bw, "Escape closes the problem card") { SiteCard.shown.nil? }
+  puts "a certificate error says so"
+
+  # A page on http: the tab reports that address (the page does not change).
+  t.committed = "http://gn.test/a.html"
+  t.url = "http://gn.test/a.html"
+  expect(bw.toolbar.lock.state == SiteState::Insecure, "an http page's lock is #{bw.toolbar.lock.state}")
+  click_lock(bw)
+  Rig.pump(bw, "the card opens for http") { !SiteCard.shown.nil? }
+  expect(card_of.status_text == CONNECTION_INSECURE, "the http page says #{card_of.status_text.inspect}")
+  press(bw, VK_ESCAPE)
+  Rig.pump(bw, "Escape closes the http card") { SiteCard.shown.nil? }
+  puts "a page on http says the connection is not secure"
+
+  # A goodnet page: headed "goodnet page", no connection line, no permissions.
+  g = bw.new_tab("goodnet://settings")
+  Rig.pump(bw, "the settings page") { g.committed.starts_with?("goodnet:") && !g.loading && bw.toolbar.lock.state == SiteState::Goodnet }
+  click_lock(bw)
+  Rig.pump(bw, "the card opens for goodnet") { !SiteCard.shown.nil? }
+  card = card_of
+  expect(card.heading == GOODNET_PAGE && card.goodnet?, "the goodnet page is headed #{card.heading.inspect}")
+  expect(card.status_text.empty? && !card.loaded, "a goodnet page has a connection line or reads permissions")
+  press(bw, VK_ESCAPE)
+  Rig.pump(bw, "Escape closes the goodnet card") { SiteCard.shown.nil? }
+  puts "a goodnet page says goodnet page and has no permissions"
+
+  # An address that does not load, then does.
+  late = bw.new_tab(HOST + "late.html")
+  Rig.pump(bw, "the address that does not load") { late.committed == HOST + "late.html" && !late.loading }
+  expect(late.error_page, "the page that did not load is not known as the browser's error page")
+  expect(bw.toolbar.lock.state == SiteState::Failed, "the lock of a page that did not load is #{bw.toolbar.lock.state}")
+  bw.address_box.draw(RecordCanvas.new)
+  expect(bw.address_box.marked.nil?, "the box draws the lock for a page that did not load")
+  click_lock(bw)
+  Rig.pump(bw, "the card opens for the page that did not load") { !SiteCard.shown.nil? }
+  expect(card_of.status_text == CONNECTION_FAILED, "a page that did not load says #{card_of.status_text.inspect}")
+  f.page("late.html", "<!doctype html><title>late</title>")
+  bw.reload
+  Rig.pump(bw, "the same address loaded") { late.title == "late" && !late.loading }
+  expect(!late.error_page && bw.toolbar.lock.state == SiteState::Secure, "the page that loaded has the lock #{bw.toolbar.lock.state}")
+  expect(SiteCard.shown.nil?, "the card of the page that did not load stays over the one that did")
+  bw.address_box.draw(RecordCanvas.new)
+  expect(!bw.address_box.marked.nil?, "the box draws no lock for the page that loaded")
+  # The error page of a certificate error is a certificate problem.
+  lp = Rig.page_of(late)
+  n = lp.started + 1
+  lp.event(WV_EVENT_NAV_START, n, "")
+  lp.cert_error(HOST + "late.html")
+  lp.event(WV_EVENT_COMMIT, -n, HOST + "late.html")
+  expect(late.error_page && bw.toolbar.lock.state == SiteState::Problem, "a certificate error's page has the lock #{bw.toolbar.lock.state}")
+  puts "an address that did not load has no lock, and has it again once it loads"
+
+  # The host alone heads the card of an address with a user name.
+  named = SiteCard.new(bw, SiteState::Secure, "https://www.bank.example-long-text@evil.example/", nil)
+  expect(named.heading == "evil.example", "the card is headed #{named.heading.inspect}")
+
+  app.quit
+  bw.window.after(10000) { Rig.fail("the window did not close"); nil }
+  app.run
+  Rig.remove(f.root)
+  puts "site card ok"
+  0
+end
+
+exit main

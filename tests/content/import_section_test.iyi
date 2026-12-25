@@ -1,0 +1,149 @@
+# The Import section's handlers and the Default browser row's, without a window: every import and default message is a
+# Settings message with its own fields, and none names a path; a token the scan did not issue, an unknown kind and a
+# private window are refused; a run with nothing ticked is refused; a profile named like markup is text in the status (its
+# name is the string, and the status carries no path); the default row answers its line and refuses a private window.
+# Prints `import section ok` and exits 0, or the reason and 1.
+
+module tests/content/import_section_test
+
+import std/json::{Any}
+import src/content/messages::{message_rows}
+import src/content/answer::{Answer}
+import src/content/import_page::{ImportPage, ImportPorts, ReinstallRow}
+import src/content/default_page::{DefaultPage}
+import src/import/import_plan::{ImportPlan, ImportState, PlanProfile}
+
+MARKUP = "<img src=x onerror=1>"
+TICKS = [] of String
+
+def fail(why : String) : NoReturn
+  puts "import section FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def fields_of(type : String) : Array(String)
+  row = message_rows.find { |r| r.type == type }
+  fail("no row for #{type}") if row.nil?
+  row.fields.map { |f| f.name }
+end
+
+def tick_args(token : String, kind : String, on : Bool) : Hash(String, Any)
+  h = {} of String => Any
+  h["profile"] = Any.new(token)
+  h["kind"] = Any.new(kind)
+  h["on"] = Any.new(on)
+  h
+end
+
+def item_args(id : String) : Hash(String, Any)
+  h = {} of String => Any
+  h["item"] = Any.new(id)
+  h
+end
+
+def settings_host?(type : String) : Bool
+  row = message_rows.find { |r| r.type == type }
+  !row.nil? && row.host == "settings"
+end
+
+def main : Int32
+  # The messages: Settings only, and no field that could carry a path.
+  ["import.scan", "import.tick", "import.run", "import.cancel", "import.status", "import.watch", "default.state", "default.make"].each do |t|
+    expect(settings_host?(t), "#{t} is not a settings message")
+  end
+  expect(fields_of("import.tick") == ["profile", "kind", "on"], "import.tick fields were #{fields_of("import.tick")}")
+  message_rows.each do |r|
+    next unless r.type.starts_with?("import.") || r.type.starts_with?("default.")
+    r.fields.each { |f| expect(!["path", "file", "folder"].includes?(f.name), "#{r.type} names a #{f.name}") }
+  end
+
+  # The page's bridge writes id, type and token itself, over any field of that name.
+  message_rows.each do |r|
+    r.fields.each { |f| expect(!["id", "type", "token"].includes?(f.name), "#{r.type} has a field named #{f.name}, which the bridge overwrites") }
+  end
+
+  # The browser's side: one profile, named like markup, and a plan the handlers read.
+  state = ImportState.new
+  plan = ImportPlan.new([PlanProfile.new("s1p0", "Chrome", MARKUP, 3_i64, 2_i64, "")])
+  state.plan = plan
+  scan = ->(done : Proc(Nil)) { done.call; nil }
+  tick = ->(token : String, kind : String, on : Bool) { TICKS << "#{token}/#{kind}"; plan.tick(token, kind, on) }
+  run = -> { !plan.nothing? }
+  cancel = -> { nil }
+  current = -> { state }
+  ImportPage.attach(ImportPorts.new(scan, tick, run, cancel, current))
+
+  ticked = ImportPage.tick(tick_args("s1p0", "history", true), false)
+  expect(ticked.ok, "a token the scan issued was refused: #{ticked.code}")
+  expect(TICKS == ["s1p0/history"], "the tick was #{TICKS}")
+  text = ticked.data.to_json
+  expect(text.includes?(MARKUP), "the markup name is missing from the status")
+  expect(!text.includes?("\"path\"") && !text.includes?("\"file\""), "the status names a path")
+  expect(ticked.data.as_h["profiles"].as_a[0].as_h["name"].as_s == MARKUP, "the profile name was not the text")
+
+  refused = ImportPage.tick(tick_args("C:\\Users\\someone\\History", "history", true), false)
+  expect(!refused.ok && refused.code == "token", "a path given as a token was #{refused.code}")
+  expect(!ImportPage.tick(tick_args("s0p0", "history", true), false).ok, "a token of no scan was accepted")
+  expect(!ImportPage.tick(tick_args("s1p0", "cookies", true), false).ok, "an unknown kind was accepted")
+  expect(ImportPage.tick(tick_args("s1p0", "history", true), true).code == "private", "a private window ticked")
+  scanned = [] of String
+  ImportPage.scan(true, ->(a : Answer) { scanned << a.code; nil })
+  expect(scanned == ["private"], "a private window scanned: #{scanned}")
+
+  ImportPage.attach(nil)
+  expect(ImportPage.status(false).code == "unavailable", "the status without ports was not unavailable")
+  ImportPage.attach(ImportPorts.new(scan, tick, run, cancel, current))
+
+  # Nothing ticked: the run is refused.
+  plan.tick("s1p0", "profile", false)
+  expect(ImportPage.run(false).code == "nothing", "a run with nothing ticked was not refused")
+  expect(ImportPage.run(true).code == "private", "a private window ran an import")
+  expect(ImportPage.cancel(true).code == "private", "a private window cancelled")
+
+  # The default row: its line from the browser, and no change in a private window.
+  DefaultPage.attach(-> { "goodnet is your default browser" }, -> { "Windows asks you to confirm: pick goodnet for http, https, .htm and .html." })
+  shown = DefaultPage.state(false)
+  expect(shown.ok && shown.data.as_h["line"].as_s == "goodnet is your default browser", "the default line was #{shown.data.to_json}")
+  expect(DefaultPage.state(true).data.as_h["private_window"].as_bool == true, "the private flag was not set")
+  expect(DefaultPage.make(true).code == "private", "a private window registered goodnet")
+  made = DefaultPage.make(false)
+  expect(made.ok && made.data.as_h["line"].as_s.starts_with?("Windows asks you to confirm"), "the make line was #{made.data.to_json}")
+
+  # The reinstall list: the browser's rows; a row's Install starts the install of its own ID through the port (a recorder
+  # here), and a private window neither lists nor installs.
+  row_id = "a" * 32
+  installed = [] of String
+  ImportPage.attach_reinstall(-> { [ReinstallRow.new(row_id, "Chrome, Default", "Notes")] }, ->(id : String) { installed << id; true })
+  listed = ImportPage.reinstall(false)
+  expect(listed.ok && listed.data.to_json.includes?("Chrome, Default"), "the reinstall list was #{listed.data.to_json}")
+  expect(listed.data.as_h["rows"].as_a[0].as_h["id"].as_s == row_id, "the reinstall row's ID was not listed")
+  expect(listed.data.as_h["rows"].as_a[0].as_h["name"].as_s == "Notes", "the reinstall row's name was not listed")
+  expect(ImportPage.reinstall(true).code == "private", "a private window listed the reinstall rows")
+  expect(ImportPage.install(item_args(row_id), false).ok && installed == [row_id], "the row's install was not called with its ID: #{installed}")
+  expect(ImportPage.install(item_args(row_id), true).code == "private" && installed.size == 1, "a private window installed")
+  expect(ImportPage.install(item_args(""), false).code == "item", "an empty ID was taken")
+  ImportPage.attach_reinstall(-> { [] of ReinstallRow }, ->(id : String) { false })
+  expect(ImportPage.install(item_args(row_id), false).code == "unavailable", "an install that did not start was answered as done")
+  expect(fields_of("import.install") == ["item"] && fields_of("import.reinstall").empty?, "the reinstall messages have other fields")
+  expect(settings_host?("import.install") && settings_host?("import.reinstall"), "a reinstall message is not a settings message")
+
+  # The page: the section scans the first time it is shown (settings.js calls shown() when it chooses the
+  # section), once per page load, never in a private window, and the button rescans.
+  import_js = File.read("pages/js/import.js")
+  expect(import_js.includes?("shown() {
+      if (readOnly || scanned) return;
+      scanned = true;
+      scan();") && !import_js.includes?("IntersectionObserver"), "the Import section does not scan once when it is shown")
+  expect(File.read("pages/settings.js").includes?("group.imp.shown()"), "settings.js does not call the Import section when it is shown")
+  expect(import_js.includes?("button('Look again', 'plain', () => scan())") && import_js.includes?("Looking for other browsers"), "the Import section's scan labels are not the ones shown")
+  expect(import_js.includes?("else if (data.profiles.length === 0) say(NONE_FOUND);") && import_js.includes?("runBtn.hidden = running || (found && data.profiles.length === 0);"), "a scan that finds no profile does not say so, or still offers Import")
+
+  puts "import section ok"
+  0
+end
+
+exit main

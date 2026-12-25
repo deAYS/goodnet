@@ -1,0 +1,349 @@
+# The import card: a kept popup over the page area, opened from the app menu (Import from another browser…). It lists the
+# profiles a scan found, grouped by browser, each with a tick for the profile and one for each of its two data types, and
+# the two lines that show before Import (logins, open tabs). Import runs what is ticked; while it runs the card shows the
+# progress and Cancel; afterwards the summary and Close. The window hands it the keys (CardKeys), as for the clear card:
+# Tab and the arrows move, Enter and Space press, Escape closes it (or cancels a run). A private window opens none.
+
+module src/frame/import_card
+
+import github.com/tuntii/kilim/kilim/event::{KeyDown, Key, Mods}
+import github.com/tuntii/kilim/kilim/geom::{Rect, Size}
+import github.com/tuntii/kilim/kilim/canvas::{Canvas}
+import github.com/tuntii/kilim/kilim/widget::{Widget}
+import github.com/tuntii/kilim/kilim/popup::{Popup}
+import github.com/tuntii/kilim/kilim/wrap::{wrap}
+import src/app/browser_window::{BrowserWindow, CardKeys}
+import src/app/import_host::{ImportHost}
+import src/app/native::{tick_ms}
+import src/frame/consent_card::{CardCheck, CLICK_DELAY_MS, CONSENT_W}
+import src/frame/dialog_card::{CardButton, CARD_TOP}
+import src/frame/palette::{Palette}
+import src/import/import_plan::{PlanProfile, count_of, plain, SIGN_IN_LINE, NEVER_LINE, PROFILE_KIND, BOOKMARKS_KIND, HISTORY_KIND}
+
+pub IMPORT_HEADING = "Import from another browser"
+pub IMPORT_BUTTON = "Import"
+pub CLOSE_BUTTON = "Close"
+pub CANCEL_BUTTON = "Cancel"
+pub FINDING_LINE = "Looking at the browser profiles. Nothing is imported yet."
+pub NONE_FOUND_LINE = "No browser profiles were found."
+pub PRIVATE_LINE = "Private windows do not import."
+PAD = 16_f32
+HEAD_GAP = 8_f32
+LINE_GAP = 4_f32
+CHECK_GAP = 6_f32
+TEXT_GAP = 10_f32
+BUTTON_H = 32_f32
+BUTTON_GAP = 8_f32
+ROLE_TEXT = 0
+ROLE_MUTED = 1
+ROLE_WARN = 2
+
+# One line of the card, or one check box: text is drawn wrapped in its role's colour; a check is a CardCheck.
+class CardEntry
+  getter text : String
+  getter role : Int32
+  getter check : CardCheck?
+
+  def initialize(@text : String, @role : Int32, @check : CardCheck?)
+  end
+end
+
+pub class ImportCard < Widget
+  # The card opened last, for tests.
+  @@shown : ImportCard? = nil
+  @@clock : Proc(Int64) = -> { tick_ms }
+
+  getter popup : Popup?
+  getter cancel_button : CardButton
+  getter run_button : CardButton
+  getter entries : Array(CardEntry) = [] of CardEntry
+  getter checks : Array(CardCheck) = [] of CardCheck
+  @window : BrowserWindow
+  @host : ImportHost
+  @palette : -> Palette
+  @opened : Int64 = 0_i64
+  @answered : Bool = false
+
+  # The time in milliseconds the card measures its delay by; tests replace it.
+  pub def self.clock=(f : Proc(Int64)) : Nil
+    @@clock = f
+  end
+
+  pub def self.shown : ImportCard?
+    @@shown
+  end
+
+  # Opens the card over the page area of the window, scanning the profiles. A private window opens none.
+  pub def self.open(window : BrowserWindow, host : ImportHost) : ImportCard?
+    return nil if window.private?
+    if (s = @@shown) && (sp = s.popup) && sp.open?
+      return s
+    end
+    card = ImportCard.new(window, host)
+    card.opened_now
+    area = window.page_area
+    w = CONSENT_W
+    anchor = Rect.new(area.x + ((area.w - w) / 2).round, area.y + CARD_TOP, w, 0_f32)
+    p = Popup.open(window.window, card, anchor, keep: true, theme: window.popup_theme)
+    p.pointer_highlights = false
+    card.popup = p
+    @@shown = card
+    keys = CardKeys.new(
+      p,
+      -> { p.open? && Popup.current(window.window) == p },
+      -> { card.choose_highlighted },
+      -> { card.cancel },
+      ->(forward : Bool) { card.move(forward) },
+      -> { card.choose_highlighted })
+    window.card_keys = keys
+    window.clear_popup = p
+    p.on_closed do
+      @@shown = nil if @@shown == card
+      window.card_keys = nil if window.card_keys == keys
+      window.clear_popup = nil if window.clear_popup == p
+      window.card_closed
+      nil
+    end
+    window.guard_popup(p)
+    p.window.ui.focus(card.cancel_button)
+    window.take_card_focus
+    host.scan(-> { ImportCard.changed; nil })
+    card
+  end
+
+  # The host changed (a scan ended, a tick, a step of a run): the open card draws it again.
+  pub def self.changed : Nil
+    if s = @@shown
+      s.refresh
+    end
+    nil
+  end
+
+  def initialize(@window : BrowserWindow, @host : ImportHost)
+    @popup = nil
+    @palette = -> { @window.title_bar.palette }
+    @cancel_button = CardButton.new(CANCEL_BUTTON, false, @palette, -> { cancel })
+    @run_button = CardButton.new(IMPORT_BUTTON, true, @palette, -> { pressed_run })
+    refresh
+  end
+
+  pub def popup=(p : Popup) : Nil
+    @popup = p
+  end
+
+  def opened_now : Nil
+    @opened = @@clock.call
+  end
+
+  # Whether the card takes presses on its buttons and boxes yet.
+  pub def ready? : Bool
+    @@clock.call - @opened >= CLICK_DELAY_MS
+  end
+
+  pub def answered? : Bool
+    @answered
+  end
+
+  # Builds the lines and check boxes from the host's state, and draws the card again at its new height.
+  pub def refresh : Nil
+    state = @host.state
+    @entries = [] of CardEntry
+    @checks = [] of CardCheck
+    ready = -> { ready? }
+    plan = state.plan
+    if plan.nil?
+      @entries << CardEntry.new(FINDING_LINE, ROLE_MUTED, nil)
+    elsif plan.profiles.empty?
+      @entries << CardEntry.new(NONE_FOUND_LINE, ROLE_MUTED, nil)
+    else
+      @entries << CardEntry.new(SIGN_IN_LINE, ROLE_MUTED, nil)
+      @entries << CardEntry.new(NEVER_LINE, ROLE_MUTED, nil)
+      plan.profiles.each { |p| add_profile(p, ready) }
+      @entries << CardEntry.new(plan.count_line, plan.nothing? ? ROLE_WARN : ROLE_TEXT, nil)
+    end
+    status = plain(state.running ? state.line : state.summary)
+    @entries << CardEntry.new(status, ROLE_MUTED, nil) unless status.empty?
+    waits = state.running || (state.summary.empty? && runs?)
+    @cancel_button.label = waits ? CANCEL_BUTTON : CLOSE_BUTTON
+    resized
+    nil
+  end
+
+  # The profile's name and note, then its three boxes: the profile, its bookmarks and its history.
+  def add_profile(p : PlanProfile, ready : -> Bool) : Nil
+    @entries << CardEntry.new(plain(p.label), ROLE_TEXT, nil)
+    @entries << CardEntry.new(p.note, ROLE_MUTED, nil) unless p.note.empty?
+    token = p.token
+    @entries << CardEntry.new("", ROLE_TEXT, box("Include this profile", token, PROFILE_KIND, p.history_on || p.bookmarks_on, ready))
+    marks = p.bookmarks < 0 ? "Bookmarks: none" : "Bookmarks: #{count_of(p.bookmarks, "bookmark", "bookmarks")}"
+    @entries << CardEntry.new("", ROLE_TEXT, box(marks, token, BOOKMARKS_KIND, p.bookmarks_on, ready))
+    visits = p.visits < 0 ? "History: none" : "History: #{count_of(p.visits, "visit", "visits")}"
+    @entries << CardEntry.new("", ROLE_TEXT, box(visits, token, HISTORY_KIND, p.history_on, ready))
+  end
+
+  # One box: its label, its state, and the tick it sends to the host (the card draws the host's state again after it).
+  def box(label : String, token : String, kind : String, on : Bool, ready : -> Bool) : CardCheck
+    host = @host
+    card = self
+    changed = ->(v : Bool) { host.tick(token, kind, v); card.refresh; nil }
+    k = CardCheck.new(label, @palette, ready, changed)
+    k.checked = on
+    @checks << k
+    k
+  end
+
+  # Whether there is something Import could start: no run is on, and the scan did not come back with no browser at all.
+  def runs? : Bool
+    !@host.state.running && !plan_empty?
+  end
+
+  def parts : Array(Widget)
+    list = [] of Widget
+    @checks.each { |k| list << k }
+    list << @cancel_button
+    list << @run_button if runs?
+    list
+  end
+
+  pub def children : Array(Widget)
+    parts
+  end
+
+  pub def choose_highlighted : Nil
+    h = nil
+    if p = @popup
+      h = p.highlighted
+    end
+    if h
+      @checks.each do |k|
+        if h == k
+          k.toggle if ready?
+          return
+        end
+      end
+      if h == @run_button
+        pressed_run
+        return
+      end
+    end
+    cancel
+  end
+
+  pub def move(forward : Bool) : Nil
+    if p = @popup
+      p.key(KeyDown.new(forward ? Key::Down : Key::Up, Mods.new)) if p.open?
+    end
+  end
+
+  # Import: starts the run of what is ticked. The card stays open for the progress. With nothing ticked the count line
+  # says so and nothing starts.
+  pub def pressed_run : Nil
+    return unless ready?
+    return if @answered || !runs?
+    @host.run
+    refresh
+  end
+
+  # Cancel closes the card, or asks a run to stop (the card stays until the run ends and its summary shows).
+  pub def cancel : Nil
+    if @host.state.running
+      @host.cancel
+      return
+    end
+    return if @answered
+    @answered = true
+    shut
+  end
+
+  def shut : Nil
+    if p = @popup
+      p.close("import card closed") if p.open?
+    end
+  end
+
+  def resized : Nil
+    invalidate
+    if p = @popup
+      p.refit if p.open?
+    end
+  end
+
+  # --- layout ---
+
+  def inner_w : Float32
+    CONSENT_W - 2 - 2 * PAD
+  end
+
+  pub def wrapped(c : Canvas, text : String) : Array(String)
+    return [] of String if text.empty?
+    chars = [] of Char
+    text.each_char { |ch| chars << ch }
+    wrap(c, text, inner_w).map do |l|
+      String.build { |s| (l.start...l.stop).each { |i| s << chars[i] } }
+    end
+  end
+
+  # The height of each entry: its wrapped lines, or its box.
+  def heights(c : Canvas) : Array(Float32)
+    out = [] of Float32
+    @entries.each do |e|
+      if k = e.check
+        out << k.preferred(c).h + CHECK_GAP
+      else
+        out << wrapped(c, e.text).size * c.line_height + (e.text.empty? ? 0_f32 : LINE_GAP)
+      end
+    end
+    out
+  end
+
+  # The top of the entries, and the top of the buttons and the whole height.
+  def plan(c : Canvas) : Tuple(Float32, Float32)
+    top = PAD + c.line_height + HEAD_GAP
+    heights(c).each { |h| top += h }
+    buttons = top + TEXT_GAP
+    {buttons, buttons + BUTTON_H + PAD}
+  end
+
+  pub def preferred(c : Canvas) : Size
+    Size.new(CONSENT_W - 2, plan(c)[1])
+  end
+
+  def plan_empty? : Bool
+    plan = @host.state.plan
+    !plan.nil? && plan.profiles.empty?
+  end
+
+  pub def layout(r : Rect, c : Canvas) : Nil
+    super
+    y = r.y + PAD + c.line_height + HEAD_GAP
+    hs = heights(c)
+    @entries.each_with_index do |e, i|
+      if k = e.check
+        k.place(Rect.new(r.x + PAD, y, inner_w, k.preferred(c).h), c)
+      end
+      y += hs[i]
+    end
+    buttons = plan(c)[0]
+    cw = plan_empty? ? -BUTTON_GAP : @run_button.preferred(c).w
+    kw = @cancel_button.preferred(c).w
+    @cancel_button.place(Rect.new(r.x + r.w - PAD - cw - BUTTON_GAP - kw, r.y + buttons, kw, BUTTON_H), c)
+    @run_button.place(Rect.new(r.x + r.w - PAD - cw, r.y + buttons, cw, BUTTON_H), c) if runs?
+  end
+
+  pub def draw(c : Canvas) : Nil
+    p = @palette.call
+    b = bounds
+    c.fill_rect(b, p.menu)
+    c.text(b.x + PAD, b.y + PAD, IMPORT_HEADING, p.text, true)
+    parts.each { |w| w.draw(c) }
+    y = b.y + PAD + c.line_height + HEAD_GAP
+    hs = heights(c)
+    @entries.each_with_index do |e, i|
+      unless e.check
+        colour = e.role == ROLE_WARN ? p.warn : (e.role == ROLE_MUTED ? p.muted : p.text)
+        wrapped(c, e.text).each_with_index { |l, n| c.text(b.x + PAD, y + n * c.line_height, l, colour) }
+      end
+      y += hs[i]
+    end
+  end
+end

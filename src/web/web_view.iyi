@@ -1,0 +1,2202 @@
+# WebView2 for goodnet: a WebEnv is one browser profile (a data folder), a WebView
+# one page shown as a child window of a native window. Everything runs on the UI
+# thread; results and events arrive as callbacks from its message loop.
+
+module src/web/web_view
+
+import github.com/tuntii/kilim/kilim/canvas::{Image}
+import github.com/tuntii/kilim/kilim/trace::{Trace}
+import github.com/tuntii/kilim/kilim/win_window::{quiet_mode?}
+import src/app/native::{make_dir, goodnet_log, tick_ms}
+import src/content/bridge::{Bridge}
+import src/nav/url_parts::{origin_of}
+import src/permissions/request::{PagePermission}
+import src/tabs/page_dialogs::{PageDialog, dialog_kind_of}
+import src/web/page_context::{PageContext, parse_page_context}
+import src/web/shim::*
+
+# The most origins a view remembers certificate errors for; past it, none of its pages
+# is shown as secure again.
+CERT_ORIGINS_CAP = 64
+NO_CERT_ERROR = -1
+CERT_ERROR_FOR_GOOD = 0x7FFFFFFF
+
+pub def hresult(hr : Int32) : String
+  "0x" + (hr.to_i64 & 0xFFFFFFFF_i64).to_s(16).upcase.rjust(8, '0')
+end
+
+# A process of a view's browser failed: the browser itself, the page's process (the page
+# stopped working and can be reloaded), a page that does not answer, or another process.
+pub enum ProcessFailure
+  Browser
+  Render
+  Unresponsive
+  Other
+end
+
+# What a navigation of the page is, as the engine names it.
+pub enum NavKind
+  NewDocument
+  BackForward
+  Reload
+end
+
+# One step of the queue of the engine's list reads: a read waits for its answer, anything
+# else runs when the reads before it have answered.
+class ReadStep
+  getter fn : Proc(Int32, Array(String)?, Nil)
+  getter read : Bool
+  getter id : Int32
+  getter done : Bool
+  getter at : Int32 = 0
+  getter list : Array(String)? = nil
+
+  def initialize(@fn : Proc(Int32, Array(String)?, Nil), @read : Bool, @id : Int32 = 0)
+    @done = !@read
+  end
+
+  def answer(at : Int32, list : Array(String)?) : Nil
+    @at = at
+    @list = list
+    @done = true
+  end
+end
+
+pub class WebEnv
+  getter handle : EnvHandle?
+  # The environment of private windows: what its views report is not written to the log.
+  getter private : Bool
+
+  @@last_failure = 0
+
+  def initialize(@handle : EnvHandle?, private_mode : Bool = false)
+    @private = private_mode
+  end
+
+  # The HRESULT text of the most recent failed start.
+  pub def self.last_failure : String
+    hresult(@@last_failure)
+  end
+
+  def self.failed(hr : Int32) : String
+    @@last_failure = hr
+    "WebView2 could not start (#{hresult(hr)})"
+  end
+
+  # What the browser of every environment made from now on is started with, besides the arguments its kind has of
+  # its own (src/web/engine_arguments).
+  pub def self.arguments=(text : String) : Nil
+    env_arguments(text)
+  end
+
+  # The installed WebView2 runtime's version, or nil when there is none.
+  pub def self.runtime_version : String?
+    Src::Web::Shim.runtime_version
+  end
+
+  # Starts the browser for the profile in data_dir (created if missing), with or
+  # without browser extensions. The block gets the environment, or nil and why not;
+  # it runs from the message loop, or before create returns when WebView2 refuses
+  # at once.
+  # agent: the environment of an AI agent's tabs, whose browser keeps painting pages in a
+  # window nobody sees.
+  # private_mode: the environment of private windows: no extensions, every view InPrivate (a view
+  # that cannot be made so is not made), its crash reports deleted.
+  pub def self.create(data_dir : String, extensions : Bool = true, agent : Bool = false, private_mode : Bool = false, &done : WebEnv?, String? -> Nil) : Nil
+    hr = env_create(data_dir, extensions, agent, private_mode) do |h, code|
+      if h
+        done.call(WebEnv.new(h, private_mode), nil)
+      else
+        done.call(nil, WebEnv.failed(code))
+      end
+      nil
+    end
+    done.call(nil, WebEnv.failed(hr)) unless hr == 0
+  end
+
+  # The block runs once, from the message loop, when the browser of this environment exits:
+  # true when it failed or was ended, false after a normal exit (at quit). It never runs
+  # once the environment is released.
+  pub def on_exit(&fn : Bool -> Nil) : Nil
+    if h = @handle
+      env_on_exit(h, &fn)
+    end
+  end
+
+  # Whether an agent's environment lets its pages reach this PC and its network. Off from the start;
+  # turned off, the connections there end.
+  pub def agent_local(on : Bool) : Nil
+    if h = @handle
+      env_agent_local(h, on)
+    end
+  end
+
+  # Whether the engine offers to save passwords, and whether it keeps and offers what is typed into forms, in the pages of
+  # this profile: those there are and those made later. Both are off until it is told. False when the engine did not take
+  # it, and for a private or an agent's environment, which has neither.
+  pub def fill(passwords : Bool, forms : Bool) : Bool
+    h = @handle
+    boxes = !quiet_mode? || @@boxes
+    !h.nil? && env_fill(h, passwords && boxes, forms && boxes) == 0
+  end
+
+  # Whether quiet mode (the tests) tells the engine what the settings say. The boxes with which it asks to save a password
+  # and offers what it has are windows of its own, which it puts on the nearest screen when their page is off the screen: a
+  # test's would stand on the user's desktop. So only a test turns this on that signs in nowhere, or runs on a desktop of
+  # its own.
+  @@boxes = false
+
+  pub def self.boxes=(on : Bool) : Nil
+    @@boxes = on
+  end
+
+  # Asks for the browser's processes; the block gets them flat (see Src::Web::Shim.env_process_infos)
+  # once, from the message loop, and never after the environment is released. False when
+  # the engine cannot list them; the block then never runs.
+  pub def process_infos(&fn : Array(Int32), Int32 -> Nil) : Bool
+    h = @handle
+    return false unless h
+    env_process_infos(h, &fn) == 0
+  end
+
+  # Clears the cookies and site data (CLEAR_SITE_DATA), the cached files (CLEAR_CACHE), the saved
+  # passwords (CLEAR_PASSWORDS) and what was kept of forms (CLEAR_FORMS) the profile of this
+  # environment made from from_ms to to_ms. No view is needed: the environment
+  # keeps the profile. The block says whether it worked, once, from the message loop; it runs at
+  # once with false for a private or agent environment or one that is released, and never
+  # after release.
+  pub def clear_data(kinds : Int32, from_ms : Int64, to_ms : Int64, &done : Bool -> Nil) : Nil
+    h = @handle
+    if h.nil? || env_clear(h, kinds, from_ms, to_ms, &done) != 0
+      done.call(false)
+    end
+  end
+
+  # Adds the unpacked folder of an extension to the normal profile. The block gets the ID the engine
+  # gives it ("" when it gives none) and the HRESULT, once, from the message loop. A refusal, a
+  # private or agent environment, or a released one is told at once, and nothing is added.
+  pub def add_extension(folder : String, &done : String, Int32 -> Nil) : Nil
+    h = @handle
+    if h.nil?
+      done.call("", EXT_E_FAIL)
+    else
+      hr = ext_add(h, folder, &done)
+      done.call("", hr) unless hr == 0
+    end
+  end
+
+  # Lists the extensions of the normal profile: the block gets them, in the engine's order, and the
+  # HRESULT, once, from the message loop. Refusals are told at once, as add_extension tells them.
+  pub def list_extensions(&done : Array(ShimExtension), Int32 -> Nil) : Nil
+    h = @handle
+    none = [] of ShimExtension
+    if h.nil?
+      done.call(none, EXT_E_FAIL)
+    else
+      hr = ext_list(h, &done)
+      done.call(none, hr) unless hr == 0
+    end
+  end
+
+  # Takes the extension with this ID out of the normal profile: the block gets S_OK when it was
+  # removed, S_FALSE when there is none, or the failure, once, from the message loop. Refusals are
+  # told at once. A second remove of the same ID while one is out is refused with E_PENDING.
+  pub def remove_extension(id : String, &done : Int32 -> Nil) : Nil
+    h = @handle
+    if h.nil?
+      done.call(EXT_E_FAIL)
+    else
+      hr = ext_remove(h, id, &done)
+      done.call(hr) unless hr == 0
+    end
+  end
+
+  # Test hook: how the environment was made (bit 0 extensions run, 1 agent, 2 private); -1
+  # for an environment that is not real.
+  pub def test_flags : Int32
+    h = @handle
+    h ? env_test_flags(h) : -1
+  end
+
+  # Whether the browser goes on when its last view closes, and with it the sign-ins that last until it ends. Off at
+  # first; an agent's browser always ends.
+  pub def stays=(on : Bool) : Nil
+    if h = @handle
+      env_stay(h, on)
+    end
+  end
+
+  # Lets go of the environment; the browser exits once its views are closed too.
+  # Views created afterwards fail.
+  pub def release : Nil
+    if h = @handle
+      env_release(h)
+      @handle = nil
+    end
+  end
+end
+
+# A page's request for a new window (window.open, a link or form with a target). The page
+# waits until it is answered once: open_in loads it into a new view, which the opener's
+# window.open then returns; block refuses it, and window.open returns null. A request
+# not answered when its page closes is blocked.
+pub class NewWindowRequest
+  getter url : String
+  getter user_initiated : Bool
+  # The page gave a size: w and h, in screen DIPs (0 without one).
+  getter sized : Bool
+  # The position asked for, in screen DIPs; nil without one.
+  getter x : Int32?
+  getter y : Int32?
+  getter w : Int32
+  getter h : Int32
+  # The click asked for a background tab (the middle button or Ctrl, without Shift).
+  getter background : Bool
+  # The page gave window features without a size ('popup', 'width=500'): a popup too.
+  getter popup : Bool
+  # The request is the page's picture in picture window: the engine opens it itself.
+  getter pip : Bool
+  # The user clicked with Shift alone, or pressed Enter on a link with it.
+  getter shift : Bool
+  # The page that asked, and the shim's id of the request; nil and 0 for one made here.
+  getter view : WebView?
+  getter id : Int32
+  @answered : Bool = false
+  @blocked : Bool = false
+
+  def initialize(@url : String, @user_initiated : Bool, @sized : Bool, @x : Int32?, @y : Int32?,
+                 @w : Int32, @h : Int32, @background : Bool, @view : WebView? = nil, @id : Int32 = 0,
+                 @popup : Bool = false, @pip : Bool = false, @shift : Bool = false)
+  end
+
+  pub def answered? : Bool
+    @answered
+  end
+
+  # Whether block answered it.
+  pub def blocked? : Bool
+    @blocked
+  end
+
+  # Whether its page still waits for the answer: not answered here, nor blocked by the
+  # shim (its page closed or navigated).
+  pub def held? : Bool
+    v = @view
+    !@answered && !v.nil? && v.holds?(@id)
+  end
+
+  # Loads the request into target, a view that has not navigated. False when it did not
+  # (answered before, no page asked, or the hand-over failed: the request is blocked).
+  pub def open_in(target : WebView) : Bool
+    return false if @answered
+    @answered = true
+    v = @view
+    return false unless v
+    v.answer(@id, target)
+  end
+
+  pub def block : Nil
+    return if @answered
+    @answered = true
+    @blocked = true
+    if v = @view
+      v.answer(@id, nil)
+    end
+  end
+
+  # Lets the engine open its own window for the page (a picture in picture window). True
+  # when the page got it.
+  pub def let_through : Bool
+    return false if @answered
+    @answered = true
+    v = @view
+    return false unless v
+    v.answer_default(@id)
+  end
+end
+
+# What a page of the Chrome Web Store says of goodnet's button on it: it stands there, the page has no place for it, the user
+# pressed it, or they did while it was hard to see or had only just come under the mouse. The order is the shim's.
+pub enum StoreSaid
+  Missing
+  Found
+  Pressed
+  Unclear
+end
+
+pub class WebView
+  # Test hook: what private? answers in place of the engine.
+  @@test_private : Proc(WebView, Bool)? = nil
+
+  pub def self.test_private=(f : Proc(WebView, Bool)?) : Nil
+    @@test_private = f
+  end
+
+  @handle : ViewHandle?
+  @closed : Bool
+  @visible : Bool
+  # How often the hidden page gave its RAM back since it was last shown, and when it last did.
+  getter given : Int32 = 0
+  getter given_at : Int64 = 0_i64
+  @zoom : Float64
+  @background : UInt32 = 0_u32
+  @done : Proc(WebView?, Nil)?
+  @on_source : Proc(String, Nil)?
+  @on_title : Proc(String, Nil)?
+  @on_nav_done : Proc(Bool, String, Int32, Int32, Nil)?
+  @on_commit : Proc(String, Int32, Nil)?
+  @on_nav_start : Proc(Int32, Nil)?
+  @on_nav_kind : Proc(Int32, NavKind, Bool, Bool, Bool, String, Nil)? = nil
+  @on_same_document : Proc(String, Nil)? = nil
+  @reads : Array(ReadStep) = [] of ReadStep
+  @read_seq : Int32 = 0
+  @on_history : Proc(Bool, Bool, Nil)?
+  @on_focus : Proc(Bool, Nil)?
+  @on_accelerator : Proc(Int32, Nil)?
+  @on_tab_out : Proc(Bool, Nil)?
+  @on_zoom : Proc(Float64, Nil)?
+  @on_loading : Proc(Bool, Nil)?
+  @on_new_window : Proc(NewWindowRequest, Nil)?
+  @on_close_requested : Proc(Nil)?
+  @on_cert_error : Proc(Nil)? = nil
+  @on_dialog : Proc(PageDialog, Nil)? = nil
+  @on_permission : Proc(PagePermission, Nil)? = nil
+  @on_permission_gone : Proc(Int32, Nil)? = nil
+  @on_context_menu : Proc(PageContext, Proc(Int32, Nil), Nil)? = nil
+  @on_failed : Proc(ProcessFailure, Nil)? = nil
+  @on_favicon_changed : Proc(Nil)? = nil
+  @on_audio : Proc(Bool, Nil)? = nil
+  @on_volume : Proc(Int32, Nil)? = nil
+  @on_names : Proc(Int32, String, Nil)? = nil
+  @on_names_key : Proc(Int32, Nil)? = nil
+  @on_hide_told : Proc(String, Nil)? = nil
+  # What waits for each answer of the script of the hidden parts, by id.
+  @hide_calls : Hash(Int32, Proc(String, Nil)) = {} of Int32 => Proc(String, Nil)
+  @last_hide_call : Int32 = 0
+  @on_news_told : Proc(String, Nil)? = nil
+  # The same for the script that tells what is new.
+  @news_calls : Hash(Int32, Proc(String, Nil)) = {} of Int32 => Proc(String, Nil)
+  @on_full_screen : Proc(Bool, Nil)? = nil
+  @on_own_press : Proc(Nil)? = nil
+  @on_top : Proc(UInt32, Nil)? = nil
+  @on_picture_back : Proc(Nil)? = nil
+  @on_store_add : Proc(String, Nil)? = nil
+  @on_store_button : Proc(StoreSaid, String, Nil)? = nil
+  @on_kept : Proc(String, Nil)? = nil
+  @on_screen_shared : Proc(Nil)? = nil
+  @on_busy : Proc(Int32, Nil)? = nil
+  @on_key_press : Proc(Int32, Bool, Int32, Nil)? = nil
+  @on_ctrl_down : Proc(Nil)? = nil
+  @on_key_verdict : Proc(Int32, Char, Nil)? = nil
+  @bridge : Bridge
+  # The key of this view for its pages' watches (see @@views).
+  getter view_key : String = ""
+  @muted : Bool = false
+  @download_dir : String = ""
+  @on_favicon : Proc(Image?, Nil)? = nil
+  # Told with the icon load_icon asked for last.
+  @on_site_icon : Proc(Image?, Nil)? = nil
+  # How many answers to icon requests the shim gave, usable or not.
+  @favicon_replies : Int32 = 0
+  # The view's browser exited: nothing can be called on it but close.
+  @dead : Bool = false
+  # Told whether the page let go, once its leave check ends.
+  @on_leave : Proc(Bool, Nil)? = nil
+  # The dialogs raised and not answered yet, by the shim's id.
+  @dialogs : Hash(Int32, PageDialog) = {} of Int32 => PageDialog
+  # The URL the page committed last, as COMMIT reported it, and whether what committed is the
+  # browser's own error page (the address did not load).
+  @committed_url : String = ""
+  @committed_nav : Int32 = 0
+  getter error_page : Bool = false
+  # The origins that had a certificate error in this view, and the navigation under way
+  # at the last error (NO_CERT_ERROR once a page of another origin committed after it).
+  @cert_origins : Array(String) = [] of String
+  @cert_nav : Int32 = NO_CERT_ERROR
+  # Test hook: what waits for each script's result, by id.
+  @scripts : Hash(Int32, Proc(String, Nil)) = {} of Int32 => Proc(String, Nil)
+  @dev_calls : Hash(Int32, Proc(Int32, String, Nil)) = {} of Int32 => Proc(Int32, String, Nil)
+  @last_dev_call : Int32 = 0
+  @on_dev_event : Proc(String, String, String, Nil)? = nil
+  @on_dev_idle : Proc(Nil)? = nil
+  @on_dev_sessions : Proc(Int32, Nil)? = nil
+  @on_refused : Proc(String, Nil)? = nil
+  @last_script : Int32 = 0
+  # The id of the navigation that started first, the one that started last, and the
+  # highest id of one that ended or was stopped; 0 before any.
+  @first : Int32
+  @started : Int32
+  @finished : Int32
+
+  @@last_failure = 0
+  @@holding = false
+  @@held = [] of Proc(Nil)
+  # Test seam: told in place of the shim when a page is stopped.
+  @@stopper : Proc(WebView, Nil)? = nil
+  # Test seam: told in place of the shim when a page is navigated.
+  @@navigator : Proc(WebView, String, Nil)? = nil
+  # Test seam: hosts served from folders in every view made from here on.
+  @@hosts = [] of Tuple(String, String)
+  # The views made so far: each gets its own key (its handle can be reused once it closes).
+  @@views : Int64 = 0_i64
+  # The views made and not yet closed, for the tests that count them.
+  @@live : Int32 = 0
+  # Test seam: told in place of the shim when a page's icon is asked for.
+  @@favicon_requester : Proc(WebView, Int32, Nil)? = nil
+  # Test seam: told in place of the shim when a page is muted or unmuted.
+  @@muter : Proc(WebView, Bool, Nil)? = nil
+
+  pub def self.muter=(fn : Proc(WebView, Bool, Nil)?) : Nil
+    @@muter = fn
+  end
+
+  # Tests: what takes the volumes in place of the engine (the percent, and whether only for the documents to come); nil gives
+  # them to the engine again.
+  @@volumer : Proc(WebView, Int32, Bool, Nil)? = nil
+
+  pub def self.volumer=(fn : Proc(WebView, Int32, Bool, Nil)?) : Nil
+    @@volumer = fn
+  end
+
+  pub def self.favicon_requester=(fn : Proc(WebView, Int32, Nil)?) : Nil
+    @@favicon_requester = fn
+  end
+
+  pub def self.stopper=(fn : Proc(WebView, Nil)?) : Nil
+    @@stopper = fn
+  end
+
+  pub def self.navigator=(fn : Proc(WebView, String, Nil)?) : Nil
+    @@navigator = fn
+  end
+
+  # Test seam: every view made from here on serves the folder's files as https://host/,
+  # without the network.
+  pub def self.map_host(host : String, folder : String) : Nil
+    @@hosts << {host, folder}
+  end
+
+  # The HRESULT text of the most recent failed creation.
+  pub def self.last_failure : String
+    hresult(@@last_failure)
+  end
+
+  # The view belongs to a private environment: it writes nothing to the log.
+  protected property quiet_log : Bool = false
+
+  def initialize(done : Proc(WebView?, Nil))
+    @bridge = Bridge.standard(-> { tick_ms }, -> { private? })
+    @@views += 1
+    @view_key = "view#{@@views}"
+    @handle = nil
+    @closed = false
+    @visible = true
+    @zoom = 1.0
+    @done = done
+    @on_source = nil
+    @on_title = nil
+    @on_nav_done = nil
+    @on_commit = nil
+    @on_nav_start = nil
+    @on_history = nil
+    @on_focus = nil
+    @on_accelerator = nil
+    @on_tab_out = nil
+    @on_zoom = nil
+    @on_loading = nil
+    @on_new_window = nil
+    @on_close_requested = nil
+    @first = 0
+    @started = 0
+    @finished = 0
+  end
+
+  # Creates a page in a child window of parent. The block gets the view, or nil
+  # when creation fails; methods called before then do nothing. The view returned
+  # here can be closed before that, and then the block never runs. The shim keeps
+  # the view from here until RELEASED (or a failed creation).
+  # A view of env under parent. With url, it is an extension's popup view: allowed that one extension
+  # address and sent to it (see allow_extension).
+  pub def self.create(env : WebEnv, parent : Hwnd, url : String? = nil, &done : WebView? -> Nil) : WebView
+    v = WebView.new(done)
+    v.quiet_log = env.private
+    hr = -1
+    if e = env.handle
+      ready = ->(h : ViewHandle?, code : Int32) { arrive(v, h, code); nil }
+      events = ->(kind : Int32, value : Int32, text : String) { v.event(kind, value, text); nil }
+      hr = url.nil? ? view_create(e, parent, ready, events) : popup_view_create(e, parent, url.as(String), ready, events)
+    end
+    v.ready(nil, hr) unless hr == 0
+    v
+  end
+
+  # Tests hold the arrival of made views to fix the order against other events; the
+  # held ones are delivered by release_creation.
+  # How many views are open (made and not closed), in this process.
+  pub def self.live_count : Int32
+    @@live
+  end
+
+  pub def self.hold_creation : Nil
+    @@holding = true
+  end
+
+  pub def self.release_creation : Nil
+    @@holding = false
+    held = @@held
+    @@held = [] of Proc(Nil)
+    held.each { |fn| fn.call }
+  end
+
+  def self.arrive(v : WebView, h : ViewHandle?, code : Int32) : Nil
+    if @@holding
+      @@held << ->() { v.ready(h, code); nil }
+    else
+      v.ready(h, code)
+    end
+  end
+
+  def ready(h : ViewHandle?, hr : Int32) : Nil
+    unless h
+      # A view closed while being made was not wanted any more.
+      return if @closed
+      @@last_failure = hr
+      goodnet_log("goodnet: WebView2 could not create a view (#{hresult(hr)})", @quiet_log)
+      @closed = true
+      done = @done
+      @done = nil
+      done.call(nil) if done
+      return
+    end
+    if @closed
+      view_close(h)
+      return
+    end
+    @handle = h
+    @@live += 1
+    view_set_visible(h, false) unless @visible
+    @@hosts.each { |m| view_map_host(h, m[0], m[1]) }
+    done = @done
+    @done = nil
+    done.call(self) if done
+  end
+
+  def event(kind : Int32, value : Int32, text : String) : Nil
+    return if @closed
+    Trace.log("goodnet web event kind=#{kind} value=#{value}") if Trace.on? && (kind == WV_EVENT_FOCUS || kind == WV_EVENT_ACCELERATOR || kind == WV_EVENT_TAB_OUT)
+    case kind
+    when WV_EVENT_SOURCE
+      if f = @on_source
+        f.call(text)
+      end
+      if value == 1
+        if f = @on_same_document
+          f.call(text)
+        end
+      end
+    when WV_EVENT_TITLE
+      if f = @on_title
+        f.call(text)
+      end
+    when WV_EVENT_DIALOG
+      dialog(value, text)
+    when WV_EVENT_LEAVE
+      # The shim cancelled what the page still held when it let go.
+      drop_dialogs if value == 1
+      leave_ended(value == 1)
+    when WV_EVENT_DIALOG_GONE
+      dialog_gone(value)
+    when WV_EVENT_PERMISSION
+      permission_asked(value, text)
+    when WV_EVENT_PERMISSION_GONE
+      if f = @on_permission_gone
+        f.call(value)
+      end
+    when WV_EVENT_CONTEXT_MENU
+      context_menu_asked(value, text)
+    when WV_EVENT_PROCESS_FAILED
+      failed(value)
+    when WV_EVENT_NAV_START
+      drop_dialogs
+      track(value, true)
+      if f = @on_nav_kind
+        flags, asked = split_text(text)
+        f.call(value, nav_kind_of(flags), flags.includes?("p"), flags.includes?("u"), flags.includes?("d"), asked)
+      end
+      if f = @on_nav_start
+        f.call(value)
+      end
+    when WV_EVENT_COMMIT
+      # A new document: the pages of the old one are gone, and what they watched with them.
+      @bridge.view_gone(@view_key)
+      @error_page = value < 0
+      cert_commit(text, value.abs)
+      if f = @on_commit
+        f.call(text, value.abs)
+      end
+    when WV_EVENT_NAV_DONE
+      if f = @on_nav_done
+        status, url = done_text(text)
+        f.call(value & 1 == 1, url, value >> 1, status)
+      end
+      track(value >> 1, false)
+    when WV_EVENT_HISTORY
+      if f = @on_history
+        f.call(value & 1 != 0, value & 2 != 0)
+      end
+    when WV_EVENT_FOCUS
+      if f = @on_focus
+        f.call(value == 1)
+      end
+    when WV_EVENT_ACCELERATOR
+      if f = @on_accelerator
+        f.call(value)
+      end
+    when WV_EVENT_TAB_OUT
+      if f = @on_tab_out
+        f.call(value == 1)
+      end
+    when WV_EVENT_ZOOM
+      @zoom = value / 1000.0
+      if f = @on_zoom
+        f.call(@zoom)
+      end
+    when WV_EVENT_NEW_WINDOW
+      new_window(value, text)
+    when WV_EVENT_CLOSE_REQUESTED
+      if f = @on_close_requested
+        f.call
+      end
+    when WV_EVENT_SCRIPT
+      if f = @scripts.delete(value)
+        f.call(text)
+      end
+    when WV_EVENT_CERT_ERROR
+      cert_error(text)
+      if f = @on_cert_error
+        f.call
+      end
+    when WV_EVENT_AUDIO
+      if f = @on_audio
+        f.call(value != 0)
+      end
+    when WV_EVENT_VOLUME
+      if f = @on_volume
+        f.call(value)
+      end
+    when WV_EVENT_NAMES
+      if f = @on_names
+        f.call(value, text)
+      end
+    when WV_EVENT_NAMES_KEY
+      if f = @on_names_key
+        f.call(value)
+      end
+    when WV_EVENT_HIDE_TOLD
+      if f = @on_hide_told
+        f.call(text)
+      end
+    when WV_EVENT_HIDE_SAID
+      if f = @hide_calls.delete(value)
+        f.call(text)
+      end
+    when WV_EVENT_NEWS_TOLD
+      if f = @on_news_told
+        f.call(text)
+      end
+    when WV_EVENT_NEWS_SAID
+      if f = @news_calls.delete(value)
+        f.call(text)
+      end
+    when WV_EVENT_FULL_SCREEN
+      if f = @on_full_screen
+        f.call(value != 0)
+      end
+    when WV_EVENT_STORE_ADD
+      if f = @on_store_add
+        f.call(text)
+      end
+    when WV_EVENT_STORE_BUTTON
+      if f = @on_store_button
+        f.call(value == 3 ? StoreSaid::Unclear : value == 2 ? StoreSaid::Pressed : value == 1 ? StoreSaid::Found : StoreSaid::Missing, text)
+      end
+    when WV_EVENT_OWN_PRESS
+      f = @on_own_press
+      @on_own_press = nil
+      f.call if f
+    when WV_EVENT_TOP
+      if f = @on_top
+        f.call(value.to_u32)
+      end
+    when WV_EVENT_PICTURE_BACK
+      if f = @on_picture_back
+        f.call
+      end
+    when WV_EVENT_BUSY
+      if f = @on_busy
+        f.call(value)
+      end
+    when WV_EVENT_FAVICON
+      if f = @on_favicon_changed
+        f.call
+      end
+    when WV_EVENT_FAVICON_READY
+      favicon_ready(value)
+    when WV_EVENT_SITE_ICON
+      site_icon_ready(value)
+    when WV_EVENT_DEVTOOLS_DONE
+      devtools_done(value)
+    when WV_EVENT_DEVTOOLS_EVENT
+      devtools_event(value, text)
+    when WV_EVENT_DEVTOOLS_IDLE
+      if f = @on_dev_idle
+        f.call
+      end
+    when WV_EVENT_DEVTOOLS_SESSIONS
+      if f = @on_dev_sessions
+        f.call(value)
+      end
+    when WV_EVENT_NAV_REFUSED
+      if f = @on_refused
+        f.call(text)
+      end
+    when WV_EVENT_HIST_LIST
+      history_answered(value, text)
+    when WV_EVENT_KEY_PRESS
+      if f = @on_key_press
+        f.call((value >> 1) & 0x7FFFFF, value & 1 == 1, value & WV_KEY_F1 != 0 ? 0x70 : (value & WV_KEY_S != 0 ? 0x53 : 0x4B))
+      end
+    when WV_EVENT_KEPT
+      if f = @on_kept
+        f.call(text)
+      end
+    when WV_EVENT_SCREEN_SHARED
+      if f = @on_screen_shared
+        f.call
+      end
+    when WV_EVENT_CTRL_DOWN
+      if f = @on_ctrl_down
+        f.call
+      end
+    when WV_EVENT_KEY_VERDICT
+      if f = @on_key_verdict
+        f.call(value >> 8, (value & 0xFF).chr)
+      end
+    when WV_EVENT_CONTENT_MESSAGE
+      content_message(value == 1, text)
+    end
+  end
+
+  # A goodnet:// page's message: the bridge answers it and the answer goes back to the page. The
+  # answer is posted with the token the message was forwarded with, so it reaches only the document
+  # that sent it: a view that has moved on to another document refuses it.
+  pub def content_message(main : Bool, text : String) : Nil
+    h = @handle
+    return nil if h.nil?
+    parts = Bridge.split_text(text)
+    token = parts.nil? ? "" : parts[1]
+    now = @bridge.receive_later(main, text, ->(reply : String) { post_reply(token, reply); nil }, @view_key)
+    view_post_json(h, token, now) unless now.nil?
+    nil
+  end
+
+  # A reply that came later (a store's answer): it goes to the view's current document, and only
+  # while the view is open.
+  def post_reply(token : String, reply : String) : Nil
+    h = @handle
+    view_post_json(h, token, reply) unless h.nil?
+    nil
+  end
+
+  # How many of the page's messages were refused for this code (see Bridge#refused).
+  pub def content_refused(code : String) : Int32
+    @bridge.refused(code)
+  end
+
+  # The letters before the first space and the text after it.
+  def split_text(text : String) : Tuple(String, String)
+    at = text.index(' ')
+    return {text, ""} if at.nil?
+    {text[0, at], text[at + 1, text.size - at - 1]}
+  end
+
+  # A finished navigation's text: the HTTP status, a space and the address. A text with no
+  # status in front is the address alone.
+  def done_text(text : String) : Tuple(Int32, String)
+    at = text.index(' ')
+    return {0, text} if at.nil? || at == 0
+    status = text[0, at].to_i?
+    return {0, text} if status.nil?
+    {status, text[at + 1, text.size - at - 1]}
+  end
+
+  def nav_kind_of(text : String) : NavKind
+    case text[0]?
+    when 'b' then NavKind::BackForward
+    when 'r' then NavKind::Reload
+    else          NavKind::NewDocument
+    end
+  end
+
+  # The engine's list answered the read of this id: its current index and its addresses,
+  # nil when it could not say. An answer for a read not waiting (one answered already) is
+  # dropped. What waits behind a read runs after it.
+  def history_answered(id : Int32, text : String) : Nil
+    step = @reads.find { |r| r.read && !r.done && r.id == id }
+    return unless step
+    list : Array(String)? = nil
+    at = 0
+    unless text.empty?
+      lines = text.split('
+')
+      if n = lines[0].to_i?
+        urls = lines[1..]
+        if n >= 0 && n < urls.size
+          list = urls
+          at = n
+        end
+      end
+    end
+    step.answer(at, list)
+    run_waiting
+  end
+
+  def run_waiting : Nil
+    while (front = @reads.first?) && front.done
+      @reads.shift
+      front.fn.call(front.at, front.list)
+    end
+  end
+
+  # The id of the page's main frame in the engine's process list, read now; nil without a
+  # page.
+  pub def frame_id : UInt32?
+    h = live
+    return nil unless h
+    view_frame_id(h)
+  end
+
+  # Reads the engine's list of places; the block gets the index of the page shown and the
+  # addresses, nil when it could not be read. Answers come in the order asked. False when
+  # there is no page to ask.
+  pub def read_history(&fn : Int32, Array(String)? -> Nil) : Bool
+    h = live
+    return false unless h
+    @read_seq += 1
+    @reads << ReadStep.new(fn, true, @read_seq)
+    if view_history_read(h, @read_seq) != 0
+      @reads.pop
+      return false
+    end
+    true
+  end
+
+  # Runs the block once every read asked before has answered (at once when none waits).
+  pub def after_reads(&fn : -> Nil) : Nil
+    if @reads.empty?
+      fn.call
+    else
+      @reads << ReadStep.new(->(_c : Int32, _l : Array(String)?) { fn.call; nil }, false)
+    end
+  end
+
+  # The page's icon came as n x n pixels (n > 0), or the page has none (0); an icon that
+  # cannot be used (-1) is not told.
+  def favicon_ready(n : Int32) : Nil
+    @favicon_replies += 1
+    f = @on_favicon
+    return unless f
+    if n == 0
+      f.call(nil)
+    elsif n > 0
+      h = live
+      return unless h
+      if pixels = view_favicon_pixels(h, n)
+        f.call(Image.new(n, n, pixels, n / 16_f32))
+      end
+    end
+  end
+
+  # Loads an icon the page declares by its address, as a square of at most size pixels; the block gets it later, or
+  # nil when it cannot be used. One at a time: a later call drops the one before, whose block never runs.
+  pub def load_icon(url : String, size : Int32, &done : Image? -> Nil) : Nil
+    h = live
+    return unless h
+    @on_site_icon = done
+    @on_site_icon = nil unless view_load_icon(h, url, size) == 0
+  end
+
+  def site_icon_ready(n : Int32) : Nil
+    f = @on_site_icon
+    h = live
+    return if f.nil? || h.nil?
+    @on_site_icon = nil
+    pixels = n > 0 ? view_site_icon_pixels(h, n) : nil
+    f.call(pixels ? Image.new(n, n, pixels, n / 16_f32) : nil)
+  end
+
+  # The number of answers to icon requests the shim gave, usable or not.
+  pub def favicon_replies : Int32
+    @favicon_replies
+  end
+
+  # Test hooks: the page's icon changed, and its image came (nil: none), as the shim
+  # would tell it.
+  pub def test_favicon_changed : Nil
+    return if @closed
+    if f = @on_favicon_changed
+      f.call
+    end
+  end
+
+  pub def test_favicon(img : Image?) : Nil
+    return if @closed
+    if f = @on_favicon
+      f.call(img)
+    end
+  end
+
+  # Asks for the page's icon as a square of at most size pixels; the block of on_favicon gets it
+  # later, as an image 16 units wide whatever its pixels.
+  pub def request_favicon(size : Int32) : Nil
+    h = live
+    return unless h
+    if f = @@favicon_requester
+      f.call(self, size)
+    else
+      view_request_favicon(h, size)
+    end
+  end
+
+  # A process failed. With the browser or the page's process gone, what the page held is
+  # gone with it: its dialogs are dropped and a leave check counts as let go.
+  def failed(n : Int32) : Nil
+    failure = case n
+              when 0 then ProcessFailure::Browser
+              when 1 then ProcessFailure::Render
+              when 2 then ProcessFailure::Unresponsive
+              else        ProcessFailure::Other
+              end
+    if failure.browser? || failure.render?
+      @dead = true if failure.browser?
+      drop_dialogs
+      leave_ended(true)
+    end
+    if f = @on_failed
+      f.call(failure)
+    end
+  end
+
+  # WebView2 could not verify the certificate of url: the page's own, or an address's on the way (its error page comes),
+  # or a resource's of another origin (an advertisement, say). That last one was not loaded, and the page is as secure as
+  # it was. The origin of the others is not shown as secure from here; after the page's own, or with one of the two not
+  # known, no page is until one of another origin commits after this navigation.
+  pub def cert_error(url : String) : Nil
+    o = origin_of(url)
+    page = origin_of(@committed_url)
+    own = o.empty? || page.empty? || o == page
+    return unless own || @started > @committed_nav
+    @cert_nav = @started if own
+    o = page if o.empty?
+    return if o.empty? || @cert_origins.includes?(o)
+    if @cert_origins.size >= CERT_ORIGINS_CAP
+      @cert_nav = CERT_ERROR_FOR_GOOD
+    else
+      @cert_origins << o
+    end
+  end
+
+  def cert_commit(url : String, id : Int32) : Nil
+    @committed_url = url
+    @committed_nav = id if id > @committed_nav
+    return if @cert_nav == NO_CERT_ERROR || id <= @cert_nav
+    @cert_nav = NO_CERT_ERROR unless @cert_origins.includes?(origin_of(url))
+  end
+
+  # Whether the page at url may be shown as secure: no certificate error for its origin
+  # in this view, nor one since the last page of another origin committed.
+  pub def trusted?(url : String) : Bool
+    @cert_nav == NO_CERT_ERROR && !@cert_origins.includes?(origin_of(url))
+  end
+
+  # A held request: given to on_new_window's block, or blocked without one.
+  def new_window(id : Int32, url : String) : Nil
+    h = live
+    return unless h
+    info = new_window_info(h, id)
+    return unless info
+    x = info.has_position ? info.x : nil
+    y = info.has_position ? info.y : nil
+    w = info.has_size ? info.w : 0
+    ht = info.has_size ? info.h : 0
+    req = NewWindowRequest.new(url, info.user_initiated, info.has_size, x, y, w, ht, info.background, self, id, info.popup, info.pip, info.shift)
+    if f = @on_new_window
+      f.call(req)
+    else
+      req.block
+    end
+  end
+
+  # A held dialog: given to on_dialog's block, or cancelled without one.
+  def dialog(id : Int32, message : String) : Nil
+    h = live
+    return unless h
+    n = dialog_kind(h, id)
+    return unless n
+    kind = dialog_kind_of(n)
+    f = @on_dialog
+    unless kind && f
+      dialog_answer(h, id, false, "")
+      return
+    end
+    reply = ->(i : Int32, accept : Bool, text : String) { answer_dialog(i, accept, text); nil }
+    d = PageDialog.new(kind, dialog_text(h, id, 0), message, dialog_text(h, id, 1), reply, id)
+    @dialogs[id] = d
+    f.call(d)
+  end
+
+  # A page asked for a permission: the tab gets it as a PagePermission, with the origin of the request's address
+  # (origin_of) and the view's answer for it. Without a block, or when the shim does not hold it, it is denied here.
+  def permission_asked(id : Int32, address : String) : Nil
+    h = live
+    return unless h
+    kind = permission_kind(h, id)
+    f = @on_permission
+    unless kind && f
+      permission_answer(h, id, false, false)
+      return
+    end
+    answer = ->(allow : Bool) { answer_permission(id, allow); nil }
+    dismiss = -> { dismiss_permission(id); nil }
+    f.call(PagePermission.new(id, kind, origin_of(address), answer, dismiss))
+  end
+
+  # The page asked for its context menu (see PageContext). Without a block, or for a text that is not one, WebView2's
+  # own menu is left to show. The block's answer runs the item with that command id, or nothing for 0.
+  def context_menu_asked(id : Int32, text : String) : Nil
+    return unless live
+    ctx = parse_page_context(text)
+    f = @on_context_menu
+    unless ctx && f
+      answer_context_menu(id, -1)
+      return
+    end
+    answer = ->(command : Int32) { answer_context_menu(id, command); nil }
+    f.call(ctx, answer)
+  end
+
+  # Answers a held context menu of this view (see context_menu_asked). A menu the shim no longer holds is not an
+  # error for the caller.
+  pub def answer_context_menu(id : Int32, command : Int32) : Nil
+    if h = live
+      context_menu_answer(h, id, command)
+    end
+    nil
+  end
+
+  # Answers a held permission request of this view, once: allow or deny. A request the shim no longer
+  # holds (its navigation or close answered it) is not an error for the caller. A private view's answer is
+  # not kept in the profile.
+  pub def answer_permission(id : Int32, allow : Bool) : Nil
+    if h = live
+      permission_answer(h, id, allow, !private?)
+    end
+    nil
+  end
+
+  # Denies a held permission request of this view, with nothing kept in the profile: nobody chose Block.
+  def dismiss_permission(id : Int32) : Nil
+    if h = live
+      permission_answer(h, id, false, false)
+    end
+    nil
+  end
+
+  # Answers a dialog of this view (PageDialog#answer does).
+  def answer_dialog(id : Int32, accept : Bool, text : String) : Nil
+    @dialogs.delete(id)
+    if h = live
+      dialog_answer(h, id, accept, text)
+    end
+  end
+
+  # The page's navigation started: the shim cancelled its dialogs already, and this
+  # forgets them without answering (an answer after the new page commits would end the
+  # browser process).
+  def drop_dialogs : Nil
+    pending = @dialogs.values
+    @dialogs.clear
+    pending.each { |d| d.drop }
+  end
+
+  # The shim cancelled the dialog (its frame navigated or ended): forgotten, not answered.
+  def dialog_gone(id : Int32) : Nil
+    if d = @dialogs.delete(id)
+      d.drop
+    end
+  end
+
+  def leave_ended(left : Bool) : Nil
+    f = @on_leave
+    @on_leave = nil
+    f.call(left) if f
+  end
+
+  # Whether the shim still holds the request id.
+  def holds?(id : Int32) : Bool
+    h = live
+    !h.nil? && !new_window_info(h, id).nil?
+  end
+
+  # Answers the request id with the engine's own window.
+  def answer_default(id : Int32) : Bool
+    h = live
+    return false unless h
+    new_window_default(h, id) == 0
+  end
+
+  # Answers the request id with target (nil: blocks it); true when target got the page.
+  def answer(id : Int32, target : WebView?) : Bool
+    h = live
+    return false unless h
+    if target
+      if th = target.live
+        return new_window_open(h, id, th) == 0
+      end
+    end
+    new_window_block(h, id)
+    false
+  end
+
+  # Navigation id started or ended. Ids only increase, and starts and ends arrive in the
+  # order they happened; an end for an older navigation than the one under way leaves it
+  # loading.
+  def track(id : Int32, start : Bool) : Nil
+    if start
+      @first = id if @first == 0
+      @started = id if id > @started
+    elsif id > @finished
+      @finished = id
+    end
+    tell_loading
+  end
+
+  def tell_loading : Nil
+    if f = @on_loading
+      f.call(loading?)
+    end
+  end
+
+  # The id of the navigation that started first, and of the one that started last; 0
+  # before any.
+  pub def first_started : Int32
+    @first
+  end
+
+  pub def started : Int32
+    @started
+  end
+
+  # Whether a navigation is under way: the last one started has not ended.
+  pub def loading? : Bool
+    @started > @finished
+  end
+
+  # Stops the navigation under way and the page's loading; it is not loading from here.
+  pub def stop : Nil
+    h = live
+    return unless h
+    if f = @@stopper
+      f.call(self)
+    else
+      view_stop(h)
+    end
+    @finished = @started if @started > @finished
+    tell_loading
+  end
+
+  # Moves the page into another native window (the page frame or the agent stage); its
+  # position and size are set again after. False when it could not move.
+  pub def reparent(parent : Hwnd) : Bool
+    h = live
+    return false unless h
+    view_set_parent(h, parent) == 0
+  end
+
+  # The native view; nil before it is ready and after it is closed.
+  pub def handle : ViewHandle?
+    live
+  end
+
+  # The controller's bounds and shown state as the engine holds them (see view_get_bounds); nil before the
+  # view is ready and after it is closed.
+  pub def native_bounds : Array(Int32)?
+    if v = live
+      view_get_bounds(v)
+    end
+  end
+
+  # The number a download's row names this view by; 0 before it is ready and after it is closed.
+  pub def token : Int64
+    if h = live
+      return view_token(h)
+    end
+    0_i64
+  end
+
+  # The view, once ready and until closed.
+  def live : ViewHandle?
+    @closed || @dead ? nil : @handle
+  end
+
+  # A URL WebView2 refuses (one that is not absolute) is reported at once as a
+  # failed navigation, with an id above every one started.
+  pub def navigate(url : String) : Bool
+    h = live
+    return false unless h
+    if f = @@navigator
+      f.call(self, url)
+      return true
+    end
+    return true if view_navigate(h, url) == 0
+    if f = @on_nav_done
+      f.call(false, url, @started + 1, 0)
+    end
+    false
+  end
+
+  pub def back : Nil
+    if h = live
+      view_go_back(h)
+    end
+  end
+
+  pub def forward : Nil
+    if h = live
+      view_go_forward(h)
+    end
+  end
+
+  # False when the page could not be asked to reload.
+  pub def reload : Bool
+    if h = live
+      return view_reload(h) == 0
+    end
+    false
+  end
+
+  # Loads the page again with nothing of it from the cache.
+  pub def reload_fresh : Nil
+    devtools("Page.reload", "{\"ignoreCache\":true}")
+  end
+
+  # The browser process's id; 0 when there is none (before the view is ready, after its
+  # browser exited).
+  pub def browser_pid : UInt32
+    if h = live
+      return view_browser_pid(h)
+    end
+    0_u32
+  end
+
+  # Physical pixels, in the parent's client coordinates.
+  pub def place(x : Int32, y : Int32, w : Int32, h : Int32) : Nil
+    if v = live
+      view_set_bounds(v, x, y, w, h)
+    end
+  end
+
+  # Shows or hides the page; a hidden page is throttled by the engine. Set before the
+  # view is ready, it holds from the start.
+  pub def visible=(on : Bool) : Nil
+    @visible = on
+    if h = live
+      # A page that is shown has its memory back first.
+      if on && @given > 0
+        @given = 0
+        view_set_memory_low(h, false)
+      end
+      view_set_visible(h, on)
+    end
+  end
+
+  # Gives back the RAM the hidden page holds, and once more what it has taken since; the page goes
+  # on running, and showing it ends this. Nothing for a page that is shown.
+  pub def give_memory_back : Nil
+    h = live
+    return if h.nil? || @visible
+    # The engine empties the process only when the level changes.
+    view_set_memory_low(h, false) if @given > 0
+    return unless view_set_memory_low(h, true) == 0
+    @given += 1
+    @given_at = tick_ms
+  end
+
+  # Whether the engine keeps the page's process to little RAM.
+  pub def memory_low? : Bool
+    h = live
+    h ? view_memory_low?(h) : false
+  end
+
+  # As last set; true at creation.
+  pub def visible? : Bool
+    @visible
+  end
+
+  # Call when the parent window moves, so popups (menus, pickers) follow it.
+  pub def parent_moved : Nil
+    if h = live
+      view_parent_moved(h)
+    end
+  end
+
+  # The colour shown where the page paints nothing (while it loads, for one), as
+  # 0xAARRGGBB; always drawn opaque.
+  pub def background=(argb : UInt32) : Nil
+    if h = live
+      @background = argb if view_set_background(h, argb) == 0
+    end
+  end
+
+  # The background last set on the live view; 0 before one was.
+  pub def background : UInt32
+    @background
+  end
+
+  # prefers-color-scheme for every page of this view's profile: 0 follows the
+  # system, 1 light, 2 dark.
+  pub def color_scheme=(s : Int32) : Nil
+    if h = live
+      profile_set_color_scheme(h, s)
+    end
+  end
+
+  # The colour scheme WebView2 has for this view's profile (0, 1 or 2 as color_scheme=), or -1
+  # when there is no view or it cannot be read.
+  pub def profile_scheme : Int32
+    if h = live
+      profile_color_scheme(h)
+    else
+      -1
+    end
+  end
+
+  # The host's allowance for its next navigation to a goodnet:// address: the tabs call
+  # it for the addresses they navigate to, before navigate. Other addresses are left alone.
+  pub def allow_goodnet(url : String) : Nil
+    if h = live
+      view_allow_internal(h, url) if url.downcase.starts_with?("goodnet:")
+    end
+  end
+
+  # The host's allowance for its next navigation to an extension page (chrome-extension:): the same
+  # rule as allow_goodnet, for the one address an extension's popup or options page names.
+  pub def allow_extension(url : String) : Nil
+    if h = live
+      view_allow_extension(h, url) if url.downcase.starts_with?("chrome-extension:")
+    end
+  end
+
+  # The page's zoom factor (1.0 is 100 %): what was last set or reported by the page
+  # (Ctrl+wheel), 1.0 before either.
+  pub def zoom : Float64
+    @zoom
+  end
+
+  pub def zoom=(f : Float64) : Nil
+    if h = live
+      @zoom = f if view_set_zoom(h, f) == 0
+    end
+  end
+
+  # Whether the view is InPrivate: its cookies and storage stay in memory. Every view of an
+  # agent's environment is. False when that cannot be told.
+  pub def private? : Bool
+    if f = @@test_private
+      return f.call(self)
+    end
+    h = live
+    h ? view_is_private(h) == 1 : false
+  end
+
+  # What the engine keeps of forms for the page's profile now (WebEnv#fill): bit 0 passwords, bit 1 what is typed into
+  # forms; -1 when it does not say.
+  pub def filling : Int32
+    h = live
+    h ? view_filling(h) : -1
+  end
+
+  # Whether goodnet hears of the fields for a name and of the sign-ins in the page (on_names). A private or an agent's page has
+  # nothing that could tell of them.
+  pub def names=(on : Bool) : Nil
+    if h = live
+      view_names(h, on)
+    end
+  end
+
+  # goodnet's list of names is up for a field of the page (frame 0) or of a frame: 1, 2 with a row lit, 0 no more. on_names_key
+  # hears its keys.
+  pub def names_list(frame : Int32, state : Int32) : Nil
+    if h = live
+      view_names_list(h, frame, state)
+    end
+  end
+
+  # A word to the script of the page (0), of one of its frames or of all of them (-1); false when it was not taken.
+  pub def names_say(frame : Int32, text : String) : Bool
+    h = live
+    h ? view_names_say(h, frame, text) == 0 : false
+  end
+
+  # Whether the engine has a window of its own (its list of passwords) that touches this part of the page, in pixels.
+  pub def engine_list?(x : Int32, y : Int32, w : Int32, h : Int32) : Bool
+    v = live
+    v ? view_engine_list(v, x, y, w, h) == 1 : false
+  end
+
+  # Ends the page's use of the camera or the microphone (BUSY_CAMERA, BUSY_MICROPHONE).
+  pub def stop_capture(what : Int32) : Nil
+    if h = live
+      view_stop_capture(h, what)
+    end
+  end
+
+  # Whether the page's sound is muted (by us); a mute stays across navigations.
+  pub def muted? : Bool
+    @muted
+  end
+
+  pub def muted=(on : Bool) : Nil
+    return if @closed
+    if f = @@muter
+      @muted = on
+      f.call(self, on)
+    elsif h = live
+      hr = view_set_muted(h, on)
+      if hr == 0
+        @muted = on
+      else
+        goodnet_log("goodnet: the page could not be #{on ? "muted" : "unmuted"} (#{hresult(hr)})", @quiet_log)
+      end
+    end
+  end
+
+  # Gives the page a volume in percent (0 to VOLUME_MOST); 100 is the page as it is. It is apart from a mute. coming: only the
+  # documents to come have it, the one shown stays as it is. on_volume hears what the page answers.
+  pub def set_volume(percent : Int32, coming : Bool = false) : Nil
+    return if @closed
+    if f = @@volumer
+      f.call(self, percent, coming)
+    elsif h = live
+      hr = view_set_volume(h, percent, coming)
+      goodnet_log("goodnet: the page's volume could not be set (#{hresult(hr)})", @quiet_log) if hr < 0
+    end
+  end
+
+  # The book of hidden parts the pages of the view follow (HiddenParts#book), 0 for none.
+  pub def hide_book=(book : Int32) : Nil
+    if h = live
+      view_hide_book(h, book)
+    end
+  end
+
+  # Calls goodnetHide.<call> in the page (native/wvshim/hide_script.h). The block gets the answer, "" when there is none.
+  pub def hide_call(call : String, &done : String -> Nil) : Nil
+    h = live
+    if h.nil? || @closed
+      done.call("")
+      return
+    end
+    @last_hide_call += 1
+    id = @last_hide_call
+    @hide_calls[id] = done
+    return if view_hide_call(h, id, call) >= 0
+    @hide_calls.delete(id)
+    done.call("")
+  end
+
+  # Calls goodnetNews.<call> in the page (native/wvshim/news_script.h), which gets that script for it. The block gets the answer, ""
+  # when there is none.
+  pub def news_call(call : String, &done : String -> Nil) : Nil
+    h = live
+    if h.nil? || @closed
+      done.call("")
+      return
+    end
+    @last_hide_call += 1
+    id = @last_hide_call
+    @news_calls[id] = done
+    return if view_news_call(h, id, call) >= 0
+    @news_calls.delete(id)
+    done.call("")
+  end
+
+  # Takes that script out of the page.
+  pub def news_end : Nil
+    if h = live
+      view_news_end(h)
+    end
+  end
+
+  # What that script tells by itself, as JSON.
+  pub def on_news_told(&fn : String -> Nil) : Nil
+    @on_news_told = fn unless @closed
+  end
+
+  # What the script of the hidden parts tells by itself, as JSON.
+  pub def on_hide_told(&fn : String -> Nil) : Nil
+    @on_hide_told = fn unless @closed
+  end
+
+  {% if flag?(:goodnet_test) %}
+    # Whether the next pages of the view get the script of the hidden parts, and whether the one shown has it.
+    pub def hides_next? : Bool
+      (h = live) ? view_test_hide(h, 0) == 1 : false
+    end
+
+    pub def hides_here? : Bool
+      (h = live) ? view_test_hide(h, 1) == 1 : false
+    end
+
+    # Whether the page has the script that tells what is new.
+    pub def news_here? : Bool
+      (h = live) ? view_test_news(h) == 1 : false
+    end
+  {% end %}
+
+  # Asks the page again what of its sound can be louder; on_volume hears it. Nothing where the page's volume was never touched.
+  pub def ask_volume : Nil
+    return if @closed || @@volumer
+    if h = live
+      view_ask_volume(h)
+    end
+  end
+
+  {% if flag?(:goodnet_test) %}
+  # Test hooks: the percent of the script the next documents get (100: none), whether a document shown may have it, and that the
+  # page counts as one that is heard, whatever the engine says of a browser that is muted.
+  pub def volume_script : Int32
+    (h = live) ? view_test_volume(h, 0) : -1
+  end
+
+  pub def volume_touched? : Bool
+    (h = live) ? view_test_volume(h, 1) == 1 : false
+  end
+
+  # Whether the engine mutes the page now: by a mute, or as its volume is 0.
+  pub def engine_mutes? : Bool
+    (h = live) ? view_test_volume(h, 5) == 1 : false
+  end
+
+  pub def test_heard(on : Bool) : Nil
+    if h = live
+      view_test_volume(h, on ? 2 : 3)
+    end
+  end
+  {% end %}
+
+  # Test hook: the page answers to a volume, as the shim would tell it (VOLUME_* bits).
+  pub def test_volume(bits : Int32) : Nil
+    return if @closed
+    if f = @on_volume
+      f.call(bits)
+    end
+  end
+
+  # Saves this view's downloads in dir, which is made if missing, under their own names and
+  # without any download window; "" gives them back to the browser's default. A download
+  # whose name cannot be had is cancelled. A folder that cannot be made leaves the setting
+  # as it was.
+  pub def download_dir=(dir : String) : Nil
+    return if @closed
+    return if !dir.empty? && !make_dir(dir)
+    @download_dir = dir
+    if h = live
+      hr = view_set_download_dir(h, dir)
+      goodnet_log("goodnet: the page's downloads could not be redirected (#{hresult(hr)})", @quiet_log) unless hr == 0
+    end
+  end
+
+  pub def download_dir : String
+    @download_dir
+  end
+
+  # Test hook: a process of the view failed, as the shim would tell it (n as in `failed`).
+  pub def test_failure(n : Int32) : Nil
+    return if @closed
+    failed(n)
+  end
+
+  # Test hook: a navigation started, or ended (ok, at url), as the shim would tell it, in the
+  # order the test gives them.
+  pub def test_nav(start : Bool, id : Int32, ok : Bool, url : String) : Nil
+    return if @closed
+    if start
+      track(id, true)
+      if f = @on_nav_start
+        f.call(id)
+      end
+    else
+      if f = @on_nav_done
+        f.call(ok, url, id, 0)
+      end
+      track(id, false)
+    end
+  end
+
+  # Test hook: the page started or stopped playing sound, as the shim would tell it.
+  pub def test_audio(on : Bool) : Nil
+    return if @closed
+    if f = @on_audio
+      f.call(on)
+    end
+  end
+
+  # Test hook: the page is seen using devices or downloading, as the shim would tell it
+  # (bits as in wvshim.h; 0 for nothing).
+  pub def test_busy(bits : Int32) : Nil
+    return if @closed
+    if f = @on_busy
+      f.call(bits)
+    end
+  end
+
+  # The browser's print dialog for the page. Whether it opened.
+  pub def print_dialog : Bool
+    h = live
+    return false unless h
+    hr = view_print_ui(h)
+    goodnet_log("goodnet: the print dialog could not open (#{hresult(hr)})", @quiet_log) if hr < 0
+    hr >= 0
+  end
+
+  # The engine's find bar for the page, empty; with one there already it has the keyboard again.
+  pub def find_bar : Nil
+    h = live
+    return unless h
+    hr = view_find_ui(h, true)
+    goodnet_log("goodnet: the find bar could not open (#{hresult(hr)})", @quiet_log) if hr < 0
+  end
+
+  pub def end_find_bar : Nil
+    if h = live
+      view_find_ui(h, false)
+    end
+  end
+
+  # The permissions the page's profile keeps for origin (its profile is the window's own, a
+  # private window's too): answer gets the pairs of kind and state and the HRESULT, once, later.
+  # Returns 0, or the HRESULT of a refusal (and answer never runs, or -1 with no view).
+  pub def site_permissions(origin : String, &answer : Array(Int32), Int32 -> Nil) : Int32
+    h = live
+    return -1 unless h
+    view_permissions(h, origin, &answer)
+  end
+
+  # Sets a permission of origin in the page's profile (state PERMISSION_DEFAULT resets it); answer
+  # gets whether it was set. Returns 0, or the HRESULT of a refusal (-1 with no view).
+  pub def set_site_permission(origin : String, kind : Int32, state : Int32, &answer : Bool -> Nil) : Int32
+    h = live
+    return -1 unless h
+    view_set_permission(h, kind, origin, state, &answer)
+  end
+
+  # The keys taken from the page while it has the keyboard focus, each made by
+  # `accelerator` (src/web/shim); replaces the previous table.
+  pub def accelerators=(keys : Array(Int32)) : Nil
+    if h = live
+      hr = view_set_accelerators(h, keys)
+      goodnet_log("goodnet: the page's shortcut keys could not be set (#{hresult(hr)})", @quiet_log) if hr < 0
+    end
+  end
+
+  # Gives the page the keyboard focus.
+  pub def move_focus : Nil
+    if h = live
+      view_move_focus(h)
+    end
+  end
+
+  # Ends the page's full screen; the page cannot refuse.
+  pub def leave_full_screen : Nil
+    if h = live
+      view_leave_full_screen(h)
+    end
+  end
+
+  # Whether every view that is not a private window's tells the colour at the top edge of its pages (on_top).
+  pub def self.watch_top=(on : Bool) : Nil
+    watch_top(on)
+  end
+
+  # A mouse press went into the page: a lone Alt waiting for its release is forgotten.
+  pub def cancel_alt : Nil
+    if h = live
+      view_cancel_alt(h)
+    end
+  end
+
+  # Removes the page. From here no callback runs and every method does nothing.
+  pub def close : Nil
+    return if @closed
+    # What the page still waits on is answered no, while the page is there to hear it.
+    pending = @dialogs.values
+    @dialogs.clear
+    pending.each { |d| d.answer(false) }
+    @on_leave = nil
+    @closed = true
+    @bridge.view_gone(@view_key)
+    @done = nil
+    @on_source = nil
+    @on_title = nil
+    @on_nav_done = nil
+    @on_commit = nil
+    @on_nav_start = nil
+    @on_nav_kind = nil
+    @on_same_document = nil
+    @reads.clear
+    @on_history = nil
+    @on_focus = nil
+    @on_accelerator = nil
+    @on_tab_out = nil
+    @on_zoom = nil
+    @on_loading = nil
+    @on_new_window = nil
+    @on_close_requested = nil
+    @on_cert_error = nil
+    @on_dialog = nil
+    @on_permission = nil
+    @on_context_menu = nil
+    @on_failed = nil
+    @on_favicon_changed = nil
+    @on_favicon = nil
+    @on_site_icon = nil
+    @on_audio = nil
+    @on_full_screen = nil
+    @on_own_press = nil
+    @on_top = nil
+    @on_picture_back = nil
+    @on_store_add = nil
+    @on_store_button = nil
+    @on_kept = nil
+    @on_screen_shared = nil
+    @on_busy = nil
+    @on_key_press = nil
+    @on_ctrl_down = nil
+    @on_key_verdict = nil
+    @scripts.clear
+    @dev_calls.clear
+    @on_dev_event = nil
+    @on_dev_idle = nil
+    @on_dev_sessions = nil
+    @on_refused = nil
+    h = @handle
+    @handle = nil
+    if h
+      @@live -= 1
+      view_close(h)
+    end
+  end
+
+  # Test hook: calls a DevTools protocol method (params as JSON) without waiting for it.
+  pub def devtools(method : String, params : String) : Nil
+    if h = live
+      view_devtools(h, method, params)
+    end
+  end
+
+  # Agent mode: this view's navigations (the page's and its frames') are checked in the
+  # shim, and the ones to an address an agent may not go to are cancelled and reported to
+  # on_refused. Set before the first navigation; local addresses only when allowed.
+  pub def agent_rules(allow_local : Bool) : Nil
+    if h = live
+      view_set_agent_rules(h, allow_local)
+    end
+  end
+
+  # Told, with the URL, when agent mode cancelled a navigation.
+  pub def on_refused(&fn : String -> Nil) : Nil
+    @on_refused = fn unless @closed
+  end
+
+  # Calls a DevTools method (params as JSON) on the page, or on a frame's session when one is
+  # given. The block runs once from the message loop with the call's HRESULT (0 when the engine
+  # answered, an error or the timeout) and the answer's JSON ("" without one); never inside
+  # this call, and not at all when the view is closed first. False when it could not be sent.
+  pub def dev_call(method : String, params : String, session : String = "", &done : Int32, String -> Nil) : Bool
+    h = live
+    return false unless h
+    @last_dev_call += 1
+    id = @last_dev_call
+    @dev_calls[id] = done
+    return true if devtools_call(h, session, method, params, id) == 0
+    @dev_calls.delete(id)
+    false
+  end
+
+  def devtools_done(id : Int32) : Nil
+    h = @handle
+    return unless h
+    reply = devtools_take(h, id)
+    return unless reply
+    if f = @dev_calls.delete(id)
+      f.call(reply[0], reply[1])
+    end
+  end
+
+  def devtools_event(id : Int32, text : String) : Nil
+    h = @handle
+    return unless h
+    reply = devtools_take(h, id)
+    return unless reply
+    f = @on_dev_event
+    return unless f
+    cut = text.index(' ') || text.size
+    f.call(text[0, cut], cut < text.size ? text[cut + 1, text.size - cut - 1] : "", reply[1])
+  end
+
+  # Asks for a DevTools event by name (its domain is enabled by the caller).
+  pub def dev_subscribe(name : String) : Bool
+    h = live
+    return false unless h
+    devtools_subscribe(h, name) == 0
+  end
+
+  # Told, from the message loop, with an event's name, its session ("" for the page) and its
+  # parameters as JSON.
+  pub def on_devtools_event(&fn : String, String, String -> Nil) : Nil
+    @on_dev_event = fn unless @closed
+  end
+
+  # Told when DevTools was idle for a while and was released: what the caller enabled is off.
+  pub def on_devtools_idle(&fn : -> Nil) : Nil
+    @on_dev_idle = fn unless @closed
+  end
+
+  # Told with the number of frame sessions whenever it changes.
+  pub def on_devtools_sessions(&fn : Int32 -> Nil) : Nil
+    @on_dev_sessions = fn unless @closed
+  end
+
+  # The sessions of cross-site frames (JSON) the shim tracks for this view.
+  pub def dev_sessions_json : String
+    h = live
+    h ? devtools_sessions(h) : "[]"
+  end
+
+  # Bit 0: DevTools is on; bits 1 to 15: frame sessions; bits 16 and up: calls still open.
+  pub def dev_status : Int32
+    h = live
+    h ? devtools_state(h) : 0
+  end
+
+  # How long the shim took to cut down the last accessibility tree, in microseconds.
+  pub def dev_trim_us : Int32
+    h = live
+    h ? devtools_last_trim_us(h) : 0
+  end
+
+  # Test hook: the call timeout and the idle time, in milliseconds.
+  pub def dev_timing(timeout_ms : Int32, idle_ms : Int32) : Nil
+    if h = live
+      devtools_configure(h, timeout_ms, idle_ms)
+    end
+  end
+
+  # Runs a script of goodnet's own in the page (the check of a page before it is shared with
+  # an agent, and the tests); the block gets its result as JSON ("" when it failed), from the
+  # message loop. Nothing comes once the view is closed.
+  pub def run_script(js : String, &done : String -> Nil) : Nil
+    h = live
+    return unless h
+    @last_script += 1
+    @scripts[@last_script] = done
+    @scripts.delete(@last_script) unless view_execute_script(h, @last_script, js) == 0
+  end
+
+  pub def closed? : Bool
+    @closed
+  end
+
+  # The new URL, whenever it changes; WebView2 gives an empty one for data: URLs.
+  pub def on_source(&fn : String -> Nil) : Nil
+    @on_source = fn unless @closed
+  end
+
+  # The document title, whenever it changes.
+  pub def on_title(&fn : String -> Nil) : Nil
+    @on_title = fn unless @closed
+  end
+
+  # Whether a navigation succeeded, the URL it ended on, its id and the HTTP status (0 when
+  # there is none).
+  pub def on_nav_done(&fn : Bool, String, Int32, Int32 -> Nil) : Nil
+    @on_nav_done = fn unless @closed
+  end
+
+  # A navigation started, with its id.
+  pub def on_nav_start(&fn : Int32 -> Nil) : Nil
+    @on_nav_start = fn unless @closed
+  end
+
+  # A navigation committed a new document: the page's URL ("" for a data: URL) and the
+  # navigation's id.
+  pub def on_commit(&fn : String, Int32 -> Nil) : Nil
+    @on_commit = fn unless @closed
+  end
+
+  # A navigation started: its id, what the engine calls it, whether it sends a form, whether
+  # a user gesture started it, whether it is a redirect, and the address asked for ("" when
+  # the engine does not say). A redirect starts the same id again.
+  pub def on_nav_kind(&fn : Int32, NavKind, Bool, Bool, Bool, String -> Nil) : Nil
+    @on_nav_kind = fn unless @closed
+  end
+
+  # The address changed with no new document (pushState, replaceState, a fragment).
+  pub def on_same_document(&fn : String -> Nil) : Nil
+    @on_same_document = fn unless @closed
+  end
+
+  # Whether back and forward are possible now.
+  pub def on_history(&fn : Bool, Bool -> Nil) : Nil
+    @on_history = fn unless @closed
+  end
+
+  # Whether the page got (true) or lost (false) the keyboard focus.
+  pub def on_focus(&fn : Bool -> Nil) : Nil
+    @on_focus = fn unless @closed
+  end
+
+  # The command of an accelerator key pressed while the page has the focus.
+  pub def on_accelerator(&fn : Int32 -> Nil) : Nil
+    @on_accelerator = fn unless @closed
+  end
+
+  # Tab (true) or Shift+Tab (false) would leave the page; it keeps the focus until it is
+  # moved.
+  pub def on_tab_out(&fn : Bool -> Nil) : Nil
+    @on_tab_out = fn unless @closed
+  end
+
+  # The zoom factor, whenever the page's zoom changes.
+  pub def on_zoom(&fn : Float64 -> Nil) : Nil
+    @on_zoom = fn unless @closed
+  end
+
+  # Whether a navigation is under way, whenever one starts, ends or is stopped.
+  pub def on_loading(&fn : Bool -> Nil) : Nil
+    @on_loading = fn unless @closed
+  end
+
+  # The page asks for a new window; the block answers the request (or leaves it to be
+  # answered soon: the page waits meanwhile). Without a block requests are blocked.
+  pub def on_new_window(&fn : NewWindowRequest -> Nil) : Nil
+    @on_new_window = fn unless @closed
+  end
+
+  # The page called window.close().
+  pub def on_close_requested(&fn : -> Nil) : Nil
+    @on_close_requested = fn unless @closed
+  end
+
+  # The page raised a script dialog (alert, confirm, prompt, or the leave check of a page
+  # being left). It is held until answered; one the page's navigation or closing ends is
+  # answered no. Without a block dialogs are cancelled at once.
+  pub def on_dialog(&fn : PageDialog -> Nil) : Nil
+    @on_dialog = fn unless @closed
+  end
+
+  # The page asked for a permission (see PagePermission). It waits until answer_permission; a navigation
+  # or the close of the view answers it Block by itself.
+  pub def on_permission(&fn : PagePermission -> Nil) : Nil
+    @on_permission = fn unless @closed
+  end
+
+  # A held request is over with no answer (see PERMISSION_GONE): the frame that asked is gone.
+  pub def on_permission_gone(&fn : Int32 -> Nil) : Nil
+    @on_permission_gone = fn unless @closed
+  end
+
+  # The page asked for its context menu (a right click, the menu key): the block gets the PageContext and the
+  # answer to give, once: the command id of the item to run, 0 for none, -1 to leave the menu to WebView2. The
+  # menu waits for the answer; a navigation of the page or the close of the view answers it with none.
+  pub def on_context_menu(&fn : PageContext, Proc(Int32, Nil) -> Nil) : Nil
+    @on_context_menu = fn unless @closed
+  end
+
+  # Asks the page whether it may be left, by starting a navigation away that is then cancelled: the block gets
+  # true once the page let go, which closes the tab with nothing to ask, or after the
+  # visitor chose Leave on the page's own leave dialog (on_dialog gets it first); false
+  # once the visitor chose Stay. The page stays where it was, so
+  # ask only for a page that is closing. A view that cannot be asked counts as let go.
+  pub def ask_leave(&done : Bool -> Nil) : Nil
+    h = live
+    unless h
+      done.call(true)
+      return
+    end
+    @on_leave = done
+    unless view_ask_leave(h) == 0
+      @on_leave = nil
+      done.call(true)
+    end
+  end
+
+  # Whether a leave check is under way: from ask_leave until the page let go, the visitor
+  # chose, or stop_asking, so while its leave dialog is up.
+  pub def asking? : Bool
+    !@on_leave.nil?
+  end
+
+  # Forgets the block ask_leave was given, which then never runs; the shim then leaves a
+  # later navigation to about:blank alone.
+  pub def stop_asking : Nil
+    @on_leave = nil
+    if h = live
+      view_stop_ask(h)
+    end
+  end
+
+  # The visitor chose to stay on the page: it leaves by itself no more, and asks no more about it, until the visitor
+  # does something in it or goodnet navigates it.
+  pub def keep : Nil
+    if h = live
+      view_kept(h)
+    end
+  end
+
+  # A process of the view failed (see ProcessFailure). After Browser the view is dead:
+  # every method does nothing but close; after Render the page can be reloaded.
+  pub def on_failed(&fn : ProcessFailure -> Nil) : Nil
+    @on_failed = fn unless @closed
+  end
+
+  # Something in the page went full screen (true), or nothing in it is any more.
+  pub def on_full_screen(&fn : Bool -> Nil) : Nil
+    @on_full_screen = fn unless @closed
+  end
+
+  # The colour at the top edge of the page (0xRRGGBB) changed, or a new document shows its own, while it is watched.
+  pub def on_top(&fn : UInt32 -> Nil) : Nil
+    @on_top = fn unless @closed
+  end
+
+  # The user pressed "Back to tab" in the engine's small window with a video of the page: the picture is gone, the video
+  # goes on as it was. Not told for the window's other buttons, nor when the page ends its picture itself.
+  pub def on_picture_back(&fn : -> Nil) : Nil
+    @on_picture_back = fn unless @closed
+  end
+
+  # The Chrome Web Store's own button on a store page asked for the extension with this ID.
+  pub def on_store_add(&fn : String -> Nil) : Nil
+    @on_store_add = fn unless @closed
+  end
+
+  # Puts goodnet's own button in the place of the Chrome Web Store's on the item pages shown from now on, and tells what
+  # becomes of it, with the ID of the item (see StoreSaid).
+  pub def on_store_button(&fn : StoreSaid, String -> Nil) : Nil
+    h = live
+    return unless h
+    @on_store_button = fn
+    view_store_watch(h)
+  end
+
+  # What that button says, as wv_store_face takes it (src/frame/store_face); it is kept for the next documents.
+  pub def store_face=(json : String) : Nil
+    if h = live
+      view_store_face(h, json)
+    end
+    nil
+  end
+
+  # Once, when the user next presses the mouse, the screen or a key in the page: not told of what an agent sends there
+  # with dev_call. A later block takes the place of an earlier one.
+  pub def on_own_press(&fn : -> Nil) : Nil
+    h = live
+    return unless h
+    @on_own_press = fn
+    view_tell_press(h)
+  end
+
+  # The script of the pages an agent can see (src/agent/page_guard), and what stands in front of what it posts. Set once,
+  # before the first page.
+  pub def self.watch(script : String, tag : String) : Nil
+    watch_script(script, tag)
+  end
+
+  # Whether the next documents of the page, and its frames, get that script.
+  pub def watched=(on : Bool) : Nil
+    if h = live
+      view_watch(h, on)
+    end
+    nil
+  end
+
+  # What that script told, as it wrote it.
+  pub def on_kept(&fn : String -> Nil) : Nil
+    @on_kept = fn unless @closed
+  end
+
+  # The page, or a frame of it, has begun to share the screen, a window or a tab.
+  pub def on_screen_shared(&fn : -> Nil) : Nil
+    @on_screen_shared = fn unless @closed
+  end
+
+  # The page started (true) or stopped playing sound.
+  pub def on_audio(&fn : Bool -> Nil) : Nil
+    @on_audio = fn unless @closed
+  end
+
+  # A document told of a field for a name or of a sign-in: its frame, and the lines of NAMES (wvshim.h).
+  pub def on_names(&fn : Int32, String -> Nil) : Nil
+    @on_names = fn unless @closed
+  end
+
+  # A key of the list of names (names_list=) went down: its virtual key.
+  pub def on_names_key(&fn : Int32 -> Nil) : Nil
+    @on_names_key = fn unless @closed
+  end
+
+  # What the page answers to a volume it was given: VOLUME_* bits.
+  pub def on_volume(&fn : Int32 -> Nil) : Nil
+    @on_volume = fn unless @closed
+  end
+
+  # What the page is seen to use changed: a set of bits (see wvshim.h BUSY), 0 for nothing.
+  pub def on_busy(&fn : Int32 -> Nil) : Nil
+    @on_busy = fn unless @closed
+  end
+
+  # Ctrl+K, Ctrl+S or F1 was pressed in the page and went to it: the press id, whether the page has a
+  # document to answer, and the key (0x4B, 0x53 or 0x70).
+  pub def on_key_press(&fn : Int32, Bool, Int32 -> Nil) : Nil
+    @on_key_press = fn unless @closed
+  end
+
+  # Ctrl went down in the page: a shortcut may follow.
+  pub def on_ctrl_down(&fn : -> Nil) : Nil
+    @on_ctrl_down = fn unless @closed
+  end
+
+  # The page's one letter about that press: U not used, H prevented, S stopped.
+  pub def on_key_verdict(&fn : Int32, Char -> Nil) : Nil
+    @on_key_verdict = fn unless @closed
+  end
+
+  # The page's icon changed (it can fire often): ask for the image with request_favicon.
+  pub def on_favicon_changed(&fn : -> Nil) : Nil
+    @on_favicon_changed = fn unless @closed
+  end
+
+  # The page's icon, as an Image of the size asked for; nil when the page has none. An
+  # icon that is too big (above 256 x 256 or 1 MB) or no image is not told.
+  pub def on_favicon(&fn : Image? -> Nil) : Nil
+    @on_favicon = fn unless @closed
+  end
+
+  # WebView2 reported a certificate error; it handles it as it would without this (its
+  # error page for a navigation). See trusted?.
+  pub def on_cert_error(&fn : -> Nil) : Nil
+    @on_cert_error = fn unless @closed
+  end
+end

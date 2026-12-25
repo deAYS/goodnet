@@ -1,0 +1,357 @@
+# The card under the lock: the site's host and its connection ("Connection is secure", "Connection
+# is not secure", the certificate problem, or that the page could not be loaded), then the
+# permissions the site was given, each with a Reset that drops the setting. A goodnet page shows "goodnet page" and no permissions. A kept
+# popup that never takes the keyboard: the window hands it the keys (CardKeys). Enter presses the
+# highlighted Reset, Escape closes it, a click outside closes it. The settings are the profile's,
+# so a private window shows its own. There is no "Clear data for this site": WebView2 clears a
+# profile's site data, not one origin's.
+
+module src/frame/site_card
+
+import github.com/tuntii/kilim/kilim/geom::{Rect, Size}
+import github.com/tuntii/kilim/kilim/canvas::{Canvas}
+import github.com/tuntii/kilim/kilim/widget::{Widget}
+import github.com/tuntii/kilim/kilim/event::{KeyDown, Key, Mods}
+import github.com/tuntii/kilim/kilim/popup::{Popup}
+import github.com/tuntii/kilim/kilim/wrap::{wrap}
+import src/app/browser_window::{BrowserWindow, CardKeys}
+import src/frame/dialog_card::{CardButton}
+import src/frame/palette::{Palette}
+import src/frame/popup_bar::{address_parts}
+import src/frame/text_fit::{fit_host}
+import src/frame/toolbar::{SiteState}
+import src/nav/url_parts::{origin_of, display_url}
+import src/web/shim::{PERMISSION_DEFAULT}
+import src/web/web_view::{WebView}
+
+pub CONNECTION_SECURE = "Connection is secure"
+pub CONNECTION_INSECURE = "Connection is not secure"
+pub CONNECTION_PROBLEM = "Certificate problem: this site may not be who it says"
+pub CONNECTION_FAILED = "This page could not be loaded"
+pub GOODNET_PAGE = "goodnet page"
+pub PERMISSIONS_HEADING = "Permissions"
+pub NO_PERMISSIONS = "This site has no special permissions."
+pub PERMISSIONS_UNREADABLE = "The permissions could not be read."
+pub RESET_BUTTON = "Reset"
+pub RESET_REFUSED = "It could not be reset. Try again."
+pub SITE_W = 320_f32
+PAD = 16_f32
+LINE_GAP = 4_f32
+GROUP_GAP = 10_f32
+ROW_H = 30_f32
+SITE_GAP = 6_f32
+
+# The name of a permission kind (WebView2's, numbered from 1 as wvshim.h says).
+pub def permission_name(kind : Int32) : String
+  case kind
+  when 1  then "Microphone"
+  when 2  then "Camera"
+  when 3  then "Location"
+  when 4  then "Notifications"
+  when 5  then "Other sensors"
+  when 6  then "Clipboard read"
+  when 7  then "Automatic downloads"
+  when 8  then "Files"
+  when 9  then "Autoplay"
+  when 10 then "Local fonts"
+  when 11 then "MIDI devices"
+  when 12 then "Window management"
+  when 13 then "Persistent storage"
+  else         "Other permission"
+  end
+end
+
+# The state of a setting the card lists, in words: allow, deny (the default is never listed).
+pub def state_name(state : Int32) : String
+  state == 2 ? "blocked" : "allowed"
+end
+
+pub class SiteCard < Widget
+  # The card opened last, for tests.
+  @@shown : SiteCard? = nil
+
+  getter popup : Popup?
+  # The settings listed, as pairs of kind and state, and a Reset for each.
+  getter rows : Array(Tuple(Int32, Int32))
+  getter resets : Array(CardButton)
+  # The host (or "goodnet page") the card is headed with.
+  getter heading : String
+  # Whether the engine has answered for the settings; failed when it could not say.
+  getter loaded : Bool = false
+  getter failed : Bool = false
+  # The engine refused the last Reset, which the card says under the settings.
+  getter refused : Bool = false
+  @window : BrowserWindow
+  @palette : -> Palette
+  @connection : SiteState
+  @origin : String
+  @page : WebView?
+  @gone : Bool = false
+
+  def self.shown : SiteCard?
+    @@shown
+  end
+
+  # Where the lock's anchor is now, asked again when the window is resized; nil when the lock is
+  # not shown, and the card closes.
+  pub def self.anchor_now(window : BrowserWindow) : Rect?
+    l = window.toolbar.lock
+    return nil unless l.shown?
+    b = l.bounds
+    Rect.new(b.x, b.y, b.w, b.h + SITE_GAP)
+  end
+
+  # Opens the card under the lock, which is the rect given. The page of the active tab is the one
+  # whose settings it lists.
+  pub def self.open(window : BrowserWindow, lock : Rect) : SiteCard
+    tab = window.active_tab
+    card = SiteCard.new(window, window.site_state.as(SiteState), tab.committed, tab.page)
+    anchor = Rect.new(lock.x, lock.y, lock.w, lock.h + SITE_GAP)
+    p = Popup.open(window.window, card, anchor, keep: true, theme: window.popup_theme, anchor_now: -> { SiteCard.anchor_now(window) })
+    p.pointer_highlights = false
+    card.popup = p
+    @@shown = card
+    keys = CardKeys.new(
+      p,
+      -> { p.open? && Popup.current(window.window) == p },
+      -> { card.choose_highlighted },
+      -> { card.cancel },
+      ->(forward : Bool) { card.move(forward) },
+      -> { card.choose_highlighted })
+    window.card_keys = keys
+    window.site_popup = p
+    p.on_closed do
+      @@shown = nil if @@shown == card
+      window.card_keys = nil if window.card_keys == keys
+      window.site_popup = nil if window.site_popup == p
+      card.gone
+      window.card_closed
+      nil
+    end
+    window.guard_popup(p)
+    card.read
+    card
+  end
+
+  def initialize(@window : BrowserWindow, @connection : SiteState, url : String, @page : WebView?)
+    palette = -> { @window.title_bar.palette }
+    @palette = palette
+    host, _rest, _https = address_parts(display_url(url))
+    @heading = goodnet? ? GOODNET_PAGE : host
+    @origin = origin_of(url)
+    @rows = [] of Tuple(Int32, Int32)
+    @resets = [] of CardButton
+    @popup = nil
+    parts.each { |w| w.parent = self }
+  end
+
+  pub def popup=(p : Popup) : Nil
+    @popup = p
+  end
+
+  # Whether the page is a goodnet page: no connection line and no permissions.
+  pub def goodnet? : Bool
+    @connection == SiteState::Goodnet
+  end
+
+  # Whether the connection line is about a problem (drawn in the warning ink).
+  pub def warn? : Bool
+    @connection == SiteState::Insecure || @connection == SiteState::Problem
+  end
+
+  # The connection line, "" for a goodnet page.
+  pub def status_text : String
+    case @connection
+    when SiteState::Secure   then CONNECTION_SECURE
+    when SiteState::Insecure then CONNECTION_INSECURE
+    when SiteState::Problem  then CONNECTION_PROBLEM
+    when SiteState::Failed   then CONNECTION_FAILED
+    else                          ""
+    end
+  end
+
+  def parts : Array(Widget)
+    list = [] of Widget
+    @resets.each { |b| list << b }
+    list
+  end
+
+  pub def children : Array(Widget)
+    parts
+  end
+
+  # Reads the settings the site has from the engine; the card lists them when the engine answers.
+  pub def read : Nil
+    return if @gone || goodnet?
+    if page = @page
+      hr = page.site_permissions(@origin) { |list, got| answered(list, got) }
+      answered([] of Int32, hr) if hr != 0
+    else
+      answered([] of Int32, -1)
+    end
+  end
+
+  def answered(list : Array(Int32), hr : Int32) : Nil
+    return if @gone
+    @loaded = true
+    @failed = hr != 0
+    set_rows(@failed ? [] of Int32 : list)
+    resized
+  end
+
+  # The settings as the card lists them: a Reset for each.
+  def set_rows(list : Array(Int32)) : Nil
+    @rows = [] of Tuple(Int32, Int32)
+    i = 0
+    while i + 1 < list.size
+      @rows << {list[i], list[i + 1]}
+      i += 2
+    end
+    @resets = [] of CardButton
+    @rows.each do |row|
+      kind = row[0]
+      btn = CardButton.new(RESET_BUTTON, false, @palette, -> { reset(kind) })
+      btn.parent = self
+      @resets << btn
+    end
+  end
+
+  # Drops the setting of kind for the site; the list is read again once the engine has answered.
+  pub def reset(kind : Int32) : Nil
+    return if @gone
+    if page = @page
+      hr = page.set_site_permission(@origin, kind, PERMISSION_DEFAULT) { |ok| reset_answered(ok) }
+      reset_answered(false) if hr != 0
+    end
+  end
+
+  def reset_answered(ok : Bool) : Nil
+    @refused = !ok
+    read
+  end
+
+  # Enter: the highlighted Reset is pressed; nothing else takes it.
+  pub def choose_highlighted : Nil
+    h = nil
+    if p = @popup
+      h = p.highlighted
+    end
+    @resets.each do |b|
+      if h == b
+        b.choose
+        return
+      end
+    end
+  end
+
+  pub def move(forward : Bool) : Nil
+    if p = @popup
+      p.key(KeyDown.new(forward ? Key::Down : Key::Up, Mods.new)) if p.open?
+    end
+  end
+
+  # Escape, and a close: the popup closes.
+  pub def cancel : Nil
+    if p = @popup
+      p.close("site card closed") if p.open?
+    end
+  end
+
+  # The popup closed: the card takes no more answers.
+  pub def gone : Nil
+    @gone = true
+  end
+
+  def resized : Nil
+    invalidate
+    if p = @popup
+      p.refit if p.open?
+    end
+  end
+
+  # --- layout ---
+
+  def inner_w : Float32
+    SITE_W - 2 - 2 * PAD
+  end
+
+  # The lines of a text that fit the card's width.
+  pub def wrapped(c : Canvas, text : String) : Array(String)
+    chars = [] of Char
+    text.each_char { |ch| chars << ch }
+    wrap(c, text, inner_w).map do |l|
+      String.build { |s| (l.start...l.stop).each { |i| s << chars[i] } }
+    end
+  end
+
+  def status_lines(c : Canvas) : Array(String)
+    s = status_text
+    s.empty? ? [] of String : wrapped(c, s)
+  end
+
+  # The top of the settings below the card's top: the heading, the connection lines, then the
+  # "Permissions" label. A goodnet page has no label.
+  def rows_top(c : Canvas) : Float32
+    l = c.line_height
+    n = status_lines(c).size
+    top = PAD + l + LINE_GAP + n * l
+    top += GROUP_GAP if n > 0
+    top += l + LINE_GAP unless goodnet?
+    top
+  end
+
+  # The lines the settings take: the settings, or the one line that says there are none or that
+  # they could not be read.
+  def shown_rows : Int32
+    return 0 if goodnet? || !@loaded
+    return 1 if @failed || @rows.empty?
+    @rows.size + (@refused ? 1 : 0)
+  end
+
+  def plan(c : Canvas) : Float32
+    rows_top(c) + shown_rows * ROW_H + PAD
+  end
+
+  pub def preferred(c : Canvas) : Size
+    Size.new(SITE_W - 2, plan(c))
+  end
+
+  pub def layout(r : Rect, c : Canvas) : Nil
+    super
+    top = r.y + rows_top(c)
+    @resets.each_with_index do |b, i|
+      s = b.preferred(c)
+      b.place(Rect.new(r.x + r.w - PAD - s.w, top + i * ROW_H + (ROW_H - s.h) / 2, s.w, s.h), c)
+    end
+  end
+
+  pub def draw(c : Canvas) : Nil
+    p = @palette.call
+    b = bounds
+    c.fill_rect(b, p.menu)
+    x = b.x + PAD
+    c.text(x, b.y + PAD, fit_host(@heading, inner_w) { |s| c.measure(s, true).w }, p.text, true)
+    y = b.y + PAD + c.line_height + LINE_GAP
+    status_lines(c).each do |l|
+      c.text(x, y, l, warn? ? p.warn : p.muted)
+      y += c.line_height
+    end
+    return if goodnet?
+    c.text(x, b.y + rows_top(c) - c.line_height - LINE_GAP, PERMISSIONS_HEADING, p.muted)
+    top = b.y + rows_top(c)
+    if !@loaded
+      nil
+    elsif @failed
+      c.text(x, top + ((ROW_H - c.line_height) / 2).round, PERMISSIONS_UNREADABLE, p.warn)
+    elsif @rows.empty?
+      c.text(x, top + ((ROW_H - c.line_height) / 2).round, NO_PERMISSIONS, p.muted)
+    else
+      @rows.each_with_index do |row, i|
+        ty = top + i * ROW_H + ((ROW_H - c.line_height) / 2).round
+        c.text(x, ty, "#{permission_name(row[0])}: #{state_name(row[1])}", p.text)
+      end
+      c.text(x, top + @rows.size * ROW_H + ((ROW_H - c.line_height) / 2).round, RESET_REFUSED, p.warn) if @refused
+    end
+    @resets.each { |w| w.draw(c) }
+  end
+end

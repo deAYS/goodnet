@@ -1,0 +1,148 @@
+# No private or agent address, no draft and no share ever reaches the session file. A real
+# window, a private window and an agent's tab with pages served from a temporary folder as
+# https://gn.test/ (no network, no real input): after the last write the bytes of the file
+# and of its backup hold the normal pages and none of the others. Prints `session privacy ok`
+# and exits 0, or the reason and 1.
+
+module tests/session/session_privacy_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import src/agent/mcp::{Session, Grant}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/frame/palette::{ThemeChoice}
+import src/session/session_model::{encode}
+import src/tabs/tab::{Tab}
+import src/web/web_view::{WebView}
+import tests/support/private_rig::{Rig}
+import tests/support/session_rig::{temp_folder}
+
+HOST = "https://gn.test/"
+NORMAL = HOST + "normal-m1.html"
+PRIVATE = HOST + "private-m2.html"
+PRIVATE_NEXT = HOST + "private-m2-next.html"
+AGENT = HOST + "agent-m3.html"
+AGENT_TWO = HOST + "agent-m3-two.html"
+SHARED = HOST + "shared-m4.html"
+DRAFT = "draft-m5"
+
+PAGES = [
+  {"normal-m1.html", "<!doctype html><title>one</title>"},
+  {"private-m2.html", "<!doctype html><title>two</title>"},
+  {"private-m2-next.html", "<!doctype html><title>two next</title>"},
+  {"agent-m3.html", "<!doctype html><title>three</title>"},
+  {"agent-m3-two.html", "<!doctype html><title>three two</title>"},
+  {"shared-m4.html", "<!doctype html><title>four</title>"},
+]
+
+def expect(ok : Bool, what : String) : Nil
+  Rig.expect(ok, what)
+end
+
+def content(path : String) : String
+  text = File.read?(path)
+  text.is_a?(String) ? text : ""
+end
+
+# What the file and its backup must and must not hold.
+def check_text(text : String, what : String) : Nil
+  expect(text.includes?("normal-m1") && text.includes?("shared-m4"), "#{what} lacks a normal page: #{text.size} bytes")
+  ["private-m2", "agent-m3", "draft-m5", "Helper", "private", "agent", "shared_with", "shared\"", "opened_by", "AgentTag"].each do |bad|
+    expect(!text.includes?(bad), "#{what} holds #{bad.inspect}")
+  end
+end
+
+def main : Int32
+  Rig.name = "session privacy"
+  HeldKeys.fake = [] of Int32
+  dir = temp_folder("session-privacy")
+  pages = File.join(dir, "pages")
+  root = File.join(dir, "agents")
+  troot = File.join(dir, "temp")
+  Dir.mkdir_p(pages)
+  Dir.mkdir_p(root)
+  Dir.mkdir_p(troot)
+  PAGES.each { |p| File.write(File.join(pages, p[0]), p[1]) }
+  WebView.map_host("gn.test", pages)
+  path = File.join(dir, "keep", "session.json")
+  app = GoodnetApp.new(File.join(dir, "data"), ThemeChoice::Light, -> { false }, agent_root: root, private_root: troot, session_path: path)
+  app.notice = ->(_text : String) { nil }
+  nw = app.open(NORMAL)
+  Rig.loaded(nw, nw.active_tab, "one")
+  normal = nw.active_tab
+
+  # A tab shared with the agent.
+  conn = Session.new(7)
+  conn.client_name = "Helper"
+  conn.grant = Grant::Allowed
+  app.mcp.sessions[7] = conn
+  agent = app.agent_session(conn)
+  shared = nw.new_tab(SHARED)
+  Rig.loaded(nw, shared, "four")
+  nw.share_tab(shared, true)
+  Rig.pump(nw, "the share") { !shared.shared_with.nil? }
+
+  # A tab with a draft in the address box of an inactive tab, and text in the box of the active one.
+  other = nw.new_tab(NORMAL, false)
+  other.draft = DRAFT
+  nw.activate(normal.id)
+  nw.address_box.text = DRAFT
+
+  # The agent's own tabs.
+  a1 = agent.open_tab(AGENT)
+  fail_now("no agent tab") unless a1
+  a2 = agent.open_tab(AGENT_TWO)
+  fail_now("no second agent tab") unless a2
+  Rig.pump(nw, "the agent's pages", 60000) { a1.title == "three" && a2.title == "three two" && !a1.loading && !a2.loading }
+
+  # A private window with two places in its history, and a private tab closed again.
+  p = app.open_private(PRIVATE)
+  fail_now("no private window") unless p
+  Rig.pump(nw, "the private page", 60000) { p.active_tab.title == "two" && !p.active_tab.loading }
+  Rig.page_of(p.active_tab).navigate(PRIVATE_NEXT)
+  Rig.pump(nw, "the private page's second place", 30000) { p.active_tab.title == "two next" && !p.active_tab.loading }
+  extra = p.new_tab(PRIVATE)
+  Rig.pump(nw, "the extra private tab", 30000) { extra.title == "two" && !extra.loading }
+  p.close_tab(extra.id, ask: false)
+  expect(!p.reopenable?, "a private tab can be reopened")
+  expect(agent.close_tab(a2.id), "the agent's tab did not close")
+  expect(nw.closed_count == 0, "an agent's tab was recorded as closed")
+  Rig.settle(nw, 200)
+
+  # The file, twice, so there is a backup.
+  keeper = app.session
+  built = encode(keeper.builder.call(true))
+  check_text(built, "an in-memory snapshot")
+  expect(keeper.final_flush, "the last write failed")
+  expect(keeper.final_flush, "the second write failed")
+  expect(File.info?(path) != nil && File.info?(path + ".bak") != nil, "the file or its backup is missing")
+  check_text(content(path), "the session file")
+  check_text(content(path + ".bak"), "the backup")
+  before = encode(keeper.builder.call(false))
+
+  # Closing the private window and the agent's session changes nothing.
+  p.close_window
+  Rig.pump(nw, "the private window to close", 30000) { p.window.closed? }
+  expect(agent.close_tab(a1.id), "the agent's other tab did not close")
+  app.mcp.stop
+  Rig.settle(nw, 300)
+  after = encode(keeper.builder.call(false))
+  expect(before == after, "the snapshot changed when the private window and the agent's session ended")
+  puts "the file and its backup hold the normal and shared pages and nothing private, agent, drafted or shared"
+
+  nw.window.after(30000) { Rig.fail("the window did not close"); nil }
+  nw.close_window
+  app.run
+  HeldKeys.fake = nil
+  Rig.remove(dir)
+  puts "session privacy ok"
+  0
+end
+
+def fail_now(why : String) : NoReturn
+  Rig.fail(why)
+end
+
+exit main

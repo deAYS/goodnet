@@ -1,0 +1,367 @@
+# Reads a bookmarks file in the Netscape format that Chrome, Edge, Firefox, Brave, Vivaldi
+# and Dia export: nested DL lists, a folder's name in an H3, a bookmark in an A with HREF,
+# ADD_DATE (seconds), SHORTCUTURL and TAGS. The reader never fails and never goes back: every
+# byte is looked at a bounded number of times, so a file of unclosed tags, a quote that never
+# ends or a 5 MB attribute only costs what it is long. It keeps what it can read and stops at
+# NODES_MAX items. Empty folders are not kept.
+
+module src/store/import_html
+
+import std/text
+
+# The most items and the longest address the model keeps (bookmarks.iyi, which imports this).
+NODES_MAX = 100_000
+ADDRESS_MAX = 8192
+# The biggest file an import reads.
+pub IMPORT_MAX_BYTES = 67_108_864
+
+LT = 60_u8
+GT = 62_u8
+SLASH = 47_u8
+BANG = 33_u8
+DASH = 45_u8
+EQUALS = 61_u8
+DOUBLE = 34_u8
+SINGLE = 39_u8
+# The longest title that is kept.
+TITLE_KEEP = 2048
+# Lists nested deeper than this are not followed, and names deeper than PATH_MAX are not kept.
+LISTS_MAX = 4096
+PATH_MAX = 24
+
+pub struct ImportItem
+  # The folders the item is in, outermost first.
+  getter path : Array(String)
+  getter title : String
+  getter url : String?
+  getter added_ms : Int64
+  getter alias : String?
+  getter tags : Array(String)
+
+  def initialize(@path : Array(String), @title : String, @url : String?, @added_ms : Int64, @alias : String?, @tags : Array(String))
+  end
+end
+
+# A date from a file as milliseconds since 1970: seconds (what the export writes),
+# milliseconds or microseconds. 0 when there is none.
+pub def epoch_ms(raw : String) : Int64
+  n = raw.to_i64?
+  return 0_i64 if n.nil? || n <= 0_i64
+  return n // 1000_i64 if n >= 1_000_000_000_000_000_i64
+  return n if n >= 100_000_000_000_i64
+  n * 1000_i64
+end
+
+def entity_char(name : String) : Char?
+  case name
+  when "amp"  then '&'
+  when "lt"   then '<'
+  when "gt"   then '>'
+  when "quot" then '"'
+  when "apos" then '\''
+  when "nbsp" then ' '
+  else
+    return nil if name.bytesize < 2 || name[0] != '#'
+    n = (name[1] == 'x' || name[1] == 'X') ? name[2, name.bytesize - 2].to_i?(16) : name[1, name.bytesize - 1].to_i?
+    return nil if n.nil? || n < 32 || n > 0x10FFFF || (n >= 0xD800 && n <= 0xDFFF)
+    n.chr
+  end
+end
+
+# The text with its entities (&amp; &#39; &#x1F600;) made into characters; one that is not
+# known stays as it was written.
+pub def decode_entities(s : String) : String
+  return s unless s.includes?("&")
+  chars = s.chars
+  String.build do |b|
+    i = 0
+    while i < chars.size
+      c = chars[i]
+      done = false
+      if c == '&'
+        j = i + 1
+        while j < chars.size && j - i <= 10 && chars[j] != ';' && chars[j] != '&'
+          j += 1
+        end
+        if j < chars.size && chars[j] == ';'
+          name = String.build do |nb|
+            k = i + 1
+            while k < j
+              nb << chars[k]
+              k += 1
+            end
+          end
+          if ch = entity_char(name)
+            b << ch
+            i = j + 1
+            done = true
+          end
+        end
+      end
+      unless done
+        b << c
+        i += 1
+      end
+    end
+  end
+end
+
+def space?(b : UInt8) : Bool
+  b == 32_u8 || b == 9_u8 || b == 10_u8 || b == 13_u8 || b == 12_u8
+end
+
+def letter_or_digit?(b : UInt8) : Bool
+  (b >= 48_u8 && b <= 57_u8) || (b >= 65_u8 && b <= 90_u8) || (b >= 97_u8 && b <= 122_u8)
+end
+
+class HtmlReader
+  getter items : Array(ImportItem) = [] of ImportItem
+  @text : String
+  @n : Int32 = 0
+  @i : Int32 = 0
+  @path : Array(String) = [] of String
+  @pushed : Array(Bool) = [] of Bool
+  @extra : Int32 = 0
+  @pending : String? = nil
+  @href : String? = nil
+  @date : String = ""
+  @short : String? = nil
+  @tags : String? = nil
+  @fail_at : Int32 = 0
+  @wasted : Int32 = 0
+  # From here on there is no such quote in the text.
+  @no_double : Int32 = 2_147_483_647
+  @no_single : Int32 = 2_147_483_647
+
+  def initialize(@text : String)
+    @n = @text.bytesize
+  end
+
+  def run : Nil
+    allowed = @n * 8 + 1_000_000
+    while @i < @n && @items.size < NODES_MAX && @wasted <= allowed
+      p = find(LT, @i)
+      break if p < 0
+      @i = p + 1
+      tag(p)
+    end
+    nil
+  end
+
+  def find(b : UInt8, from : Int32) : Int32
+    i = from
+    while i < @n
+      return i if @text.byte_at(i) == b
+      i += 1
+    end
+    -1
+  end
+
+  # The text between two byte positions, at most `cap` bytes, cut on a character boundary.
+  def grab(from : Int32, upto : Int32, cap : Int32) : String
+    len = upto - from
+    return "" if len <= 0
+    if len > cap
+      len = cap
+      while len > 0 && (@text.byte_at(from + len) & 0xC0_u8) == 0x80_u8
+        len -= 1
+      end
+    end
+    @text[from, len]
+  end
+
+  def tag(p : Int32) : Nil
+    i = p + 1
+    return if i >= @n
+    b = @text.byte_at(i)
+    if b == BANG
+      skip_declaration(i)
+      return
+    end
+    closing = b == SLASH
+    i += 1 if closing
+    start = i
+    while i < @n && i - start < 12 && letter_or_digit?(@text.byte_at(i))
+      i += 1
+    end
+    return if i == start
+    name = grab(start, i, 12).downcase
+    if closing
+      pop_list if name == "dl"
+      @i = i
+      return
+    end
+    case name
+    when "dl"
+      push_list
+      @i = i
+    when "a", "h3"
+      stop = attributes(i)
+      if stop < 0
+        @wasted += @fail_at - p
+        return
+      end
+      text_to_next_tag(name, stop)
+    else
+      @i = i
+    end
+    nil
+  end
+
+  def skip_declaration(i : Int32) : Nil
+    comment = i + 2 < @n && @text.byte_at(i + 1) == DASH && @text.byte_at(i + 2) == DASH
+    k = i + 1
+    if comment
+      k = i + 3
+      while k + 2 < @n
+        if @text.byte_at(k) == DASH && @text.byte_at(k + 1) == DASH && @text.byte_at(k + 2) == GT
+          @i = k + 3
+          return
+        end
+        k += 1
+      end
+      @i = @n
+      return
+    end
+    g = find(GT, k)
+    @i = g < 0 ? @n : g + 1
+    nil
+  end
+
+  def push_list : Nil
+    if @pushed.size >= LISTS_MAX
+      @extra += 1
+      return
+    end
+    name = @pending
+    @pending = nil
+    if name && @path.size < PATH_MAX
+      @path << name
+      @pushed << true
+    else
+      @pushed << false
+    end
+    nil
+  end
+
+  def pop_list : Nil
+    if @extra > 0
+      @extra -= 1
+    elsif !@pushed.empty?
+      @path.pop if @pushed.pop
+    end
+    nil
+  end
+
+  # Reads the attributes of a tag from `from`; the position after its `>`, or -1 when the tag
+  # is not a tag: a `<` outside quotes, a quote that is never closed, or the end of the text
+  # (@fail_at says how far the reading got). A tag that fails costs no more than the bytes up
+  # to the next `<`, and a quote with no end is looked for once, so reading stays linear.
+  def attributes(from : Int32) : Int32
+    @href = nil
+    @date = ""
+    @short = nil
+    @tags = nil
+    i = from
+    while i < @n
+      b = @text.byte_at(i)
+      return i + 1 if b == GT
+      return fail_at(i) if b == LT
+      if space?(b) || b == SLASH
+        i += 1
+        next
+      end
+      ns = i
+      while i < @n
+        c = @text.byte_at(i)
+        break if c == EQUALS || c == GT || c == LT || space?(c) || c == SLASH
+        i += 1
+      end
+      name = grab(ns, i, 40).downcase
+      i += 1 if i == ns
+      while i < @n && space?(@text.byte_at(i))
+        i += 1
+      end
+      if i < @n && @text.byte_at(i) == EQUALS
+        i += 1
+        while i < @n && space?(@text.byte_at(i))
+          i += 1
+        end
+        return fail_at(i) if i >= @n
+        q = @text.byte_at(i)
+        if q == DOUBLE || q == SINGLE
+          vs = i + 1
+          return fail_at(@n) if vs >= (q == DOUBLE ? @no_double : @no_single)
+          j = find(q, vs)
+          if j < 0
+            if q == DOUBLE
+              @no_double = vs
+            else
+              @no_single = vs
+            end
+            return fail_at(@n)
+          end
+          keep(name, vs, j)
+          i = j + 1
+        else
+          vs = i
+          while i < @n
+            c = @text.byte_at(i)
+            break if c == GT || c == LT || space?(c)
+            i += 1
+          end
+          return fail_at(i) if i < @n && @text.byte_at(i) == LT
+          keep(name, vs, i)
+        end
+      end
+    end
+    fail_at(i)
+  end
+
+  def fail_at(i : Int32) : Int32
+    @fail_at = i
+    -1
+  end
+
+  def keep(name : String, from : Int32, upto : Int32) : Nil
+    case name
+    when "href"        then @href = decode_entities(grab(from, upto, ADDRESS_MAX + 1)).strip
+    when "add_date"    then @date = grab(from, upto, 24)
+    when "shortcuturl" then @short = decode_entities(grab(from, upto, 64)).strip
+    when "tags"        then @tags = decode_entities(grab(from, upto, 1024))
+    end
+    nil
+  end
+
+  # The text after the tag up to the next one is the title; an A makes an item of it and an
+  # H3 names the list that follows.
+  def text_to_next_tag(name : String, from : Int32) : Nil
+    k = find(LT, from)
+    k = @n if k < 0
+    title = decode_entities(grab(from, k, TITLE_KEEP)).strip
+    @i = k
+    if name == "h3"
+      @pending = title
+      return
+    end
+    # A link after a heading: the heading had no list, and its name is not for the next one.
+    @pending = nil
+    href = @href
+    return if href.nil? || href.empty?
+    tags = [] of String
+    if t = @tags
+      t.split(',').each { |x| tags << x.strip }
+    end
+    nick = @short
+    nick = nil if nick && nick.empty?
+    @items << ImportItem.new(@path.dup, title, href, epoch_ms(@date), nick ? nick.downcase : nil, tags)
+    nil
+  end
+end
+
+# The bookmarks of an exported file, in the order they are written.
+pub def parse_bookmarks_html(text : String) : Array(ImportItem)
+  r = HtmlReader.new(text)
+  r.run
+  r.items
+end

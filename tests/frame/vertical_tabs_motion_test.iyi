@@ -1,0 +1,325 @@
+# The motion of the Vertical sidebar's rows and wheel, in browser windows without a page engine, on a
+# fake clock, with injected kilim events only:
+# - at Full a new row grows in from nothing under its place over GROW_MS, and a closed row shrinks
+#   out where it was (kept drawn until it is gone); at Reduced both fade; at Off both are at once;
+# - the wheel's scroll eases to its target over WHEEL_MS at Full and is at once otherwise, and the
+#   target is what the column reports as its scroll;
+# - at Full, while the rows close up after a close, the New tab row's label stays clear of every row
+#   and ends at its place, and the closing row's title is gone before it would be cut;
+# - at Full, while a switch to the Vertical layout slides, the rows move as one with the column;
+# - after each change the window's frame loop is idle, at Full, Reduced and Off.
+# Prints `vertical_tabs_motion ok` and exits 0, or the reason and 1.
+
+module tests/frame/vertical_tabs_motion_test
+
+import github.com/tuntii/kilim/kilim/geom::{Rect}
+import github.com/tuntii/kilim/kilim/canvas::{Color}
+import github.com/tuntii/kilim/kilim/event::*
+import github.com/tuntii/kilim/kilim/testing::{RecordCanvas}
+import github.com/tuntii/kilim/kilim/clock::{Clock}
+import github.com/tuntii/kilim/kilim/animation::{Motion, MotionLevel}
+import src/app/browser_window::{BrowserWindow}
+import src/frame/layout::{LayoutMode}
+import src/frame/tab_strip::{StripTab}
+import src/frame/vertical_tabs::{VerticalTabs}
+
+PERIOD = 10.0
+HIGH = 600_f32
+# The New tab row's label. The checks that look for it give the tabs other titles.
+NEW_TAB_LABEL = "New tab"
+# The share of its height at which a closing row's title is gone: ROW_SHOWS of src/frame/vertical_tabs,
+# which is private there.
+ROW_SHOWS = 0.55_f32
+
+def fail(why : String) : NoReturn
+  puts "vertical_tabs_motion FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+# Records each text with its place and its colour too.
+class InkCanvas < RecordCanvas
+  getter words : Array(Tuple(Float32, Float32, String, Color)) = [] of Tuple(Float32, Float32, String, Color)
+
+  pub def text(x : Float32, y : Float32, s : String, c : Color, bold : Bool) : Nil
+    super
+    @words << {x, y, s, c}
+  end
+end
+
+class Fake
+  @@now = 9000.0
+
+  def self.start : Nil
+    Clock.fake = @@now
+    Clock.fake_period = PERIOD
+  end
+
+  def self.run(bw : BrowserWindow, ms : Float64) : Nil
+    t = 0.0
+    while t < ms - 0.001
+      t += PERIOD
+      @@now += PERIOD
+      Clock.fake = @@now
+      bw.window.step
+    end
+  end
+end
+
+def open(count : Int32, level : MotionLevel, mode : LayoutMode = LayoutMode::Vertical) : BrowserWindow
+  Motion.level = MotionLevel::Off
+  bw = BrowserWindow.new(nil)
+  bw.show(false)
+  bw.window.inject Resize.new(804_f32, HIGH)
+  (count - 1).times { bw.new_tab(active: false) }
+  bw.layout = mode
+  bw.window.step
+  Motion.level = level
+  bw
+end
+
+def side(bw : BrowserWindow) : VerticalTabs
+  if s = bw.frame.sidebar
+    return s
+  end
+  fail("the frame has no sidebar")
+end
+
+def row(bw : BrowserWindow, id : Int32) : StripTab
+  if st = side(bw).tabs.find { |t| t.id == id }
+    return st
+  end
+  fail("tab #{id} has no sidebar row")
+end
+
+def idle(bw : BrowserWindow, what : String) : Nil
+  Fake.run(bw, 400.0)
+  expect(!bw.window.animating?, "#{what}: the frame loop is not idle")
+  expect(side(bw).leaving_size == 0, "#{what}: a closing row is still there")
+end
+
+def check_grow(level : MotionLevel) : Nil
+  bw = open(3, level)
+  Motion.level = level
+  bw.new_tab(active: false)
+  bw.window.step
+  id = bw.tabs.tabs[3].id
+  st = row(bw, id)
+  if level.full?
+    if sh = st.shown
+      expect(sh.h < st.bounds.h, "a new row does not start shorter than its place")
+    else
+      fail("a new row does not grow in at Full")
+    end
+    Fake.run(bw, 40.0)
+    if sh2 = st.shown
+      expect(sh2.h > 0_f32 && sh2.h < st.bounds.h, "the new row is not growing at 40 ms: #{sh2.h}")
+    else
+      fail("the new row stopped growing at 40 ms")
+    end
+  elsif level.reduced?
+    expect(st.alpha < 1_f32, "a new row does not fade in at Reduced")
+  else
+    expect(st.shown.nil? && st.alpha == 1_f32, "a new row is not at once at Off")
+  end
+  idle(bw, "#{level}: after the new row")
+  expect(st.alpha == 1_f32 && st.shown.nil?, "#{level}: the new row is not at rest")
+end
+
+def check_shrink(level : MotionLevel) : Nil
+  bw = open(4, level)
+  Motion.level = level
+  victim = bw.tabs.tabs[2].id
+  s = side(bw)
+  x, y = centre(row(bw, victim).bounds)
+  bw.window.inject MouseMove.new(x, y)
+  bw.window.inject MouseDown.new(x, y, MouseButton::Middle)
+  bw.window.inject MouseUp.new(x, y, MouseButton::Middle)
+  bw.window.step
+  expect(bw.tabs.find(victim).nil?, "#{level}: the middle click did not close the tab")
+  if level.full? || level.reduced?
+    expect(s.leaving_size == 1, "#{level}: the closed row is not kept while it goes: #{s.leaving_size}")
+    Fake.run(bw, 60.0)
+    expect(s.leaving_size == 1, "#{level}: the closed row went at once")
+  else
+    expect(s.leaving_size == 0, "#{level}: the closed row is kept at Off")
+  end
+  idle(bw, "#{level}: after the close")
+end
+
+def check_wheel(level : MotionLevel) : Nil
+  bw = open(30, level)
+  Motion.level = level
+  s = side(bw)
+  c = centre_of(s)
+  bw.window.inject Wheel.new(c[0], c[1], -1_f32)
+  bw.window.step
+  expect(s.scroll > 0, "the wheel did not move the column's target")
+  if level.full?
+    expect(s.shown_scroll < s.scroll, "#{level}: the wheel did not ease")
+    Fake.run(bw, 40.0)
+    expect(s.shown_scroll > 0 && s.shown_scroll < s.scroll, "#{level}: the eased scroll is not on the way")
+  else
+    expect(s.shown_scroll == s.scroll, "#{level}: the wheel did not move at once")
+  end
+  Fake.run(bw, 300.0)
+  expect(s.shown_scroll == s.scroll, "#{level}: the eased scroll did not settle at its target")
+  idle(bw, "#{level}: after the wheel")
+end
+
+# A window at Full with four rows titled "Row 0" to "Row 3".
+def open_titled : BrowserWindow
+  bw = open(4, MotionLevel::Full)
+  4.times { |i| bw.tabs.tabs[i].title = "Row #{i}" }
+  bw.window.step
+  bw
+end
+
+def close_row(bw : BrowserWindow, id : Int32) : Nil
+  x, y = centre(row(bw, id).bounds)
+  bw.window.inject MouseMove.new(x, y)
+  bw.window.inject MouseDown.new(x, y, MouseButton::Middle)
+  bw.window.inject MouseUp.new(x, y, MouseButton::Middle)
+  expect(bw.tabs.find(id).nil?, "the middle click did not close the tab")
+end
+
+# Hands the block a drawing of the column at every frame, from the one at the change itself to the
+# first one with nothing moving.
+def each_frame(bw : BrowserWindow, what : String, &at : InkCanvas -> Nil) : Nil
+  bw.window.step
+  n = 0
+  while true
+    ink = InkCanvas.new
+    side(bw).draw(ink)
+    at.call(ink)
+    break unless bw.window.animating?
+    n += 1
+    expect(n < 100, "#{what}: the frame loop is not idle after #{n} frames")
+    Fake.run(bw, PERIOD)
+  end
+end
+
+# The top of the New tab row's label in a drawing of the column.
+def label_y(ink : InkCanvas) : Float32
+  found = ink.words.select { |w| w[2] == NEW_TAB_LABEL }
+  expect(found.size == 1, "the column draws the text #{NEW_TAB_LABEL} #{found.size} times, want 1")
+  found[0][1]
+end
+
+# After a middle row closes, the New tab row's label is clear of every row on each frame, wherever
+# the rows are drawn on their way, and ends one row above where it was.
+def check_label_clear : Nil
+  bw = open_titled
+  s = side(bw)
+  ink = InkCanvas.new
+  s.draw(ink)
+  before = label_y(ink)
+  want = before - (s.tabs[1].bounds.y - s.tabs[0].bounds.y)
+  expect(want < before, "the rows are not one under another: the label goes from #{before} to #{want}")
+  close_row(bw, bw.tabs.tabs[2].id)
+  moving = 0
+  last = before
+  each_frame(bw, "the label after a close") do |c|
+    top = label_y(c)
+    s.tabs.each do |t|
+      r = t.shown || t.bounds
+      moving += 1 unless t.shown.nil?
+      expect(top >= r.y + r.h || top + c.line_height <= r.y, "the New tab label at #{top} is over #{t.title}, drawn from #{r.y} to #{r.y + r.h}")
+    end
+    last = top
+  end
+  expect(moving > 0, "no frame with a row on its way was seen")
+  expect((last - want).abs < 0.01_f32, "the New tab label ends at #{last}, want #{want}")
+  idle(bw, "the label after a close")
+end
+
+# A closing row's title is fully clear on every frame that draws the row at ROW_SHOWS of its height
+# or less, so no cut line of text is seen.
+def check_closing_title : Nil
+  bw = open_titled
+  s = side(bw)
+  st = row(bw, bw.tabs.tabs[2].id)
+  title = st.title
+  full = st.bounds.h
+  close_row(bw, st.id)
+  whole = 0
+  low = 0
+  each_frame(bw, "the closing title") do |c|
+    r = st.shown
+    if r && s.leaving_size == 1
+      inks = c.words.select { |w| w[2] == title }.map { |w| w[3].a }
+      if r.h == full
+        whole += 1
+        expect(inks.size == 1 && inks[0] > 0, "the closing row's title does not show at its full height: opacities #{inks}")
+      elsif r.h / full <= ROW_SHOWS
+        low += 1
+        expect(inks.all? { |a| a == 0 }, "the closing row is #{r.h} of #{full} tall and its title still shows: opacities #{inks}")
+      end
+    end
+  end
+  expect(whole > 0, "the closing row was never seen at its full height")
+  expect(low > 0, "the closing row was never seen at #{ROW_SHOWS} of its height or less")
+  idle(bw, "the closing title")
+end
+
+# While the switch from Standard to Vertical slides, each row is drawn exactly as far from the
+# column's left edge as it is at rest.
+def check_switch : Nil
+  bw = open(4, MotionLevel::Full, LayoutMode::Standard)
+  s = side(bw)
+  bw.layout = LayoutMode::Vertical
+  bw.window.step
+  expect(bw.frame.sliding?, "the switch to Vertical does not slide")
+  # The column's x on each frame, and with it each row's id and drawn x.
+  cols = [] of Float32
+  seen = [] of Tuple(Float32, Int32, Float32)
+  while bw.frame.sliding?
+    expect(cols.size < 100, "the switch to Vertical does not end")
+    x = s.bounds.x
+    cols << x
+    s.tabs.each { |t| seen << {x, t.id, (t.shown || t.bounds).x} }
+    Fake.run(bw, PERIOD)
+  end
+  idle(bw, "after the switch")
+  home = s.bounds.x
+  expect(cols.any? { |cx| cx > cols[0] && cx < home }, "the column was not seen on its way: #{cols}, at rest #{home}")
+  expect(seen.size == 4 * cols.size, "#{seen.size} rows were seen in #{cols.size} frames, want 4 in each")
+  seen.each do |f|
+    st = row(bw, f[1])
+    expect(st.shown.nil?, "tab #{f[1]} is not at rest after the switch")
+    want = f[0] + (st.bounds.x - home)
+    expect(f[2] == want, "with the column at #{f[0]} the row of tab #{f[1]} is drawn at #{f[2]}, want #{want}")
+  end
+end
+
+def centre(r : Rect) : Tuple(Float32, Float32)
+  {r.x + r.w / 2, r.y + r.h / 2}
+end
+
+def centre_of(s : VerticalTabs) : Tuple(Float32, Float32)
+  b = s.bounds
+  {b.x + b.w / 2, b.y + b.h / 2}
+end
+
+def main : Int32
+  Fake.start
+  levels = [MotionLevel::Full, MotionLevel::Reduced, MotionLevel::Off]
+  levels.each do |level|
+    check_grow(level)
+    check_shrink(level)
+    check_wheel(level)
+  end
+  check_label_clear
+  check_closing_title
+  check_switch
+  Motion.level = MotionLevel::Off
+  Clock.fake = nil
+  Clock.fake_period = nil
+  puts "vertical_tabs_motion ok"
+  0
+end
+
+exit main

@@ -1,0 +1,124 @@
+# A browser window's page state lives in its tab and reaches the frame as tab events:
+# the tab is created for the window's id before any update, the page's title, address
+# and loading arrive as Updated events, the window's page title is the active tab's,
+# the strip shows the submitted page's title, another window's events change nothing,
+# and closing the window removes the tab with window_closing set. Prints `tab_state ok`
+# and exits 0, or the reason and 1.
+
+@[Unsafe("posts WM_CLOSE to the test window")]
+module tests/app/tab_state_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/process::{Process}
+import std/random::{Random}
+import github.com/tuntii/kilim/kilim/win32::{WM_CLOSE}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/frame/palette::{ThemeChoice}
+import src/tabs/tab_events::{TabEvent, TabEventKind, TabEvents, TabField}
+
+ONE_URL = "data:text/html,<title>one</title>"
+TWO_URL = "data:text/html,<title>two</title>"
+
+def fail(why : String) : NoReturn
+  puts "tab_state FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def now_ms : Int64
+  LibWin.GetTickCount64.unsafe_to_i64
+end
+
+# Steps the loop until cond holds, up to 30 s.
+def pump(bw : BrowserWindow, what : String, &cond : -> Bool) : Nil
+  start = now_ms
+  until cond.call
+    fail("still waiting for #{what} after 30 s") if now_ms - start > 30000
+    bw.window.step
+    sleep(10)
+  end
+end
+
+def main : Int32
+  events = [] of TabEvent
+  # Each Loading update with the tab's loading state as it was told.
+  loading = [] of Bool
+  bw_box = [] of BrowserWindow
+  TabEvents.listen do |e|
+    events << e
+    if e.field == TabField::Loading && bw_box.size > 0
+      loading << bw_box[0].active_tab.loading
+    end
+    nil
+  end
+  dir = File.join(Dir.tempdir, "goodnet-test-#{Random.rand(1_000_000_000)}")
+  app = GoodnetApp.new(dir, ThemeChoice::Light, -> { false })
+  bw = app.open(ONE_URL)
+  bw_box << bw
+  tab = bw.active_tab
+  pump(bw, "the first page") { bw.page_title == "one" && bw.last_nav_ok == true && !tab.loading }
+
+  mine = events.select { |e| e.window_id == bw.id }
+  expect(mine.size > 0 && mine[0].kind == TabEventKind::Created && mine[0].tab_id == tab.id && mine[0].index == 0,
+    "the window's first tab event is not its tab's Created")
+  updates = mine.select { |e| e.kind == TabEventKind::Updated }
+  expect(updates.all? { |e| e.tab_id == tab.id }, "an update names another tab")
+  expect(updates.any? { |e| e.field == TabField::Title }, "no title update")
+  expect(tab.title == "one" && bw.active_tab.title == bw.page_title, "the tab's title is #{tab.title.inspect}, the window's #{bw.page_title.inspect}")
+  expect(loading.size >= 2 && loading[0] && !loading[loading.size - 1], "loading went #{loading}")
+  puts "first page: Created, then title and loading updates"
+
+  count = events.size
+  bw.submit(TWO_URL)
+  pump(bw, "the second page") { bw.page_title == "two" && bw.last_nav_ok == true && !tab.loading }
+  later = events[count..].select { |e| e.window_id == bw.id && e.kind == TabEventKind::Updated }
+  expect(later.any? { |e| e.field == TabField::Url } && tab.url == TWO_URL, "no address update for the submitted page (#{tab.url.inspect})")
+  expect(later.any? { |e| e.field == TabField::Title }, "no title update for the submitted page")
+  expect(bw.active_tab.title == bw.page_title, "the tab's title #{tab.title.inspect} is not the window's #{bw.page_title.inspect}")
+  label = bw.title_bar.tabs.tab.label
+  expect(label == "two", "the strip's tab is titled #{label.inspect}, want \"two\"")
+  expect(bw.address_text == TWO_URL, "the address box shows #{bw.address_text.inspect}")
+  puts "submit: address, title and loading updates; the strip and box follow"
+
+  # The tab's title changed without an event; an event for it from another window
+  # changes nothing here, the same event for this window shows it.
+  hook = tab.on_change
+  tab.on_change = nil
+  tab.title = "elsewhere"
+  tab.on_change = hook
+  TabEvents.emit(TabEvent.new(TabEventKind::Updated, tab.id, bw.id + 1000, 0, field: TabField::Title))
+  label = bw.title_bar.tabs.tab.label
+  expect(label == "two", "another window's event retitled the strip's tab to #{label.inspect}")
+  TabEvents.emit(TabEvent.new(TabEventKind::Updated, tab.id, bw.id, 0, field: TabField::Title))
+  label = bw.title_bar.tabs.tab.label
+  expect(label == "elsewhere", "this window's event left the strip's tab titled #{label.inspect}")
+  puts "another window's events are ignored"
+
+  count = events.size
+  LibWin.PostMessageW(bw.window.handle, WM_CLOSE, 0_u64, 0_i64)
+  app.run
+  removed = events[count..].select { |e| e.window_id == bw.id && e.kind == TabEventKind::Removed }
+  expect(removed.size == 1 && removed[0].tab_id == tab.id && removed[0].window_closing && removed[0].index == -1,
+    "closing the window gave #{removed.size} Removed events")
+  expect(bw.tabs.size == 0, "#{bw.tabs.size} tabs are left in the closed window")
+  page = bw.page
+  expect(!page.nil? && page.closed?, "the closed window's page is still open")
+  puts "close: the tab is removed with its window"
+
+  tries = 0
+  while Dir.exists?(dir) && tries < 40
+    Process.run("cmd.exe", ["/c", "rd", "/s", "/q", dir])
+    sleep(250) if Dir.exists?(dir)
+    tries += 1
+  end
+  puts "temp folder left behind: #{dir}" if Dir.exists?(dir)
+  puts "tab_state ok"
+  0
+end
+
+exit main

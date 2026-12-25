@@ -1,0 +1,289 @@
+# The tiles of the new tab: which addresses fill its eight slots, the form the saved list takes in
+# settings.json, and the visits a private window keeps in memory for its own tiles. Pure: nothing
+# here reads or writes a file, a store or a window. A slot is a Tile, or nil for an empty slot; an
+# empty slot stays empty until the user adds a tile to it.
+
+module src/suggest/shortcuts
+
+import std/json::{Any}
+import std/unicode::{Unicode}
+import src/nav/url_parts::{host_of, web_url?}
+import src/store/history_store::{HistoryRow}
+import src/session/url_filter::{session_url}
+
+# The slots of the new tab.
+pub SLOTS = 8
+# The longest name, in characters, and address, in bytes, a tile takes.
+pub NAME_MAX = 80
+pub ADDRESS_MAX = 2048
+
+# The most shortcuts in a folder: four rows of the open folder.
+pub FOLDER_MAX = 16
+
+# A shortcut (a name and an address), or a folder of shortcuts: a name and its items, with no address. A folder holds
+# no folder.
+pub class Tile
+  getter name : String
+  getter address : String
+  getter items : Array(Tile)?
+
+  def initialize(@name : String, @address : String, @items : Array(Tile)? = nil)
+  end
+
+  pub def folder? : Bool
+    !@items.nil?
+  end
+
+  # The shortcuts in it: the items of a folder, or itself.
+  pub def shortcuts : Array(Tile)
+    list = @items
+    list.nil? ? [self] : list
+  end
+end
+
+# The first `max` characters (grapheme clusters) of s.
+pub def cut_chars(s : String, max : Int32) : String
+  parts = Unicode.graphemes(s)
+  return s if parts.size <= max
+  parts.first(max).join("")
+end
+
+# The separators a page title is cut at: the title's text before the first of them is its short name.
+TITLE_SEPARATORS = [" - ", " – ", " — ", " · ", " | ", ": ", ", "]
+
+# The title without an unread count, which changes all the time and is no part of a name: "(319) YouTube" is "YouTube",
+# "Inbox (3,552)" is "Inbox". A count is digits with ".", "," or "+" between or after them, in round brackets at
+# either end. A title that is only a count is kept.
+pub def without_count(title : String) : String
+  t = title.strip
+  if t.starts_with?("(")
+    stop = t.byte_index(")")
+    if stop && count_text?(t[1, stop - 1])
+      rest = t[stop + 1, t.bytesize - stop - 1].strip
+      t = rest unless rest.empty?
+    end
+  end
+  if t.ends_with?(")")
+    at = t.bytesize - 1
+    while at > 0 && t.byte_at(at) != 40_u8
+      at -= 1
+    end
+    if at > 0 && count_text?(t[at + 1, t.bytesize - at - 2])
+      t = t[0, at].strip
+    end
+  end
+  t
+end
+
+def count_text?(s : String) : Bool
+  return false if s.empty? || s.bytesize > 9
+  return false unless s.byte_at(0) >= 48_u8 && s.byte_at(0) <= 57_u8
+  i = 1
+  while i < s.bytesize
+    b = s.byte_at(i)
+    return false unless (b >= 48_u8 && b <= 57_u8) || b == 46_u8 || b == 44_u8 || b == 43_u8
+    i += 1
+  end
+  true
+end
+
+# Whether two hosts are parts of one site, by their last two labels: web.whatsapp.com and www.whatsapp.com.
+def same_site?(a : String, b : String) : Bool
+  x = a.split('.')
+  y = b.split('.')
+  return a == b if x.size < 2 || y.size < 2
+  x[x.size - 1] == y[y.size - 1] && x[x.size - 2] == y[y.size - 2]
+end
+# The short name of a page: the title cut at its first separator, without an unread count, kept when what is left is 2 to 30
+# characters; otherwise the host of the address without "www.".
+pub def short_name(title : String, address : String) : String
+  t = title.strip
+  # A site that has not put its page's name in yet gives the end of a title: " - YouTube".
+  TITLE_SEPARATORS.each do |sep|
+    head = sep.strip + " "
+    t = t[head.bytesize, t.bytesize - head.bytesize].strip if t.starts_with?(head)
+  end
+  cut = t.bytesize
+  TITLE_SEPARATORS.each do |sep|
+    at = t.byte_index(sep)
+    cut = at if at && at < cut
+  end
+  left = without_count(t[0, cut])
+  n = Unicode.graphemes(left).size
+  return left if n >= 2 && n <= 30
+  h = host_of(address)
+  h.starts_with?("www.") ? h[4, h.bytesize - 4] : h
+end
+
+# The name a tile from a page shows: its short name, cut to NAME_MAX characters.
+pub def name_of(title : String, address : String) : String
+  cut_chars(short_name(title, address), NAME_MAX)
+end
+
+# An address a tile may hold: an http or https one within the byte limit.
+pub def valid_address?(address : String) : Bool
+  address.bytesize <= ADDRESS_MAX && web_url?(address)
+end
+
+# A name a tile may hold: at most NAME_MAX characters.
+pub def valid_name?(name : String) : Bool
+  Unicode.graphemes(name.strip).size <= NAME_MAX
+end
+
+# The slots the most visited addresses give, in the order of the rows (frecency): one per host, the
+# first address of a host being its best, only those a tile may hold (see valid_address?), at most SLOTS. A second
+# host of a site whose tile has the same name is left out: two tiles that look the same help nobody. The rest are empty.
+pub def from_visits(rows : Array(HistoryRow)) : Array(Tile?)
+  slots = [] of Tile?
+  hosts = {} of String => Bool
+  rows.each do |r|
+    next if slots.size >= SLOTS || !valid_address?(r.url)
+    host = host_of(r.url)
+    next if hosts.has_key?(host)
+    hosts[host] = true
+    name = name_of(r.title, r.url)
+    next if slots.any? { |s| !s.nil? && s.name.downcase == name.downcase && same_site?(host_of(s.address), host) }
+    slots << Tile.new(name, r.url)
+  end
+  fill(slots)
+end
+
+# The eight slots of a list the user saved: an entry is an object with a name and an address (a shortcut) or a name and
+# items (a folder of them), or null for an empty slot. settings.json is checked before it gets here.
+pub def from_saved(list : Array(Any)) : Array(Tile?)
+  slots = [] of Tile?
+  list.each do |v|
+    h = v.as_h?
+    if h.nil? || slots.size >= SLOTS
+      slots << nil
+    else
+      slots << tile_of(h)
+    end
+  end
+  fill(slots)
+end
+
+def tile_of(h : Hash(String, Any)) : Tile
+  if v = h["items"]?
+    items = [] of Tile
+    (v.as_a? || ([] of Any)).each do |e|
+      one = e.as_h?
+      items << Tile.new(text_field(one, "name"), text_field(one, "address")) if one
+    end
+    return Tile.new(text_field(h, "name"), "", items)
+  end
+  Tile.new(text_field(h, "name"), text_field(h, "address"))
+end
+
+def saved_of(t : Tile) : Any
+  h = {} of String => Any
+  h["name"] = Any.new(t.name)
+  if list = t.items
+    h["items"] = Any.new(list.map { |s| saved_of(s) })
+  else
+    h["address"] = Any.new(t.address)
+  end
+  Any.new(h)
+end
+
+# The list settings.json keeps for the slots: null for an empty slot, the empty slots after the last
+# tile left out. The list is never refilled from history, so an empty slot in it stays empty.
+pub def to_saved(slots : Array(Tile?)) : Array(Any)
+  last = -1
+  i = 0
+  while i < slots.size
+    last = i unless slots[i].nil?
+    i += 1
+  end
+  out = [] of Any
+  i = 0
+  while i <= last
+    s = slots[i]
+    if s.nil?
+      out << Any.new(nil)
+    else
+      out << saved_of(s)
+    end
+    i += 1
+  end
+  out
+end
+
+# Whether a value read from settings.json is a list the slots can hold: at most SLOTS entries, each
+# null, a shortcut whose name and address are within their limits, or a folder of 1 to FOLDER_MAX shortcuts.
+pub def valid_saved?(v : Any) : Bool
+  list = v.as_a?
+  return false if list.nil? || list.size > SLOTS
+  list.each do |e|
+    next if e.kind == "null"
+    h = e.as_h?
+    return false if h.nil?
+    if v = h["items"]?
+      items = v.as_a?
+      return false if items.nil? || items.empty? || items.size > FOLDER_MAX || !valid_name?(text_field(h, "name"))
+      return false unless items.all? { |i| (one = i.as_h?) ? !one.has_key?("items") && valid_shortcut?(one) : false }
+    else
+      return false unless valid_shortcut?(h)
+    end
+  end
+  true
+end
+
+def valid_shortcut?(h : Hash(String, Any)) : Bool
+  valid_address?(text_field(h, "address")) && valid_name?(text_field(h, "name"))
+end
+
+def text_field(h : Hash(String, Any), key : String) : String
+  v = h[key]?
+  return "" if v.nil?
+  s = v.as_s?
+  s.nil? ? "" : s
+end
+
+def fill(slots : Array(Tile?)) : Array(Tile?)
+  while slots.size < SLOTS
+    slots << nil
+  end
+  slots
+end
+
+# The web addresses a private window has been to, kept in memory for its own tiles: how many times
+# and when last. Nothing here is written; the window's end drops it.
+pub class PrivateVisits
+  @counts : Hash(String, Int32) = {} of String => Int32
+  @titles : Hash(String, String) = {} of String => String
+  @last : Hash(String, Int64) = {} of String => Int64
+
+  # A page the window committed. Its address is kept as the session file keeps it.
+  pub def note(url : String, title : String, at_ms : Int64) : Nil
+    kept = session_url(url)
+    return if kept.nil? || !web_url?(kept)
+    @counts[kept] = (@counts[kept]? || 0) + 1
+    t = title.strip
+    @titles[kept] = t unless t.empty?
+    @last[kept] = at_ms
+    nil
+  end
+
+  # The addresses as history rows, most visited first, for from_visits.
+  pub def rows : Array(HistoryRow)
+    out = [] of HistoryRow
+    @counts.keys.each do |u|
+      n = @counts[u]? || 0
+      out << HistoryRow.new(0_i64, u, @titles[u]? || "", 0, n.to_f64, n, 0, 0, @last[u]? || 0_i64)
+    end
+    out.sorted_by { |r| -r.frecency }
+  end
+end
+
+# How a normal window reads and writes its saved tiles: the value settings.json holds for
+# "shortcuts" (null when none is saved), and the write that saves a list through the settings
+# writer. The app sets it. A private window has none: its tiles stay in memory. write returns
+# whether the list was saved.
+pub class ShortcutIo
+  getter read : Proc(Any)
+  getter write : Proc(Array(Any), Bool)
+
+  def initialize(@read : Proc(Any), @write : Proc(Array(Any), Bool))
+  end
+end

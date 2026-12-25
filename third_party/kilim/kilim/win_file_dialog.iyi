@@ -1,0 +1,235 @@
+# IFileOpenDialog and IFileSaveDialog on a thread of their own. Show keeps its thread
+# until the dialog closes, and the first one takes a quarter of a second to come up: on
+# the window's thread its timers would wait for both.
+#
+# That thread stays for the next dialog and is never ended. Its CoUninitialize takes the
+# shell's DLLs out of memory, and the shell's own threads, still loading icons, now and
+# then read a name in one of them: the app died of a memory fault.
+
+@[Unsafe("drives the shell's file dialogs through COM")]
+module kilim/win_file_dialog
+
+import std/list::{List}
+import std/mutex::{Mutex}
+import std/static_array
+import kilim/win32::*
+import kilim/inbox::{Inbox}
+import kilim/file_dialog::{FileAsk, FileRequest}
+
+@[Link("ole32")]
+lib ::LibOle
+  fun CoInitializeEx(reserved : Void*, flags : UInt32) : Int32
+  fun CoCreateInstance(clsid : LibD2D::Guid*, outer : Void*, ctx : UInt32, iid : LibD2D::Guid*, out : Void**) : Int32
+  fun CoTaskMemFree(p : Void*) : Void
+end
+
+@[Link("shell32")]
+lib ::LibShell
+  fun SHCreateItemFromParsingName(path : UInt16*, ctx : Void*, iid : LibD2D::Guid*, out : Void**) : Int32
+end
+
+@[Link("user32")]
+@[Link("kernel32")]
+lib ::LibThread
+  fun GetCurrentThreadId : UInt32
+  fun PostThreadMessageW(thread : UInt32, msg : UInt32, wp : UInt64, lp : Int64) : Int32
+  fun GetMessageW(msg : LibWin::Msg*, hwnd : Void*, min : UInt32, max : UInt32) : Int32
+end
+
+# COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE
+STA = 0x6_u32
+CLSCTX_INPROC_SERVER = 1_u32
+# HRESULT_FROM_WIN32(ERROR_CANCELLED)
+CANCELLED = -2147023673
+SIGDN_FILESYSPATH = 0x80058000_u32
+FOS_NOCHANGEDIR = 0x8_u32
+FOS_PICKFOLDERS = 0x20_u32
+FOS_FORCEFILESYSTEM = 0x40_u32
+FOS_ALLOWMULTISELECT = 0x200_u32
+QS_SENDMESSAGE = 0x40_u32
+# PeekMessageW with it only lets the sent messages in.
+PM_QS_SENDMESSAGE = 0x400000_u32
+
+# Not thread ids: before the dialog's thread runs, and once the dialog is over.
+NOT_YET = 0_u32
+DONE = 0xFFFFFFFF_u32
+
+# How a dialog ended: its paths, none when it was cancelled, or why it could not open.
+pub struct FileReply
+  getter paths : List(String)
+  getter why : String
+
+  def initialize(paths : Array(String), @why : String = "")
+    @paths = List(String).new(paths)
+  end
+end
+
+# A dialog to show. id: the thread that shows it, NOT_YET or DONE.
+struct FileJob
+  getter owner : UInt64
+  getter request : FileRequest
+  getter replies : Inbox(FileReply)
+  getter id : Mutex(UInt32)
+
+  def initialize(@owner : UInt64, @request : FileRequest, @replies : Inbox(FileReply), @id : Mutex(UInt32))
+  end
+end
+
+# Dialogs no thread has taken yet, and the threads that wait for one.
+JOBS = Mutex.new { [] of FileJob }
+IDLE = Mutex.new { [] of UInt32 }
+
+# An open dialog. The reply goes to the window's inbox.
+pub class WinFileDialog
+  def initialize(owner : Void*, r : FileRequest, replies : Inbox(FileReply))
+    @id = Mutex.new { NOT_YET }
+    job = FileJob.new(owner.address, r, replies, @id)
+    JOBS.lock { |l| l << job }
+    idle = IDLE.get { |l| l.pop? || NOT_YET }.as(UInt32)
+    if idle == NOT_YET
+      IyiThread.start { serve }
+    else
+      LibThread.PostThreadMessageW(idle, WM_APP, 0_u64, 0_i64)
+    end
+  end
+
+  # Ends the dialog, for a window that closes under it: WM_QUIT ends its loop, and any
+  # loop on top of it (a question about overwriting), whatever it is doing. The dialog
+  # sends its owner messages as it goes, so they are let in meanwhile. A dialog that is
+  # stuck is left behind after two seconds.
+  pub def cancel : Nil
+    msg = LibWin::Msg.new
+    100.times do
+      id = @id.get { |i| i }.as(UInt32)
+      return if id == DONE
+      LibThread.PostThreadMessageW(id, WM_QUIT, 0_u64, 0_i64) unless id == NOT_YET
+      LibWin.MsgWaitForMultipleObjectsEx(0_u32, null, 20_u32, QS_SENDMESSAGE, 0_u32)
+      LibWin.PeekMessageW(pointerof(msg), null, 0_u32, 0_u32, PM_QS_SENDMESSAGE)
+    end
+  end
+
+  @id : Mutex(UInt32)
+end
+
+# A dialog thread's life: shows a dialog, then waits for the next.
+def serve : Nil
+  hr = LibOle.CoInitializeEx(null, STA)
+  me = LibThread.GetCurrentThreadId
+  msg = LibWin::Msg.new
+  while true
+    if job = JOBS.get { |l| l.shift? }.as(FileJob?)
+      job.id.update { |_i| me }
+      reply = hr < 0 ? failed("CoInitializeEx", hr) : show(job.owner, job.request)
+      IDLE.lock { |l| l << me }
+      job.id.update { |_i| DONE }
+      job.replies.send(reply)
+    end
+    # COM and the shell have windows on this thread too. A late WM_QUIT is for no one.
+    until LibThread.GetMessageW(pointerof(msg), null, 0_u32, 0_u32) != 0 && msg.message == WM_APP && msg.hwnd.address == 0
+      LibWin.DispatchMessageW(pointerof(msg))
+    end
+  end
+end
+
+# Shows the dialog over owner and waits for it. Inlined into serve's loop it compiles to
+# more than twice the code.
+@[NoInline]
+def show(owner : UInt64, r : FileRequest) : FileReply
+  open = guid(0xdc1c5a9c_u32, 0xe88a_u16, 0x4dde_u16, StaticArray[0xa5_u8, 0xa1_u8, 0x60_u8, 0xf8_u8, 0x2a_u8, 0x20_u8, 0xae_u8, 0xf7_u8])
+  open_iid = guid(0xd57c7288_u32, 0xd4ad_u16, 0x4768_u16, StaticArray[0xbe_u8, 0x02_u8, 0x9d_u8, 0x96_u8, 0x95_u8, 0x32_u8, 0xd9_u8, 0x60_u8])
+  save = guid(0xc0b4e2f3_u32, 0xba21_u16, 0x4773_u16, StaticArray[0x8d_u8, 0xba_u8, 0x33_u8, 0x5e_u8, 0xc9_u8, 0x46_u8, 0xeb_u8, 0x8b_u8])
+  save_iid = guid(0x84bccd23_u32, 0x5fde_u16, 0x4cdb_u16, StaticArray[0xae_u8, 0xa4_u8, 0xaf_u8, 0x64_u8, 0xb8_u8, 0x3d_u8, 0x78_u8, 0xab_u8])
+  clsid = r.ask.save? ? save : open
+  iid = r.ask.save? ? save_iid : open_iid
+  dialog = null
+  hr = LibOle.CoCreateInstance(pointerof(clsid), null, CLSCTX_INPROC_SERVER, pointerof(iid), pointerof(dialog))
+  reply = hr < 0 ? failed("CoCreateInstance", hr) : ask(dialog, Pointer(Void).new(owner), r)
+  release(dialog)
+  reply
+end
+
+def ask(dialog : Void*, owner : Void*, r : FileRequest) : FileReply
+  options = 0_u32
+  com(Proc(Void*, UInt32*, Int32), slot(dialog, 10)).call(dialog, pointerof(options)) # GetOptions
+  options |= FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR
+  options |= FOS_ALLOWMULTISELECT if r.ask.open_many?
+  options |= FOS_PICKFOLDERS if r.ask.folder?
+  com(Proc(Void*, UInt32, Int32), slot(dialog, 9)).call(dialog, options) # SetOptions
+  # COMDLG_FILTERSPEC pairs; the texts they point at stay until the dialog is over.
+  texts = [] of Array(UInt16)
+  pairs = [] of UInt16*
+  r.types.each do |t|
+    [t.name, t.windows_spec].each do |s|
+      w = wide(s)
+      texts << w
+      pairs << w.to_unsafe
+    end
+  end
+  unless pairs.empty?
+    com(Proc(Void*, UInt32, UInt16**, Int32), slot(dialog, 4)).call(dialog, r.types.size.to_u32, pairs.to_unsafe) # SetFileTypes
+  end
+  set_text(dialog, 17, r.title)       # SetTitle
+  set_text(dialog, 15, r.name)        # SetFileName
+  set_text(dialog, 22, r.default_ext) # SetDefaultExtension; follows the type picked
+  set_folder(dialog, r.folder) unless r.folder.empty?
+  hr = com(Proc(Void*, Void*, Int32), slot(dialog, 3)).call(dialog, owner) # Show
+  texts.clear
+  return FileReply.new([] of String) if hr == CANCELLED
+  return failed("Show", hr) if hr < 0
+  FileReply.new(r.ask.open_many? ? results(dialog) : result(dialog))
+end
+
+def result(dialog : Void*) : Array(String)
+  item = null
+  com(Proc(Void*, Void**, Int32), slot(dialog, 20)).call(dialog, pointerof(item)) # GetResult
+  path(item)
+end
+
+def results(dialog : Void*) : Array(String)
+  items = null
+  com(Proc(Void*, Void**, Int32), slot(dialog, 27)).call(dialog, pointerof(items)) # GetResults
+  paths = [] of String
+  return paths if items.address == 0
+  n = 0_u32
+  com(Proc(Void*, UInt32*, Int32), slot(items, 7)).call(items, pointerof(n)) # GetCount
+  n.to_i.times do |i|
+    item = null
+    com(Proc(Void*, UInt32, Void**, Int32), slot(items, 8)).call(items, i.to_u32, pointerof(item)) # GetItemAt
+    paths.concat(path(item))
+  end
+  release(items)
+  paths
+end
+
+# An IShellItem's path, and lets go of the item.
+def path(item : Void*) : Array(String)
+  return [] of String if item.address == 0
+  name = Pointer(UInt16).new(0_u64)
+  com(Proc(Void*, UInt32, UInt16**, Int32), slot(item, 5)).call(item, SIGDN_FILESYSPATH, pointerof(name)) # GetDisplayName
+  release(item)
+  return [] of String if name.address == 0
+  s = from_wide(name)
+  LibOle.CoTaskMemFree(name.as(Void*))
+  [s]
+end
+
+def set_text(dialog : Void*, method : Int32, s : String) : Nil
+  return if s.empty?
+  w = wide(s)
+  com(Proc(Void*, UInt16*, Int32), slot(dialog, method)).call(dialog, w.to_unsafe)
+end
+
+# A folder that is gone, or no full path, leaves the dialog where it opens by itself.
+def set_folder(dialog : Void*, path : String) : Nil
+  iid = guid(0x43826d1e_u32, 0xe718_u16, 0x42ee_u16, StaticArray[0xbc_u8, 0x55_u8, 0xa1_u8, 0xe2_u8, 0x61_u8, 0xc3_u8, 0x7b_u8, 0xfe_u8])
+  # The shell takes no forward slashes.
+  w = wide(path).map { |u| u == 0x2f_u16 ? 0x5c_u16 : u }
+  item = null
+  return if LibShell.SHCreateItemFromParsingName(w.to_unsafe, null, pointerof(iid), pointerof(item)) < 0
+  com(Proc(Void*, Void*, Int32), slot(dialog, 12)).call(dialog, item) # SetFolder
+  release(item)
+end
+
+def failed(what : String, hr : Int32) : FileReply
+  FileReply.new([] of String, "#{what}: HRESULT 0x#{hr.unsafe_to_u32.to_s(16)}")
+end

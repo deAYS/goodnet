@@ -1,0 +1,415 @@
+# End-to-end check of the native Windows backend (the SDL one is smoke.iyi, built
+# with -Dsdl): opens a window, posts real Win32 messages (click, Enter, typed text
+# with a surrogate pair, two lines into a text area), checks the embedded font, the
+# IME switch and its window at the caret, round-trips the clipboard (and puts back
+# the text it held), recovers from a (simulated) lost GPU device, exercises the live
+# resize path (WM_SIZE redraws from the window procedure) and a move to a 150 %
+# display (WM_DPICHANGED), saves smoke_win32.bmp at that scale and checks its pixels,
+# checks that a frame repainting only what changed matches a full repaint, and
+# hands values sent from other threads to the UI thread (Inbox), ending the run loop
+# with a WM_CLOSE sent that way. Prints `smoke ok` and exits 0, or the reason and 1.
+
+@[Unsafe("posts window messages through the Win32 API")]
+module examples/smoke_win32
+
+import std/float
+import std/int
+import kilim/win32::*
+import kilim/held_keys::{HeldKeys}
+import kilim/event::*
+import kilim/widget::{Widget}
+import kilim/box::*
+import kilim/label::{Label}
+import kilim/button::{Button}
+import kilim/textbox::{Textbox}
+import kilim/text_area::{TextArea}
+import kilim/dropdown::{Dropdown}
+import kilim/list_view::*
+import kilim/widget::{DragData, Sizing}
+import kilim/window::{Window}
+import kilim/canvas::{Color}
+import kilim/theme::*
+
+PAD = 12_f32
+
+class Counter
+  property n = 0
+end
+
+@[Link("user32")]
+lib LibPrint
+  fun PrintWindow(hwnd : Void*, dc : Void*, flags : UInt32) : Int32
+end
+
+@[Link("dwmapi")]
+lib LibDwm
+  fun DwmFlush : Int32
+end
+
+# The client area as it is on screen (PW_CLIENTONLY | PW_RENDERFULLCONTENT), 0xRRGGBB.
+# The window's D2D target cannot be read back.
+def window_pixels(win : Window) : Array(UInt32)
+  r = LibWin::RectI.new
+  LibWin.GetClientRect(win.handle, pointerof(r))
+  screen = LibWin.GetDC(null)
+  mem = LibWin.CreateCompatibleDC(screen)
+  LibWin.ReleaseDC(null, screen)
+  bmi = LibWin::BitmapInfoHeader.new
+  bmi.size = 40_u32
+  bmi.width = r.right
+  bmi.height = -r.bottom
+  bmi.planes = 1_u16
+  bmi.bit_count = 32_u16
+  bits = Pointer(Void).new(0_u64)
+  dib = LibWin.CreateDIBSection(mem, pointerof(bmi), 0_u32, pointerof(bits), Pointer(Void).new(0_u64), 0_u32)
+  fail("CreateDIBSection") if dib.address == 0
+  old = LibWin.SelectObject(mem, dib)
+  # A flip-model present shows at the compositor's next frame.
+  LibDwm.DwmFlush
+  fail("PrintWindow") if LibPrint.PrintWindow(win.handle, mem, 3_u32) == 0
+  px = bits.as(UInt32*)
+  a = Array(UInt32).new(r.right * r.bottom) { |i| px[i] & 0xFFFFFF_u32 }
+  LibWin.SelectObject(mem, old)
+  LibWin.DeleteObject(dib)
+  LibWin.DeleteDC(mem)
+  a
+end
+
+def fail(why : String) : NoReturn
+  puts "smoke FAIL: #{why}"
+  exit 1
+end
+
+def post(win : Window, msg : UInt32, wp : UInt64, lp : Int64) : Nil
+  fail("PostMessageW") if LibWin.PostMessageW(win.handle, msg, wp, lp) == 0
+end
+
+# Does the window have an IME context right now?
+def ime?(win : Window) : Bool
+  c = LibImm.ImmGetContext(win.handle)
+  return false if c.address == 0
+  LibImm.ImmReleaseContext(win.handle, c)
+  true
+end
+
+# lParam of a mouse message: client pixels, y in the high word.
+def at(win : Window, x : Float32, y : Float32) : Int64
+  d = win.density
+  ((y * d).round.to_i64 << 16) | (x * d).round.to_i64
+end
+
+# The screenshot pixel at logical (x, y); `w` is the width in pixels.
+def pixel(px : Array(UInt32), w : Int32, d : Float32, x : Float32, y : Float32) : UInt32
+  px[(y * d).to_i * w + (x * d).to_i]
+end
+
+# Same colour, within 2 per channel (colour conversion may round).
+def near?(p : UInt32, c : Color) : Bool
+  ch = ->(shift : Int32, v : UInt8) { (((p >> shift) & 0xFF_u32).to_i - v.to_i).abs <= 2 }
+  ch.call(16, c.r) && ch.call(8, c.g) && ch.call(0, c.b)
+end
+
+def hex(p : UInt32) : String
+  "#" + (p & 0xFFFFFF_u32).to_s(16).rjust(6, '0')
+end
+
+def main : Int32
+  # The key messages posted below see no key held, whatever is held on the keyboard.
+  HeldKeys.fake = [] of Int32
+  n = Counter.new
+  button = Button.new("OK", -> { n.n += 1; nil })
+  input = Textbox.new
+  notes = TextArea.new
+  title = Label.new("Merhaba şöğüt")
+  hint = Label.new("Bu uzun açıklama dar pencerede satırlara bölünür; şöğüt.", nil, true)
+  status = Dropdown.new(["To do", "Doing", "Done"])
+  root = Box.new(Axis::Column, [title, hint, button, input, notes, status] of Widget, padding: PAD, spacing: 8_f32)
+  win = Window.new("smoke", 320, 200, root)
+  win.step
+  # A wrapping label: two or more lines in the first frame, and the button below it.
+  fail("the hint is #{hint.bounds.h} high, expected two lines (#{2 * title.bounds.h})") unless hint.bounds.h >= 2 * title.bounds.h
+  fail("the button overlaps the hint") unless button.bounds.y >= hint.bounds.y + hint.bounds.h
+  canvas = win.canvas
+  fail("text is drawn in #{canvas.font_family}, expected the embedded Noto Sans") unless canvas.font_family == "Noto Sans"
+
+  win.inject KeyDown.new(Key::Tab, Mods.new)
+  fail("Tab did not focus the button") unless button.focused
+  fail("IME is on while a button is focused") if ime?(win)
+  win.inject KeyDown.new(Key::Space, Mods.new)
+  fail("counter after Space is #{n.n}, expected 1") unless n.n == 1
+  win.step
+
+  # Message translation: real messages posted to the queue must reach the button too.
+  cx = button.bounds.x + button.bounds.w / 2
+  cy = button.bounds.y + button.bounds.h / 2
+  post(win, WM_LBUTTONDOWN, 1_u64, at(win, cx, cy))
+  post(win, WM_LBUTTONUP, 0_u64, at(win, cx, cy))
+  post(win, WM_KEYDOWN, VK_RETURN, 1_i64)
+  win.step
+  fail("counter after click + Enter is #{n.n}, expected 3") unless n.n == 3
+  # A held key: lParam bit 30 marks the auto-repeat, which must not click again.
+  post(win, WM_KEYDOWN, VK_RETURN, 1_i64 | (1_i64 << 30))
+  win.step
+  fail("a repeated Enter clicked (counter #{n.n}, expected 3)") unless n.n == 3
+
+  # Shortcuts. A posted WM_KEYDOWN cannot set Ctrl for GetKeyState, so Ctrl+N is
+  # injected; a plain posted letter proves the VK -> Key::<letter> mapping.
+  hits = Counter.new
+  win.shortcut(Key::N) { hits.n += 1; nil }
+  win.shortcut(Key::Q, primary: false) { hits.n += 10; nil }
+  win.inject KeyDown.new(Key::N, Mods.new(primary: true))
+  post(win, WM_KEYDOWN, 0x51_u64, 1_i64)
+  win.step
+  fail("shortcut hits are #{hits.n}, expected 11") unless hits.n == 11
+
+  # Typed text: a BMP letter, a surrogate pair in two messages, a control character
+  # (Ctrl+C arrives as 0x03) that must not be typed, and ASCII.
+  win.inject KeyDown.new(Key::Tab, Mods.new)
+  fail("second Tab did not focus the textbox") unless input.focused
+  win.step
+  # A machine without IMM support never has a context; then there is nothing to switch.
+  puts "ime: #{ime?(win) ? "on in the textbox" : "not available"}"
+  [0x15F_u64, 0xD83D_u64, 0xDE00_u64, 0x03_u64, 0x41_u64].each { |u| post(win, WM_CHAR, u, 1_i64) }
+  win.step
+  fail("typed text is #{input.text.inspect}, expected \"ş😀A\"") unless input.text == "ş😀A"
+
+  # A real double-click (CS_DBLCLKS: the second press is WM_LBUTTONDBLCLK) past the end
+  # of the text selects its last word; typed text replaces it.
+  input.text = "çift tıklama"
+  win.step
+  dx = input.bounds.x + input.bounds.w - 10
+  dy = input.bounds.y + input.bounds.h / 2
+  post(win, WM_LBUTTONDOWN, 1_u64, at(win, dx, dy))
+  post(win, WM_LBUTTONUP, 0_u64, at(win, dx, dy))
+  post(win, WM_LBUTTONDBLCLK, 1_u64, at(win, dx, dy))
+  post(win, WM_LBUTTONUP, 0_u64, at(win, dx, dy))
+  post(win, WM_CHAR, 0x78_u64, 1_i64)
+  win.step
+  fail("after a double-click and x the text is #{input.text.inspect}, expected \"çift x\"") unless input.text == "çift x"
+  puts "double-click: ok"
+
+  # The IME's composition window follows the caret (client pixels).
+  himc = LibImm.ImmGetContext(win.handle)
+  if himc.address != 0
+    cf = LibImm::CompositionForm.new
+    LibImm.ImmGetCompositionWindow(himc, pointerof(cf))
+    LibImm.ImmReleaseContext(win.handle, himc)
+    caret = input.caret_rect
+    fail("the focused textbox has no caret") unless caret
+    ex = (caret.x * win.density).round.to_i
+    ey = (caret.y * win.density).round.to_i
+    fail("IME window at #{cf.x},#{cf.y} px, caret at #{ex},#{ey}") unless cf.x == ex && cf.y == ey && cf.style == CFS_POINT
+    puts "ime window: #{cf.x},#{cf.y} px"
+  end
+
+  saved = win.ui.clipboard.get
+  clip = "Merhaba şöğüt 😀"
+  win.ui.clipboard.set(clip)
+  got = win.ui.clipboard.get
+  win.ui.clipboard.set(saved) unless saved.empty?
+  fail("clipboard round trip gave #{got.inspect}") unless got == clip
+
+  # Lost GPU device: the frame is dropped, the window target released, and the
+  # WM_PAINT this queues recreates it and draws again on the next step.
+  canvas.lose_device
+  # A frame with nothing new on screen is not drawn at all; this one must be.
+  win.ui.repaint_all
+  win.step
+  fail("no frame ended after lose_device") if canvas.losing_device?
+  fail("render target survived a lost device") if canvas.attached?
+  win.step
+  fail("render target was not recreated after a lost device") unless canvas.attached?
+  fail("no frame was drawn after a lost device") if win.ui.needs_frame?
+  puts "device lost: recreated"
+
+  # Live resize: SetWindowPos sends WM_SIZE synchronously, and the window procedure
+  # must lay out and draw before the loop runs. The button fills the client width.
+  LibWin.SetWindowPos(win.handle, null, 0, 0, 480, 300, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)
+  r = LibWin::RectI.new
+  LibWin.GetClientRect(win.handle, pointerof(r))
+  d = win.density
+  expected = r.right / d - 2 * PAD
+  fail("button width after resize is #{button.bounds.w}, expected #{expected} (client #{r.right}x#{r.bottom} px)") unless (button.bounds.w - expected).abs < 0.01_f32
+  puts "resize: #{r.right}x#{r.bottom} px, density #{d}"
+
+  # Moving to a 150 % display: Windows sends WM_DPICHANGED with the new DPI and a
+  # suggested window rectangle. Text sizes are in DIPs and must not change; the
+  # layout fills the new client area in logical units.
+  text_w = canvas.measure("Merhaba şöğüt").w
+  suggested = LibWin::RectI.new
+  suggested.left = 100
+  suggested.top = 100
+  suggested.right = 100 + 720
+  suggested.bottom = 100 + 450
+  LibWin.SendMessageW(win.handle, WM_DPICHANGED, (144_u64 << 16) | 144_u64, pointerof(suggested).address.unsafe_to_i64)
+  fail("density after WM_DPICHANGED is #{win.density}, expected 1.5") unless win.density == 1.5_f32
+  LibWin.GetClientRect(win.handle, pointerof(r))
+  expected = r.right / 1.5_f32 - 2 * PAD
+  fail("button width at 150 % is #{button.bounds.w}, expected #{expected} (client #{r.right} px)") unless (button.bounds.w - expected).abs < 0.01_f32
+  fail("text width changed with the scale: #{text_w} -> #{canvas.measure("Merhaba şöğüt").w}") unless canvas.measure("Merhaba şöğüt").w == text_w
+  puts "dpi 150 %: #{r.right}x#{r.bottom} px"
+
+  win.step
+  px = win.screenshot("smoke_win32.bmp")
+
+  # Pixels at 150 %: fills are aliased, so their colours are exact; text is checked
+  # only for ink, because its antialiasing depends on the machine.
+  fail("screenshot has #{px.size} pixels, expected #{r.right * r.bottom}") unless px.size == r.right * r.bottom
+  w = r.right
+  d = win.density
+  bg = pixel(px, w, d, 2_f32, 2_f32)
+  fail("background is #{hex(bg)}") unless near?(bg, Theme.current.bg)
+  bb = button.bounds
+  fill = button.hovered ? Theme.current.button_hover : Theme.current.button_bg
+  got = pixel(px, w, d, bb.x + 3, bb.y + 3)
+  fail("button fill is #{hex(got)}") unless near?(got, fill)
+  ib = input.bounds
+  ring = pixel(px, w, d, ib.x, ib.y + ib.h / 2)
+  fail("textbox focus ring is #{hex(ring)}") unless near?(ring, Theme.current.focus_ring)
+  lb = root.children[0].bounds
+  ink = 0
+  y = lb.y
+  while y < lb.y + lb.h
+    x = lb.x
+    while x < lb.x + lb.w
+      p = pixel(px, w, d, x, y)
+      ink += 1 if (p & 0xFF_u32) < 100_u32 && ((p >> 8) & 0xFF_u32) < 100_u32
+      x += 1_f32 / d
+    end
+    y += 1_f32 / d
+  end
+  fail("label has #{ink} dark pixels, expected text") unless ink > 50
+  puts "pixels: ok (label ink #{ink})"
+
+  # Partial repaint: a frame draws and presents only what changed, and the swap
+  # chain carries the rest over from the frame before, so after changes the window
+  # looks as it does once everything is repainted. Two frames change two places in
+  # a row (each buffer must get the other's change); the title gets shorter, so its
+  # old ink must go. No caret blinks meanwhile.
+  had = win.ui.focused
+  win.ui.focus(nil)
+  win.step
+  before = window_pixels(win)
+  title.text = "Merhaba"
+  win.step
+  input.text = "kısmi"
+  win.step
+  partial = window_pixels(win)
+  win.ui.repaint_all
+  win.step
+  fail("the new title did not reach the window") if partial == before
+  fail("a partial repaint left the window unlike a full one") unless partial == window_pixels(win)
+  win.ui.focus(had)
+  puts "partial repaint: ok"
+
+  # Text area: typed characters and a posted Enter (VK_RETURN) give two lines.
+  win.inject KeyDown.new(Key::Tab, Mods.new)
+  fail("Tab did not focus the text area") unless notes.focused
+  [0xC7_u64, 0x61_u64, 0x6C_u64, 0x131_u64, 0x15F_u64].each { |u| post(win, WM_CHAR, u, 1_i64) }
+  post(win, WM_KEYDOWN, VK_RETURN, 1_i64)
+  [0x15F_u64, 0xF6_u64, 0x11F_u64, 0xFC_u64, 0x74_u64].each { |u| post(win, WM_CHAR, u, 1_i64) }
+  win.step
+  fail("text area holds #{notes.text.inspect}, expected \"Çalış\nşöğüt\"") unless notes.text == "Çalış\nşöğüt"
+  puts "text area: ok"
+
+  # Dropdown: a posted click opens the list, a click on the third option picks it.
+  win.step
+  post(win, WM_LBUTTONDOWN, 1_u64, at(win, status.bounds.x + 10, status.bounds.y + 10))
+  post(win, WM_LBUTTONUP, 0_u64, at(win, status.bounds.x + 10, status.bounds.y + 10))
+  win.step
+  pop = win.ui.overlay
+  fail("a click did not open the dropdown") unless pop
+  row = pop.children[2].bounds
+  post(win, WM_LBUTTONDOWN, 1_u64, at(win, row.x + 10, row.y + 10))
+  post(win, WM_LBUTTONUP, 0_u64, at(win, row.x + 10, row.y + 10))
+  win.step
+  fail("dropdown holds option #{status.selected}, expected 2") unless status.selected == 2
+  fail("the list stayed open after a pick") unless win.ui.overlay.nil?
+  puts "dropdown: ok"
+
+  # Drag and drop with real mouse messages: the first row of a list dragged below the
+  # second. The button-up is dispatched before ReleaseCapture, whose WM_CAPTURECHANGED
+  # would otherwise cancel the drag before the drop.
+  drops = [] of String
+  list = ListView.new
+  list.rows = [ListRow.new("One", key: "r0"), ListRow.new("Two", key: "r1")]
+  list.drag_kind = "row"
+  list.drop_kind = "row"
+  list.on_drop = ->(dd : DragData, at : Int32) { drops << "#{dd.items[0]} #{at}"; nil }
+  # Two rows are about 56 high; grabbed at its top, row 0 dropped at the list's bottom goes to index 2.
+  list.sizing = Sizing.fixed(60_f32)
+  root.add(list)
+  win.step
+  lx = list.bounds.x + 10
+  ly = list.bounds.y
+  post(win, WM_MOUSEMOVE, 0_u64, at(win, lx, ly + 5))
+  post(win, WM_LBUTTONDOWN, 1_u64, at(win, lx, ly + 5))
+  post(win, WM_MOUSEMOVE, 1_u64, at(win, lx, ly + 13))
+  post(win, WM_MOUSEMOVE, 1_u64, at(win, lx, ly + 57))
+  post(win, WM_LBUTTONUP, 0_u64, at(win, lx, ly + 57))
+  win.step
+  fail("drops after a real drag are #{drops}, expected [\"r0 2\"]") unless drops == ["r0 2"]
+  fail("the drag did not end") unless win.ui.dragging.nil?
+  puts "drag and drop: ok"
+
+  # Timers: a repeating timer ticks while the loop steps, and stops once cancelled.
+  ticks = 0
+  id = win.every(10) { ticks += 1; nil }
+  t0 = LibWin.GetTickCount64
+  while ticks < 2 && LibWin.GetTickCount64 - t0 < 200_u64
+    win.step
+  end
+  fail("timer ran #{ticks} times in 200 ms, expected at least 2") if ticks < 2
+  win.cancel_timer(id)
+  seen = ticks
+  t0 = LibWin.GetTickCount64
+  while LibWin.GetTickCount64 - t0 < 50_u64
+    win.step
+  end
+  fail("timer ran #{ticks - seen} more times after cancel_timer") unless ticks == seen
+  puts "timers: ok (#{seen} ticks)"
+
+  # Inbox: a value sent from another thread reaches its handler on the UI thread.
+  results = win.inbox(String) { |s| title.text = s; nil }
+  group do |g|
+    g.spawn(unit: :new) { sleep(20); results.send("done"); nil }
+    t0 = LibWin.GetTickCount64
+    while title.text != "done" && LibWin.GetTickCount64 - t0 < 2000_u64
+      win.step
+    end
+  end
+  fail("label after the inbox send is #{title.text.inspect}, expected \"done\"") unless title.text == "done"
+  puts "inbox: ok"
+
+  # run's loop must end on WM_CLOSE (and close the window). The first timer shows a
+  # timer wakes the wait; after it only a send from another thread can, and that
+  # handler sends WM_CLOSE. It must run soon after the send (60 ms): any later wake
+  # (a stray message came at ~280 ms here) would deliver it too. The 1 s timer only
+  # keeps a broken wake from hanging the test.
+  # Focus off the text area, or the caret blink would wake the loop too.
+  win.inject KeyDown.new(Key::Tab, Mods.new)
+  fail("Tab did not move focus off the text area") if win.ui.wants_text_input?
+  ticked = false
+  took = -1_i64
+  win.after(30) { ticked = true; nil }
+  win.after(1000) { post(win, WM_CLOSE, 0_u64, 0_i64); nil }
+  t0 = LibWin.GetTickCount64
+  closer = win.inbox(String) { |_s| took = (LibWin.GetTickCount64 - t0).to_i64; post(win, WM_CLOSE, 0_u64, 0_i64); nil }
+  group do |g|
+    g.spawn(unit: :new) { sleep(60); closer.send("close"); nil }
+    win.run
+  end
+  fail("the timer did not wake the loop") unless ticked
+  fail("a send from another thread did not wake the loop (handler ran at #{took} ms)") unless took >= 0 && took < 200
+  puts "inbox wake: #{took} ms"
+
+  # Closed: a send is accepted and dropped, so no handler can touch the closed window.
+  closer.send("late")
+  results.send("late")
+  fail("a send after close was queued") unless closer.take.size == 0 && results.take.size == 0
+  fail("a handler ran after close") unless title.text == "done"
+  puts "smoke ok"
+  0
+end
+
+exit main

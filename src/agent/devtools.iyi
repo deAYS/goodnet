@@ -1,0 +1,213 @@
+# The engine's DevTools protocol over one page, for agent tools: calls with a callback, event
+# subscriptions and the sessions of cross-site frames. Nothing blocks: every call answers from
+# the message loop, within the shim's 3 s timeout. The shim keeps the frame sessions
+# (Target.setAutoAttach with flatten), turns DevTools on at the first use and releases it
+# after 60 s idle; then `on_idle` runs and the domains this layer enabled are forgotten, so
+# the next `enable` calls them again.
+
+@[Unsafe("cuts a string member out of a large answer by its bytes")]
+module src/agent/devtools
+
+import std/json::{JSON, Any}
+import src/web/web_view::{WebView}
+
+# The shim's timeout answer: HRESULT_FROM_WIN32(ERROR_TIMEOUT).
+pub TIMEOUT_HR = -2147023436
+
+# What a call came back with: the answer as JSON text (the result object itself), or why it
+# failed. `json` is the UTF-8 text as the engine gave it, copied once.
+pub class DevResult
+  getter hr : Int32
+  getter json : String
+
+  def initialize(@hr : Int32, @json : String)
+  end
+
+  # The call was sent and answered, and the engine did not report an error.
+  pub def ok? : Bool
+    @hr == 0 && !error?
+  end
+
+  pub def timed_out? : Bool
+    @hr == TIMEOUT_HR
+  end
+
+  # The engine refused the call: its answer is {"error":{"code","message"}}.
+  pub def error? : Bool
+    @json.starts_with?("{\"error\"")
+  end
+
+  # Why a call failed, as plain text; "" when it did not.
+  pub def failure : String
+    return "the page did not answer in time" if timed_out?
+    return "the call could not be made (#{@hr})" if @hr != 0
+    return "" unless error?
+    doc = JSON.parse?(@json)
+    h = doc ? doc.as_h? : nil
+    ev = h ? h["error"]? : nil
+    e = ev ? ev.as_h? : nil
+    mv = e ? e["message"]? : nil
+    m = mv ? mv.as_s? : nil
+    m || "the engine refused the call"
+  end
+
+  # The answer parsed; nil when it is not JSON. Parsing a large answer takes time on the
+  # caller's thread.
+  pub def parse : Any?
+    JSON.parse?(@json)
+  end
+
+  # The text of the one member of an answer of the form {"key":"text"}, cut out of it
+  # without parsing or scanning it (a screenshot's answer is megabytes of base64, and the
+  # window's thread should not read every byte of it again). The caller knows the text has
+  # no escapes in it (base64 has none). Nil when the answer has another shape; it then takes
+  # a parse.
+  pub def sole_string(key : String) : String?
+    head = "{\"#{key}\":\""
+    n = @json.bytesize
+    return nil if n < head.bytesize + 2 || !@json.starts_with?(head) || !@json.ends_with?("\"}")
+    s = @json.to_unsafe
+    start = head.bytesize
+    len = n - start - 2
+    String.new(len) { |buffer| buffer.copy_from(s + start, len) }
+  end
+end
+
+# A cross-site frame the engine gave a session of its own.
+pub struct FrameSession
+  getter id : String
+  getter target : String
+  getter type : String
+  getter url : String
+  getter parent : String
+
+  def initialize(@id : String, @target : String, @type : String, @url : String, @parent : String)
+  end
+end
+
+pub class DevTools
+  @view : WebView
+  @subs : Hash(String, Array(Proc(String, String, Nil))) = {} of String => Array(Proc(String, String, Nil))
+  @enabled : Array(String) = [] of String
+  @on_idle : Proc(Nil)? = nil
+  # Whether a call may still be made. A tool is many calls one after the other, so one whose right to
+  # the page ended (the user pressed Stop, or stopped sharing the tab) ends at its next call.
+  property allowed : Proc(Bool) = -> { true }
+  @on_sessions : Proc(Int32, Nil)? = nil
+
+  def initialize(@view : WebView)
+    @view.on_devtools_event { |name, session, json| deliver(name, session, json); nil }
+    @view.on_devtools_idle { idle; nil }
+    @view.on_devtools_sessions { |n| sessions_changed(n); nil }
+  end
+
+  def deliver(name : String, session : String, json : String) : Nil
+    if list = @subs[name]?
+      list.dup.each { |f| f.call(session, json) }
+    end
+  end
+
+  def idle : Nil
+    @enabled.clear
+    if f = @on_idle
+      f.call
+    end
+  end
+
+  def sessions_changed(n : Int32) : Nil
+    if f = @on_sessions
+      f.call(n)
+    end
+  end
+
+  # Calls a method on the page, or on a frame's session. The block runs once, later, with
+  # the result; when the view is gone or the call cannot be made it runs at once with a
+  # failed result (hr -1), so a caller never waits for nothing. So does a call that is not
+  # allowed any more.
+  pub def call(method : String, params : String = "{}", session : String = "", &done : DevResult -> Nil) : Nil
+    unless @allowed.call
+      done.call(DevResult.new(-1, ""))
+      return
+    end
+    sent = @view.dev_call(method, params, session) { |hr, json| done.call(DevResult.new(hr, json)); nil }
+    done.call(DevResult.new(-1, "")) unless sent
+  end
+
+  # Turns a domain on once (Page.enable, Runtime.enable, ...); the block runs when it is on,
+  # at once when it already was.
+  pub def enable(domain : String, session : String = "", &done : DevResult -> Nil) : Nil
+    key = session + "|" + domain
+    if @enabled.includes?(key)
+      done.call(DevResult.new(0, "{}"))
+      return
+    end
+    call(domain + ".enable", "{}", session) do |r|
+      @enabled << key if r.ok? && !@enabled.includes?(key)
+      done.call(r)
+      nil
+    end
+  end
+
+  # Runs the block with each event of this name: the session ("" for the page) and its
+  # parameters as JSON. The domain must be on.
+  pub def subscribe(name : String, &fn : String, String -> Nil) : Bool
+    return false unless @view.dev_subscribe(name)
+    (@subs[name] ||= [] of Proc(String, String, Nil)) << fn
+    true
+  end
+
+  # The sessions of cross-site frames the engine attached, outermost first.
+  pub def frame_sessions : Array(FrameSession)
+    list = [] of FrameSession
+    doc = JSON.parse?(@view.dev_sessions_json)
+    arr = doc ? doc.as_a? : nil
+    return list unless arr
+    arr.each do |item|
+      h = item.as_h?
+      next unless h
+      idv = h["sessionId"]?
+      id = idv ? idv.as_s? : nil
+      next unless id
+      list << FrameSession.new(id, str(h, "targetId"), str(h, "type"), str(h, "url"), str(h, "parent"))
+    end
+    list
+  end
+
+  def str(h : Hash(String, Any), key : String) : String
+    v = h[key]?
+    s = v ? v.as_s? : nil
+    s || ""
+  end
+
+  # Whether DevTools is on for the page, and how many frame sessions it has.
+  pub def on? : Bool
+    @view.dev_status & 1 == 1
+  end
+
+  pub def session_count : Int32
+    (@view.dev_status >> 1) & 0x7FFF
+  end
+
+  # Calls still waiting for their answer.
+  pub def open_calls : Int32
+    (@view.dev_status >> 16) & 0x7FFF
+  end
+
+  pub def on_idle(&fn : -> Nil) : Nil
+    @on_idle = fn
+  end
+
+  pub def on_sessions(&fn : Int32 -> Nil) : Nil
+    @on_sessions = fn
+  end
+
+  # Microseconds the shim spent cutting down the last accessibility tree it delivered.
+  pub def trim_us : Int32
+    @view.dev_trim_us
+  end
+
+  # Test hook: the call timeout and the idle time in milliseconds.
+  pub def timing(timeout_ms : Int32, idle_ms : Int32) : Nil
+    @view.dev_timing(timeout_ms, idle_ms)
+  end
+end

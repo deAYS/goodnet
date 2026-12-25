@@ -1,0 +1,542 @@
+# Multi-line text area: word wrap, its own vertical scroll, Up/Down/Home/End by visual line.
+
+module kilim/text_area
+
+import std/float
+import kilim/geom::{Rect, Size}
+import kilim/canvas::{Canvas}
+import kilim/event::*
+import kilim/widget::*
+import kilim/theme::*
+import kilim/text_edit::{TextEdit}
+import kilim/wrap::{Line, Words, wrap}
+
+pub class TextArea < Widget
+  property caret_visible : Bool = true
+  property on_change : (String -> Nil)?
+  getter offset : Float32 = 0_f32
+
+  def initialize(@placeholder : String = "", text : String = "", @on_change : (String -> Nil)? = nil)
+    @edit = TextEdit.new
+    @edit.set(lf(text))
+    @seen = @edit.version
+    @sizing = Sizing.fill
+  end
+
+  pub def text : String
+    @edit.text
+  end
+
+  # Not a user edit: no on_change. Line breaks become "\n", as in a paste.
+  # New text is shown from its start: caret at 0, nothing selected, scrolled to the top.
+  pub def text=(s : String) : Nil
+    @edit.set(lf(s))
+    @edit.move_to(0, false)
+    @offset = 0_f32
+    @seen = @edit.version
+    @upstream = false
+    @want_x = nil
+    rewrap(@edit.text)
+    moved
+  end
+
+  # The caret as a character index.
+  pub def caret : Int32
+    @edit.cursor
+  end
+
+  # Moves the caret to character i (clamped to the text; inside an emoji, to its start),
+  # drops the selection and scrolls the caret into view. Not a user edit: no on_change. To
+  # replace the text without losing the caret: `c = area.caret; area.text = s; area.caret = c`.
+  pub def caret=(i : Int32) : Nil
+    @edit.move_to(i, false)
+    @upstream = false
+    horizontal
+  end
+
+  # The selected text; "" when nothing is selected.
+  pub def selected_text : String
+    @edit.selected_text
+  end
+
+  # Selects the whole text, as Ctrl/Cmd+A does.
+  pub def select_all : Nil
+    @edit.select_all
+    @upstream = false
+    horizontal
+  end
+
+  pub def focusable? : Bool
+    true
+  end
+
+  pub def wants_text_input? : Bool
+    true
+  end
+
+  pub def focus_changed : Nil
+    @caret_visible = true
+  end
+
+  pub def blink : Nil
+    @caret_visible = !@caret_visible
+    invalidate
+  end
+
+  pub def style_type : String
+    "text-area"
+  end
+
+  pub def part_type : String
+    "text-area"
+  end
+
+  pub def style_parts : Array(String)
+    type_parts
+  end
+
+  pub def preferred(c : Canvas) : Size
+    Size.new(style.min_width, style.height)
+  end
+
+  pub def text_middle(c : Canvas) : Float32
+    bounds.y + style.padding.t + c.line_height / 2
+  end
+
+  # Rewraps only when the width changed; edits rewrap on their own.
+  pub def layout(r : Rect, c : Canvas) : Nil
+    @bounds = r
+    @canvas = c
+    @lh = c.line_height
+    rewrap(@edit.text) if text_w != @wrap_w
+    clamp
+  end
+
+  # A new font measures differently at the same width: the next layout rewraps from scratch.
+  pub def drop_caches : Nil
+    super
+    @wrap_w = -1_f32
+    @memo = {} of String => Words
+  end
+
+  def text_w : Float32
+    w = @bounds.w - style.padding.l - style.padding.r
+    w > 0 ? w : 0_f32
+  end
+
+  def view_h : Float32
+    h = @bounds.h - style.padding.t - style.padding.b
+    h > 0 ? h : 0_f32
+  end
+
+  # Paragraphs are measured once (Words) and kept while the note holds them, so text=
+  # measures only new paragraphs and a resize rewraps without measuring at all.
+  def rewrap(t : String) : Nil
+    c = @canvas
+    return unless c
+    w = text_w
+    @wrap_w = w
+    fresh = {} of String => Words
+    lines = [] of Line
+    base = 0
+    t.split('\n').each do |p|
+      words = fresh[p]? || @memo[p]? || Words.new(c, p)
+      fresh[p] = words
+      words.fill(c, w).each do |n|
+        lines << Line.new(base, base + n)
+        base += n
+      end
+      base += 1
+    end
+    @lines = lines
+    @memo = fresh
+  end
+
+  # The visual line of the caret. At a soft break the index is both the end of one line
+  # and the start of the next; @upstream picks the end (after End, or a click past it).
+  def caret_line : Int32
+    i = @edit.cursor
+    lo = line_of(i)
+    lo -= 1 if @upstream && lo > 0 && @lines[lo - 1].stop == i
+    lo
+  end
+
+  # The last line that starts at or before index i (binary search).
+  def line_of(i : Int32) : Int32
+    lo = 0
+    hi = @lines.size - 1
+    while lo < hi
+      mid = (lo + hi + 1) // 2
+      if @lines[mid].start <= i
+        lo = mid
+      else
+        hi = mid - 1
+      end
+    end
+    lo
+  end
+
+  # An edit turned old_len characters at from into new_len: rewraps only the paragraphs it
+  # touched and shifts the lines after them, so typing in a long note does not walk the
+  # whole text (10 000 paragraphs: 7 ms -> 0.1 ms per keystroke).
+  def rewrap_part(from : Int32, old_len : Int32, new_len : Int32) : Nil
+    c = @canvas
+    return unless c
+    # Out to whole paragraphs: a soft break is where a line starts at the previous one's stop.
+    ka = line_of(from)
+    while ka > 0 && @lines[ka - 1].stop == @lines[ka].start
+      ka -= 1
+    end
+    kb = line_of(from + old_len)
+    while kb + 1 < @lines.size && @lines[kb + 1].start == @lines[kb].stop
+      kb += 1
+    end
+    s0 = @lines[ka].start
+    delta = new_len - old_len
+    fresh = wrap(c, @edit.join(s0, @lines[kb].stop + delta), text_w).map { |l| Line.new(l.start + s0, l.stop + s0) }
+    @lines[ka, kb - ka + 1] = fresh
+    k = ka + fresh.size
+    while k < @lines.size
+      l = @lines[k]
+      @lines[k] = Line.new(l.start + delta, l.stop + delta)
+      k += 1
+    end
+  end
+
+  # Screen y of line k's top.
+  def line_y(k : Int32) : Float32
+    @bounds.y + style.padding.t + k * @lh - @offset
+  end
+
+  # x of index i inside line k, from the text's left edge.
+  def x_in(k : Int32, i : Int32, c : Canvas) : Float32
+    c.measure(@edit.join(@lines[k].start, i)).w
+  end
+
+  # Places the caret at i on line k (for the soft-break choice).
+  def place(i : Int32, k : Int32, grow : Bool) : Nil
+    @edit.move_to(i, grow)
+    l = @lines[k]
+    @upstream = i == l.stop && k + 1 < @lines.size && @lines[k + 1].start == i
+  end
+
+  # The caret on line k nearest to x (from the text's left edge).
+  def place_at_x(k : Int32, x : Float32, grow : Bool, c : Canvas) : Nil
+    l = @lines[k]
+    place(@edit.index_near(c, l.start, l.stop, x), k, grow)
+  end
+
+  pub def caret_rect : Rect?
+    if c = @canvas
+      k = caret_line
+      # Spaces hang past the edge of a full line; the caret stays at the edge, visible.
+      x = x_in(k, @edit.cursor, c)
+      x = text_w if x > text_w
+      return Rect.new(@bounds.x + style.padding.l + x, line_y(k), 1_f32, @lh)
+    end
+    nil
+  end
+
+  pub def draw(c : Canvas) : Nil
+    st = style
+    draw_shadow(c, bounds, st.radius, st)
+    st.paint_background(c, bounds, st.radius)
+    draw_border(c, bounds, st.radius, st.border_color, st)
+    clip = bounds.inset(style.padding.l / 2)
+    c.push_clip(clip)
+    x0 = @bounds.x + style.padding.l
+    if @edit.size == 0
+      c.text(x0, line_y(0), @placeholder, st.muted)
+    else
+      # Lines are fixed height: only the ones inside the clip are drawn.
+      first = ((clip.y - line_y(0)) / @lh).floor.to_i
+      last = ((clip.y + clip.h - line_y(0)) / @lh).floor.to_i
+      first = 0 if first < 0
+      last = @lines.size - 1 if last > @lines.size - 1
+      sel = @edit.selection
+      k = first
+      while k <= last
+        l = @lines[k]
+        y = line_y(k)
+        sr : Rect? = nil
+        if s = sel
+          a = s[0] > l.start ? s[0] : l.start
+          b = s[1] < l.stop ? s[1] : l.stop
+          if a <= b
+            xa = x0 + x_in(k, a, c)
+            xb = x0 + x_in(k, b, c)
+            # A selected line break shows as a space's width, so empty lines show too.
+            xb += c.measure(" ").w if s[1] > l.stop && k + 1 < @lines.size && @lines[k + 1].start > l.stop
+            sp = part_style("selection")
+            sp.faded(c) { c.fill_rect(Rect.new(xa, y, xb - xa, @lh), sp.background) } if xb > xa
+          end
+        end
+        c.text(x0, y, @edit.join(l.start, l.stop), st.color)
+        k += 1
+      end
+    end
+    if focused && @caret_visible
+      if r = caret_rect
+        draw_caret(c, r)
+      end
+    end
+    c.pop_clip
+    draw_scroll_thumb(c, @offset, view_h, @lines.size * @lh)
+  end
+
+  pub def handle(e : Event, ui : Context) : Bool
+    c = @canvas
+    return false unless c
+    case e
+    when MouseDown
+      return false unless e.button.left?
+      if (t = scroll_thumb(@offset, view_h, @lines.size * @lh)) && t.contains?(e.x, e.y)
+        @held = e.y - t.y
+        self.pressed = true
+      elsif e.clicks >= 2
+        double_click(e.x, e.y, c)
+      else
+        click(e.x, e.y, false, c)
+      end
+      true
+    when MouseMove
+      # Pressed only while the thumb is held.
+      if pressed
+        scroll_to(drag_thumb(e.y, @held, @offset, view_h, @lines.size * @lh))
+      else
+        click(e.x, e.y, true, c)
+      end
+      true
+    when MouseUp
+      self.pressed = false
+      true
+    when Wheel
+      scroll_to(@offset - e.dy * WHEEL_STEP)
+    when TextInput
+      @edit.insert(e.text)
+      edited
+      true
+    when KeyDown
+      shift = e.mods.shift
+      case e.key
+      when Key::Enter
+        @edit.insert("\n")
+      when Key::Backspace
+        @edit.backspace
+      when Key::Delete
+        @edit.delete
+      when Key::Up
+        vertical(-1, shift, c)
+        return true
+      when Key::Down
+        vertical(1, shift, c)
+        return true
+      when Key::PageUp
+        vertical(-page_lines, shift, c)
+        return true
+      when Key::PageDown
+        vertical(page_lines, shift, c)
+        return true
+      when Key::Home
+        k = caret_line
+        place(@lines[k].start, k, shift)
+        horizontal
+        return true
+      when Key::End
+        k = caret_line
+        place(@lines[k].stop, k, shift)
+        horizontal
+        return true
+      when Key::Left
+        e.mods.word ? @edit.word_left(shift) : @edit.left(shift)
+        @upstream = false
+        horizontal
+        return true
+      when Key::Right
+        e.mods.word ? @edit.word_right(shift) : @edit.right(shift)
+        @upstream = false
+        horizontal
+        return true
+      when Key::C
+        return false unless e.mods.primary
+        ui.clipboard.set(@edit.selected_text) if @edit.selection
+        return true
+      when Key::X
+        return false unless e.mods.primary
+        return true unless @edit.selection
+        # The text goes only once the clipboard holds it.
+        return true unless ui.clipboard.set(@edit.selected_text)
+        @edit.delete_selection
+      when Key::A
+        return false unless e.mods.primary
+        select_all
+        return true
+      when Key::Z
+        return false unless e.mods.primary
+        e.mods.shift ? @edit.redo : @edit.undo
+      when Key::Y
+        return false unless e.mods.primary
+        @edit.redo
+      when Key::V
+        return false unless e.mods.primary
+        @edit.insert(lf(ui.clipboard.get))
+      else
+        return false
+      end
+      edited
+      true
+    else
+      false
+    end
+  end
+
+  # Mouse down (grow = false) or drag: the caret goes to the nearest index on the line under y.
+  # The visual line under y, clamped to the text.
+  def line_at(y : Float32) : Int32
+    k = ((y - line_y(0)) / @lh).floor.to_i
+    k = 0 if k < 0
+    k = @lines.size - 1 if k > @lines.size - 1
+    k
+  end
+
+  def click(x : Float32, y : Float32, grow : Bool, c : Canvas) : Nil
+    k = line_at(y)
+    old = @edit.cursor
+    was = @upstream
+    place_at_x(k, x - @bounds.x - style.padding.l, grow, c)
+    # A drag fires on every pointer move; repaint only when the caret moved.
+    return if grow && @edit.cursor == old && @upstream == was
+    horizontal
+  end
+
+  # Selects the word (or run of spaces, or punctuation) under the pointer.
+  def double_click(x : Float32, y : Float32, c : Canvas) : Nil
+    k = line_at(y)
+    l = @lines[k]
+    tx = x - @bounds.x - style.padding.l
+    i = @edit.index_near(c, l.start, l.stop, tx)
+    # The character under the pointer, not the nearest caret position; past the end
+    # of a line, its last character (an empty line: its line break).
+    i -= 1 if i > l.start && (i == l.stop || x_in(k, i, c) > tx)
+    @edit.select_word(i)
+    @upstream = false
+    horizontal
+  end
+
+  # Up/Down by n visual lines at the remembered x; past the first or last line, to the text's end.
+  def vertical(n : Int32, grow : Bool, c : Canvas) : Nil
+    k = caret_line
+    x = @want_x || x_in(k, @edit.cursor, c)
+    t = k + n
+    if t < 0
+      @edit.move_to(0, grow)
+      @upstream = false
+    elsif t >= @lines.size
+      @edit.move_to(@edit.size, grow)
+      @upstream = false
+    else
+      place_at_x(t, x, grow, c)
+    end
+    @want_x = x
+    moved
+  end
+
+  def page_lines : Int32
+    n = (view_h / @lh).to_i
+    n > 1 ? n : 1
+  end
+
+  # Any move but Up/Down forgets the x that Up/Down keep.
+  def horizontal : Nil
+    @want_x = nil
+    moved
+  end
+
+  def moved : Nil
+    @caret_visible = true
+    reveal_caret
+    invalidate
+  end
+
+  # After every user edit: rewrap, caret visible, on_change if the text changed.
+  def edited : Nil
+    @upstream = false
+    @want_x = nil
+    v = @edit.version
+    if v == @seen
+      moved
+      return
+    end
+    ch = @edit.last_change
+    # One change since the last wrap at this width: only its paragraphs.
+    if ch && v == @seen + 1 && @wrap_w == text_w
+      rewrap_part(ch[0], ch[1], ch[2])
+    else
+      rewrap(@edit.text)
+    end
+    @seen = v
+    moved
+    if f = @on_change
+      f.call(@edit.text)
+    end
+  end
+
+  # Scrolls the least amount that shows the caret's whole line.
+  def reveal_caret : Nil
+    return unless @canvas
+    top = caret_line * @lh
+    @offset = top + @lh - view_h if top + @lh - @offset > view_h
+    @offset = top if top < @offset
+    clamp
+  end
+
+  # False if nothing moved.
+  def scroll_to(y : Float32) : Bool
+    old = @offset
+    @offset = y
+    clamp
+    return false if @offset == old
+    invalidate
+    true
+  end
+
+  def clamp : Nil
+    max = @lines.size * @lh - view_h
+    max = 0_f32 if max < 0
+    @offset = max if @offset > max
+    @offset = 0_f32 if @offset < 0
+  end
+
+  # "\r\n" and a lone "\r" become "\n".
+  def lf(s : String) : String
+    cs = [] of Char
+    s.each_char { |ch| cs << ch }
+    String.build do |b|
+      i = 0
+      while i < cs.size
+        ch = cs[i]
+        if ch == '\r'
+          b << '\n'
+          i += 1 if i + 1 < cs.size && cs[i + 1] == '\n'
+        else
+          b << ch
+        end
+        i += 1
+      end
+    end
+  end
+
+  @placeholder : String
+  @edit : TextEdit
+  @canvas : Canvas? = nil
+  # TextEdit#version the lines were wrapped for.
+  @seen : Int32 = 0
+  @lines : Array(Line) = [Line.new(0, 0)]
+  @wrap_w : Float32 = -1_f32
+  @memo : Hash(String, Words) = {} of String => Words
+  @lh : Float32 = 16_f32
+  @upstream : Bool = false
+  @want_x : Float32? = nil
+  # How far below the scroll thumb's top the pointer holds it.
+  @held : Float32 = 0_f32
+end

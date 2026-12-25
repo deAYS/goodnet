@@ -1,0 +1,378 @@
+# An agent's session against pages that work against it, and an agent that is stopped or careless
+# half way, in a real window with real pages served from a temporary folder as https://gn.test/
+# and https://b.test/ (no network, no real input, no file dialog).
+# - numbers: a page that answers goodnet's own questions (its size, where it is scrolled) with
+#   numbers no screen has, and an agent that asks for the console since a message far below zero,
+#   do not end goodnet: the tools answer;
+# - last tab: an agent that closed its last tab can open another one, also after its browser went;
+# - half way: a form being filled in a tab the user shared stops when the user stops sharing it, and
+#   in the agent's own tab when the user presses Stop: no field is typed into after that;
+# - hidden payment fields: Enter in a payment form inside a shadow tree asks, and Enter and Space are
+#   refused while a frame of another site, which goodnet cannot look into, has the focus;
+# - files: a click or a key on a file field, or a click on its label, opens no file dialog;
+# - letters: a long page, a long console line and a download's name that are not ASCII are cut at whole
+#   characters;
+# - two agents: a tab is shared with the agent the menu named, also when the other one acts meanwhile;
+# - card: a program's file name with characters that turn the text about is shown without them;
+# - other site: a tab the user shared is the agent's on the site it was shared on only, whoever takes
+#   it to another one;
+# - question: the card that asks about a payment form goes when the agent that asked has gone;
+# Prints `agent_hostile ok` and exits 0, or the reason and 1.
+
+module tests/app/agent_hostile_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/json::{JSON, Any}
+import std/random::{Random}
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import src/agent/agent_session::{AgentSession}
+import src/agent/environment::{remove_tree}
+import src/agent/mcp::{Session, Grant}
+import src/agent/program::{Program}
+import src/app/app::{GoodnetApp}
+import src/app/native::{tick_ms}
+import src/frame/choice_card::{ChoiceCard}
+import src/frame/consent_card::{ConsentCard}
+import src/frame/palette::{ThemeChoice}
+import src/tabs/tab::{Tab}
+import src/web/web_view::{WebView}
+import tests/support/agent_rig::{AgentRig}
+
+HOST = "https://gn.test/"
+
+PAGES = [
+  {"plain.html", "<!doctype html><title>plain</title><p>Plain page</p>"},
+  {"long.html", "<!doctype html><title>long</title><script>for(var i=0;i<50;i++)document.write('<input aria-label=\"Field '+i+'\"> ')</script>"},
+  {"pay.html", "<!doctype html><title>pay</title><form action='plain.html'><input name=cardholder aria-label='Holder'><button>Pay now</button></form>"},
+  {"shadow.html", "<!doctype html><title>shadow</title><div id=host></div><iframe src='https://b.test/other.html' width=300 height=100></iframe>" \
+    "<script>document.getElementById('host').attachShadow({mode:'open'}).innerHTML=\"<form action='plain.html'><input name=cardholder><button>Pay</button></form>\"</script>"},
+  {"other.html", "<!doctype html><title>other</title><form action='plain.html'><input aria-label='Other site' name=cardnumber></form>"},
+  # The page stops the dialog itself and counts, so none opens whatever goodnet does.
+  {"file.html", "<!doctype html><title>file</title><input type=file id=f aria-label='Pick a file'> <label for=f role=button>Label of a file field</label> " \
+    "<label><span role=button tabindex=0>Inside a label</span><input type=file></label>" \
+    "<script>window.asked=0;document.querySelectorAll('input').forEach(function(e){e.addEventListener('click',function(x){x.preventDefault();window.asked++})})</script>"},
+  # The page asks for a file when its frame says it was clicked, and notes whether the click counts for it; it stops the
+  # dialog itself, as file.html does.
+  {"outer.html", "<!doctype html><title>outer</title><input type=file id=f hidden><iframe src='https://b.test/inner.html' width=300 height=100></iframe>" \
+    "<script>window.asked=0;var f=document.getElementById('f');f.addEventListener('click',function(e){e.preventDefault();window.asked=navigator.userActivation.isActive});" \
+    "addEventListener('message',function(e){if(e.data==='clicked')f.click()})</script>"},
+  {"inner.html", "<!doctype html><title>inner</title><button onclick=\"parent.postMessage('clicked','*')\">Inner button</button>"},
+  {"letters.html","<!doctype html><meta charset=utf-8><title>letters</title><p id=p></p><script>document.getElementById('p').textContent='я'.repeat(100500)</script><button onclick=''>x</button><script>console.log('ж'.repeat(600))</script>"},
+  {"numbers.html", "<!doctype html><title>numbers</title><button>A button</button><script>" \
+    "var big=1e300;Object.defineProperty(window,'innerWidth',{get:function(){return big}});Object.defineProperty(window,'innerHeight',{get:function(){return -big}});" \
+    "Object.defineProperty(window,'devicePixelRatio',{get:function(){return 1e-300}});Math.max=function(){return big};Math.round=function(){return -big}</script>"},
+]
+
+def fail(why : String) : NoReturn
+  puts "agent_hostile FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def error?(res : Any) : Bool
+  res["isError"].as_bool
+end
+
+def script(rig : AgentRig, t : Tab, js : String) : String
+  got = [] of String
+  p = t.page || fail("tab #{t.id} has no page")
+  p.run_script(js) { |r| got << r; nil }
+  rig.pump("a script", 10000) { got.size > 0 }
+  doc = JSON.parse?(got[0])
+  s = doc ? doc.as_s? : nil
+  s || got[0]
+end
+
+def ref_of(rig : AgentRig, id : Int32, label : String) : String
+  r = rig.ok(rig.call("snapshot", "{\"tab\":#{id}}"), "snapshot")
+  line = rig.texts(r)[1].split('\n').find { |l| l.starts_with?("e") && l.includes?(label) } || fail("no \"#{label}\" in the snapshot: #{rig.texts(r)[1]}")
+  line.split(' ')[0]
+end
+
+def tab_of(agent : AgentSession, id : Int32) : Tab
+  agent.find_tab(id) || fail("no tab #{id}")
+end
+
+def numbers(rig : AgentRig) : Nil
+  id = rig.open_loaded(HOST + "numbers.html")
+  r = rig.ok(rig.call("snapshot", "{\"tab\":#{id}}"), "snapshot of a page that lies about its size")
+  expect(rig.texts(r)[1].includes?("A button"), "the snapshot holds #{rig.texts(r)[1]}")
+  # What the screenshot shows does not matter: it answers.
+  rig.call("screenshot", "{\"tab\":#{id}}")
+  rig.call("screenshot", "{\"tab\":#{id},\"full_page\":true}")
+  rig.call("scroll", "{\"tab\":#{id},\"direction\":\"down\"}")
+  rig.call("console_read", "{\"tab\":#{id},\"since\":-9000000000000000}")
+  rig.call("console_read", "{\"tab\":#{id},\"since\":9000000000000000}")
+  rig.ok(rig.call("tabs_list"), "tabs_list after the numbers")
+  rig.ok(rig.call("tab_close", "{\"tab\":#{id}}"), "tab_close")
+  puts "numbers: a page with an endless size and scroll position, and a console number far out of range, are answered"
+end
+
+# How many fields of the page hold something.
+def filled(rig : AgentRig, t : Tab) : Int32
+  script(rig, t, "String([].filter.call(document.querySelectorAll('input'),function(e){return e.value!==''}).length)").to_i
+end
+
+# Starts filling 50 fields and returns once a few are filled.
+def start_fill(rig : AgentRig, id : Int32, t : Tab) : Nil
+  r = rig.ok(rig.call("snapshot", "{\"tab\":#{id}}"), "snapshot of the long form")
+  refs = rig.texts(r)[1].split('\n').select { |l| l.starts_with?("e") && l.includes?("Field ") }.map { |l| l.split(' ')[0] }
+  expect(refs.size == 50, "the long form has #{refs.size} fields in the snapshot")
+  rig.send("fill_form", "{\"tab\":#{id},\"fields\":[#{refs.map { |x| "{\"ref\":\"#{x}\",\"value\":\"typed\"}" }.join(",")}]}")
+  rig.pump("the first fields to be filled", 10000) { filled(rig, t) >= 2 }
+end
+
+# Nothing more is typed: what is filled now is what is filled a second later.
+def stays(rig : AgentRig, t : Tab, what : String) : Int32
+  # One call may be on its way to the page.
+  rig.settle(100)
+  now = filled(rig, t)
+  rig.settle(1200)
+  later = filled(rig, t)
+  expect(now < 50, "#{what}: the form was full before the check, which says nothing")
+  expect(later == now, "#{what}: the agent went on typing, from #{now} fields to #{later}")
+  now
+end
+
+# An agent that closes its last tab can open another one later.
+def last_tab(rig : AgentRig, agent : AgentSession) : Nil
+  id = rig.open_loaded(HOST + "plain.html")
+  rig.ok(rig.call("tab_close", "{\"tab\":#{id}}"), "tab_close of the last tab")
+  # Its browser has nothing left to show and may go.
+  rig.pump("its browser to go", 20000) { !agent.environment.state.ready? }
+  expect(!agent.failed, "the agent's pages stopped after it closed its last tab")
+  again = rig.open_loaded(HOST + "plain.html")
+  rig.ok(rig.call("tab_close", "{\"tab\":#{again}}"), "tab_close")
+  # Also while the browser is on its way out.
+  [0, 80, 200, 450].each do |ms|
+    rig.settle(ms)
+    id = rig.open_loaded(HOST + "plain.html")
+    rig.ok(rig.call("tab_close", "{\"tab\":#{id}}"), "tab_close")
+    expect(!agent.failed, "the agent's pages stopped after a tab opened #{ms} ms after the last one closed")
+  end
+  puts "last tab: an agent that closed all its tabs opened another one, at once and after its browser went"
+end
+
+# A tab the user shared has the user's own sign-ins, so the agent has it only on the site it was shared on.
+def other_site(rig : AgentRig, agent : AgentSession, user : Tab) : Nil
+  expect(agent.share(user), "the user's tab was not shared")
+  r = rig.call("navigate", "{\"tab\":#{user.id},\"url\":\"https://b.test/other.html\"}")
+  expect(r["isError"].as_bool && rig.texts(r)[0].includes?("gn.test"), "the agent took the user's tab to another site: #{rig.texts(r)[0]}")
+  expect(user.committed == HOST + "plain.html", "the user's tab went to #{user.committed}")
+  # The user, or the page itself, goes on to another site.
+  rig.bw.pages.open(user, "https://b.test/other.html")
+  rig.pump("the other site", 20000) { user.title == "other" && !user.loading }
+  ["read_text", "snapshot", "screenshot", "reload", "back", "handle_dialog"].each do |tool|
+    r = rig.call(tool, "{\"tab\":#{user.id}#{tool == "handle_dialog" ? ",\"accept\":true" : ""}}")
+    expect(r["isError"].as_bool && rig.texts(r)[0].includes?("gn.test"), "#{tool} worked on the user's page of another site: #{rig.texts(r)[0]}")
+  end
+  list = rig.texts(rig.ok(rig.call("tabs_list"), "tabs_list"))[0]
+  expect(!list.includes?("b.test"), "tabs_list names the other site: #{list}")
+  # Back on the site it was shared on, it is the agent's again.
+  rig.bw.pages.open(user, HOST + "plain.html")
+  rig.pump("the first site", 20000) { user.title == "plain" && !user.loading }
+  rig.ok(rig.call("read_text", "{\"tab\":#{user.id}}"), "read_text on the site it was shared on")
+  agent.unshare(user)
+  puts "other site: a shared tab is the agent's only on the site it was shared on"
+end
+
+def halfway(rig : AgentRig, agent : AgentSession, user : Tab) : Nil
+  expect(agent.share(user), "the user's tab was not shared")
+  rig.ok(rig.call("navigate", "{\"tab\":#{user.id},\"url\":\"#{HOST}long.html\"}"), "navigate in the shared tab")
+  start_fill(rig, user.id, user)
+  agent.unshare(user)
+  n = stays(rig, user, "after Stop sharing")
+  puts "stop sharing: a form being filled in the user's tab stopped at #{n} of 50 fields"
+end
+
+def stopped(rig : AgentRig, agent : AgentSession) : Nil
+  id = rig.open_loaded(HOST + "long.html")
+  t = tab_of(agent, id)
+  start_fill(rig, id, t)
+  rig.app.mcp.stop
+  n = stays(rig, t, "after Stop")
+  puts "stop: a form being filled stopped at #{n} of 50 fields"
+end
+
+# The question about a payment form goes with the agent that asked it.
+def question_gone(rig : AgentRig, first : AgentSession) : Nil
+  rig.pump("the first session's environment to end", 40000) { first.environment.state.closed? }
+  s = Session.new(7)
+  s.client_name = "Helper"
+  s.grant = Grant::Allowed
+  rig.app.mcp.sessions[7] = s
+  agent = rig.app.agent_session(s)
+  id = rig.open_loaded(HOST + "pay.html")
+  rig.send("click", "{\"tab\":#{id},\"ref\":\"#{ref_of(rig, id, "Pay now")}\"}")
+  rig.pump("the payment card", 10000) { !ChoiceCard.shown.nil? }
+  rig.app.mcp.gone(7)
+  start = tick_ms
+  until ChoiceCard.shown.nil?
+    expect(tick_ms - start < 3000, "the agent has gone and goodnet still asks: #{(c = ChoiceCard.shown) ? c.paragraphs : [] of String}")
+    rig.step
+  end
+  rig.pump("the second session's environment to end", 40000) { agent.environment.state.closed? }
+  puts "question: the payment card of an agent that left goes with it"
+end
+
+# The payment question however the field is reached: in a shadow tree, and in a frame of another site,
+# where goodnet cannot look, so a key that sends a form is refused there.
+def hidden_payment(rig : AgentRig, agent : AgentSession) : Nil
+  id = rig.open_loaded(HOST + "shadow.html")
+  t = tab_of(agent, id)
+  script(rig, t, "document.getElementById('host').shadowRoot.querySelector('input').focus(); 1")
+  sent = rig.send("press_key", "{\"tab\":#{id},\"key\":\"Enter\"}")
+  start = tick_ms
+  while ChoiceCard.shown.nil? && !rig.lines.has_key?(sent)
+    fail("Enter in a payment form in a shadow tree was not answered") if tick_ms - start > 10000
+    rig.step
+  end
+  card = ChoiceCard.shown || fail("Enter sent a payment form in a shadow tree without asking: #{rig.lines[sent]}")
+  card.finish(1)
+  expect(error?(rig.await(sent, "Enter denied")), "a denied Enter worked")
+  rig.ok(rig.call("click", "{\"tab\":#{id},\"ref\":\"#{ref_of(rig, id, "Other site")}\"}"), "click in the frame of another site")
+  ["Enter", "Space"].each do |key|
+    r = rig.call("press_key", "{\"tab\":#{id},\"key\":\"#{key}\"}")
+    expect(error?(r) && rig.texts(r)[0].includes?("click a field first"), "#{key} went into a frame of another site unseen: #{rig.texts(r)[0]}")
+  end
+  rig.ok(rig.call("press_key", "{\"tab\":#{id},\"key\":\"ArrowDown\"}"), "an arrow key with the focus in the frame")
+  rig.ok(rig.call("tab_close", "{\"tab\":#{id}}"), "tab_close")
+  puts "payments: a payment form in a shadow tree asks, and Enter and Space are refused while a frame of another site has the focus"
+end
+
+# A click never opens a file dialog: not on a file field, nor on its label.
+# A click in a frame of another site is a click for the page round it too, which can ask for a file then.
+def outer_dialog(rig : AgentRig, agent : AgentSession) : Nil
+  id = rig.open_loaded(HOST + "outer.html")
+  t = tab_of(agent, id)
+  rig.pump("the frame of the other site", 20000) do
+    rig.settle(200)
+    rig.texts(rig.ok(rig.call("snapshot", "{\"tab\":#{id}}"), "snapshot"))[1].includes?("Inner button")
+  end
+  rig.ok(rig.call("click", "{\"tab\":#{id},\"ref\":\"#{ref_of(rig, id, "Inner button")}\"}"), "click in the frame")
+  rig.pump("the page to ask for a file", 10000) { script(rig, t, "String(window.asked)") != "0" }
+  expect(script(rig, t, "String(window.asked)") == "true", "the page round the frame has no click of the user's: #{script(rig, t, "String(window.asked)")}")
+  tools = rig.app.agent_tools || fail("no tools")
+  driver = tools.driver_of(agent, t) || fail("no driver")
+  expect(driver.holds_files?(""), "the page round a clicked frame may bring up a file dialog")
+  rig.ok(rig.call("tab_close", "{\"tab\":#{id}}"), "tab_close")
+  puts "files: nor may the page round a frame of another site bring one up after a click in the frame"
+end
+
+def file_dialog(rig : AgentRig, agent : AgentSession) : Nil
+  id = rig.open_loaded(HOST + "file.html")
+  t = tab_of(agent, id)
+  ["Pick a file", "Label of a file field", "Inside a label"].each do |label|
+    r = rig.call("click", "{\"tab\":#{id},\"ref\":\"#{ref_of(rig, id, label)}\"}")
+    expect(error?(r) && rig.texts(r)[0].includes?("choose files"), "a click on \"#{label}\" said #{rig.texts(r)[0]}")
+  end
+  r = rig.call("press_key", "{\"tab\":#{id},\"ref\":\"#{ref_of(rig, id, "Pick a file")}\",\"key\":\"Space\"}")
+  expect(error?(r) && rig.texts(r)[0].includes?("choose files"), "Space on a file field said #{rig.texts(r)[0]}")
+  script(rig, t, "document.getElementById('f').focus(); 1")
+  r = rig.call("press_key", "{\"tab\":#{id},\"key\":\"Enter\"}")
+  expect(error?(r) && rig.texts(r)[0].includes?("choose files"), "Enter with the focus in a file field said #{rig.texts(r)[0]}")
+  expect(script(rig, t, "String(window.asked)") == "0", "a file dialog was asked for #{script(rig, t, "String(window.asked)")} times")
+  pickers = script(rig, t, "[typeof showOpenFilePicker, typeof showSaveFilePicker, typeof showDirectoryPicker].join()")
+  expect(pickers == "undefined,undefined,undefined", "a page of the agent's has file pickers of scripts: #{pickers}")
+  rig.ok(rig.call("tab_close", "{\"tab\":#{id}}"), "tab_close")
+  puts "files: a click on a file field, on its label and a key on it are refused, and no file dialog is asked for"
+end
+
+# With two agents, "Share with <name>" shares with the one the menu named, whoever acts meanwhile.
+def two_agents(rig : AgentRig, agent : AgentSession, user : Tab) : Nil
+  other = Session.new(8)
+  other.client_name = "Other"
+  other.grant = Grant::Allowed
+  rig.app.mcp.sessions[8] = other
+  rig.ok(rig.call("tabs_list"), "tabs_list")
+  expect(rig.bw.sharing_agent == "Helper", "the menu names #{rig.bw.sharing_agent}, Helper acted last")
+  rig.app.mcp.handle(8, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"tabs_list\"}}")
+  rig.bw.share_tab(user, true)
+  rig.pump("the tab to be shared", 10000) { !user.shared_with.nil? }
+  expect(user.shared_with?(agent.id), "the menu said Helper and the tab was shared with #{(w = user.shared_with) ? w.name : ""}")
+  rig.bw.share_tab(user, false)
+  rig.app.mcp.gone(8)
+  puts "two agents: a tab is shared with the agent the menu named"
+end
+
+# What the card says of a program whose file name turns the text round it about.
+def card_text : Nil
+  s = Session.new(9)
+  s.program = Program.new("C:\\Tools\\Helper#{0x202E.chr}exe.live.exe", "Acme Ltd", "AB12CD")
+  lines = ConsentCard.lines(s)
+  expect(lines.includes?("Started by: Helperexe.live.exe") && lines.includes?("C:\\Tools\\Helperexe.live.exe"), "the card says #{lines}")
+  puts "card: a program's name and path are shown without characters that turn the text about"
+end
+
+# Text that is not plain ASCII is cut by characters, not bytes: a long page, a long console line and a
+# download that is not finished.
+def other_letters(rig : AgentRig, dl : String) : Nil
+  id = rig.open_loaded(HOST + "letters.html")
+  body = rig.texts(rig.ok(rig.call("read_text", "{\"tab\":#{id}}"), "read_text"))[1]
+  count = 0
+  broken = false
+  body.each_char { |c| count += 1 if c == 'я'; broken = true if c.ord == 0xFFFD }
+  expect(count == 100_000 && !broken, "a page of 100500 Cyrillic letters gave #{count} of them#{broken ? ", one cut in two" : ""}")
+  line = rig.texts(rig.ok(rig.call("console_read", "{\"tab\":#{id}}"), "console_read"))[1]
+  count = 0
+  line.each_char { |c| count += 1 if c == 'ж' }
+  expect(count == 500, "a console line of 600 Cyrillic letters gave #{count}, want the cap of 500")
+  Dir.mkdir_p(dl)
+  ["Übung für Ärzte.mp4.crdownload", "Übung für Ärzte.crdownload.pdf"].each { |n| File.write(File.join(dl, n), "x") }
+  list = rig.texts(rig.ok(rig.call("downloads_list"), "downloads_list"))[0]
+  expect(list.includes?("\"Übung für Ärzte.mp4\"") && list.includes?("\"Übung für Ärzte.pdf\"") && list.includes?("downloading") && !list.includes?("complete"), "unfinished downloads are listed as #{list}")
+  rig.ok(rig.call("tab_close", "{\"tab\":#{id}}"), "tab_close")
+  puts "letters: long text that is not ASCII is cut at whole characters and at the caps"
+end
+
+def main : Int32
+  HeldKeys.fake = [] of Int32
+  dir = File.join(Dir.tempdir, "goodnet-test-#{Random.rand(1_000_000_000)}")
+  pages = File.join(dir, "pages")
+  Dir.mkdir_p(pages)
+  PAGES.each { |p| File.write(File.join(pages, p[0]), p[1]) }
+  WebView.map_host("gn.test", pages)
+  WebView.map_host("b.test", pages)
+  app = GoodnetApp.new(File.join(dir, "data"), ThemeChoice::Light, -> { false }, agent_root: File.join(dir, "agents"), agent_downloads: File.join(dir, "dl"))
+  GoodnetApp.restart_window_ms = 3_600_000_i64
+  bw = app.open(HOST + "plain.html")
+  user = bw.active_tab
+  start = tick_ms
+  until user.title == "plain" && !user.loading
+    fail("the user's page did not load") if tick_ms - start > 60000
+    bw.window.step
+    sleep(10)
+  end
+  s = Session.new(7)
+  s.client_name = "Helper"
+  s.grant = Grant::Allowed
+  app.mcp.sessions[7] = s
+  agent = app.agent_session(s)
+  rig = AgentRig.new(app, bw)
+
+  numbers(rig)
+  other_letters(rig, File.join(dir, "dl"))
+  card_text
+  two_agents(rig, agent, user)
+  last_tab(rig, agent)
+  hidden_payment(rig, agent)
+  file_dialog(rig, agent)
+  outer_dialog(rig, agent)
+  other_site(rig, agent, user)
+  halfway(rig, agent, user)
+  stopped(rig, agent)
+
+  card = ChoiceCard.shown || fail("Stop did not ask about the agent's tabs")
+  card.finish(0)
+  rig.pump("the agent's environment to end", 40000) { agent.environment.state.closed? }
+  question_gone(rig, agent)
+  remove_tree(dir)
+  puts "agent_hostile ok"
+  0
+end
+
+exit main

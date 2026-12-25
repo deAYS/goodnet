@@ -1,0 +1,270 @@
+# Core benchmarks: layout, draw traversal, hit-testing and typing, without a window.
+# Run: iyi run bench/core.iyi
+
+module bench/core
+
+import std/float
+import bench/timing::{todo_tree, list_tree, set_row_text, header, measure}
+
+import kilim/geom::{Rect, Size}
+import kilim/canvas::{Canvas, Color}
+import kilim/image::{Image}
+import kilim/ui::{Ui}
+import kilim/widget::{Widget, Sizing}
+import kilim/box::{Box, Axis}
+import kilim/textbox::{Textbox}
+import kilim/text_area::{TextArea}
+import kilim/markdown_view::{MarkdownView}
+import kilim/scroll::{Scroll}
+import kilim/event::*
+import kilim/testing::{MemoryClipboard}
+import kilim/css::{Stylesheet, StyleError}
+
+# Measures like RecordCanvas (8 px per character) but draws nothing, so the
+# numbers are kilim's own cost.
+class NullCanvas < Canvas
+  pub def fill_rect(r : Rect, c : Color) : Nil
+  end
+
+  pub def stroke_rect(r : Rect, c : Color) : Nil
+  end
+
+  pub def line(x1 : Float32, y1 : Float32, x2 : Float32, y2 : Float32, c : Color) : Nil
+  end
+
+  pub def text(x : Float32, y : Float32, s : String, c : Color) : Nil
+  end
+
+  pub def draw_image(img : Image, r : Rect) : Nil
+  end
+
+  pub def measure(s : String) : Size
+    Size.new(s.size * 8_f32, 16_f32)
+  end
+
+  pub def measure(s : String, bold : Bool) : Size
+    Size.new(s.size * 8_f32, 16_f32)
+  end
+
+  pub def fill_shape(s : Shape, c : Color) : Nil
+  end
+
+  pub def fill_round_rect(r : Rect, radius : Float32, c : Color) : Nil
+  end
+
+  pub def stroke_round_rect(r : Rect, radius : Float32, c : Color) : Nil
+  end
+
+  pub def stroke_shape(s : Shape, c : Color, width : Float32) : Nil
+  end
+
+  pub def line_height : Float32
+    16_f32
+  end
+
+  # Tracks clips like a window's canvas, so culling works as it does on screen.
+  pub def push_clip(r : Rect) : Nil
+    @clips << (@clips.empty? ? r : @clips.last.intersect(r))
+  end
+
+  pub def pop_clip : Nil
+    @clips.pop unless @clips.empty?
+  end
+
+  pub def visible?(r : Rect) : Bool
+    @clips.empty? || r.overlaps?(@clips.last)
+  end
+
+  @clips : Array(Rect) = [] of Rect
+end
+
+# A frame as a window draws it: only the area that changed is painted.
+def frame(ui : Ui) : Nil
+  ui.paint_damage if ui.prepare
+end
+
+# A sheet of n class rules that match nothing in the tree, and a hover rule that does.
+def big_sheet(n : Int32) : Stylesheet
+  text = String.build do |b|
+    n.times { |i| b << ".c" << i << " { gap: " << i << " } " }
+    b << "label:hover { background: #fde68a; }"
+  end
+  r = Stylesheet.parse(text)
+  raise "bench sheet: #{r}" if r.is_a?(StyleError)
+  r
+end
+
+def main : Int32
+  header("Core (no window)")
+  eased = Stylesheet.parse("checkbox { transition: color 900ms } .on checkbox { color: #94a3b8 }")
+  raise "bench sheet: #{eased}" if eased.is_a?(StyleError)
+  [100, 1000, 10000].each do |n|
+    root = todo_tree(n)
+    ui = Ui.new(root, NullCanvas.new, MemoryClipboard.new)
+    ui.resize(480_f32, 420_f32)
+    frame(ui)
+
+    measure("redraw, nothing changed (layout + draw)", n, 1500.0, -> { root.invalidate; frame(ui); nil })
+
+    k = 0
+    measure("change one row's text, then frame", n, 1500.0, -> {
+      k += 1
+      set_row_text(root, 0, "Task 1: renamed #{k}")
+      frame(ui)
+      nil
+    })
+
+    # The width alternates, so every run is a real relayout.
+    narrow = false
+    measure("relayout after resize", n, 1500.0, -> {
+      narrow = !narrow
+      ui.resize(narrow ? 470_f32 : 480_f32, 420_f32)
+      frame(ui)
+      nil
+    })
+
+    # 100 pointer moves between two rows; each one changes the hovered widget.
+    measure("100 mouse moves (hit-test + hover)", n, 1500.0, -> {
+      50.times do
+        ui.dispatch MouseMove.new(40_f32, 70_f32)
+        ui.dispatch MouseMove.new(40_f32, 110_f32)
+      end
+      nil
+    })
+
+    # Every style worked out again from scratch: a new sheet empties the cache.
+    sheet = big_sheet(100)
+    measure("resolve styles (cold)", n, 1500.0, -> {
+      ui.styler.sheet = sheet
+      ui.styler.stale_all(root)
+      ui.styler.resolve(root)
+      nil
+    })
+    ui.stylesheet = sheet
+    frame(ui)
+    measure("100 mouse moves, 100-rule sheet", n, 1500.0, -> {
+      50.times do
+        ui.dispatch MouseMove.new(40_f32, 70_f32)
+        ui.dispatch MouseMove.new(40_f32, 110_f32)
+      end
+      frame(ui)
+      nil
+    })
+    # A class on the root recolours every label: with a transition each one eases.
+    ui.stylesheet = eased
+    ui.now_ms = 0_i64
+    frame(ui)
+    t = 0_i64
+    measure("every row starts a colour transition", n, 1500.0, -> {
+      t += 1000
+      ui.now_ms = t
+      frame(ui)
+      root.toggle_class("on")
+      frame(ui)
+      nil
+    })
+    measure("one frame while every row eases", n, 1500.0, -> {
+      t += 1
+      ui.now_ms = t
+      frame(ui)
+      nil
+    })
+    ui.stylesheet = nil
+    frame(ui)
+
+    # 50 keystrokes into a textbox above the list, a frame after each.
+    tb = Textbox.new("type here")
+    tb.sizing = Sizing.fit
+    top = Box.new(Axis::Column, [tb, root] of Widget)
+    ui2 = Ui.new(top, NullCanvas.new, MemoryClipboard.new)
+    ui2.resize(480_f32, 420_f32)
+    ui2.focus(tb)
+    frame(ui2)
+    measure("50 keystrokes, frame after each", n, 1500.0, -> {
+      50.times do
+        ui2.dispatch TextInput.new("a")
+        frame(ui2)
+      end
+      tb.text = ""
+      nil
+    })
+  end
+
+  # ListView: one widget, only visible rows are touched.
+  [1000, 10000].each do |n|
+    root = list_tree(n)
+    ui = Ui.new(root, NullCanvas.new, MemoryClipboard.new)
+    ui.resize(480_f32, 420_f32)
+    frame(ui)
+    measure("ListView redraw (layout + draw)", n, 1500.0, -> { root.invalidate; frame(ui); nil })
+    measure("ListView 100 mouse moves", n, 1500.0, -> {
+      50.times do
+        ui.dispatch MouseMove.new(40_f32, 70_f32)
+        ui.dispatch MouseMove.new(40_f32, 110_f32)
+      end
+      nil
+    })
+  end
+
+  # TextArea: a long note of n paragraphs, each wrapping to two lines.
+  [1000, 10000].each do |n|
+    note = String.build do |b|
+      n.times { |i| b << "Paragraph #{i}: a line of a long note that wraps to a second line here.\n" }
+    end
+    ta = TextArea.new("", note)
+    ui = Ui.new(ta, NullCanvas.new, MemoryClipboard.new)
+    ui.resize(480_f32, 420_f32)
+    ui.focus(ta)
+    frame(ui)
+    measure("TextArea 10 keystrokes, frame after each", n, 1500.0, -> {
+      10.times do
+        ui.dispatch TextInput.new("a")
+        frame(ui)
+      end
+      nil
+    })
+    measure("TextArea Page Down + frame", n, 1500.0, -> {
+      ui.dispatch KeyDown.new(Key::PageDown, Mods.new(false, false))
+      frame(ui)
+      nil
+    })
+    narrow = false
+    measure("TextArea relayout after resize", n, 1500.0, -> {
+      narrow = !narrow
+      ui.resize(narrow ? 470_f32 : 480_f32, 420_f32)
+      frame(ui)
+      nil
+    })
+  end
+
+  # MarkdownView: a note of n paragraphs, about 100 characters each: 1 MB at 10 000.
+  [1000, 10000].each do |n|
+    note = String.build do |b|
+      n.times { |i| b << "Paragraph #{i} with **bold**, *italic* and `code` in it, and [a link](https://example.com/#{i}) at the end.\n\n" }
+    end
+    view = MarkdownView.new
+    ui = Ui.new(Scroll.new(view), NullCanvas.new, MemoryClipboard.new)
+    ui.resize(480_f32, 420_f32)
+    frame(ui)
+    # What the user waits for: the rest is measured in the frames after it.
+    measure("Markdown text set + first frame", n, 1500.0, -> { view.text = ""; view.text = note; frame(ui); nil })
+    while ui.needs_frame?
+      frame(ui)
+    end
+    measure("Markdown wheel + frame", n, 1500.0, -> {
+      ui.dispatch Wheel.new(50_f32, 50_f32, -3_f32)
+      frame(ui)
+      nil
+    })
+    narrow = false
+    measure("Markdown relayout after resize", n, 1500.0, -> {
+      narrow = !narrow
+      ui.resize(narrow ? 470_f32 : 480_f32, 420_f32)
+      frame(ui)
+      nil
+    })
+  end
+  0
+end
+
+exit main

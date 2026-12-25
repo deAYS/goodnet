@@ -1,0 +1,256 @@
+# The update path without the engine: the Store's answer is read (src/extensions/update_check), a change is
+# sorted into same, shrunk or grown (src/extensions/update_diff), the store writes, activates, finishes, restores
+# and declines a version (src/extensions/store), and the check job runs on the scripted transport
+# (src/extensions/update_job). Packages are built here, in a temp folder, and no socket is opened. Prints
+# `update ok` and exits 0, or the reason and 1.
+
+module tests/extensions/update_test
+
+import std/dir::{Dir}
+import std/digest::{SHA256}
+import std/file::{File}
+import std/random::{Random}
+import src/extensions/download_policy::{FetchOutcome}
+import src/extensions/files::{ExtFiles}
+import src/extensions/index::{ExtRecord}
+import src/extensions/manifest::{read_manifest, ManifestInfo}
+import src/extensions/store::{ExtensionStore, hex_of, OLDER}
+import src/extensions/update_check::{read_answer, codebase_ok?, hash_ok?}
+import src/extensions/update_diff::{UpdateChange, change_of, new_lines, grants_of}
+import src/extensions/update_job::{UpdateJob, UpdateResult, UNANSWERED_LINE, MISMATCH_LINE}
+import src/web/extension_shim::{verify_bytes, CrxPackage}
+import tests/support/crx_fixture::{key_spki, id_of, use_publisher, build}
+import tests/support/fetch_seams::{reset_fetch, answer_body, fetch_urls}
+import tests/support/store_rig::{expect, wait}
+import tests/support/zip_writer::{zip_part, zip_of}
+
+RUNTIME = "159.0.4402.55"
+CODEBASE = "https://clients2.googleusercontent.com/crx/blobs/tok/Test_1_1_0_0.crx"
+
+def repeat(ch : String, n : Int32) : String
+  out = ""
+  i = 0
+  while i < n
+    out = out + ch
+    i += 1
+  end
+  out
+end
+
+def manifest_of(text : String) : ManifestInfo
+  info = read_manifest(text)
+  expect(!info.nil?, "a test manifest does not read: #{text}")
+  info.as(ManifestInfo)
+end
+
+def manifest_text(name : String, version : String, permissions : String, hosts : String, scripts : String) : String
+  "{\"manifest_version\":3,\"name\":\"#{name}\",\"version\":\"#{version}\",\"permissions\":[#{permissions}],\"host_permissions\":[#{hosts}],\"content_scripts\":[#{scripts}]}"
+end
+
+# A package of the test developer key 0 (the ID is id_of(key_spki(0, 0))) at version, with these permissions.
+def package_at(version : String, permissions : String) : String
+  parts = [zip_part("manifest.json", manifest_text("Test", version, permissions, "", "")), zip_part("background.js", "console.log(1)")]
+  expect(use_publisher(1), "the test publisher key is not accepted")
+  build(zip_of(parts), 0, 1)
+end
+
+def verified(bytes : String, id : String) : CrxPackage
+  verdict = verify_bytes(bytes, id)
+  expect(verdict.is_a?(CrxPackage), "a test package does not verify")
+  verdict.as(CrxPackage)
+end
+
+def answer_xml(id : String, version : String, codebase : String, hash : String) : String
+  "<?xml version=\"1.0\" encoding=\"UTF-8\"?><gupdate protocol=\"2.0\"><app appid=\"#{id}\" status=\"ok\"><updatecheck codebase=\"#{codebase}\" hash_sha256=\"#{hash}\" size=\"1\" status=\"ok\" version=\"#{version}\"/></app></gupdate>"
+end
+
+def read_status(text : String, id : String) : String
+  read_answer(text, id).status
+end
+
+def check_answers : Nil
+  id = id_of(key_spki(0, 0))
+  hash = repeat("a", 64)
+  expect(read_status(answer_xml(id, "1.1.0", CODEBASE, hash), id) == "ok", "a fair answer is not read")
+  expect(read_answer(answer_xml(id, "1.1.0", CODEBASE, hash), id).version == "1.1.0", "the version is not read")
+  expect(read_status("<gupdate><app appid=\"#{id}\"><updatecheck status=\"noupdate\"/></app></gupdate>", id) == "noupdate", "noupdate is not read")
+  expect(read_status(answer_xml("ddkjiahejlhfcafbddmgiahcphecmpfh", "1.1.0", CODEBASE, hash), id) == "", "an answer for another ID is read")
+  ["https://evil.test/x.crx", "https://clients2.googleusercontent.com.evil.test/x.crx", "https://user@clients2.googleusercontent.com/x.crx", "https://clients2.googleusercontent.com:8443/x.crx", "http://clients2.googleusercontent.com/x.crx", ""].each do |bad|
+    expect(!codebase_ok?(bad), "the codebase #{bad} is accepted")
+    expect(read_status(answer_xml(id, "1.1.0", bad, hash), id) == "", "an answer from #{bad} is read")
+  end
+  expect(!hash_ok?(repeat("A", 64)) && !hash_ok?(repeat("a", 63)) && hash_ok?(repeat("0", 64)), "the hash rule is wrong")
+  expect(read_status(answer_xml(id, "1.x", CODEBASE, hash), id) == "", "a bad version is read")
+  expect(read_status(answer_xml(id, "1.1.0", CODEBASE, repeat("A", 64)), id) == "", "a bad hash is read")
+end
+
+def diffs : Nil
+  base = manifest_of(manifest_text("T", "1.0", "\"storage\"", "\"https://a.test/*\"", ""))
+  same = manifest_of(manifest_text("T", "1.1", "\"storage\"", "\"https://a.test/*\"", ""))
+  wider = manifest_of(manifest_text("T", "1.1", "\"storage\",\"tabs\"", "\"https://a.test/*\"", ""))
+  host = manifest_of(manifest_text("T", "1.1", "\"storage\"", "\"https://a.test/*\",\"https://b.test/*\"", ""))
+  script = manifest_of(manifest_text("T", "1.1", "\"storage\"", "\"https://a.test/*\"", "{\"matches\":[\"https://c.test/*\"],\"js\":[\"a.js\"]}"))
+  less = manifest_of(manifest_text("T", "1.1", "", "\"https://a.test/*\"", ""))
+  expect(change_of(base, same) == UpdateChange::Same, "the same permissions are not Same")
+  expect(change_of(base, wider) == UpdateChange::Grown, "a new permission is not Grown")
+  expect(change_of(base, host) == UpdateChange::Grown, "a new host is not Grown")
+  expect(change_of(base, script) == UpdateChange::Grown, "a new content script match is not Grown")
+  expect(change_of(base, less) == UpdateChange::Shrunk, "a dropped permission is not Shrunk")
+  expect(new_lines(base, same).size == 0, "an unchanged manifest shows lines")
+  expect(new_lines(base, wider).size == 1, "the card does not show only the new line")
+  # grants_of copies the grants: two calls on one manifest give the same list, with its content match once.
+  before = script.grants.size
+  first = grants_of(script)
+  second = grants_of(script)
+  expect(first == second && first.size == before + 1, "grants_of changes the list it reads: #{first} and #{second}")
+  expect(script.grants.size == before, "grants_of changes the manifest's grants")
+end
+
+def store_steps(dir : String) : Nil
+  id = id_of(key_spki(0, 0))
+  store = ExtensionStore.new(dir + "\\store")
+  root = dir + "\\store\\" + id
+  first = store.install_bytes(package_at("1.0.0", "\"storage\""), id)
+  expect(first.is_a?(ExtRecord), "the first install failed: #{first}")
+
+  # Same permissions: the new folder is in place and the old one stays until the new one is loaded.
+  made = store.write_update(verified(package_at("1.1.0", "\"storage\""), id), false)
+  expect(made.is_a?(ExtRecord), "the update failed: #{made}")
+  expect(store.find(id).as(ExtRecord).version == "1.1.0", "the update is not the current version")
+  expect(store.find(id).as(ExtRecord).previous_version == "1.0.0", "the old version is not kept")
+  expect(ExtFiles.here?(root + "\\1.0.0") && ExtFiles.here?(root + "\\1.1.0"), "a version folder is missing before finish")
+  expect(store.finish_update(id), "finish failed")
+  expect(!ExtFiles.here?(root + "\\1.0.0"), "the old folder is still there after the new one loaded")
+  expect(!ExtFiles.here?(dir + "\\store\\packages\\#{id}-1.0.0.crx"), "the old package is still there")
+  expect(store.intact?(id), "the new folder is not intact")
+
+  # A downgrade and a repeat of the current version are refused, and nothing changes.
+  expect(store.write_update(verified(package_at("1.0.0", "\"storage\""), id), false).is_a?(String), "a downgrade is accepted")
+  expect(store.write_update(verified(package_at("1.1.0", "\"storage\""), id), false).is_a?(String), "the current version is accepted again")
+  expect(store.find(id).as(ExtRecord).version == "1.1.0", "a refused update changed the version")
+
+  # Grown permissions wait beside the current version and are made current only by activate.
+  waiting = store.write_update(verified(package_at("1.2.0", "\"storage\",\"tabs\""), id), true)
+  expect(waiting.is_a?(ExtRecord), "the waiting update failed: #{waiting}")
+  expect(store.find(id).as(ExtRecord).pending == "1.2.0", "the update does not wait")
+  expect(store.find(id).as(ExtRecord).version == "1.1.0", "a waiting update became current")
+  expect(ExtFiles.here?(root + "\\1.2.0"), "the waiting folder is missing")
+  expect(store.version_manifest(id, "1.2.0").is_a?(ManifestInfo), "the waiting manifest does not read")
+  expect(store.activate(id).is_a?(ExtRecord), "the waiting update did not activate")
+  expect(store.find(id).as(ExtRecord).version == "1.2.0", "the activated version is not current")
+  expect(store.find(id).as(ExtRecord).pending.nil?, "activate left the waiting version")
+  expect(store.finish_update(id), "finish after activate failed")
+  expect(!ExtFiles.here?(root + "\\1.1.0"), "the replaced folder is still there")
+
+  # Keep: the waiting version goes, is not offered again, and the current version stays.
+  declined = store.write_update(verified(package_at("1.3.0", "\"storage\",\"tabs\",\"history\""), id), true)
+  expect(declined.is_a?(ExtRecord), "the second waiting update failed")
+  expect(store.decline(id), "keep failed")
+  expect(store.find(id).as(ExtRecord).pending.nil?, "keep left the waiting version")
+  expect(store.find(id).as(ExtRecord).declined == "1.3.0", "keep did not remember the version")
+  expect(!ExtFiles.here?(root + "\\1.3.0"), "keep left the waiting folder")
+  expect(store.find(id).as(ExtRecord).version == "1.2.0", "keep changed the current version")
+
+  # A failed load puts back the old record: the new folder goes, the old one stays.
+  old = store.find(id).as(ExtRecord).copy
+  fresh = store.write_update(verified(package_at("1.4.0", "\"storage\""), id), false)
+  expect(fresh.is_a?(ExtRecord), "the update to 1.4.0 failed")
+  expect(store.restore(old, "1.4.0"), "restore failed")
+  expect(store.find(id).as(ExtRecord).version == "1.2.0", "restore did not put the old version back")
+  expect(!ExtFiles.here?(root + "\\1.4.0"), "restore left the new folder")
+  expect(ExtFiles.here?(root + "\\1.2.0"), "restore removed the old folder")
+
+  # Checks are noted with their time; a failure counts toward the retry wait, a success clears it.
+  expect(store.record_check(id, 1000_i64, false), "a check was not noted")
+  expect(store.find(id).as(ExtRecord).failures == 1_i64, "a failed check was not counted")
+  expect(store.record_check(id, 2000_i64, true), "a check was not noted")
+  expect(store.find(id).as(ExtRecord).failures == 0_i64, "a good check did not clear the failures")
+  expect(store.find(id).as(ExtRecord).last_check == 2000_i64, "the check time was not kept")
+  reset_fetch
+end
+
+def job_runs(dir : String) : Nil
+  id = id_of(key_spki(0, 0))
+  staging = dir + "\\job"
+  Dir.mkdir_p(staging)
+  next_pkg = package_at("1.1.0", "\"storage\"")
+  hash = hex_of(SHA256.hash_bytes(next_pkg))
+
+  # A newer version: the check and the package are asked for, and the package is verified.
+  reset_fetch
+  answer_body(answer_xml(id, "1.1.0", CODEBASE, hash))
+  answer_body(next_pkg)
+  job = UpdateJob.new(id, "1.0.0", RUNTIME, staging + "\\a.crx")
+  job.start
+  expect(wait(15000) { job.done? }, "the update check did not finish")
+  job.join
+  expect(job.result == UpdateResult::Package, "the check gave #{job.failure}")
+  expect(job.version == "1.1.0", "the offered version is #{job.version}")
+  expect(job.package.is_a?(CrxPackage), "no package for the offered version")
+  urls = fetch_urls
+  expect(urls.size == 2 && urls[1] == CODEBASE, "the requests were #{urls}")
+
+  # No newer version is a result of its own.
+  reset_fetch
+  answer_body("<gupdate><app appid=\"#{id}\"><updatecheck status=\"noupdate\"/></app></gupdate>")
+  job = UpdateJob.new(id, "1.1.0", RUNTIME, staging + "\\b.crx")
+  job.start
+  expect(wait(15000) { job.done? }, "the no-update check did not finish")
+  job.join
+  expect(job.result == UpdateResult::NoUpdate, "noupdate gave #{job.result}")
+
+  # An answer that names the installed version is no update, and one naming an older version is refused.
+  reset_fetch
+  answer_body(answer_xml(id, "1.1.0", CODEBASE, hash))
+  job = UpdateJob.new(id, "1.1.0", RUNTIME, staging + "\\e.crx")
+  job.start
+  expect(wait(15000) { job.done? }, "the same-version check did not finish")
+  job.join
+  expect(job.result == UpdateResult::NoUpdate, "the same version gave #{job.result}")
+  reset_fetch
+  answer_body(answer_xml(id, "0.9.0", CODEBASE, hash))
+  job = UpdateJob.new(id, "1.0.0", RUNTIME, staging + "\\f.crx")
+  job.start
+  expect(wait(15000) { job.done? }, "the older-version check did not finish")
+  job.join
+  expect(job.failure == OLDER, "an older version gave #{job.failure}")
+  expect(fetch_urls.size == 1, "an older version's package was asked for")
+
+  # A package that is not the answer's hash is refused with its line, and no file is left.
+  reset_fetch
+  answer_body(answer_xml(id, "1.1.0", CODEBASE, repeat("b", 64)))
+  answer_body(next_pkg)
+  job = UpdateJob.new(id, "1.0.0", RUNTIME, staging + "\\c.crx")
+  job.start
+  expect(wait(15000) { job.done? }, "the mismatch check did not finish")
+  job.join
+  expect(job.result == UpdateResult::Failed && job.failure == MISMATCH_LINE, "a mismatch gave #{job.failure}")
+  expect(job.version == "1.1.0", "a mismatch did not keep the offered version")
+  expect(File.info?(staging + "\\c.crx").nil?, "a mismatched package left its file")
+
+  # An answer on another host is not read, and the package is never asked for.
+  reset_fetch
+  answer_body(answer_xml(id, "1.1.0", "https://evil.test/x.crx", hash))
+  job = UpdateJob.new(id, "1.0.0", RUNTIME, staging + "\\d.crx")
+  job.start
+  expect(wait(15000) { job.done? }, "the other-host check did not finish")
+  job.join
+  expect(job.failure == UNANSWERED_LINE, "an other-host answer gave #{job.failure}")
+  expect(fetch_urls.size == 1, "a package from another host was asked for")
+  reset_fetch
+end
+
+def main : Int32
+  dir = File.join(Dir.tempdir, "goodnet-test-update-#{Random.rand(1_000_000_000)}")
+  Dir.mkdir_p(dir)
+  expect(use_publisher(1), "the test publisher key is not accepted")
+  diffs
+  check_answers
+  store_steps(dir)
+  job_runs(dir)
+  ExtFiles.remove_tree(dir)
+  puts "update ok"
+  0
+end
+
+exit main

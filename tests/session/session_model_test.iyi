@@ -1,0 +1,328 @@
+# The session text: a round trip, every way a file can be wrong, and what goes from a text that
+# would be too big. Prints `session model ok` and exits 0, or the reason and 1.
+
+module tests/session/session_model_test
+
+import std/digest::{SHA256}
+import std/time::{Time}
+import src/app/placement::{Place}
+import src/session/session_model::*
+
+def fail(why : String) : NoReturn
+  puts "session model FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def data(r : Decoded) : SessionData
+  if d = r.data
+    return d
+  end
+  fail("no data: #{r.problem.inspect}")
+end
+
+def place(w : SavedWindow) : Place
+  if p = w.place
+    return p
+  end
+  fail("a window has no place")
+end
+
+def closed_window(c : SavedClosed) : SavedWindow
+  if w = c.window
+    return w
+  end
+  fail("a closed entry has no window")
+end
+
+def tab(url : String, title : String = "t", pinned : Bool = false, history : Array(SavedEntry)? = nil, index : Int32 = 0) : SavedTab
+  h = history || [SavedEntry.new(url, title)]
+  SavedTab.new(url, title, pinned, h, index)
+end
+
+def window(tabs : Array(SavedTab), active : Int32 = 0) : SavedWindow
+  SavedWindow.new(Place.new(10, 20, 900, 700, false), "DISPLAY1@96", tabs, active)
+end
+
+def rich : SessionData
+  hist = (0...5).map { |i| SavedEntry.new("https://a.test/h#{i}", "h #{i}") }
+  w1 = window([tab("https://a.test/h3", "three", true, hist, 3), tab("https://b.test/?q=\"x\\y\"", "quote \" and \\ slash")], 1)
+  w2 = SavedWindow.new(nil, nil, [tab("https://c.test/")], 0)
+  closed = [
+    SavedClosed.new(ClosedKind::Tab, 7_i64, 2, tab("https://d.test/", "closed tab"), nil),
+    SavedClosed.new(ClosedKind::Window, 9_i64, 0, nil, window([tab("https://e.test/")])),
+  ]
+  SessionData.new([w1, w2], 1, closed, 12_i64, true)
+end
+
+# A text with a good header over the body.
+def with_body(body : String) : String
+  "#{HEADER_WORD} 1 #{SHA256.hexdigest(body)}\n#{body}"
+end
+
+def windows_body(windows : String) : String
+  "{\"running\":false,\"seq\":0,\"active\":0,\"windows\":[#{windows}],\"closed\":[]}\n"
+end
+
+def tab_json(url : String, extra : String = "") : String
+  "{\"url\":\"#{url}\",\"title\":\"x\",\"pinned\":false,\"index\":0,\"history\":[{\"url\":\"#{url}\",\"title\":\"x\"}]#{extra}}"
+end
+
+def window_json(tabs : String, active : Int32 = 0) : String
+  "{\"place\":null,\"monitor\":null,\"active\":#{active},\"tabs\":[#{tabs}]}"
+end
+
+def problem_of(text : String) : Problem?
+  decode(text).problem
+end
+
+def check_round_trip : Nil
+  d = rich
+  text = encode(d)
+  expect(text.starts_with?("goodnet-session 1 "), "the header is #{text[0, 30]}")
+  head = text[0, (text.index('\n') || 0)]
+  expect(head.size == 18 + 64, "the header line is #{head.size} long")
+  r = decode(text)
+  expect(r.problem.nil? && !r.data.nil?, "round trip problem #{r.problem.inspect}")
+  back = data(r)
+  expect(encode(back) == text, "the round trip changed the text")
+  expect(back.windows.size == 2 && back.active_window == 1 && back.seq == 12_i64 && back.running, "fields lost")
+  expect(back.windows[0].tabs[0].pinned && back.windows[0].tabs[0].index == 3 && back.windows[0].tabs[0].history.size == 5, "the first tab lost its history")
+  expect(back.windows[0].tabs[1].title == "quote \" and \\ slash" && back.windows[0].tabs[1].url == "https://b.test/?q=\"x\\y\"", "quotes were not kept")
+  pl = place(back.windows[0])
+  expect(pl.x == 10 && pl.y == 20 && pl.w == 900 && pl.h == 700 && !pl.maximized && back.windows[0].monitor == "DISPLAY1@96", "the place was not kept")
+  expect(back.windows[1].place.nil? && back.windows[1].monitor.nil?, "a window with no place got one")
+  expect(back.closed.size == 2 && back.closed[0].kind == ClosedKind::Tab && back.closed[0].at == 2 && back.closed[1].kind == ClosedKind::Window && back.closed[1].stamp == 9_i64, "the closed list changed")
+  expect(closed_window(back.closed[1]).tabs.size == 1, "a closed window lost its tabs")
+  puts "round trip: the text is the same after reading"
+end
+
+def check_damage : Nil
+  text = encode(rich)
+  nl = text.index('\n') || 0
+  # One byte of the body changed.
+  i = nl + 20
+  changed = text[0, i] + (text[i] == 'a' ? "b" : "a") + text[i + 1, text.bytesize - i - 1]
+  expect(problem_of(changed) == Problem::BadSum, "a changed byte gave #{problem_of(changed).inspect}")
+  expect(problem_of(text[0, text.bytesize // 2]) == Problem::BadSum, "a cut text gave #{problem_of(text[0, text.bytesize // 2]).inspect}")
+  v2 = "goodnet-session 2" + text[17, text.bytesize - 17]
+  expect(problem_of(v2) == Problem::BadVersion, "version 2 gave #{problem_of(v2).inspect}")
+  expect(problem_of(text[nl + 1, text.bytesize - nl - 1]) == Problem::NoHeader, "no header gave #{problem_of(text[nl + 1, text.bytesize - nl - 1]).inspect}")
+  bom = "\uFEFF" + text
+  expect(problem_of(bom) == Problem::NoHeader, "a BOM first gave #{problem_of(bom).inspect}")
+  expect(problem_of("") == Problem::NoHeader, "an empty text gave #{problem_of("").inspect}")
+  expect(problem_of("goodnet-session 1 zz\n{}") == Problem::NoHeader, "a short sum gave #{problem_of("goodnet-session 1 zz\n{}").inspect}")
+  expect(problem_of(with_body("{\"windows\":[")) == Problem::BadJson, "broken JSON gave #{problem_of(with_body("{\"windows\":[")).inspect}")
+  expect(problem_of(with_body("{\"windows\":[]\u0000}")) == Problem::BadJson, "a NUL gave #{problem_of(with_body("{\"windows\":[]\u0000}")).inspect}")
+  expect(problem_of(with_body("[1,2]")) == Problem::Shape, "an array gave #{problem_of(with_body("[1,2]")).inspect}")
+  expect(problem_of(with_body("{\"running\":true}")) == Problem::Shape, "no windows gave #{problem_of(with_body("{\"running\":true}")).inspect}")
+  expect(problem_of(with_body(windows_body("\"a window\""))) == Problem::Shape, "a window that is a string gave #{problem_of(with_body(windows_body("\"a window\""))).inspect}")
+  expect(problem_of(with_body(windows_body("{\"tabs\":[3]}"))) == Problem::Shape, "a tab that is a number gave #{problem_of(with_body(windows_body("{\"tabs\":[3]}"))).inspect}")
+  expect(problem_of(with_body(windows_body("{\"tabs\":{}}"))) == Problem::Shape, "tabs that are an object gave #{problem_of(with_body(windows_body("{\"tabs\":{}}"))).inspect}")
+  big = "goodnet-session 1 " + "0" * 64 + "\n" + "x" * SESSION_MAX_BYTES
+  expect(big.bytesize == SESSION_MAX_BYTES + 83, "the big text is #{big.bytesize}")
+  expect(problem_of("x" * (SESSION_MAX_BYTES + 1)) == Problem::TooBig, "a big text gave #{problem_of("x" * (SESSION_MAX_BYTES + 1)).inspect}")
+  t = Time.monotonic
+  decode(big)
+  ms = (Time.monotonic - t).total_milliseconds
+  puts "a text over the limit is refused in #{ms.round(2)} ms"
+  expect(ms < 5.0, "the big text took #{ms} ms")
+  puts "damage: every wrong text is named"
+end
+
+def check_limits : Nil
+  # A tab with an address that is not kept is left out.
+  body = windows_body(window_json(tab_json("https://a.test/1") + "," + tab_json("javascript:alert(1)") + "," + tab_json("https://a.test/3") + "," + tab_json("http://u:p@a.test/")))
+  r = decode(with_body(body))
+  d = data(r)
+  expect(d.windows[0].tabs.map { |t| t.url } == ["https://a.test/1", "https://a.test/3"], "the tabs are #{d.windows[0].tabs.map { |t| t.url }}")
+  expect(r.dropped == 2, "dropped #{r.dropped}")
+
+  # An address is cleaned as it is read.
+  r = decode(with_body(windows_body(window_json(tab_json("https://a.test/cb?code=1&p=2#frag")))))
+  expect(data(r).windows[0].tabs[0].url == "https://a.test/cb?p=2", "an address was read as #{data(r).windows[0].tabs[0].url}")
+
+  # 60 windows are all kept, and more than the limit are cut to it.
+  ws = (0...60).map { |i| window_json(tab_json("https://a.test/w#{i}")) }.join(",")
+  r = decode(with_body(windows_body(ws)))
+  expect(data(r).windows.size == 60, "60 windows gave #{data(r).windows.size}")
+  ws = (0...MAX_WINDOWS + 10).map { |i| window_json(tab_json("https://a.test/w#{i}")) }.join(",")
+  r = decode(with_body(windows_body(ws)))
+  expect(data(r).windows.size == MAX_WINDOWS, "#{MAX_WINDOWS + 10} windows gave #{data(r).windows.size}")
+
+  # 3100 tabs give 3000.
+  ts = (0...3100).map { |i| tab_json("https://a.test/t#{i}") }.join(",")
+  r = decode(with_body(windows_body(window_json(ts))))
+  expect(data(r).windows[0].tabs.size == MAX_TABS, "3100 tabs gave #{data(r).windows[0].tabs.size}")
+
+  # A history of 30 entries gives 20, the page shown among them.
+  hist = (0...30).map { |i| "{\"url\":\"https://a.test/h#{i}\",\"title\":\"\"}" }.join(",")
+  one = "{\"url\":\"https://a.test/h25\",\"title\":\"x\",\"pinned\":false,\"index\":25,\"history\":[#{hist}]}"
+  r = decode(with_body(windows_body(window_json(one))))
+  t = data(r).windows[0].tabs[0]
+  expect(t.history.size == 20 && t.history[t.index].url == "https://a.test/h25", "a history of 30 gave #{t.history.size} at #{t.index}: #{t.history[t.index].url}")
+
+  # The index is made to fit.
+  low = "{\"url\":\"https://a.test/h0\",\"title\":\"x\",\"pinned\":false,\"index\":-3,\"history\":[{\"url\":\"https://a.test/h0\",\"title\":\"\"},{\"url\":\"https://a.test/h1\",\"title\":\"\"}]}"
+  high = "{\"url\":\"https://a.test/h1\",\"title\":\"x\",\"pinned\":false,\"index\":99,\"history\":[{\"url\":\"https://a.test/h0\",\"title\":\"\"},{\"url\":\"https://a.test/h1\",\"title\":\"\"}]}"
+  r = decode(with_body(windows_body(window_json(low + "," + high))))
+  ts = data(r).windows[0].tabs
+  expect(ts[0].index == 0 && ts[1].index == 1, "the indexes are #{ts[0].index} and #{ts[1].index}")
+
+  # A history entry that is not kept leaves the index on the page shown.
+  mid = "{\"url\":\"https://a.test/h2\",\"title\":\"x\",\"pinned\":false,\"index\":2,\"history\":[{\"url\":\"https://a.test/h0\",\"title\":\"\"},{\"url\":\"javascript:1\",\"title\":\"\"},{\"url\":\"https://a.test/h2\",\"title\":\"\"}]}"
+  r = decode(with_body(windows_body(window_json(mid))))
+  t = data(r).windows[0].tabs[0]
+  expect(t.history.size == 2 && t.history[t.index].url == "https://a.test/h2", "a dropped entry left #{t.history.size} entries at #{t.index}")
+
+  # Titles.
+  nul = "{\"url\":\"https://a.test/n\",\"title\":\"a\\u0000b\\u0007c\",\"pinned\":false,\"index\":0,\"history\":[]}"
+  long = "{\"url\":\"https://a.test/l\",\"title\":\"#{"é" * 600}\",\"pinned\":false,\"index\":0,\"history\":[]}"
+  r = decode(with_body(windows_body(window_json(nul + "," + long))))
+  ts = data(r).windows[0].tabs
+  expect(ts[0].title == "abc", "the title is #{ts[0].title.inspect}")
+  expect(ts[1].title.size == MAX_TITLE, "a long title is #{ts[1].title.size} characters")
+  expect(ts[0].history.size == 1 && ts[0].history[0].url == "https://a.test/n", "an empty history did not get its one entry")
+
+  # Active out of range.
+  r = decode(with_body(windows_body(window_json(tab_json("https://a.test/1"), 7))))
+  expect(data(r).windows[0].active == 0, "active 7 gave #{data(r).windows[0].active}")
+  r = decode(with_body("{\"running\":false,\"seq\":0,\"active\":5,\"windows\":[#{window_json(tab_json("https://a.test/1"))}],\"closed\":[]}\n"))
+  expect(data(r).active_window == 0, "active window 5 gave #{data(r).active_window}")
+
+  # 30 closed entries give the newest 25.
+  cl = (1..30).map { |i| "{\"kind\":\"tab\",\"stamp\":#{i},\"at\":0,\"tab\":#{tab_json("https://a.test/c#{i}")}}" }.join(",")
+  r = decode(with_body("{\"running\":false,\"seq\":30,\"active\":0,\"windows\":[],\"closed\":[#{cl}]}\n"))
+  c = data(r).closed
+  expect(c.size == CLOSED_MAX && c[0].stamp == 6_i64 && c[24].stamp == 30_i64, "30 closed gave #{c.size}, #{c[0].stamp} to #{c[c.size - 1].stamp}")
+
+  # A closed entry whose kind is unknown or address is not kept is left out.
+  odd = "{\"kind\":\"tab\",\"stamp\":1,\"at\":0,\"tab\":#{tab_json("javascript:1")}},{\"kind\":\"folder\",\"stamp\":2,\"at\":0}"
+  r = decode(with_body("{\"running\":false,\"seq\":2,\"active\":0,\"windows\":[],\"closed\":[#{odd}]}\n"))
+  expect(data(r).closed.empty? && r.dropped == 2, "odd closed entries gave #{data(r).closed.size}, dropped #{r.dropped}")
+
+  # A count of stamps too big for the stamps after it is cut to MAX_STAMP, and a closed
+  # entry with a stamp out of 0..MAX_STAMP is left out: the next stamp never overflows.
+  big = "{\"kind\":\"tab\",\"stamp\":9223372036854775807,\"at\":0,\"tab\":#{tab_json("https://a.test/big")}}," +
+        "{\"kind\":\"tab\",\"stamp\":-3,\"at\":0,\"tab\":#{tab_json("https://a.test/below")}}," +
+        "{\"kind\":\"window\",\"stamp\":#{MAX_STAMP + 1},\"window\":#{window_json(tab_json("https://a.test/w"))}}," +
+        "{\"kind\":\"tab\",\"stamp\":#{MAX_STAMP},\"at\":0,\"tab\":#{tab_json("https://a.test/top")}}"
+  r = decode(with_body("{\"running\":false,\"seq\":9223372036854775807,\"active\":0,\"windows\":[],\"closed\":[#{big}]}\n"))
+  d = data(r)
+  expect(d.seq == MAX_STAMP, "a huge seq gave #{d.seq}")
+  expect(d.closed.size == 1 && d.closed[0].stamp == MAX_STAMP && r.dropped == 3, "stamps out of range gave #{d.closed.map { |c| c.stamp }}, dropped #{r.dropped}")
+  r = decode(with_body("{\"running\":false,\"seq\":-5,\"active\":0,\"windows\":[],\"closed\":[]}\n"))
+  expect(data(r).seq == 0_i64, "a negative seq gave #{data(r).seq}")
+
+  # An unusable place is no place.
+  bad = "{\"place\":{\"x\":1,\"y\":2,\"w\":0,\"h\":5},\"monitor\":null,\"active\":0,\"tabs\":[]}"
+  r = decode(with_body(windows_body(bad)))
+  expect(data(r).windows[0].place.nil?, "a place of no width was kept")
+  puts "limits: caps, indexes, titles and addresses"
+end
+
+def check_goodnet_pages : Nil
+  pages = ["goodnet://settings", "goodnet://settings/extensions", "goodnet://history", "goodnet://bookmarks", "goodnet://downloads"]
+  tabs = pages.map { |u| tab(u) } + [tab("goodnet://settings/x/y"), tab("goodnet://other")]
+  d = SessionData.new([window(tabs, 0)], 0, [] of SavedClosed, 0_i64, false)
+  back = data(decode(encode(d)))
+  kept = back.windows[0].tabs.map { |t| t.url }
+  expect(kept == pages, "the goodnet pages came back as #{kept}")
+  puts "goodnet pages: settings (with a section), history, bookmarks and downloads come back"
+end
+
+# A tab with ten places that shows the fifth.
+def places_tab(name : String, i : Int32) : SavedTab
+  places = (0...10).map { |k| SavedEntry.new("https://#{name}.test/#{i}/a-longer-path/place-#{k}", "Place #{k} of #{name} #{i}") }
+  tab(places[4].url, "#{name} #{i}", name == "open" && i == 0, places, 4)
+end
+
+# Two windows of six and two tabs, and twelve closed entries, one of them a window; every tab
+# has ten places.
+def heavy : SessionData
+  one = SavedWindow.new(nil, "DISPLAY1@96", (0...6).map { |i| places_tab("open", i) }, 2)
+  two = window((6...8).map { |i| places_tab("open", i) }, 1)
+  closed = [] of SavedClosed
+  12.times do |i|
+    if i == 5
+      closed << SavedClosed.new(ClosedKind::Window, 6_i64, 0, nil, window([places_tab("closed", i)]), 77_i64)
+    else
+      closed << SavedClosed.new(ClosedKind::Tab, (i + 1).to_i64, i, places_tab("closed", i), nil, 77_i64)
+    end
+  end
+  SessionData.new([one, two], 1, closed, 40_i64, true)
+end
+
+# What the text cut to the limit holds; every open tab must be in it whatever went.
+def cut_to(limit : Int32) : SessionData
+  text = encode_within(heavy, limit)
+  fail("nothing fits in #{limit} bytes") if text.nil?
+  expect(text.bytesize <= limit, "the text for #{limit} bytes has #{text.bytesize}")
+  d = data(decode(text))
+  whole = heavy
+  expect(d.windows.size == 2 && d.active_window == 1 && d.seq == 40_i64 && d.running, "a window or a field went at #{limit}")
+  whole.windows.each_with_index do |w, i|
+    got = d.windows[i]
+    expect(got.active == w.active && got.monitor == w.monitor && got.place == w.place, "window #{i} changed at #{limit}")
+    expect(got.tabs.map { |t| {t.url, t.title, t.pinned} } == w.tabs.map { |t| {t.url, t.title, t.pinned} }, "the tabs of window #{i} at #{limit} are #{got.tabs.map { |t| t.url }}")
+    got.tabs.each { |t| expect(t.history[t.index].url == t.url, "the place shown at #{limit} is #{t.history[t.index].url}, not #{t.url}") }
+  end
+  d
+end
+
+# The places kept of the open tabs, and of the closed ones.
+def open_places(d : SessionData) : Array(Int32)
+  counts = [] of Int32
+  d.windows.each { |w| w.tabs.each { |t| counts << t.history.size } }
+  counts
+end
+
+def closed_places(d : SessionData) : Array(Int32)
+  d.closed.map { |c| (t = c.tab) ? t.history.size : closed_window(c).tabs[0].history.size }
+end
+
+def text_size(limit : Int32) : Int32
+  (encode_within(heavy, limit) || "").bytesize
+end
+
+# Each limit is one byte less than the text of the step before, so exactly one more thing goes.
+def check_too_big : Nil
+  full = encode(heavy)
+  expect(encode_within(heavy, full.bytesize) == full, "a text that fits was changed")
+
+  limit = full.bytesize - 1
+  d = cut_to(limit)
+  expect(closed_places(d).all? { |n| n == 1 } && d.closed.size == 12 && open_places(d).all? { |n| n == 10 }, "first went #{closed_places(d)}, #{open_places(d)}")
+
+  limit = text_size(limit) - 1
+  d = cut_to(limit)
+  # The third tab of the first window and the second of the other are the ones shown.
+  expect(open_places(d) == [5, 5, 10, 5, 5, 5, 5, 10] && d.closed.size == 12, "second went #{open_places(d)}, #{d.closed.size} closed")
+
+  limit = text_size(limit) - 1
+  d = cut_to(limit)
+  expect(open_places(d) == [1, 1, 10, 1, 1, 1, 1, 10] && d.closed.size == 12, "third went #{open_places(d)}, #{d.closed.size} closed")
+
+  limit = text_size(limit) - 1
+  d = cut_to(limit)
+  n = d.closed.size
+  expect(n > 0 && n < 12 && d.closed.map { |c| c.stamp } == (0...n).map { |k| (13 - n + k).to_i64 }, "fourth, the closed list kept #{d.closed.map { |c| c.stamp }}")
+  expect(open_places(d) == [1, 1, 10, 1, 1, 1, 1, 10], "fourth went #{open_places(d)}")
+
+  bare = SessionData.new(d.windows, d.active_window, [] of SavedClosed, d.seq, d.running)
+  d = cut_to(encode_within(bare, SESSION_MAX_BYTES).as(String).bytesize - 1000)
+  expect(open_places(d).all? { |k| k == 1 } && d.closed.empty?, "last went #{open_places(d)}, #{d.closed.size} closed")
+
+  expect(encode_within(heavy, 400).nil?, "eight tabs fit in 400 bytes")
+  puts "too big: closed tabs' places, background tabs' places, old closed entries, then the shown tabs' places go; every open tab stays"
+end
+
+check_round_trip
+check_damage
+check_limits
+check_goodnet_pages
+check_too_big
+puts "session model ok"

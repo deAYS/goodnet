@@ -1,0 +1,164 @@
+# A page's script dialogs (alert, confirm, prompt) and its leave check, as goodnet shows
+# them: the page waits until the dialog is answered, and the dialog waits for its tab to be
+# shown (src/frame/dialog_card). What a page gives is cut and cleaned here, so what is
+# shown is plain text.
+
+module src/tabs/page_dialogs
+
+import src/nav/url_parts::{host_of}
+
+# The most characters of a message, or of a prompt's default text, that are kept.
+pub MESSAGE_CAP = 1000
+# The longest host a heading names; a longer one keeps its end.
+HOST_CAP = 40
+ELLIPSIS = "…"
+
+# Whether to ask before a tab with a page closes (Close() skips beforeunload,
+# so the page is asked by navigating it away first).
+pub ASK_BEFORE_CLOSE = true
+
+pub enum DialogKind
+  Alert
+  Confirm
+  Prompt
+  Leave
+end
+
+# The kind the shim reports: 0 alert, 1 confirm, 2 prompt, 3 leave.
+pub def dialog_kind_of(n : Int32) : DialogKind?
+  case n
+  when 0 then DialogKind::Alert
+  when 1 then DialogKind::Confirm
+  when 2 then DialogKind::Prompt
+  when 3 then DialogKind::Leave
+  else        nil
+  end
+end
+
+# The heading: the host of the frame that asked, in ASCII, and never anything the page
+# chose; "This page says" for the page itself without a host, "A frame on this page says"
+# for another frame without one. A leave check asks its own question.
+pub def dialog_heading(kind : DialogKind, url : String, frame : Bool = false) : String
+  return "Leave this page?" if kind == DialogKind::Leave
+  host = shown_host(url)
+  return "#{host} says" unless host.empty?
+  frame ? "A frame on this page says" : "This page says"
+end
+
+# Whether a dialog from origin came from a frame rather than the page at committed. Only a
+# page with a host can be posed as, so a page without one (data:, about:) always says
+# "This page"; otherwise any other address (fragments aside) is a frame.
+pub def dialog_from_frame?(committed : String, origin : String) : Bool
+  return false if host_of(committed).empty?
+  cut = ->(u : String) { (i = u.index('#')) ? u[0, i] : u }
+  cut.call(origin) != cut.call(committed)
+end
+
+# The host of an http or https URL, with its end kept when it is long. WebView2 gives
+# hosts in ASCII (Punycode); one that is not is none, never shown as it came.
+def shown_host(url : String) : String
+  host = host_of(url)
+  return "" unless host.bytesize == host.size
+  return host if host.size <= HOST_CAP
+  ELLIPSIS + host[host.size - HOST_CAP, HOST_CAP]
+end
+
+# Text a page gave, as plain lines: at most MESSAGE_CAP characters, no carriage returns,
+# other control characters as spaces, and no characters that reorder what follows them or
+# that show nothing (zero width space, line and paragraph separators, byte order mark).
+pub def plain_text(s : String) : String
+  out = String.build do |b|
+    n = 0
+    s.each_char do |ch|
+      break if n >= MESSAGE_CAP
+      o = ch.ord
+      next if ch == '\r' || (o >= 0x202A && o <= 0x202E) || (o >= 0x2066 && o <= 0x2069) || o == 0x200E || o == 0x200F || o == 0x061C || o == 0x200B || o == 0x2028 || o == 0x2029 || o == 0xFEFF
+      b << ((o < 0x20 && ch != '\n') || o == 0x7F ? ' ' : ch)
+      n += 1
+    end
+  end
+  out
+end
+
+# One dialog of a page, waiting for its answer. Made with the frame's URL as `origin`.
+pub class PageDialog
+  getter kind : DialogKind
+  getter origin : String
+  getter message : String
+  getter default_text : String
+  # The shim's id of the dialog; 0 for one made here.
+  getter id : Int32
+  # What answer gave, once it was called.
+  getter accepted : Bool = false
+  getter result : String = ""
+  # The page asks too often: its card offers to stop it (the page's own leave check is
+  # never stopped).
+  property spam : Bool = false
+  # Raised by a frame other than the tab's page, which has no host to name.
+  property frame : Bool = false
+  @answered : Bool = false
+  @dropped : Bool = false
+  @done : Proc(PageDialog, Nil)? = nil
+  @stopper : Proc(PageDialog, Nil)? = nil
+
+  # reply carries the answer to the page: its id, accept and a prompt's text.
+  def initialize(@kind : DialogKind, @origin : String, message : String, default_text : String,
+                 @reply : Proc(Int32, Bool, String, Nil)? = nil, @id : Int32 = 0)
+    @message = plain_text(message)
+    @default_text = plain_text(default_text)
+  end
+
+  pub def answered? : Bool
+    @answered
+  end
+
+  # The page moved on and the dialog went with it, unanswered.
+  pub def dropped? : Bool
+    @dropped
+  end
+
+  # Told once, when the dialog is answered or dropped.
+  pub def on_done(&fn : PageDialog -> Nil) : Nil
+    @done = fn
+  end
+
+  # What stop_asking tells before it cancels this dialog.
+  pub def on_stop(&fn : PageDialog -> Nil) : Nil
+    @stopper = fn
+  end
+
+  # The user wants no more dialogs from this page: the tab cancels the others it holds
+  # and the ones that follow, and this one is cancelled.
+  pub def stop_asking : Nil
+    return if @answered
+    fn = @stopper
+    fn.call(self) if fn
+    answer(false)
+  end
+
+  # Answers the page, once: accept is OK (or Leave); text is a prompt's answer.
+  pub def answer(accept : Bool, text : String = "") : Nil
+    return if @answered
+    @answered = true
+    @accepted = accept
+    @result = text
+    if r = @reply
+      r.call(@id, accept, text)
+    end
+    finish
+  end
+
+  # The page moved on, or closed: the shim answered already, so nothing is sent.
+  pub def drop : Nil
+    return if @answered
+    @answered = true
+    @dropped = true
+    finish
+  end
+
+  def finish : Nil
+    fn = @done
+    @done = nil
+    fn.call(self) if fn
+  end
+end

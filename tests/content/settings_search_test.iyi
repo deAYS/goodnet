@@ -1,0 +1,153 @@
+# The settings search in a real view: each query is typed key by key into the page's field. The rows
+# that match stay, the others are hidden, the sections with no match are dimmed, an empty result says
+# so with Clear search, and Clear search brings every row back. The time of each key's filter is
+# measured in the page and printed; only 160 ms (10 times the 16 ms budget) is asserted. Runs in a
+# kilim window that is never shown, with no network. Prints `settings search ok` and exits 0, or the
+# reason and 1.
+
+module tests/content/settings_search_test
+
+import std/file::{File}
+import github.com/tuntii/kilim
+import src/web/shim::{hwnd_of}
+import src/web/web_view::{WebEnv, WebView}
+import src/content/settings_page::{SettingsPage}
+import src/settings/schema::{setting_entries, NOT_ROWS}
+import src/settings/settings_file::{SettingsFile}
+import tests/support/content_seams::{allow_internal}
+import tests/support/store_rig::{wait}
+import tests/support/session_rig::{temp_folder, remove_folder}
+
+KEY_CEILING_MS = 160.0
+
+# Each query, the setting that must stay visible at its full text.
+QUERIES = [["dark", "theme"], ["font", "font"], ["size", "ui_size"], ["google", "search_engine"],
+           ["restore", "reset_settings"], ["popup", "sign_in_popups"], ["continue", "continue_where_left_off"],
+           ["factory", "reset_settings"], ["animation", "motion"], ["compact", "layout"], ["fold", "layout"], ["download", "downloads_folder"],
+           ["folder", "downloads_folder"], ["choose", "downloads_folder"], ["location", "downloads_folder"],
+           ["clear", "keep_history"], ["accent", "appearance.accent"], ["colour", "appearance.theme"],
+           ["color", "appearance.accent"], ["rose", "appearance.theme"], ["mocha", "appearance.theme"]]
+
+def fail(why : String) : NoReturn
+  puts "settings search FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def make_env(dir : String) : WebEnv
+  got = [] of WebEnv
+  failed = [] of String
+  WebEnv.create(dir, extensions: false) do |env, err|
+    if env
+      got << env
+    else
+      failed << (err || "no environment")
+    end
+    nil
+  end
+  expect(wait(60000) { !got.empty? || !failed.empty? }, "no environment in #{dir}")
+  expect(failed.empty?, "environment in #{dir}: #{failed}")
+  got[0]
+end
+
+class Record
+  getter titles : Array(String) = [] of String
+
+  def watch(v : WebView) : Nil
+    v.on_title { |t| @titles << t; nil }
+  end
+end
+
+# The result of a script in the page, as the engine gives it (JSON text).
+def run(v : WebView, js : String) : String
+  got = [] of String
+  v.run_script(js) { |r| got << r; nil }
+  expect(wait(10000) { !got.empty? }, "the script did not finish: #{js}")
+  got[0]
+end
+
+# Types each query key by key, in the page, and returns one entry per query: its text, the slowest
+# key's time in ms, whether its setting is still shown, and how many rows are shown.
+def type_all_js : String
+  pairs = QUERIES.map { |q| "['#{q[0]}','#{q[1]}']" }.join(",")
+  "(() => { const f = document.getElementById('q'); const qs = [#{pairs}]; const out = []; " \
+    "for (const [q, key] of qs) { let worst = 0; for (let i = 1; i <= q.length; i++) { f.value = q.slice(0, i); " \
+    "const t0 = performance.now(); f.dispatchEvent(new Event('input')); worst = Math.max(worst, performance.now() - t0); } " \
+    "const shown = [...document.querySelectorAll('.srow[data-key]:not([hidden])')].map(r => r.dataset.key); " \
+    "out.push(q + ' ' + worst.toFixed(2) + ' ' + (shown.includes(key) ? 'ok' : 'miss') + ' ' + shown.length); } " \
+    "return out.join(';'); })()"
+end
+
+def main : Int32
+  win = Kilim.window("settings_search_test", 300, 200, Kilim.column)
+  dir = temp_folder("settings-search")
+  path = File.join(dir, "settings.json")
+  File.write(path, "{}")
+  SettingsPage.attach(SettingsFile.new(path), nil)
+
+  views = [] of WebView
+  WebView.create(make_env(File.join(dir, "normal")), hwnd_of(win)) do |v|
+    views << v if v
+    nil
+  end
+  expect(wait(20000) { !views.empty? }, "no view")
+  v = views[0]
+  rec = Record.new
+  rec.watch(v)
+  allow_internal(v, "goodnet://settings")
+  expect(v.navigate("goodnet://settings"), "the settings page did not start")
+  expect(wait(20000) { rec.titles.includes?("Settings") }, "the settings page did not show")
+  total = setting_entries.reject { |s| s.later || NOT_ROWS.includes?(s.key) }.size
+  expect(wait(20000) { run(v, "document.querySelectorAll('.srow[data-key]').length") == "#{total}" }, "the rows were not drawn")
+
+  # Every query typed key by key keeps its setting, and the rows it hides come out of the list.
+  line = run(v, type_all_js)
+  expect(line.starts_with?("\"") && line.ends_with?("\""), "the search gave no text: #{line}")
+  body = line[1, line.size - 2]
+  body.split(';').each do |entry|
+    parts = entry.split(' ')
+    query = parts[0]
+    ms = parts[1].to_f
+    puts "settings search #{query}: slowest key #{ms} ms (budget 16 ms, asserted #{KEY_CEILING_MS} ms)"
+    expect(parts[2] == "ok", "#{query} did not keep its setting: #{entry}")
+    shown = parts[3].to_i? || total
+    expect(shown < total, "#{query} hid nothing: #{entry}")
+    expect(ms < KEY_CEILING_MS, "#{query} took #{ms} ms on one key")
+  end
+  puts "each query keeps its setting and hides the others"
+
+  # The names of the choices, accents and the Turkish capital letters.
+  [{"rose", "appearance.theme"}, {"RÉDUCED", "motion"}, {"DUCKDUCKGO engıne", "search_engine"}, {"HİSTORY 90", "keep_history"}].each do |q|
+    shown = run(v, "(() => { const f = document.getElementById('q'); f.value = '#{q[0]}'; f.dispatchEvent(new Event('input')); return [...document.querySelectorAll('.srow[data-key]:not([hidden])')].map(r => r.dataset.key).includes('#{q[1]}'); })()")
+    expect(shown == "true", "#{q[0]} does not find #{q[1]}")
+  end
+  puts "a search finds a choice by its name, with other accents and with Turkish letters"
+
+  # The Keyboard section: its lines come from the shortcuts table and are found by their words and keys.
+  keys = run(v, "(() => { const f = document.getElementById('q'); f.value = 'reopen'; f.dispatchEvent(new Event('input')); return [...document.querySelectorAll('.krow')].filter(r => r.checkVisibility()).map(r => r.querySelector('dt').textContent + ': ' + [...r.querySelectorAll('kbd')].map(k => k.textContent).join('+')).join(';'); })()")
+  expect(keys == "\"Reopen closed tab: Ctrl+Shift+T\"", "reopen finds the shortcuts #{keys}")
+  puts "a search finds a shortcut and its keys"
+
+  # The sections with no match are dimmed; a query that matches nothing says so, and Clear search
+  # brings every row back.
+  expect(run(v, "document.querySelectorAll('.ni.dim').length > 0") == "true", "no section was dimmed")
+  expect(run(v, "(() => { const f = document.getElementById('q'); f.value = 'zzqx'; f.dispatchEvent(new Event('input')); return 'sent'; })()") == "\"sent\"", "the field could not be typed in")
+  expect(run(v, "document.getElementById('empty').hidden") == "false", "an empty result did not say so")
+  expect(run(v, "document.getElementById('empty-text').textContent.includes('zzqx')") == "true", "the empty result does not name the search")
+  expect(run(v, "document.querySelectorAll('.srow[data-key]:not([hidden])').length") == "0", "an empty result still shows rows")
+  expect(run(v, "(() => { document.getElementById('clear').click(); return 'sent'; })()") == "\"sent\"", "Clear search could not be clicked")
+  expect(run(v, "document.querySelectorAll('.srow[data-key]:not([hidden])').length") == "#{total - 4}", "Clear search did not bring the rows back: with the globe and a solid window all but the wallpaper's dim, blur and daily change, and the material behind other windows")
+  expect(run(v, "document.getElementById('q').value") == "\"\"", "Clear search left the text")
+  puts "an empty result says so, and Clear search brings the rows back"
+
+  v.close
+  SettingsPage.attach(nil, nil)
+  remove_folder(dir)
+  puts "settings search ok"
+  0
+end
+
+exit main

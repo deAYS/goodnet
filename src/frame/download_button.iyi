@@ -1,0 +1,322 @@
+# The downloads button, before the menu button in the toolbar: an arrow, with a ring round it
+# that shows the combined progress of what is downloading in goodnet green, or a quarter arc
+# that turns when no size is known (it stops when the downloads end; a timer turns it, as it does a tab's
+# loading mark, so that the frame is not painted with every frame of a fast display). A dot in the corner means something happened that was not looked at. A finished
+# download nudges the arrow 3 px down once while the ring fades, in 200 ms at Full; at Reduced
+# the ring only fades, at Off it is gone at once. Progress repaints at most 4 times a second,
+# and only this button's rectangle changes.
+
+module src/frame/download_button
+
+import github.com/tuntii/kilim/kilim/geom::{Rect, Size}
+import github.com/tuntii/kilim/kilim/canvas::{Canvas, Color}
+import github.com/tuntii/kilim/kilim/widget::{Widget, Context}
+import github.com/tuntii/kilim/kilim/button::{Button}
+import github.com/tuntii/kilim/kilim/event::*
+import github.com/tuntii/kilim/kilim/theme::{Theme}
+import github.com/tuntii/kilim/kilim/win_window::{WinWindow}
+import github.com/tuntii/kilim/kilim/animation::{Tween, Motion, Ease}
+import github.com/tuntii/kilim/kilim/clock::{Clock}
+import src/frame/hover::{HoverFade}
+import src/frame/icons::{Pen, GRID, DownloadGlyph}
+import src/frame/load_mark::{STEP_MS}
+import src/frame/ui_size::{UiSize}
+
+# The most often progress repaints the button, in milliseconds.
+pub REDRAW_MS = 250
+# The finish: the arrow's nudge and the ring's fade take this long.
+pub NUDGE_MS = 200_f32
+# How far the arrow nudges down.
+pub NUDGE_PX = 3_f32
+# One turn of the arc for an unknown size.
+pub SPIN_MS = 1600.0_f64
+ICON = 16_f32
+BOX_RADIUS = 9_f32
+RING_R = 13_f32
+RING_W = 2.2_f32
+# The arc of an unknown size, in degrees.
+ARC_SWEEP = 90_f32
+DOT_R = 4_f32
+DOT_EDGE = 2_f32
+# The dot's centre from the button's top and right edges.
+DOT_INSET = 9_f32
+# The peak of the nudge, as a part of its time.
+PEAK = 0.4_f32
+
+def nudge_shape(p : Float32) : Float32
+  return Ease::Out.at(p / PEAK) if p < PEAK
+  1_f32 - Ease::Out.at((p - PEAK) / (1_f32 - PEAK))
+end
+
+pub class DownloadButton < Button
+  property theme : -> Theme = -> { Theme.current }
+  property window : WinWindow? = nil
+  # Goodnet green, the colour of the frame (round the dot) and of the ring's track.
+  property brand : Color
+  property frame : Color
+  property track : Color
+  getter hover : HoverFade = HoverFade.new
+  getter shown : Bool = false
+  getter dot : Bool = false
+  # The fraction of the ring drawn (0 to 1), whether a ring is there at all (running, or
+  # fading away), and whether it is the turning arc.
+  getter progress : Float32 = 0_f32
+  getter ring : Bool = false
+  getter unknown : Bool = false
+  getter ring_alpha : Float32 = 1_f32
+  # How far the arrow is below its place and how far the arc has turned (degrees).
+  getter arrow_dy : Float32 = 0_f32
+  getter angle : Float32 = 0_f32
+  # How many times progress asked for a repaint; tests read it.
+  getter repaints : Int32 = 0
+  getter running : Int32 = 0
+  getter tween : Tween?
+  # How often the arc was turned; tests read it.
+  getter turns : Int32 = 0
+  @spin_timer : Int32 = -1
+  @spun_at : Float64 = 0.0
+
+  def initialize(@brand : Color, @frame : Color, @track : Color, on_click : (-> Nil)? = nil)
+    super("Downloads", on_click)
+    @tween = nil
+    @painted_at = -1000000000000.0
+    @want = 0_f32
+    @flush_timer = -1
+  end
+
+  pub def shown? : Bool
+    @shown
+  end
+
+  pub def shown=(on : Bool) : Nil
+    return if on == @shown
+    @shown = on
+    self.pressed = false unless on
+    invalidate
+  end
+
+  pub def dot=(on : Bool) : Nil
+    return if on == @dot
+    @dot = on
+    invalidate
+  end
+
+  pub def moving? : Bool
+    t = @tween
+    (!t.nil? && t.live?) || spinning?
+  end
+
+  pub def spinning? : Bool
+    @spin_timer >= 0
+  end
+
+  # What is downloading now: running files, their combined fraction (0 to 1) and whether no
+  # size is known for any of them. Zero running after some did is the finish; with held the last
+  # one only waits (it was paused, or its connection was lost).
+  pub def track(running : Int32, fraction : Float32, unknown : Bool, held : Bool = false) : Nil
+    if running > 0
+      was = @running > 0
+      @running = running
+      begin_ring unless was
+      @unknown = unknown
+      @want = fraction < 0_f32 ? 0_f32 : (fraction > 1_f32 ? 1_f32 : fraction)
+      if unknown
+        spin
+      else
+        stop_spin
+      end
+      paint_progress(!was)
+    elsif @running > 0
+      @running = 0
+      finish(held)
+    end
+  end
+
+  def begin_ring : Nil
+    if t = @tween
+      t.cancel
+      @tween = nil
+    end
+    @ring = true
+    @ring_alpha = 1_f32
+    @arrow_dy = 0_f32
+    @progress = 0_f32
+    @painted_at = -1000000000000.0
+  end
+
+  # Repaints with the wanted fraction, at once for the first and at most every REDRAW_MS after;
+  # a change held back is painted when the time is up.
+  def paint_progress(now_anyway : Bool) : Nil
+    return if !@unknown && @want == @progress && !now_anyway
+    t = Clock.now_ms
+    if now_anyway || t - @painted_at >= REDRAW_MS
+      flush
+      return
+    end
+    return if @flush_timer >= 0
+    w = @window
+    if w
+      wait = (REDRAW_MS - (t - @painted_at)).ceil.to_i
+      @flush_timer = w.after(wait < 1 ? 1 : wait) do
+        @flush_timer = -1
+        flush
+        nil
+      end
+    end
+  end
+
+  def flush : Nil
+    @painted_at = Clock.now_ms
+    @progress = @want
+    @repaints += 1
+    invalidate
+  end
+
+  def spin : Nil
+    return if spinning?
+    w = @window
+    return if w.nil? || !w.animatable? || !Motion.level.full?
+    @spun_at = Clock.now_ms
+    @spin_timer = w.every(STEP_MS) { turn; nil }
+  end
+
+  def turn : Nil
+    w = @window
+    return stop_spin if w.nil? || !w.animatable? || !Motion.level.full?
+    @turns += 1
+    @angle = ((Clock.now_ms - @spun_at) % SPIN_MS / SPIN_MS * 360.0).to_f32
+    invalidate
+  end
+
+  def stop_spin : Nil
+    if @spin_timer >= 0
+      if w = @window
+        w.cancel_timer(@spin_timer)
+      end
+      @spin_timer = -1
+    end
+    @angle = 0_f32
+  end
+
+  # The downloads ended: the arrow nudges down and back while the ring fades away. With held only
+  # the ring goes.
+  def finish(held : Bool) : Nil
+    stop_spin
+    if @flush_timer >= 0
+      if tw = @window
+        tw.cancel_timer(@flush_timer)
+      end
+      @flush_timer = -1
+    end
+    w = @window
+    unless w && @ring
+      end_ring
+      return
+    end
+    full = Motion.level.full? && !held
+    @tween = Tween.run(w, 0_f32, 1_f32, NUDGE_MS, Ease::Linear, false) do |v|
+      @ring_alpha = 1_f32 - v
+      @arrow_dy = full ? NUDGE_PX * nudge_shape(v) : 0_f32
+      invalidate
+      nil
+    end
+    if t = @tween
+      t.on_done do
+        end_ring
+        nil
+      end
+    end
+  end
+
+  def end_ring : Nil
+    @ring = false
+    @unknown = false
+    @ring_alpha = 1_f32
+    @arrow_dy = 0_f32
+    @progress = 0_f32
+    @want = 0_f32
+    @tween = nil
+    invalidate
+  end
+
+  pub def hovered=(on : Bool) : Nil
+    super
+    @hover.to(on, @window) if @shown
+  end
+
+  # A button the width does not hold has no size, and Tab passes it by.
+  pub def focusable? : Bool
+    @shown && bounds.w > 0
+  end
+
+  pub def focus_on_click? : Bool
+    false
+  end
+
+  pub def preferred(c : Canvas) : Size
+    @shown ? Size.new(UiSize.button_h(), UiSize.button_h()) : Size.new(0_f32, 0_f32)
+  end
+
+  pub def hit(x : Float32, y : Float32) : Widget?
+    @shown ? super : nil
+  end
+
+  pub def handle(e : Event, ui : Context) : Bool
+    return false unless @shown
+    super
+  end
+
+  # Whether it has something to show: files on their way, or finished ones not looked at yet.
+  pub def telling? : Bool
+    @ring || @dot
+  end
+
+  pub def draw(c : Canvas) : Nil
+    return unless @shown
+    t = @theme.call
+    b = bounds
+    return if b.w <= 0 || b.h <= 0
+    if pressed
+      c.fill_round_rect(b, BOX_RADIUS, t.button_pressed)
+    elsif @hover.level > 0
+      c.fill_round_rect(b, BOX_RADIUS, Theme.faded(t.button_hover, @hover.level))
+    end
+    c.stroke_round_rect(b, BOX_RADIUS, t.focus_ring) if focused
+    d = density
+    cx = b.x + b.w / 2
+    cy = b.y + b.h / 2
+    if @ring && @ring_alpha > 0_f32
+      ox = cx - GRID / 2
+      oy = cy - GRID / 2
+      track = Theme.faded(@track, @ring_alpha)
+      Pen.new(ox, oy, 1_f32).draw_ring(c, RING_R, 360_f32, RING_W, track)
+      green = Theme.faded(@brand, @ring_alpha)
+      if @unknown
+        Pen.new(ox, oy, 1_f32, @angle).draw_ring(c, RING_R, ARC_SWEEP, RING_W, green)
+      else
+        Pen.new(ox, oy, 1_f32).draw_ring(c, RING_R, 360_f32 * @progress, RING_W, green)
+      end
+    end
+    x = ((cx - ICON / 2) * d).round / d
+    y = ((cy - ICON / 2 + @arrow_dy) * d).round / d
+    Pen.new(x, y, ICON / GRID).draw_download(c, DownloadGlyph::Arrow, t.fg)
+    if @dot
+      dx = b.x + b.w - DOT_INSET
+      dy = b.y + DOT_INSET
+      pen = Pen.new(dx - GRID / 2, dy - GRID / 2, 1_f32)
+      pen.draw_disc(c, GRID / 2, GRID / 2, DOT_R + DOT_EDGE, @frame)
+      pen.draw_disc(c, GRID / 2, GRID / 2, DOT_R, @brand)
+    end
+  end
+
+  def density : Float32
+    if w = @window
+      return w.density
+    end
+    1_f32
+  end
+
+  @painted_at : Float64
+  @want : Float32
+  @flush_timer : Int32
+end

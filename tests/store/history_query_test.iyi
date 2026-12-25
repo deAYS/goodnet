@@ -1,0 +1,200 @@
+# Queries of the history log: a burst of 300 queries answers once, for the last, and stops the
+# ones that run; the order of groups (host prefix, word start, anywhere); typed schemes and
+# www.; case folding; long words and words of digits; the frecency kept as visits come and
+# after a reopen equals a plain sum over 1,000 random visit sequences; a visit past 90 days
+# counts 0 after a reopen; the recent list; the frecency of addresses asked about; the visits of
+# a host. Prints `history query ok` and exits 0, or the reason and 1.
+
+module tests/store/history_query_test
+
+import std/math::{Math}
+import std/time::{Time}
+import src/store/history_store::{HistoryStore, HistoryRow, QueryMode, Transition}
+import tests/support/store_seams::{test_clock, test_group}
+import tests/support/session_rig::{temp_folder, remove_folder}
+import tests/support/store_rig::{NOW, DAY, expect, wait, settle, open_in, ask, urls_of, seeded, copy_log, Answer}
+
+def open_at(dir : String) : HistoryStore
+  test_clock(NOW)
+  store = HistoryStore.new(dir)
+  store.clock = -> { NOW }
+  open_in(store)
+  store
+end
+
+def check_burst : Nil
+  source = seeded("query-burst", 60000, 90000)
+  store = open_at(source)
+  expect(store.stats.urls == 60000, "the store has #{store.stats.urls} addresses")
+  calls = [] of Int32
+  ids = [] of Int32
+  rows = [] of Array(HistoryRow)
+  # Texts with few strong rows scan every address, long enough to be stopped by the next.
+  texts = ["k", "zqx", "kat", "xqz", "ro", "zzq", "to", "qqx", "mi", "xxq"]
+  stopped = store.stats.stopped_queries
+  300.times do |i|
+    t0 = Time.monotonic
+    id = store.query(texts[i % texts.size], QueryMode::Suggest, [] of String) { |rid, r, _e| calls << rid; rows << r; nil }
+    ids << id
+    while (Time.monotonic - t0).total_milliseconds < 0.3
+    end
+  end
+  expect(wait { !calls.empty? }, "a burst of 300 queries got no answer")
+  settle(400)
+  expect(calls == [ids.last] && store.latest == ids.last, "the burst answered #{calls.size} times, #{calls}")
+  ran = store.stats.stopped_queries - stopped
+  expect(ran > 0, "no running query was stopped by a newer one")
+  direct = ask(store, texts[299 % texts.size])
+  expect(rows[0].map { |r| r.id } == direct.rows.map { |r| r.id }, "the burst's answer differs from a direct query")
+  puts "300 queries 0.3 ms apart: one answer, for the last; #{ran} stopped while they ran"
+  store.close
+  remove_folder(source)
+end
+
+def check_order : Nil
+  dir = temp_folder("query-order")
+  store = open_at(dir)
+  store.visit("https://github.com/", "GitHub", NOW - 3000_i64, Transition::Link)
+  store.visit("https://docs.test/howto", "Using git well", NOW - 2000_i64, Transition::Link)
+  store.visit("https://example.com/digital", "Digital", NOW - 1000_i64, Transition::Link)
+  store.visit("https://uber.test/", "ÜBER uns", NOW - 900_i64, Transition::Link)
+  store.visit("https://ss.test/", "Straße", NOW - 800_i64, Transition::Link)
+  expect(wait { store.stats.urls == 5 }, "the visits were not written")
+  g = ask(store, "git")
+  expect(urls_of(g) == ["https://github.com/", "https://docs.test/howto", "https://example.com/digital"], "git: #{urls_of(g)}")
+  expect(g.rows.map { |r| r.match_group } == [2, 3, 4], "git: groups #{g.rows.map { |r| r.match_group }}")
+  gi = ask(store, "gi")
+  expect(!urls_of(gi).includes?("https://example.com/digital") && urls_of(gi).first(2) == ["https://github.com/", "https://docs.test/howto"], "gi: #{urls_of(gi)}")
+  expect(urls_of(ask(store, "www.git")).includes?("https://github.com/"), "www.git did not match the host")
+  expect(urls_of(ask(store, "https://git")).first == "https://github.com/", "https://git did not match the host")
+  expect(!urls_of(ask(store, "http://git")).includes?("https://github.com/"), "http://git matched an https address")
+  expect(urls_of(ask(store, "über")) == ["https://uber.test/"], "über: #{urls_of(ask(store, "über"))}")
+  expect(urls_of(ask(store, "strasse")).empty?, "strasse found Straße")
+  expect(urls_of(ask(store, "straße")) == ["https://ss.test/"], "straße: #{urls_of(ask(store, "straße"))}")
+  expect(urls_of(ask(store, "GITHUB")) == ["https://github.com/"], "a capital text did not match")
+  expect(ask(store, "").rows.empty?, "an empty text found rows")
+  expect(test_group("git", "https://github.com/", "x") == 2 && test_group("www.git", "https://github.com/", "x") == 2, "the group of a host prefix")
+  expect(test_group("git", "https://docs.test/howto", "Using git well") == 3 && test_group("git", "https://example.com/digital", "Digital") == 4, "the groups of a word and a piece")
+  expect(test_group("gi", "https://example.com/digital", "Digital") == 0 && test_group("http://git", "https://github.com/", "x") == 0, "the group of a miss")
+  puts "groups: host prefix, word start, anywhere from 3 characters; schemes, www. and case"
+
+  # Words longer than 64 characters, and words of digits.
+  long_title = "Longwordq" + "q" * 70
+  long_path = "https://tok.test/zzlong" + "y" * 70
+  store.visit("https://lt.test/", long_title, NOW - 700_i64, Transition::Link)
+  store.visit(long_path, "Token", NOW - 600_i64, Transition::Link)
+  store.visit("https://news.test/2024/report", "Report", NOW - 500_i64, Transition::Link)
+  store.visit("https://top.test/", "Top 10 list", NOW - 400_i64, Transition::Link)
+  expect(wait { store.stats.urls == 9 }, "the long and digit visits were not written")
+  lw = ask(store, "longwordqqq")
+  expect(urls_of(lw) == ["https://lt.test/"] && lw.rows[0].match_group == 3, "a long title word: #{urls_of(lw)} #{lw.rows.map { |r| r.match_group }}")
+  lp = ask(store, "zzlongyy")
+  expect(urls_of(lp) == [long_path] && lp.rows[0].match_group == 3, "a long address word: #{lp.rows.map { |r| r.match_group }}")
+  d = ask(store, "2024")
+  expect(urls_of(d) == ["https://news.test/2024/report"] && d.rows[0].match_group == 3, "a word of digits: #{urls_of(d)} #{d.rows.map { |r| r.match_group }}")
+  d2 = ask(store, "20")
+  expect(urls_of(d2) == ["https://news.test/2024/report"] && d2.rows[0].match_group == 3, "the start of a word of digits: #{urls_of(d2)}")
+  t10 = ask(store, "10")
+  expect(urls_of(t10) == ["https://top.test/"] && t10.rows[0].match_group == 3, "a title word of digits: #{urls_of(t10)}")
+  puts "a word over 64 characters and a word of digits start group 3"
+  store.close
+  remove_folder(dir)
+end
+
+HALF_LIFE = 30.0 * 86400.0
+
+# The frecency of visits (seconds old, typed) asked at NOW: each counts 1, or 2 if typed, halved
+# for every 30 days of age; only those under `days` days old when days > 0.
+def plain_frecency(visits : Array(Tuple(Int64, Bool)), days : Int64) : Float64
+  sum = 0.0
+  visits.each do |v|
+    age, typed = v
+    next if days > 0 && age > days * 86400_i64
+    sum += (typed ? 2.0 : 1.0) * Math.exp2(-age.to_f / HALF_LIFE)
+  end
+  sum
+end
+
+def frecencies(store : HistoryStore, urls : Array(String)) : Array(Float64)
+  values = [] of Float64
+  urls.each_slice(64) do |part|
+    extras = ask(store, "zzz", QueryMode::Suggest, part).extras
+    expect(extras.size == part.size, "#{extras.size} frecency answers for #{part.size}")
+    extras.each { |f| values << f.value }
+  end
+  values
+end
+
+def check_frecency : Nil
+  dir = temp_folder("query-frecency")
+  store = open_at(dir)
+  urls = (0...1000).map { |i| "https://f.test/p#{i}" }
+  seqs = urls.map { |_u| [] of Tuple(Int64, Bool) }
+  state = 4242_u32
+  total = 0
+  urls.each_with_index do |url, a|
+    state = state &* 1664525_u32 &+ 1013904223_u32
+    n = 1 + ((state >> 8) % 5_u32).to_i32
+    n.times do
+      state = state &* 1664525_u32 &+ 1013904223_u32
+      # Up to 120 days old, in whole seconds, never exactly at the 90-day line.
+      age = ((state >> 4) % (120_u32 * 86400_u32)).to_i64
+      age += 1 if age == 90_i64 * 86400_i64
+      state = state &* 1664525_u32 &+ 1013904223_u32
+      typed = (state >> 16) % 3_u32 == 0_u32
+      seqs[a] << {age, typed}
+      store.visit(url, "F #{a}", NOW - age * 1000_i64, typed ? Transition::Typed : Transition::Link)
+      total += 1
+    end
+  end
+  expect(wait { store.stats.visits == total }, "the visits were not written")
+  live = frecencies(store, urls)
+  worst = 0.0
+  live.each_with_index { |f, i| worst = [worst, (f - plain_frecency(seqs[i], 0_i64)).abs].max }
+  expect(worst < 1e-6, "the frecency kept as visits came differs from a plain sum by #{worst}")
+  store.close
+  again = open_at(dir)
+  after = frecencies(again, urls)
+  worst_after = 0.0
+  after.each_with_index { |f, i| worst_after = [worst_after, (f - plain_frecency(seqs[i], 90_i64)).abs].max }
+  expect(worst_after < 1e-6, "the frecency after a reopen differs from a plain sum of the last 90 days by #{worst_after}")
+  puts "frecency of 1000 random visit sequences equals a plain sum, kept as visits came (#{worst}) and after a reopen (#{worst_after})"
+  again.close
+  remove_folder(dir)
+end
+
+def check_old_and_recent_and_extras : Nil
+  dir = temp_folder("query-old")
+  store = open_at(dir)
+  store.visit("https://old.test/", "Old", NOW - 100_i64 * DAY, Transition::Link)
+  store.visit("https://new.test/", "New", NOW - 5000_i64, Transition::Link)
+  store.visit("https://host.test/a", "A", NOW - 3000_i64, Transition::Link)
+  store.visit("https://host.test/b", "B", NOW - 2000_i64, Transition::Link)
+  store.visit("https://host.test/b", "B", NOW - 1500_i64, Transition::Link)
+  store.visit("https://www.host.test/c", "C", NOW - 500_i64, Transition::Link)
+  expect(wait { store.stats.visits == 6 }, "the visits were not written")
+  live = ask(store, "old").rows[0]
+  expect(live.frecency > 0.05 && live.frecency < 0.2, "a visit 100 days old counts #{live.frecency} before a reopen")
+  hosts = ask(store, "host")
+  expect(hosts.rows.size == 3 && hosts.rows.all? { |r| r.host_visits == 4 }, "the host's visits are #{hosts.rows.map { |r| r.host_visits }}")
+  recent = ask(store, "", QueryMode::Recent)
+  expect(urls_of(recent) == ["https://www.host.test/c", "https://host.test/b", "https://host.test/a", "https://new.test/", "https://old.test/"], "recent: #{urls_of(recent)}")
+  filtered = ask(store, "host", QueryMode::Recent)
+  expect(urls_of(filtered) == ["https://www.host.test/c", "https://host.test/b", "https://host.test/a"], "recent with a text: #{urls_of(filtered)}")
+  ex = ask(store, "zzz", QueryMode::Suggest, ["https://new.test/", "https://unknown.test/"]).extras
+  expect(ex.size == 2 && ex[0].url == "https://new.test/" && (ex[0].value - 1.0).abs < 1e-3 && ex[1].value == 0.0 && ex[1].host_visits == 0, "the asked frecencies are #{ex.map { |f| {f.url, f.value} }}")
+  store.close
+  again = open_at(dir)
+  o = ask(again, "old").rows[0]
+  expect(o.frecency == 0.0 && o.visits == 1, "a visit 100 days old counts #{o.frecency} after a reopen, with #{o.visits} visit")
+  puts "a visit past 90 days counts 0 after a reopen; recent is newest first; asked addresses answer; a host sums its addresses"
+  again.close
+  remove_folder(dir)
+end
+
+check_burst
+check_order
+check_frecency
+check_old_and_recent_and_extras
+test_clock(0_i64)
+puts "history query ok"

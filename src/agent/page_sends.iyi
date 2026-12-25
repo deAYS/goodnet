@@ -1,0 +1,236 @@
+# What a page sends in the seconds after an agent did something in it. The button of a sign-in form is not the only way to send
+# it: a script does it for any press, for a choice in a list, for a dialog that is answered. So while the agent acts goodnet
+# looks at the page's requests before they leave the PC (Fetch of DevTools). One that has a password of the tab's fields in it
+# waits until the user has said yes or no; every other goes on at once. This is so only in a tab whose fields hold or have held
+# a password, or as a page that came from a sent form is loaded again, and it ends with a press of the user's own.
+#
+# It does not see a password the page has changed first (its own encryption), nor what a service worker or a socket sends; the
+# forms themselves are looked at before the press (SEND_FN in src/agent/actions).
+module src/agent/page_sends
+
+import std/base64::{Base64}
+import std/json::{JSON, Any}
+import src/agent/access::{json_string}
+import src/agent/devtools::{DevTools, DevResult}
+import src/app/native::{tick_ms}
+import src/tabs/tab::{Tab}
+import src/web/web_view::{WebView}
+
+# How long after an action of the agent the page's requests are looked at (milliseconds).
+pub SENDS_HOLD_MS = 6000
+# How often is looked whether the user has answered, once that time is over.
+ASKED_AGAIN_MS = 500
+# The most of a request's body that is looked at, in bytes.
+BODY_MAX = 1_000_000
+# Pictures, styles, fonts and films are not held up.
+LOOKED_AT = "{\"patterns\":[" + ["Document", "XHR", "Fetch", "Ping", "Script", "Other"].map { |x| "{\"resourceType\":\"#{x}\"}" }.join(",") + "]}"
+# Digits alone from this many on are the number of a card, not a password.
+CARD_DIGITS = 12
+
+# What the user is asked about.
+pub enum SendKind
+  Payment
+  Password
+end
+
+pub class PageSends
+  # The sessions whose requests come here first ("" is the page itself), and until when (tick_ms).
+  @sessions : Array(String) = [] of String
+  @until : Int64 = 0_i64
+  # The requests that wait for the user: session and the engine's id.
+  @waiting : Array(Tuple(String, String)) = [] of Tuple(String, String)
+  # What the user said about the action that is going on; nil when there was no question.
+  @answer : Bool? = nil
+  @kind : SendKind = SendKind::Password
+  @asking : Bool = false
+  # The page that comes was reached by sending a form, which the engine sends again: its fields may be unknown here.
+  @form : Bool = false
+  @ask : Proc(SendKind, Proc(Bool, Nil), Nil) = ->(_k : SendKind, done : Proc(Bool, Nil)) { done.call(false); nil }
+
+  # Reads the page's fields again and then runs what it is given.
+  property look : Proc(Proc(Nil), Nil) = ->(done : Proc(Nil)) { done.call; nil }
+
+  def initialize(@dev : DevTools, @view : WebView, @tab : Tab)
+    @dev.subscribe("Fetch.requestPaused") { |session, json| paused(session, json); nil }
+  end
+
+  # The agent is about to do something in the page. asked: the user has just said yes to what it sends. form: it goes to a page
+  # that was reached by sending a form. ask puts the question to the user. The block runs once the page's requests come here
+  # first, with whether that worked.
+  pub def hold(asked : Bool, form : Bool, later : Proc(Int32, Proc(Nil), Bool), ask : Proc(SendKind, Proc(Bool, Nil), Nil), &done : Bool -> Nil) : Nil
+    @answer = asked ? true : nil unless @asking
+    @form = form
+    @ask = ask
+    s = @tab.secrets
+    if s.nil? || !(form || s.any?)
+      done.call(true)
+      return
+    end
+    @until = tick_ms + SENDS_HOLD_MS
+    wanted = [""] + @dev.frame_sessions.select { |f| f.type == "iframe" }.map { |f| f.id }
+    fresh = wanted.reject { |x| @sessions.includes?(x) }
+    first = @sessions.empty?
+    if fresh.empty?
+      done.call(true)
+      return
+    end
+    left = [fresh.size]
+    main = [true]
+    fresh.each do |x|
+      @sessions << x
+      @dev.call("Fetch.enable", LOOKED_AT, x) do |r|
+        unless r.ok?
+          @sessions.delete(x)
+          # A frame may be gone by now; the page itself has to answer.
+          main[0] = false if x.empty?
+        end
+        left[0] -= 1
+        if left[0] == 0
+          end_later(SENDS_HOLD_MS, later) if first
+          done.call(main[0])
+        end
+        nil
+      end
+    end
+  end
+
+  pub def holding? : Bool
+    !@sessions.empty?
+  end
+
+  # A request waits for the user's answer.
+  pub def asking? : Bool
+    @asking
+  end
+
+  # What the user said no to; nil when they did not.
+  pub def refused : SendKind?
+    @answer == false ? @kind : nil
+  end
+
+  # The user pressed something in the page: what it sends from here is theirs.
+  pub def own_press : Nil
+    @until = 0_i64
+    let_go unless @asking
+  end
+
+  # DevTools was released, and the engine holds nothing back any more.
+  pub def forget : Nil
+    @sessions.clear
+  end
+
+  def end_later(ms : Int32, later : Proc(Int32, Proc(Nil), Bool)) : Nil
+    later.call(ms, -> {
+      left = @until - tick_ms
+      if @sessions.empty?
+      elsif @asking
+        end_later(ASKED_AGAIN_MS, later)
+      elsif left > 0_i64
+        end_later(left.to_i32, later)
+      else
+        let_go
+      end
+      nil
+    })
+    nil
+  end
+
+  # Asked of the view itself, as every answer here: the agent may be gone by now, and the page must not wait for ever.
+  def let_go : Nil
+    @sessions.each { |x| tell(x, "Fetch.disable", "{}") }
+    @sessions.clear
+  end
+
+  def tell(session : String, method : String, params : String) : Nil
+    @view.dev_call(method, params, session) { |_hr, _json| nil }
+    nil
+  end
+
+  def paused(session : String, json : String) : Nil
+    doc = JSON.parse?(json)
+    h = doc ? doc.as_h? : nil
+    return unless h
+    id = text_of(h, "requestId")
+    return if id.empty?
+    said = sent_by(h["request"]?)
+    if !@sessions.includes?(session)
+      # On its way here as the time ended, or as the user pressed something.
+      go_on(session, id)
+    elsif kind = kind_of(said)
+      stop(session, id, kind)
+    elsif @answer.nil? && (s = @tab.secrets) && s.unseen?
+      # The engine filled in a password the page could not read until just now.
+      @look.call(-> {
+        again = kind_of(said)
+        again ? stop(session, id, again) : go_on(session, id)
+        nil
+      })
+    else
+      go_on(session, id)
+    end
+  end
+
+  def kind_of(said : String) : SendKind?
+    s = @tab.secrets
+    word = s ? s.sent(said) || (@form ? s.sent_as_password(said) : nil) : nil
+    return nil if word.nil?
+    digits = 0
+    word.each_char do |c|
+      return SendKind::Password unless (c >= '0' && c <= '9') || c == ' ' || c == '-'
+      digits += 1 unless c == ' ' || c == '-'
+    end
+    digits >= CARD_DIGITS ? SendKind::Payment : SendKind::Password
+  end
+
+  # A request with a password in it: as the user said about this action, or once they have.
+  def stop(session : String, id : String, kind : SendKind) : Nil
+    answer = @answer
+    unless answer.nil?
+      answer ? go_on(session, id) : drop(session, id)
+      return
+    end
+    @waiting << {session, id}
+    return if @asking
+    @asking = true
+    @kind = kind
+    @ask.call(kind, ->(ok : Bool) {
+      @asking = false
+      @answer = ok
+      list = @waiting
+      @waiting = [] of Tuple(String, String)
+      list.each { |x| ok ? go_on(x[0], x[1]) : drop(x[0], x[1]) }
+      nil
+    })
+  end
+
+  def go_on(session : String, id : String) : Nil
+    tell(session, "Fetch.continueRequest", "{\"requestId\":#{json_string(id)}}")
+  end
+
+  # Aborted, as by the page's stop button: a page that was to go away for it stays.
+  def drop(session : String, id : String) : Nil
+    tell(session, "Fetch.failRequest", "{\"requestId\":#{json_string(id)},\"errorReason\":\"Aborted\"}")
+  end
+
+  # The address of a request and what it carries.
+  def sent_by(request : Any?) : String
+    h = request ? request.as_h? : nil
+    return "" unless h
+    body = text_of(h, "postData")
+    if body.empty? && (e = h["postDataEntries"]?) && (list = e.as_a?)
+      list.each do |x|
+        xh = x.as_h?
+        part = xh ? Base64.decode?(text_of(xh, "bytes")) : ""
+        body += part if part.is_a?(String) && body.bytesize < BODY_MAX
+      end
+    end
+    body = body[0, BODY_MAX] if body.bytesize > BODY_MAX
+    text_of(h, "url") + "\n" + body
+  end
+
+  def text_of(h : Hash(String, Any), key : String) : String
+    v = h[key]?
+    s = v ? v.as_s? : nil
+    s || ""
+  end
+end

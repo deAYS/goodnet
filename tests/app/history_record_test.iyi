@@ -1,0 +1,290 @@
+# What a real window records into the history log, with real pages served from a temporary
+# folder as https://gn.test/ (no network, no real input, nothing in front):
+# - the store is not open when the window opens and is open once its first page is ready;
+# - an address typed in the box is a visit with typed 1; a link click is a visit with none;
+# - a page that sends the browser on at once is not recorded, the page it sends to is; a missing
+#   page (404), a form's result and a page that crashed write nothing;
+# - Back moves add no visit; a page opened in a private window or by an agent adds none, a tab
+#   shared with an agent is the user's and does;
+# - an agent's page handed to the user is not recorded when its tab wakes, and the page the user
+#   opens next is; an address change inside a page has no title until the page's own comes;
+# - a key sets the store busy and two seconds later idle;
+# - Windows asking the session to end closes the store (everything written is in the file) and
+#   a refusal opens it again, and a page opened after the refusal is recorded (one that commits
+#   while the log is closed may be dropped); the end of the run closes it.
+# Prints `history_record ok` and exits 0, or the reason and 1.
+
+module tests/app/history_record_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/process::{Process}
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/app/native::{tick_ms}
+import src/agent/mcp::{Session, Grant}
+import src/store/history_store::{HistoryStore, QueryMode}
+import src/tabs/tab::{Tab, AgentTag}
+import tests/support/page_click::{PageClick}
+import tests/support/private_rig::{Rig}
+import tests/support/record_rig::{HOST, Folders, make_app, arrived, rows, written}
+import tests/support/store_rig::{open_in, ask}
+
+WM_KEYDOWN         = 0x0100_u32
+WM_QUERYENDSESSION = 0x0011_u32
+WM_ENDSESSION      = 0x0016_u32
+
+def expect(ok : Bool, what : String) : Nil
+  Rig.expect(ok, what)
+end
+
+def make_pages(f : Folders) : Nil
+  f.page("a.html", "<!doctype html><title>a</title><a href=\"b.html\" style=\"position:fixed;left:0;top:0;width:100%;height:100%;display:block\">b</a>")
+  f.page("b.html", "<!doctype html><title>b</title>")
+  f.page("c.html", "<!doctype html><title>c</title><script>location.replace('d.html')</script>")
+  f.page("d.html", "<!doctype html><title>d</title>")
+  f.page("form.html", "<!doctype html><title>form</title><form id=\"f\" method=\"post\" action=\"r.html\"><input name=\"x\" value=\"1\"></form>")
+  f.page("r.html", "<!doctype html><title>r</title>")
+  f.page("e.html", "<!doctype html><title>e</title>")
+  f.page("x.html", "<!doctype html><title>x</title>")
+  f.page("y.html", "<!doctype html><title>y</title>")
+  f.page("p.html", "<!doctype html><title>p</title>")
+  f.page("h.html", "<!doctype html><title>h</title>")
+  f.page("h2.html", "<!doctype html><title>h2</title>")
+  f.page("k.html", "<!doctype html><title>k</title>")
+  f.page("k2.html", "<!doctype html><title>k2</title>")
+  f.page("s.html", "<!doctype html><title>s</title><script>setTimeout(function(){history.pushState(0,'','s.html?v=2')},700)</script>")
+end
+
+def recorded(f : Folders) : Nil
+  app = make_app(f)
+  bw = app.open(HOST + "b.html")
+  t = bw.active_tab
+  expect(!app.store.started? && !app.store.open?, "the store was open before the window's page")
+  Rig.pump(bw, "the first page") { !t.page.nil? && !t.loading && t.last_nav_ok == true }
+  Rig.pump(bw, "the store to open") { app.store.open? }
+  expect(app.store.started?, "the store did not start once the first page was ready")
+  puts "the store opens after the first window's first page is ready"
+  written(bw, app, 1, "the start page")
+  expect(rows(bw, app)[HOST + "b.html"].typed == 0, "the start page counted as typed")
+
+  # Typed, then a link.
+  bw.submit("gn.test/a.html")
+  arrived(bw, t, HOST + "a.html", "page a")
+  written(bw, app, 2, "page a")
+  r = rows(bw, app)
+  expect(r[HOST + "a.html"].visits == 1 && r[HOST + "a.html"].typed == 1, "a typed address: #{r[HOST + "a.html"].visits} visits, #{r[HOST + "a.html"].typed} typed")
+  PageClick.click(bw, t, "left", "the link to b")
+  arrived(bw, t, HOST + "b.html", "page b")
+  written(bw, app, 3, "page b")
+  expect(rows(bw, app)[HOST + "b.html"].visits == 2 && rows(bw, app)[HOST + "b.html"].typed == 0, "a link did not add a plain visit to b")
+  puts "an address typed is a visit with typed 1, a link is a visit with none"
+
+  # Sent on by the page itself.
+  bw.submit("gn.test/c.html")
+  arrived(bw, t, HOST + "d.html", "page d")
+  Rig.settle(bw, 300)
+  written(bw, app, 4, "page d")
+  expect(!rows(bw, app).has_key?(HOST + "c.html") && rows(bw, app).has_key?(HOST + "d.html"), "a client redirect: #{rows(bw, app).keys}")
+  puts "a page that sends the browser on at once is not recorded, the page it sends to is"
+
+  # Missing page.
+  bw.submit("gn.test/missing.html")
+  Rig.settle(bw, 1200)
+  written(bw, app, 4, "the missing page")
+  expect(!rows(bw, app).has_key?(HOST + "missing.html"), "a 404 was recorded")
+  puts "a missing page (404) writes nothing"
+
+  # A form's result.
+  bw.submit("gn.test/form.html")
+  arrived(bw, t, HOST + "form.html", "the form page")
+  written(bw, app, 5, "the form page")
+  Rig.ask(bw, t, "document.getElementById('f').submit(); 1", "submit the form")
+  Rig.pump(bw, "the result", 15000) { t.committed == HOST + "r.html" && !t.loading && t.last_nav_ok == true }
+  Rig.settle(bw, 300)
+  written(bw, app, 5, "the form's result")
+  expect(!rows(bw, app).has_key?(HOST + "r.html"), "a form's result was recorded")
+  puts "a form's result writes nothing"
+
+  # A page that crashed, in a tab of its own.
+  crashed = bw.new_tab(HOST + "e.html", true)
+  arrived(bw, crashed, HOST + "e.html", "page e")
+  Rig.page_of(crashed).devtools("Page.crash", "{}")
+  Rig.pump(bw, "the crash", 10000) { crashed.crashed }
+  written(bw, app, 5, "after the crash")
+  expect(!rows(bw, app).has_key?(HOST + "e.html"), "a page that crashed was recorded")
+  bw.close_tab(crashed.id, ask: false)
+  puts "a page that crashed writes nothing"
+
+  # Back.
+  moving = bw.new_tab(HOST + "x.html", true)
+  arrived(bw, moving, HOST + "x.html", "page x")
+  bw.pages.open(moving, HOST + "y.html")
+  arrived(bw, moving, HOST + "y.html", "page y")
+  written(bw, app, 7, "pages x and y")
+  Rig.ask(bw, moving, "history.back(); 1", "back")
+  arrived(bw, moving, HOST + "x.html", "back to x")
+  Rig.settle(bw, 300)
+  written(bw, app, 7, "after Back")
+  expect(rows(bw, app)[HOST + "x.html"].visits == 1, "Back added a visit to x")
+  puts "Back adds no visit"
+
+  # Private window and agent tab, at addresses the user visited.
+  priv = app.open_private(HOST + "a.html")
+  expect(!priv.nil?, "no private window")
+  pw = priv.as(BrowserWindow)
+  Rig.pump(pw, "the private page", 30000) { pw.active_tab.title == "a" && !pw.active_tab.loading && pw.window.visible? }
+  pw.submit("gn.test/p.html")
+  arrived(pw, pw.active_tab, HOST + "p.html", "the private page p")
+  s = Session.new(7)
+  s.client_name = "Helper"
+  s.grant = Grant::Allowed
+  app.mcp.sessions[7] = s
+  agent = app.agent_session(s)
+  at = agent.open_tab(HOST + "x.html")
+  expect(!at.nil?, "no agent tab")
+  agent_tab = at.as(Tab)
+  Rig.pump(bw, "the agent's page", 60000) { agent_tab.title == "x" && !agent_tab.loading }
+  Rig.settle(bw, 400)
+  written(bw, app, 7, "after the private and the agent tab")
+  r = rows(bw, app)
+  expect(r[HOST + "a.html"].visits == 1 && r[HOST + "x.html"].visits == 1 && !r.has_key?(HOST + "p.html"), "a private or agent tab was recorded: #{r.keys}")
+  puts "a private window's tab and an agent's tab at the same addresses record nothing"
+
+  # A tab shared with the agent is the user's.
+  moving.shared_with = AgentTag.new(7, "Helper")
+  bw.pages.open(moving, HOST + "d.html")
+  arrived(bw, moving, HOST + "d.html", "page d again")
+  written(bw, app, 8, "the shared tab")
+  expect(rows(bw, app)[HOST + "d.html"].visits == 2, "a shared tab was not recorded")
+  puts "a tab shared with an agent records"
+
+  idle_clock(bw, app)
+  ending(bw, app, f)
+
+  # An agent's page handed to the user: the page it left the tab on is not the user's visit
+  # when the tab wakes; what the user opens next is.
+  before = app.store.stats.visits
+  hat = agent.open_tab(HOST + "h.html")
+  expect(!hat.nil?, "no second agent tab")
+  hand_tab = hat.as(Tab)
+  Rig.pump(bw, "the agent's second page", 60000) { hand_tab.title == "h" && !hand_tab.loading }
+  Rig.settle(bw, 300)
+  bw.end_agent_session(agent.id, true)
+  expect(!hand_tab.agent_tab?, "the tab was not handed over")
+  bw.activate(hand_tab.id)
+  arrived(bw, hand_tab, HOST + "h.html", "the handed page")
+  Rig.settle(bw, 2600)
+  written(bw, app, before, "the handed page")
+  expect(!rows(bw, app).has_key?(HOST + "h.html"), "the address the agent left was recorded")
+  bw.pages.open(hand_tab, HOST + "h2.html")
+  arrived(bw, hand_tab, HOST + "h2.html", "the user's page after the hand-over")
+  written(bw, app, before + 1, "the user's page after the hand-over")
+  expect(rows(bw, app).has_key?(HOST + "h2.html") && !rows(bw, app).has_key?(HOST + "h.html"), "after the hand-over: #{rows(bw, app).keys}")
+  puts "the page an agent left is not a visit when its tab wakes for the user; the user's next page is"
+
+  # An address that changes inside the page has no title until the page's own title event
+  # comes; it does not take the one before.
+  before = app.store.stats.visits
+  bw.pages.open(moving, HOST + "s.html")
+  arrived(bw, moving, HOST + "s.html", "page s")
+  Rig.pump(bw, "the address change", 10000) { moving.url == HOST + "s.html?v=2" }
+  Rig.settle(bw, 2600)
+  written(bw, app, before + 2, "page s and its address change")
+  r = rows(bw, app)
+  expect(r[HOST + "s.html"].title == "s", "page s has the title #{r[HOST + "s.html"].title.inspect}")
+  expect(r[HOST + "s.html?v=2"].title.empty?, "an address change inside the page took the title #{r[HOST + "s.html?v=2"].title.inspect}")
+  puts "an address change inside a page does not take the title before it"
+
+  pw.close_window
+  app.mcp.stop
+  Rig.settle(bw, 300)
+  bw.window.after(10000) { Rig.fail("the window did not close"); nil }
+  app.live.dup.each { |w| w.tabs.tabs.dup.each { |x| w.close_tab(x.id, ask: false) } }
+  app.run
+  expect(!app.store.started?, "the store was still open after the run")
+end
+
+def idle_clock(bw : BrowserWindow, app : GoodnetApp) : Nil
+  now = [1_000_i64]
+  app.idle_clock = -> { now[0] }
+  expect(app.idle, "the store starts busy")
+  app.message(bw, WM_KEYDOWN, 65_u64, 0_i64)
+  expect(!app.idle, "a key did not make the store busy")
+  now[0] += 1900_i64
+  app.idle_check
+  expect(!app.idle, "idle after 1.9 s")
+  app.message(bw, WM_KEYDOWN, 66_u64, 0_i64)
+  now[0] += 1900_i64
+  app.idle_check
+  expect(!app.idle, "idle 1.9 s after the second key")
+  now[0] += 200_i64
+  app.idle_check
+  expect(app.idle, "not idle 2 s after the last key")
+  puts "a key makes the store busy, 2 s after the last it is idle"
+end
+
+# The end of a session closes the store with everything written in the file; a refusal opens it
+# again.
+def ending(bw : BrowserWindow, app : GoodnetApp, f : Folders) : Nil
+  expect(app.message(bw, WM_QUERYENDSESSION, 0_u64, 0_i64) == 1_i64, "the query was not answered with yes")
+  expect(!app.store.started?, "the store was open after the query to end the session")
+  reader = HistoryStore.new(f.store)
+  open_in(reader)
+  got = ask(reader, "", QueryMode::Recent).rows.map { |r| r.url }
+  expect(got.includes?(HOST + "a.html") && got.includes?(HOST + "d.html") && got.size == 6, "the file holds #{got}")
+  reader.close
+  # A page that commits while the log is closed: HistoryStore#visit does nothing then, so a
+  # visit written in that window is dropped (one still held when the log opens again is
+  # written). Nothing here depends on which.
+  t = bw.active_tab
+  bw.pages.open(t, HOST + "k.html")
+  arrived(bw, t, HOST + "k.html", "a page while the session is ending")
+  app.message(bw, WM_ENDSESSION, 0_u64, 0_i64)
+  expect(app.store.started?, "the store did not open again after the end was refused")
+  # After the refusal the log takes visits again.
+  Rig.settle(bw, 2600)
+  seen = app.store.stats.visits
+  bw.pages.open(t, HOST + "k2.html")
+  arrived(bw, t, HOST + "k2.html", "a page after the refusal")
+  app.recorder.flush
+  Rig.pump(bw, "the visit after the refusal", 10000) { app.store.stats.visits >= seen + 1 }
+  expect(rows(bw, app).has_key?(HOST + "k2.html"), "a visit after the refusal was not recorded")
+  puts "the end of a session closes the store, a refusal opens it again"
+end
+
+def main : Int32
+  Rig.name = "history_record"
+  f = Folders.new("record")
+  make_pages(f)
+  recorded(f)
+  quitting(f)
+  Rig.remove(f.root)
+  puts "history_record ok"
+  0
+end
+
+# Quit closes the store, and what was written is in the file.
+def quitting(f : Folders) : Nil
+  app = make_app(f, "2")
+  bw = app.open(HOST + "x.html")
+  t = bw.active_tab
+  Rig.pump(bw, "the page") { !t.page.nil? && !t.loading && t.last_nav_ok == true && app.store.open? }
+  bw.pages.open(t, HOST + "p.html")
+  arrived(bw, t, HOST + "p.html", "page p")
+  app.recorder.flush
+  Rig.pump(bw, "the visit", 10000) { app.store.stats.visits >= 1 }
+  app.quit
+  expect(!app.store.started?, "Quit left the store open")
+  reader = HistoryStore.new(f.store)
+  open_in(reader)
+  got = ask(reader, "", QueryMode::Recent).rows.map { |r| r.url }
+  expect(got.includes?(HOST + "p.html"), "after Quit the file holds #{got}")
+  reader.close
+  bw.window.after(10000) { Rig.fail("the window did not close"); nil }
+  app.run
+  puts "Quit closes the store and what was written is in the file"
+end
+
+exit main

@@ -1,0 +1,125 @@
+# Checks one installed extension for a newer version, and downloads and verifies the package the Store offers,
+# on a thread of its own. The check and the download are the shim's; the package is verified there, and its
+# SHA-256 is compared with the answer's. Nothing is written to the extensions folder here: the staging file is
+# removed once it is read. The host applies the result on the message loop.
+
+@[Unsafe("starts a thread of the runtime and hands it the job by its address; the thread calls the shim's check and download")]
+module src/extensions/update_job
+
+import std/atomic
+import std/box::{Box}
+import std/digest::{SHA256}
+import src/extensions/download_policy::{FetchOutcome, fetch_line}
+import src/extensions/files::{ExtFiles}
+import src/extensions/manifest::{version_order}
+import src/extensions/store::{hex_of, OLDER}
+import src/extensions/update_check::{UpdateAnswer, read_answer}
+import src/web/extension_shim::{crx_check, crx_fetch_blob, verify_package, CrxPackage, CrxRefusal, refusal_text}
+
+pub UNANSWERED_LINE = "The Web Store gave no usable answer."
+pub MISMATCH_LINE = "The package did not match the Web Store's answer."
+
+# What a check came to: no newer version, a verified package of one, or a failure with its line.
+pub enum UpdateResult
+  NoUpdate
+  Package
+  Failed
+end
+
+pub class UpdateJob
+  getter id : String
+  getter installed : String
+  getter result : UpdateResult = UpdateResult::Failed
+  getter package : CrxPackage? = nil
+  getter failure : String = ""
+  # The version the Store offered, when it offered one.
+  getter version : String = ""
+  @runtime : String
+  @file : String
+  @phase : Atomic(Int32) = Atomic(Int32).new(0)
+  # The cancel flag the shim reads between chunks. An update is not cancelled, so it stays 0.
+  @flag : Array(Int32) = [0]
+  @thread : IyiThread? = nil
+  # What the thread takes the job from. The thread has only its address, which the garbage collector
+  # does not see, so it is held here.
+  @box : Void*? = nil
+
+  # file is a path under the staging folder that does not exist yet.
+  def initialize(@id : String, @installed : String, @runtime : String, @file : String)
+  end
+
+  # The work is over, whatever came of it.
+  pub def done? : Bool
+    @phase.get_acquire == 1
+  end
+
+  # Starts the thread. The job must stay referenced until it is over.
+  pub def start : Nil
+    box = Box(UpdateJob).box(self)
+    @box = box
+    addr = box.address
+    @thread = IyiThread.start(-> { UpdateJob.run_at(addr); nil })
+    nil
+  end
+
+  # Lets the thread's end be seen; call once it is done.
+  pub def join : Nil
+    if t = @thread
+      t.join
+      @thread = nil
+    end
+    nil
+  end
+
+  def self.run_at(addr : UInt64) : Nil
+    Box(UpdateJob).unbox(Pointer(Void).new(addr)).run
+  end
+
+  def run : Nil
+    reply = crx_check(@id, @installed, @runtime)
+    if reply.outcome != FetchOutcome::Ok
+      @failure = fetch_line(reply.outcome)
+    else
+      answer = read_answer(reply.body, @id)
+      if answer.status == "noupdate"
+        @result = UpdateResult::NoUpdate
+      elsif answer.status == "ok"
+        order = version_order(answer.version, @installed)
+        if order < 0
+          @failure = OLDER
+        elsif order == 0
+          @result = UpdateResult::NoUpdate
+        else
+          fetch(answer)
+        end
+      else
+        @failure = UNANSWERED_LINE
+      end
+    end
+    @phase.set_release(1)
+    nil
+  end
+
+  def fetch(answer : UpdateAnswer) : Nil
+    @version = answer.version
+    outcome = crx_fetch_blob(answer.codebase, @runtime, @file, @flag)
+    if outcome != FetchOutcome::Ok
+      @failure = fetch_line(outcome)
+      return nil
+    end
+    verdict = verify_package(@file, @id)
+    ExtFiles.remove_file(@file)
+    if verdict.is_a?(CrxRefusal)
+      @failure = refusal_text(verdict.as(CrxRefusal))
+      return nil
+    end
+    pkg = verdict.as(CrxPackage)
+    if hex_of(SHA256.hash_bytes(pkg.bytes)) != answer.hash
+      @failure = MISMATCH_LINE
+      return nil
+    end
+    @package = pkg
+    @result = UpdateResult::Package
+    nil
+  end
+end

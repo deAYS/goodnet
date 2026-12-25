@@ -1,0 +1,229 @@
+# A user who does all kinds of things while guests are watching: hundreds of commands, clicks, right clicks, keys, typed words and
+# tabs in an order nobody planned, always the same one, in two windows and every layout. After each step all that is drawn is
+# read: a name, an address or an icon of anything but the pages in view fails, with the steps that led there.
+# (tests/app/guests_places_test goes to each known place on purpose; this one is for the places nobody thought of.)
+# Prints `guests walk ok` and exits 0, or the reason and 1.
+
+@[Unsafe("reads the title of the test's own windows through the Win32 API")]
+module tests/app/guests_walk_test
+
+import std/random::{Random}
+import std/time::{Time}
+import github.com/tuntii/kilim/kilim/animation::{Motion, MotionLevel}
+import github.com/tuntii/kilim/kilim/canvas::{Image}
+import github.com/tuntii/kilim/kilim/event::*
+import github.com/tuntii/kilim/kilim/geom::{Rect}
+import github.com/tuntii/kilim/kilim/popup::{Popup}
+import github.com/tuntii/kilim/kilim/testing::{RecordCanvas}
+import github.com/tuntii/kilim/kilim/win32::{from_wide}
+import github.com/tuntii/kilim/kilim/win_window::{WinApp, WinWindow}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/app/shortcuts::{Command}
+import src/downloads/download_list::{DlState}
+import src/frame/layout::{LayoutMode}
+import src/frame/pinned_buttons::{PinItem}
+import src/frame/tab_tip::{TabTip}
+import src/store/bookmarks::{ROOT_ID}
+import src/store/history_store::{Transition}
+import src/suggest/shortcuts::{Tile}
+import src/tabs/tab::{Tab}
+import src/tabs/tab_history::{HistoryEntry}
+import tests/support/bare_app::{bare_app, bare_window, end_bare}
+import tests/support/download_rig::{shim_row}
+import tests/support/private_rig::{Rig}
+import tests/support/session_rig::{temp_folder, remove_folder}
+
+STEPS = 600
+# The sides the icons have.
+SIDES = Array(Int32).new(45) { |i| 40 + i }
+
+# What would end the test, bring something of Windows' own, or take the guests away.
+LEFT_OUT = [Command::Quit, Command::CloseWindow, Command::NewWindow, Command::NewPrivateWindow, Command::Print, Command::Guests,
+            Command::MotionSystem, Command::MotionFull, Command::MotionReduced, Command::MotionOff, Command::ImportBookmarks,
+            Command::FullScreen, Command::ReopenTab, Command::FindOnPage]
+
+@[Link("user32")]
+lib LibGuestsWalk
+  fun GetWindowTextW(hwnd : Void*, text : UInt16*, max : Int32) : Int32
+end
+
+def title_of(w : BrowserWindow) : String
+  buf = Array(UInt16).new(512, 0_u16)
+  from_wide(buf.to_unsafe, LibGuestsWalk.GetWindowTextW(w.window.handle, buf.to_unsafe, 512))
+end
+
+def drawn(w : BrowserWindow) : Array(String)
+  c = RecordCanvas.new
+  w.frame.draw(c)
+  p = Popup.current(w.window)
+  while p
+    p.window.step
+    p.window.ui.root.draw(c)
+    p = p.child
+  end
+  c.calls + ["title #{title_of(w)}"]
+end
+
+# The number in "https://zebra12x.test/".
+def number_in(url : String) : Int32?
+  at = url.index("zebra") || return nil
+  rest = url[at + 5, url.size - at - 5]
+  till = rest.index('x') || return nil
+  rest[0, till].to_i?
+end
+
+# Every tab has a number of its own, in its title, its address and the size of its icon.
+def named(t : Tab, n : Int32) : Nil
+  # Its page has loaded: the star and what else needs a page work.
+  t.committed = t.url
+  t.title = "Zebra#{n}x account"
+  t.set_favicon(Image.new(40 + n, 40 + n, Array(UInt32).new((40 + n) * (40 + n), 0xFF112233_u32)), "https://zebra#{n}x.test")
+end
+
+# What is drawn of anything that is not in view now.
+def leaks(w : BrowserWindow, numbers : Hash(Int32, Int32)) : Array(String)
+  mine = w.pages.in_view.map { |t| numbers[t.id]? }.compact
+  drawn(w).select do |l|
+    low = l.downcase
+    next false if mine.any? { |n| low.includes?("zebra#{n}x") || (low.starts_with?("image") && low.includes?("#{40 + n}x#{40 + n}")) }
+    low.includes?("zeb") || (low.starts_with?("image") && SIDES.any? { |n| low.includes?("#{n}x#{n}") })
+  end
+end
+
+def main : Int32
+  Rig.name = "guests walk"
+  Motion.level = MotionLevel::Off
+  # A stay on a tab says its name on purpose.
+  TabTip.timers(->(_w : WinWindow, _ms : Int32, _f : Proc(Nil)) { 1 }, ->(_w : WinWindow, _id : Int32) { nil })
+  dir = temp_folder("guests-walk")
+  app = bare_app(dir)
+  windows = [bare_window(app, 1), bare_window(app, 1)]
+  numbers = {} of Int32 => Int32
+  next_number = [0]
+  add = ->(w : BrowserWindow) {
+    n = next_number[0] % SIDES.size
+    next_number[0] += 1
+    w.new_tab("https://zebra#{n}x.test/", false)
+  }
+  # Also one that is a second one of another, or came back.
+  number = ->(t : Tab) {
+    if !numbers.has_key?(t.id) && (n = number_in(t.url))
+      numbers[t.id] = n
+      named(t, n)
+    end
+    nil
+  }
+  w0 = windows[0]
+  app.open_store(w0)
+  now = Time.utc.to_unix_ms
+  3.times { |i| app.store.import_visit("https://zebra-was#{i}.test/a", "Zebra was #{i}", now - 60_000_i64 * (i + 1), Transition::Link, "test", "test|#{i}") }
+  stored = [] of Int32
+  app.store.import_end { |added, _skipped| stored << added; nil }
+  Rig.pump(w0, "the visits", 10000) { !stored.empty? }
+  folder = app.bookmarks.add_folder("Zebra folder", ROOT_ID)
+  app.bookmarks.add("https://zebra-mark.test/", "Zebra mark", folder ? folder.id : nil)
+  app.downloads.apply(1, shim_row(DlState::Complete, now - 5000_i64, 900_i64, 900_i64, "C:\\x\\zebra-offer.pdf", "https://zebra-dl.test/offer.pdf"))
+  # "Close window" and "Quit goodnet" are in a menu the walk goes through: the windows stay until it is over.
+  over = [false]
+  windows.each do |w|
+    w.window.on_close { over[0] }
+    w.set_pins([PinItem.new("a", "Zebra wallet", nil)])
+    first = w.active_tab
+    6.times { add.call(w) }
+    w.activate(w.tabs.tabs[1].id)
+    w.close_tab(first.id)
+    w.tabs.tabs.each { |t| number.call(t) }
+    w.toggle_pin(w.tabs.tabs[1])
+    w.show_beside(w.tabs.tabs[4])
+    w.set_shortcut(0, Tile.new("Zebra shop", "https://zebra-shop.test/"))
+    w.tabs.tabs.each { |t| t.history.load([HistoryEntry.new("https://zebra-back.test/", "Zebra behind"), HistoryEntry.new(t.url, t.title)], 1) }
+    gone = add.call(w)
+    number.call(gone)
+    w.close_tab(gone.id)
+  end
+  2.times { WinApp.step }
+  Rig.expect(windows.all? { |w| drawn(w).count { |l| l.includes?("Zebra") } > 2 }, "without guests the test sees no names")
+  app.turn_guests(true)
+  WinApp.step
+  commands = Command.values.reject { |c| LEFT_OUT.includes?(c) }
+  r = Random.new(20251225_u64)
+  steps = [] of String
+  shown = 0
+  STEPS.times do |i|
+    w = windows[r.rand(2)]
+    b = w.frame.bounds
+    # Most of what can be pressed is in the title row, the toolbar and the sidebar.
+    x = r.rand(b.w.to_i).to_f32
+    y = r.rand(3) == 0 ? r.rand(b.h.to_i).to_f32 : r.rand(110).to_f32
+    what = ""
+    case r.rand(12)
+    when 0, 1, 2
+      c = commands[r.rand(commands.size)]
+      what = c.to_s
+      w.command(c)
+    when 3
+      t = w.tabs.tabs[r.rand(w.tabs.tabs.size)]
+      what = "tab #{numbers[t.id]?}"
+      w.activate(t.id)
+    when 4
+      what = "menu of a tab"
+      w.open_tab_menu(w.tabs.tabs[r.rand(w.tabs.tabs.size)].id, Rect.new(x, 40_f32, 1_f32, 1_f32), true)
+    when 5
+      word = ["zeb", "test", "a", "mark", "was", "account"][r.rand(6)]
+      what = "types #{word}"
+      w.window.inject TextInput.new(word) if word != "zeb"
+    when 6
+      what = "goodnet's menu"
+      w.open_app_menu(true)
+    when 7
+      what = "the menu"
+      w.command(Command::Menu)
+    when 8, 9
+      key = [Key::Enter, Key::Tab, Key::Down, Key::Down, Key::Down, Key::Up, Key::Escape, Key::Right, Key::Right][r.rand(9)]
+      what = key.to_s
+      p = Popup.current(w.window)
+      while p && (c = p.child)
+        p = c
+      end
+      if p
+        p.key(KeyDown.new(key, Mods.new)) if p.open?
+      else
+        w.window.inject KeyDown.new(key, Mods.new)
+      end
+    else
+      button = r.rand(3) == 0 ? MouseButton::Right : MouseButton::Left
+      # The window's own buttons and the mark are left alone.
+      x = b.w - 150_f32 if y < 44_f32 && x > b.w - 150_f32
+      x = 200_f32 if y < 44_f32 && x < 130_f32
+      what = "#{button} at #{x.to_i}, #{y.to_i}"
+      w.window.inject MouseMove.new(x, y)
+      w.window.inject MouseDown.new(x, y, button)
+      w.window.inject MouseUp.new(x, y, button)
+    end
+    steps << "#{w == windows[0] ? "A" : "B"} #{what}"
+    2.times { WinApp.step }
+    Rig.settle(w, 12) if i % 5 == 0
+    # "Done" on what stands for a hidden page was pressed: they come again.
+    app.turn_guests(true)
+    windows.each do |x2|
+      Rig.expect(!x2.window.closed?, "a window closed after #{steps.last(5)}")
+      add.call(x2) if x2.tabs.tabs.size < 4
+      x2.tabs.tabs.each { |t| number.call(t) }
+      x2.window.step
+      shown += 1 unless Popup.current(x2.window).nil?
+      found = leaks(x2, numbers)
+      Rig.expect(found.empty?, "step #{i}: guests see #{found.first(3)} in window #{x2 == windows[0] ? "A" : "B"}, which shows #{x2.pages.in_view.map { |t| t.title }}, after #{steps.last(6)}")
+    end
+  end
+  Rig.expect(shown > STEPS / 10, "only #{shown} steps had something up: the walk looks at too little")
+  app.turn_guests(false)
+  over[0] = true
+  puts "#{STEPS} steps, #{shown} looks with something up"
+  end_bare(app)
+  remove_folder(dir)
+  puts "guests walk ok"
+  0
+end
+
+exit main

@@ -1,0 +1,243 @@
+# Tweens: a value moving from one number to another over a time, along an ease curve,
+# stepped once per display frame by the loop. A tween belongs to a window: the loop
+# runs display frames only while some window has a live one, and a window that
+# closes, hides or minimises ends its tweens. The step block sets widget state; the
+# window then repaints, and its damage tracking decides what is presented. How much
+# moves follows Motion.level.
+# shortcut: iyi exports no nested module, so Motion is a class with only class methods.
+
+module kilim/animation
+
+import std/float
+import kilim/clock::{Clock}
+import kilim/timers::{Mover}
+
+{% if flag?(:win32) %}
+  import kilim/win_window::{WinWindow}
+{% end %}
+
+# The longest fade under MotionLevel::Reduced.
+pub REDUCED_FADE_MS = 100_f32
+
+pub enum Ease
+  # Fast start, long soft landing: cubic-bezier(.2, .9, .2, 1).
+  Out
+  Linear
+  # Slow start and end: cubic-bezier(.4, 0, .2, 1).
+  InOut
+  # Slow start, fast middle, long landing: cubic-bezier(.6, 0, .2, 1).
+  Flight
+  # Soft start and landing, at its fastest 2.5 times as fast as on the average (Out: 4.5): cubic-bezier(.2, .2, .2, 1).
+  Soft
+
+  # The eased progress at t (0 to 1; clamped).
+  def at(t : Float32) : Float32
+    return 0_f32 if t <= 0_f32
+    return 1_f32 if t >= 1_f32
+    return t if linear?
+    return cubic_bezier(0.2, 0.9, 0.2, 1.0, t.to_f64).to_f32 if out?
+    return cubic_bezier(0.6, 0.0, 0.2, 1.0, t.to_f64).to_f32 if flight?
+    return cubic_bezier(0.2, 0.2, 0.2, 1.0, t.to_f64).to_f32 if soft?
+    cubic_bezier(0.4, 0.0, 0.2, 1.0, t.to_f64).to_f32
+  end
+end
+
+# CSS cubic-bezier(x1, y1, x2, y2) at x: the curve's parameter s with x(s) = x
+# (Newton's method, bisection when it stalls), then y(s).
+def cubic_bezier(x1 : Float64, y1 : Float64, x2 : Float64, y2 : Float64, x : Float64) : Float64
+  # x(s) = ((ax s + bx) s + cx) s, and the same for y.
+  cx = 3.0 * x1
+  bx = 3.0 * (x2 - x1) - cx
+  ax = 1.0 - cx - bx
+  cy = 3.0 * y1
+  by = 3.0 * (y2 - y1) - cy
+  ay = 1.0 - cy - by
+  s = x
+  solved = false
+  i = 0
+  while i < 8
+    err = ((ax * s + bx) * s + cx) * s - x
+    if err.abs < 1e-7
+      solved = true
+      break
+    end
+    slope = (3.0 * ax * s + 2.0 * bx) * s + cx
+    break if slope.abs < 1e-6
+    s -= err / slope
+    i += 1
+  end
+  unless solved
+    lo = 0.0
+    hi = 1.0
+    s = x
+    i = 0
+    while i < 60
+      v = ((ax * s + bx) * s + cx) * s
+      break if (v - x).abs < 1e-7
+      if v < x
+        lo = s
+      else
+        hi = s
+      end
+      s = (lo + hi) / 2.0
+      i += 1
+    end
+  end
+  s = 0.0 if s < 0.0
+  s = 1.0 if s > 1.0
+  ((ay * s + by) * s + cy) * s
+end
+
+pub enum MotionLevel
+  # Everything moves as designed.
+  Full
+  # No movement; fades take at most REDUCED_FADE_MS.
+  Reduced
+  # Nothing moves: every tween ends at once.
+  Off
+end
+
+pub class Motion
+  @@level : MotionLevel? = nil
+
+  # Full unless set; Off in quiet mode (KILIM_QUIET=1), so tests do not wait on
+  # tweens unless they set a level themselves.
+  pub def self.level : MotionLevel
+    if l = @@level
+      return l
+    end
+    l = ENV["KILIM_QUIET"]? == "1" ? MotionLevel::Off : MotionLevel::Full
+    @@level = l
+    l
+  end
+
+  # For the tweens run from here on; live ones keep going, and nothing repaints.
+  pub def self.level=(l : MotionLevel) : Nil
+    @@level = l
+  end
+
+  # How long a tween of ms runs at the level; 0 ends it at once.
+  pub def self.duration(ms : Float32, movement : Bool) : Float32
+    case level
+    when MotionLevel::Off then 0_f32
+    when MotionLevel::Reduced
+      return 0_f32 if movement
+      ms < REDUCED_FADE_MS ? ms : REDUCED_FADE_MS
+    else ms
+    end
+  end
+end
+
+pub class Tween < Mover
+  getter from : Float32
+  getter to : Float32
+  # The running time at the motion level it started under.
+  getter ms : Float32
+  getter ease : Ease
+  # The value last handed to the step block.
+  getter value : Float32
+
+  def initialize(@from : Float32, @to : Float32, @ms : Float32, @ease : Ease, @start : Float64, @step : Float32 -> Nil)
+    @value = @from
+    @live = true
+    @ended = false
+    # When the last frame stepped it (Clock ms); -1 before its first frame.
+    @last = -1.0
+    @done = nil
+  end
+
+  {% if flag?(:win32) %}
+    # Moves from `from` to `to` over ms milliseconds of window's frames, handing each
+    # value to the step block: `from` now, then one value per display frame, and `to`
+    # exactly at the end. movement: true for a position or size (Reduced ends it at
+    # once); otherwise it is a fade (Reduced shortens it to REDUCED_FADE_MS at most).
+    # Under Off, or on a closed, hidden or minimised window, it ends at once: the
+    # block gets `to` once.
+    pub def self.run(window : WinWindow, from : Float32, to : Float32, ms : Float32, ease : Ease = Ease::Out, movement : Bool = false, &step : Float32 -> Nil) : Tween
+      t = Tween.new(from, to, Motion.duration(ms, movement), ease, Clock.now_ms, step)
+      if t.ms <= 0_f32 || !window.animatable?
+        t.finish
+        return t
+      end
+      t.step_to(from)
+      window.animate(t)
+      t
+    end
+  {% end %}
+
+  # Runs the block when the tween reaches its end (by time, finish, or its window
+  # going); at once if it already has. Never after cancel.
+  pub def on_done(&fn : -> Nil) : Nil
+    if @live
+      list = @done
+      if list.nil?
+        list = [] of -> Nil
+        @done = list
+      end
+      list << fn
+    elsif @ended
+      fn.call
+    end
+  end
+
+  # Begins anew now, from where it began, for one whose first frame was held up: that time does not count as gone.
+  pub def restart : Nil
+    return unless @live
+    @start = Clock.now_ms
+    @last = -1.0
+    step_to(@from)
+  end
+
+  # Stops where it is: no further step, and the on_done blocks do not run.
+  pub def cancel : Nil
+    @live = false
+    @done = nil
+  end
+
+  pub def finish : Nil
+    return unless @live
+    @live = false
+    @ended = true
+    step_to(@to)
+    if list = @done
+      @done = nil
+      list.each { |fn| fn.call }
+    end
+  end
+
+  pub def live? : Bool
+    @live
+  end
+
+  pub def frame(now : Float64, period : Float64, presented : Bool) : Bool
+    return false unless @live
+    # Due at last + period: a gap above max(2 periods, 50 ms) is a stall, not a late
+    # frame; a hitch under 50 ms on a fast display goes on.
+    limit = 2.0 * period
+    limit = 50.0 if limit < 50.0
+    if presented && @last >= 0.0 && now - @last > limit
+      finish
+      return false
+    end
+    p = (now - @start) / @ms.to_f64
+    if p >= 1.0
+      finish
+      return false
+    end
+    @last = now
+    step_to(@from + (@to - @from) * @ease.at(p.to_f32))
+    @live
+  end
+
+  def step_to(v : Float32) : Nil
+    @value = v
+    @step.call(v)
+  end
+
+  @start : Float64
+  @step : Float32 -> Nil
+  @live : Bool
+  @ended : Bool
+  @last : Float64
+  @done : Array(-> Nil)?
+end

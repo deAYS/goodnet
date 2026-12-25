@@ -1,0 +1,195 @@
+# What a tab's page costs in memory, from the engine's process list, in a real engine.
+# Pages are served from a temporary folder (no network). Three tabs, two of one site and one
+# of another, each report more than 10 MB and share no process; two tabs holding a frame of
+# the same other site each report their own renderer, not the frame's shared one; an asleep
+# tab, a tab closed before the answer, a stopped one and a tab with no view are absent and
+# nothing raises; each call answers once; an environment released first never answers. The
+# time of one poll for three views is printed (asserted under 500 ms). Prints `memory ok` and
+# exits 0, or the reason and 1.
+
+module tests/web/memory_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/process::{Process}
+import std/random::{Random}
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/app/native::{tick_ms}
+import src/frame/palette::{ThemeChoice}
+import src/frame/tab_tip::{TabTip}
+import src/tabs/tab::{Tab}
+import src/web/memory::{TabMemory, tab_memory, map_memory}
+import src/web/web_view::{WebEnv, WebView}
+
+MB = 1_048_576_u64
+LAST_MS = [0_i64]
+
+def fail(why : String) : NoReturn
+  puts "memory FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def pump(bw : BrowserWindow, what : String, ms : Int32 = 30000, &cond : -> Bool) : Nil
+  start = tick_ms
+  until cond.call
+    fail("still waiting for #{what} after #{ms} ms") if tick_ms - start > ms
+    bw.window.step
+    sleep(10)
+  end
+end
+
+def settle(bw : BrowserWindow, ms : Int32) : Nil
+  start = tick_ms
+  while tick_ms - start < ms
+    bw.window.step
+    sleep(10)
+  end
+end
+
+def loaded(bw : BrowserWindow, t : Tab, what : String) : Nil
+  pump(bw, what) { !t.page.nil? && !t.loading && t.last_nav_ok == true && !t.committed.empty? }
+end
+
+# One call: waits for its answer, and checks that it came once.
+def ask(bw : BrowserWindow, env : WebEnv, tabs : Array(Tab)) : Hash(Int32, TabMemory)
+  answers = [] of Hash(Int32, TabMemory)
+  start = tick_ms
+  tab_memory(env, tabs) { |m| answers << m; nil }
+  pump(bw, "the process list") { !answers.empty? }
+  LAST_MS[0] = tick_ms - start
+  settle(bw, 300)
+  expect(answers.size == 1, "a call answered #{answers.size} times")
+  answers[0]
+end
+
+# A negative process id or frame id in the list is no id: it never matches a frame whose id
+# is the same bits read as unsigned, and its renderer is left out.
+def negative_ids : Nil
+  # Renderer -5 holds frame 8; renderer 100 holds frame -1 and frame 7.
+  flat = [-5, 1, 1, 8, 0, 0, 100, 1, 2, -1, 0, 0, 7, 0, 0]
+  frames = {1 => 8_u32, 2 => 4294967295_u32, 3 => 7_u32}
+  asked = [] of UInt32
+  found = map_memory(flat, frames, ->(pid : UInt32) { asked << pid; 5_u64 * MB })
+  expect(found.keys == [3] && asked == [100_u32], "a negative id matched: #{found.keys}, read #{asked}")
+  puts "negative ids: left out, not wrapped around"
+end
+
+def main : Int32
+  HeldKeys.fake = [] of Int32
+  negative_ids
+  dir = File.join(Dir.tempdir, "goodnet-test-#{Random.rand(1_000_000_000)}")
+  pages = File.join(dir, "pages")
+  Dir.mkdir_p(pages)
+  heavy = "<script>window.keep = new Uint8Array(24 << 20).fill(7)</script>"
+  File.write(File.join(pages, "a1.html"), "<!doctype html><title>a1</title>" + heavy)
+  File.write(File.join(pages, "a2.html"), "<!doctype html><title>a2</title>" + heavy)
+  File.write(File.join(pages, "b.html"), "<!doctype html><title>b</title>" + heavy)
+  File.write(File.join(pages, "f.html"), "<!doctype html><title>frame</title>")
+  File.write(File.join(pages, "c1.html"), "<!doctype html><title>c1</title><iframe src=\"https://x.test/f.html\"></iframe>")
+  File.write(File.join(pages, "c2.html"), "<!doctype html><title>c2</title><iframe src=\"https://x.test/f.html\"></iframe>")
+  WebView.map_host("gn.test", pages)
+  WebView.map_host("other.test", pages)
+  WebView.map_host("x.test", pages)
+  app = GoodnetApp.new(File.join(dir, "data"), ThemeChoice::Light, -> { false })
+  bw = app.open("https://gn.test/a1.html")
+  first = bw.active_tab
+  loaded(bw, first, "the first page")
+  env = bw.pages.env
+  fail("no environment") unless env
+  second = bw.new_tab("https://gn.test/a2.html", active: false)
+  bw.pages.ensure(second)
+  loaded(bw, second, "the second page")
+  other = bw.new_tab("https://other.test/b.html", active: false)
+  bw.pages.ensure(other)
+  loaded(bw, other, "the other site")
+  settle(bw, 500)
+
+  found = ask(bw, env, [first, second, other])
+  took = LAST_MS[0]
+  puts "poll for 3 views: #{took} ms"
+  expect(took < 500, "the poll took #{took} ms")
+  [first, second, other].each do |t|
+    m = found[t.id]?
+    fail("tab #{t.id} has no number") unless m
+    expect(m.bytes > 10_u64 * MB, "tab #{t.id} reports #{m.bytes} bytes")
+    expect(m.shared_with == 0, "tab #{t.id} shares its process with #{m.shared_with}")
+  end
+  puts "three tabs: #{found.values.map { |m| (m.bytes // MB).to_s + " MB" }.join(", ")}, no process shared"
+
+  # Frames of another site, held by two tabs in one renderer, are not counted.
+  f1 = bw.new_tab("https://gn.test/c1.html", active: false)
+  bw.pages.ensure(f1)
+  loaded(bw, f1, "the first framed page")
+  f2 = bw.new_tab("https://other.test/c2.html", active: false)
+  bw.pages.ensure(f2)
+  loaded(bw, f2, "the second framed page")
+  settle(bw, 800)
+  found = ask(bw, env, [first, f1, f2])
+  [first, f1, f2].each do |t|
+    m = found[t.id]?
+    fail("tab #{t.id} has no number") unless m
+    expect(m.shared_with == 0, "tab #{t.id} counts a frame's renderer: #{m.shared_with}")
+  end
+  puts "frames: a frame of another site is not counted for either tab"
+
+  # An asleep tab, a tab with no view and one closed before the answer are absent.
+  expect(bw.pages.put_to_sleep(other), "the other tab did not sleep")
+  bare = bw.new_tab("https://gn.test/a2.html", active: false)
+  expect(bare.page.nil?, "a new background tab has a view already")
+  answers = [] of Hash(Int32, TabMemory)
+  tab_memory(env, [first, other, bare, f2]) { |m| answers << m; nil }
+  bw.close_tab(f2.id, ask: false)
+  pump(bw, "the process list") { !answers.empty? }
+  found = answers[0]
+  expect(found.has_key?(first.id) && !found.has_key?(other.id) && !found.has_key?(bare.id) && !found.has_key?(f2.id), "the answer holds #{found.keys}")
+  puts "absent: an asleep tab, a tab with no view, a tab closed before the answer"
+
+  # A stopped page.
+  if page = second.page
+    page.devtools("Page.crash", "{}")
+  end
+  pump(bw, "the tab to be crashed", 5000) { second.crashed }
+  found = ask(bw, env, [first, second])
+  expect(found.has_key?(first.id) && !found.has_key?(second.id), "a stopped tab reports a number: #{found.keys}")
+  puts "absent: a stopped tab"
+
+  # The tip reads the same number through the engine, and leaves no timer when it closes.
+  place = bw.title_bar.tabs.final_rect(first.id)
+  fail("the first tab has no place") unless place
+  tip = TabTip.open(bw, first, place)
+  pump(bw, "the tip's memory line") { tip.lines.last.starts_with?("Memory: ") }
+  expect(tip.lines.last.ends_with?(" MB") && tip.polls == 1, "the tip says #{tip.lines}")
+  puts "tip: #{tip.lines.last}"
+  tip.close
+  expect(TabTip.armed == 0 && TabTip.shown.nil?, "a timer or a tip is left")
+
+  # An environment released before the answer never answers.
+  late = [0]
+  tab_memory(env, [first]) { |_m| late[0] += 1; nil }
+  env.release
+  settle(bw, 800)
+  expect(late[0] == 0, "an answer came after the environment was released")
+  puts "release: no answer after the environment is released"
+
+  bw.window.after(10000) { fail("the window did not close"); nil }
+  bw.tabs.tabs.dup.each { |t| bw.close_tab(t.id, ask: false) }
+  app.run
+
+  tries = 0
+  while Dir.exists?(dir) && tries < 40
+    Process.run("cmd.exe", ["/c", "rd", "/s", "/q", dir])
+    sleep(250) if Dir.exists?(dir)
+    tries += 1
+  end
+  puts "temp folder left behind: #{dir}" if Dir.exists?(dir)
+  puts "memory ok"
+  0
+end
+
+exit main

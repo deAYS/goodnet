@@ -1,0 +1,384 @@
+# The card of "Find in all tabs", in windows with no page engine; the pages are the test's own.
+# - Ctrl+Shift+F and the command bring it up. The pages are asked once typing rests, not at every key; Enter asks them
+#   at once. One letter asks nobody.
+# - Rows come as the pages answer and none moves: the tabs that were not searched wait for the end. The lit row stays
+#   the same tab's when more come. With nothing found Enter goes nowhere until a tab is chosen.
+# - A sleeping tab with the word in its title has a row; a row offers to look in the sleeping tabs, and with nothing found
+#   Enter does so: the card stays, tells how far it is, and their rows come under those there are.
+# - Enter and a click go to the tab, also in another window; a tab that closed meanwhile does nothing.
+# - Closing the card, or a new text, drops the search. 200 tabs are asked in turn, and a list of 200 rows draws only
+#   what is seen.
+# Prints `find card ok` and exits 0, or the reason and 1.
+
+@[Unsafe("sends key messages to the test's own windows through the Win32 API")]
+module tests/frame/find_card_test
+
+import github.com/tuntii/kilim/kilim/event::*
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import github.com/tuntii/kilim/kilim/popup::{Popup}
+import github.com/tuntii/kilim/kilim/testing::{RecordCanvas}
+import github.com/tuntii/kilim/kilim/win_window::{WinApp}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/app/native::{tick_ms}
+import src/app/shortcuts::{Command}
+import src/frame/card_keys::{VK_DOWN, VK_UP, VK_RETURN}
+import src/frame/find_card::{FindCard, FIND_START, FIND_LOOKING, FIND_NONE, FIND_NONE_AWAKE, NOT_SEARCHED}
+import src/frame/search_card::{SearchCard}
+import src/tabs/find_tabs::{Reach, TYPE_MS, ASK_AT_ONCE, WAKE_AT_ONCE, LOOK_MS, LOOK_ASKS}
+import src/tabs/tab::{Tab, Woken}
+import tests/support/bare_app::{bare_app, bare_window, end_bare, WM_KEYDOWN_B}
+import tests/support/session_rig::{temp_folder, remove_folder}
+
+@[Link("user32")]
+lib LibFindCard
+  fun SendMessageW(hwnd : Void*, msg : UInt32, wp : UInt64, lp : Int64) : Int64
+end
+
+def fail(why : String) : NoReturn
+  puts "find_card FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+# The pages asked and not answered yet.
+class Asked
+  getter list : Array(Tuple(Tab, String, Proc(String, Nil))) = [] of Tuple(Tab, String, Proc(String, Nil))
+  getter total : Int32 = 0
+
+  def take(t : Tab, text : String, done : Proc(String, Nil)) : Nil
+    @total += 1
+    @list << {t, text, done}
+  end
+
+  # The page of the tab answers with a line, or (empty) that it has not got the text.
+  def answer(t : Tab, line : String) : Nil
+    i = @list.index { |a| a[0] == t }
+    fail("tab #{t.id} is not being asked") unless i
+    a = @list.delete_at(i)
+    a[2].call("{\"count\":#{line.empty? ? 0 : 1},\"line\":\"#{line}\",\"cut\":false}")
+  end
+end
+
+def rest(ms : Int32) : Nil
+  start = tick_ms
+  while tick_ms - start < ms
+    WinApp.step
+    sleep(5)
+  end
+end
+
+def card_for(w : BrowserWindow, asked : Asked, asleep : Array(Tab) = [] of Tab) : FindCard
+  HeldKeys.fake = [0x11, 0x10]
+  LibFindCard.SendMessageW(w.window.handle, WM_KEYDOWN_B, 0x46_u64, 1_i64)
+  HeldKeys.fake = [] of Int32
+  c = SearchCard.shown
+  fail("Ctrl+Shift+F did not bring up the card") unless c
+  c = c.as(FindCard)
+  c.find.ask = ->(t : Tab, text : String, done : Proc(String, Nil)) { asked.take(t, text, done); nil }
+  c.find.reach = ->(t : Tab) { t.internal? ? Reach::Nothing : (asleep.includes?(t) ? Reach::Asleep : Reach::Page) }
+  c
+end
+
+def press(c : FindCard, vk : Int32) : Nil
+  c.key(vk, false, false, false, false)
+end
+
+def texts(c : FindCard) : Array(String)
+  r = RecordCanvas.new
+  c.draw(r)
+  r.calls
+end
+
+def says?(c : FindCard, what : String) : Bool
+  texts(c).any? { |x| x.includes?(what) }
+end
+
+def check_typing(app : GoodnetApp) : Nil
+  w = bare_window(app, 3)
+  asked = Asked.new
+  c = card_for(w, asked)
+  expect(says?(c, FIND_START), "the empty card says #{texts(c)}")
+  p = c.popup.as(Popup)
+  p.text("w")
+  rest(TYPE_MS + 100)
+  expect(asked.total == 0 && says?(c, FIND_START), "one letter asks #{asked.total} pages")
+  p.text("o")
+  p.text("r")
+  p.text("d")
+  WinApp.step
+  expect(asked.total == 0 && says?(c, FIND_LOOKING), "a page was asked while the user typed")
+  rest(TYPE_MS + 100)
+  expect(asked.total == 3 && asked.list.all? { |a| a[1] == "word" }, "after the typing #{asked.list.map { |a| a[1] }} are asked for")
+  # A new text, and Enter at once.
+  p.text("s")
+  press(c, VK_RETURN)
+  expect(asked.total == 6 && asked.list.last[1] == "words" && c.open?, "Enter asked #{asked.total - 3} pages")
+  w.tabs.tabs.each { |t| asked.answer(t, "") }
+  # Those were the answers to the text before; now the ones to this.
+  expect(c.find.done == 0, "answers to the text before counted")
+  w.tabs.tabs.each { |t| asked.answer(t, "") }
+  rest(80)
+  expect(!c.find.searching? && says?(c, FIND_NONE), "with nothing found the card says #{texts(c)}")
+  press(c, VK_RETURN)
+  expect(c.open?, "Enter with nothing found closed the card")
+  c.close
+  w.close_empty
+  puts "typing: asked when the typing rests, or by Enter"
+end
+
+def check_rows(app : GoodnetApp) : Nil
+  w = bare_window(app, 5)
+  o = bare_window(app, 2)
+  t = w.tabs.tabs.dup
+  far = o.tabs.tabs[1]
+  t.each_with_index { |x, i| x.title = "Title #{i}" }
+  far.title = "Far"
+  asked = Asked.new
+  c = card_for(w, asked, [t[4]])
+  c.text_value = "word"
+  c.look
+  expect(c.find.total == 6 && asked.list.size == ASK_AT_ONCE, "#{asked.list.size} of #{c.find.total} pages are asked")
+  # This window's tabs come first.
+  expect(asked.list.all? { |a| a[0].window_id == w.id }, "a tab of the other window is asked before this one's")
+  asked.answer(t[2], "the word is here")
+  rest(80)
+  expect(c.rows.map { |r| r.tab } == [t[2]] && c.highlight == 0 && says?(c, "Title 2") && !says?(c, NOT_SEARCHED), "after one answer the rows are #{c.rows.map { |r| r.tab.title }}")
+  asked.answer(t[1], "another word")
+  asked.answer(t[3], "")
+  rest(80)
+  press(c, VK_DOWN)
+  expect(c.rows[c.highlight].tab == t[1], "Down lights #{c.rows[c.highlight].tab.title}")
+  asked.answer(t[0], "a third word")
+  asked.answer(far, "a far word")
+  asked.answer(o.tabs.tabs[0], "")
+  rest(80)
+  expect(c.rows.map { |r| r.tab } == [t[2], t[1], t[0], far, t[4]] && c.rows[c.highlight].tab == t[1], "in the end the rows are #{c.rows.map { |r| r.tab.title }}, #{c.highlight} lit")
+  expect(says?(c, NOT_SEARCHED) && says?(c, "Unloaded") && says?(c, "In 4 tabs"), "the end of the card says #{texts(c)}")
+  press(c, VK_RETURN)
+  expect(SearchCard.shown.nil? && w.active_tab == t[1], "Enter shows #{w.active_tab.title}")
+
+  # A click, in the other window's tab.
+  asked = Asked.new
+  c = card_for(w, asked)
+  c.text_value = "word"
+  c.look
+  until asked.list.empty?
+    x = asked.list[0][0]
+    asked.answer(x, x == far ? "a far word" : "")
+  end
+  rest(80)
+  p = c.popup.as(Popup)
+  r = c.row_rect(0)
+  p.window.inject MouseDown.new(r.x + 60, r.y + 10, MouseButton::Left)
+  p.window.inject MouseUp.new(r.x + 60, r.y + 10, MouseButton::Left)
+  expect(SearchCard.shown.nil? && o.active_tab == far && w.active_tab == t[1], "a click shows #{o.active_tab.title}")
+
+  # Nothing found, one stopped: Enter goes there only when it is chosen. The tab of a row that closed does nothing.
+  asked = Asked.new
+  c = card_for(w, asked)
+  c.find.reach = ->(x : Tab) { x.internal? ? Reach::Nothing : (x == t[4] ? Reach::Stopped : Reach::Page) }
+  c.text_value = "word"
+  c.look
+  until asked.list.empty?
+    asked.answer(asked.list[0][0], "")
+  end
+  rest(80)
+  press(c, VK_RETURN)
+  expect(c.open? && c.highlight == -1 && w.active_tab == t[1], "with nothing found Enter went to #{w.active_tab.title}")
+  press(c, VK_UP)
+  expect(c.highlight == 0, "Up lights row #{c.highlight}")
+  w.close_tab(t[4].id)
+  c.key(VK_RETURN, false, false, false, false)
+  expect(w.active_tab == t[1] && SearchCard.shown.nil?, "the row of a closed tab showed #{w.active_tab.title}")
+  w.close_empty
+  o.close_empty
+  puts "rows: in the order of the answers, the lit one stays; Enter and a click go there"
+end
+
+# What the user does while rows come and while the ones shown are those of the text before.
+def check_hands(app : GoodnetApp) : Nil
+  w = bare_window(app, 30)
+  t = w.tabs.tabs.dup
+  t.each_with_index { |x, i| x.title = "Title #{i}" }
+  asked = Asked.new
+  c = card_for(w, asked)
+  c.text_value = "word"
+  c.look
+  20.times { asked.answer(asked.list[0][0], "a word") }
+  rest(80)
+  p = c.popup.as(Popup)
+  p.window.inject Wheel.new(100_f32, 100_f32, -5_f32)
+  at = c.scroll
+  r = c.row_rect(8)
+  p.window.inject MouseMove.new(r.x + 60, r.y + 10)
+  lit = c.lit_row
+  expect(at > 100 && lit == 8, "the wheel scrolled to #{at}, the pointer lights row #{lit}")
+  asked.answer(asked.list[0][0], "a word")
+  rest(80)
+  expect(c.count == 21 && c.scroll == at && c.lit_row == 8, "a row that came moved the list from #{at} to #{c.scroll} and lights row #{c.lit_row}")
+
+  # A letter more and Enter at once: the rows are not those of what was typed.
+  first = w.active_tab
+  p.text("s")
+  press(c, VK_RETURN)
+  expect(c.open? && w.active_tab == first && c.find.text == "words", "Enter on the rows of the text before #{c.open? ? "stayed" : "went to #{w.active_tab.title}"}")
+  expect(c.scroll == 0, "the rows of a new text begin scrolled to #{c.scroll}")
+  c.close
+  w.close_empty
+  puts "hands: rows that come leave the list where it is, Enter looks for what is typed"
+end
+
+# The card opened again.
+def check_again(app : GoodnetApp) : Nil
+  w = bare_window(app, 2)
+  p = bare_window(app, 2, true)
+  asked = Asked.new
+  c = card_for(w, asked)
+  c.text_value = "harbour"
+  c.look
+  w.tabs.tabs.each { |t| asked.answer(t, "a harbour") }
+  rest(80)
+  press(c, VK_RETURN)
+  asked = Asked.new
+  c = card_for(w, asked)
+  expect(c.text_value == "harbour", "opened again the card has #{c.text_value.inspect}")
+  rest(150)
+  expect(asked.total == 2 && asked.list.all? { |a| a[1] == "harbour" }, "it looks for it again in #{asked.total} pages")
+  # The first letter takes its place.
+  c.popup.as(Popup).text("s")
+  expect(c.text_value == "s", "a letter makes it #{c.text_value.inspect}")
+  c.close
+  asked = Asked.new
+  c = card_for(p, asked)
+  rest(150)
+  expect(c.text_value.empty? && asked.total == 0, "a private window's card has #{c.text_value.inspect} of a normal one")
+  c.text_value = "secret"
+  c.look
+  c.close
+  c = card_for(p, asked)
+  expect(c.text_value == "secret", "a private window's card has #{c.text_value.inspect}")
+  c.close
+  c = card_for(w, asked)
+  expect(c.text_value == "harbour", "a normal window's card has #{c.text_value.inspect} after a private one")
+  c.close
+  w.close_empty
+  p.close_empty
+  puts "again: what was looked for last, each kind of window its own"
+end
+
+def check_asleep(app : GoodnetApp) : Nil
+  w = bare_window(app, 7)
+  t = w.tabs.tabs.dup
+  t.each_with_index { |x, i| x.title = "Title #{i}" }
+  t[3].title = "The Word\u{131} of the day"
+  first = w.active_tab
+  asked = Asked.new
+  c = card_for(w, asked, t[1, 6])
+  woken = [] of Tab
+  over = [] of Tuple(Tab, Bool)
+  ready = false
+  c.find.wake = ->(x : Tab) { woken << x; nil }
+  c.find.woken = ->(_x : Tab) { ready ? Woken::Ready : Woken::Loading }
+  c.find.let_go = ->(x : Tab, found : Bool) { over << {x, found}; nil }
+  c.text_value = "WORDI"
+  c.look
+  expect(c.rows.empty? && c.offer_at == -1, "the sleeping tabs do not wait for the page that is asked")
+  asked.answer(t[0], "")
+  rest(80)
+  expect(c.rows.map { |r| r.tab } == [t[3], t[1], t[2], t[4], t[5], t[6]] && c.highlight == 0 && c.offer_at == 1, "a tab found by its title: #{c.rows.map { |r| r.tab.title }}, the offer at #{c.offer_at}")
+  expect(says?(c, "Unloaded") && says?(c, "Look in the 6 unloaded tabs too") && woken.empty?, "the card says #{texts(c)}")
+  # The lit row is still the same tab's with the offer above it.
+  press(c, VK_DOWN)
+  press(c, VK_DOWN)
+  c.show_now
+  expect(c.highlight == 2 && c.spoken.starts_with?("Title 1"), "the lit row moved to #{c.highlight}: #{c.spoken}")
+
+  c.text_value = "slept"
+  c.look
+  asked.answer(t[0], "")
+  rest(80)
+  expect(c.highlight == c.offer_at && c.offer_at == 0 && says?(c, FIND_NONE_AWAKE) && c.spoken == "Look in the 6 unloaded tabs too", "with nothing found the card says #{texts(c)} and #{c.spoken}")
+  press(c, VK_RETURN)
+  expect(c.open? && w.active_tab == first && woken == t[1, WAKE_AT_ONCE], "Enter woke #{woken.size} tabs and shows #{w.active_tab.title}")
+  expect(says?(c, "0 of 6") && !says?(c, NOT_SEARCHED), "while it looks the card says #{texts(c)}")
+  rest(LOOK_MS + 100)
+  expect(asked.list.empty?, "a page that still loads was asked")
+  ready = true
+  rest(LOOK_MS + 100)
+  expect(asked.list.map { |a| a[0] } == t[1, WAKE_AT_ONCE], "#{asked.list.size} pages are asked")
+  asked.answer(t[2], "it slept here")
+  rest(80)
+  expect(over == [{t[2], true}] && woken.size == WAKE_AT_ONCE + 1 && c.rows.map { |r| r.tab } == [t[2]] && c.highlight == 0 && c.offer_at == 1, "one found: #{over.size} looks over, #{woken.size} woken, the rows are #{c.rows.map { |r| r.tab.title }}")
+  # Asked again until it had time to write what it shows, then it sleeps again.
+  n = 0
+  start = tick_ms
+  while !over.includes?({t[1], false}) && tick_ms - start < 10000
+    if asked.list.any? { |a| a[0] == t[1] }
+      n += 1
+      asked.answer(t[1], "")
+    end
+    rest(20)
+  end
+  expect(n == LOOK_ASKS, "a page without the text was asked #{n} times")
+  # Closed in the middle: the ones awake sleep again, no more are woken.
+  had = woken.size
+  c.close
+  rest(LOOK_MS + 100)
+  expect(woken.size == had && over.size == had && over.count { |x| x[1] } == 1, "after the card closed #{over.size} of #{had} sleep again")
+  w.close_empty
+  puts "asleep: found by title, looked in when asked to"
+end
+
+def check_many(app : GoodnetApp) : Nil
+  w = bare_window(app, 200)
+  asked = Asked.new
+  c = card_for(w, asked)
+  c.text_value = "word"
+  start = tick_ms
+  c.look
+  until asked.list.empty?
+    expect(asked.list.size <= ASK_AT_ONCE, "#{asked.list.size} pages are asked at once")
+    asked.answer(asked.list[0][0], "one word in a long line that goes on and on and does not fit into the card as it is much too long for that")
+  end
+  rest(80)
+  expect(c.count == 200, "#{c.count} rows")
+  r = RecordCanvas.new
+  c.draw(r)
+  took = tick_ms - start
+  drawn = r.calls.count { |x| x.includes?("does not fit") || x.includes?("one ") }
+  expect(drawn <= 30 && took < 2500, "#{drawn} lines are drawn, it took #{took} ms")
+  # Closed in the middle of a search: nothing more is asked.
+  c.text_value = "words"
+  c.look
+  n = asked.total
+  c.close
+  asked.answer(asked.list[0][0], "words")
+  expect(asked.total == n, "a closed card goes on asking")
+  w.close_empty
+  puts "many: 200 tabs in #{took} ms"
+end
+
+def main : Int32
+  dir = temp_folder("find-card")
+  app = bare_app(dir)
+  stay = bare_window(app)
+  # Only the windows of a check are looked in.
+  stay.active_tab.new_page = true
+  stay.active_tab.url = "goodnet://settings"
+  check_typing(app)
+  check_rows(app)
+  check_again(app)
+  check_asleep(app)
+  check_hands(app)
+  check_many(app)
+  end_bare(app)
+  remove_folder(dir)
+  puts "find card ok"
+  0
+end
+
+exit main

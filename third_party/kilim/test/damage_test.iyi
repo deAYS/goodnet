@@ -1,0 +1,436 @@
+# Partial repaint: after every change, painting only the area Ui#prepare returns
+# leaves the same pixels as repainting the whole window, also where a unit is not a
+# whole number of pixels.
+
+module test/damage_test
+
+import std/text
+import std/float
+import std/math::{Math}
+import kilim/geom::{Rect, Size}
+import kilim/image
+import kilim/canvas::{Canvas, Color, Font, Shape, Photo}
+import kilim/event::*
+import kilim/widget::*
+import kilim/box::*
+import kilim/ui::{Ui}
+import kilim/css::{Stylesheet}
+import kilim/display_list::{DisplayList}
+import kilim/button::{Button}
+import kilim/checkbox::{Checkbox}
+import kilim/label::{Label}
+import kilim/textbox::{Textbox}
+import kilim/dropdown::{Dropdown}
+import kilim/scroll::{Scroll}
+import kilim/testing::*
+
+W = 320
+H = 240
+
+# One cell per device pixel. One that a shape covers in part mixes with what is under it,
+# as antialiasing does, and so do text and translucent fills: drawing them twice over the
+# same pixels shows.
+class PixelCanvas < Canvas
+  getter density : Float32
+  getter cells : Array(Int64)
+
+  def initialize(@density : Float32)
+    @pw = (W * @density).ceil.to_i
+    @ph = (H * @density).ceil.to_i
+    @cells = Array(Int64).new(@pw * @ph, 0_i64)
+  end
+
+  pub def fill_rect(r : Rect, c : Color) : Nil
+    each_cell(r) { |i, whole| @cells[i] = whole && c.a == 255_u8 ? code(c) : mix(@cells[i], code(c)) }
+  end
+
+  # One pixel wide, inside r.
+  pub def stroke_rect(r : Rect, c : Color) : Nil
+    px = 1_f32 / @density
+    fill_rect(Rect.new(r.x, r.y, r.w, px), c)
+    fill_rect(Rect.new(r.x, r.y + r.h - px, r.w, px), c)
+    fill_rect(Rect.new(r.x, r.y + px, px, r.h - 2 * px), c)
+    fill_rect(Rect.new(r.x + r.w - px, r.y + px, px, r.h - 2 * px), c)
+  end
+
+  pub def line(x1 : Float32, y1 : Float32, x2 : Float32, y2 : Float32, c : Color) : Nil
+    dx = x2 - x1
+    dy = y2 - y1
+    steps = (dx.abs > dy.abs ? dx.abs : dy.abs).ceil.to_i
+    steps = 1 if steps < 1
+    (0..steps).each do |k|
+      x = x1 + dx * k / steps.to_f32
+      y = y1 + dy * k / steps.to_f32
+      fill_rect(Rect.new(x.floor, y.floor, 1_f32, 1_f32), c)
+    end
+  end
+
+  # It starts on a whole pixel, as on Cairo.
+  pub def text(x : Float32, y : Float32, s : String, c : Color) : Nil
+    h = code(c)
+    x = (x * @density).round / @density
+    y = (y * @density).round / @density
+    s.each_byte { |b| h = (h * 31 + b) % 1_000_003 }
+    each_cell(Rect.new(x, y, s.size * 8_f32, 16_f32)) { |i| @cells[i] = mix(@cells[i], h) }
+  end
+
+  pub def text(x : Float32, y : Float32, s : String, c : Color, bold : Bool) : Nil
+    text(x, y, s, c)
+  end
+
+  # An image is opaque here: its cells get one code per image.
+  pub def draw_image(img : Photo, r : Rect) : Nil
+    h = (img.object_id % 1_000_003_u64).to_i64 + 1_i64
+    each_cell(r) { |i| @cells[i] = h }
+  end
+
+  pub def measure(s : String) : Size
+    Size.new(s.size * 8_f32, 16_f32)
+  end
+
+  pub def measure(s : String, bold : Bool) : Size
+    measure(s)
+  end
+
+  pub def fill_shape(s : Shape, c : Color) : Nil
+    fill_rect(s.bounds, c)
+  end
+
+  pub def fill_round_rect(r : Rect, radius : Float32, c : Color) : Nil
+    fill_rect(r, c)
+  end
+
+  pub def stroke_round_rect(r : Rect, radius : Float32, c : Color) : Nil
+    stroke_rect(r, c)
+  end
+
+  pub def stroke_shape(s : Shape, c : Color, width : Float32) : Nil
+    stroke_rect(s.bounds, c)
+  end
+
+  pub def line_height : Float32
+    16_f32
+  end
+
+  pub def push_clip(r : Rect) : Nil
+    @clips << @clips.last.intersect(r)
+  end
+
+  pub def pop_clip : Nil
+    @clips.pop if @clips.size > 1
+  end
+
+  # A layer: its cells start empty, and those drawn on mix with what is under them.
+  pub def push_opacity(a : Float32) : Nil
+    @under << {@cells, a}
+    @cells = Array(Int64).new(@pw * @ph, 0_i64)
+  end
+
+  pub def pop_opacity : Nil
+    top = @cells
+    @cells, a = @under.pop
+    each_cell(@clips.last) { |i| @cells[i] = mix(@cells[i], top[i] * 1000 + (a * 100).to_i) if top[i] != 0 }
+  end
+
+  pub def visible?(r : Rect) : Bool
+    r.overlaps?(@clips.last)
+  end
+
+  # The cells of r inside the clip, and whether r covers all of each. The clip is whole
+  # pixels, as every canvas's; less than 1/256 of a pixel (Cairo's grid) is nothing.
+  def each_cell(r : Rect, & : (Int32, Bool) -> Nil) : Nil
+    clip = @clips.last
+    d = @density
+    e = 1_f32 / 256
+    left = r.x * d
+    top = r.y * d
+    right = (r.x + r.w) * d
+    bottom = (r.y + r.h) * d
+    x0 = Math.max(Math.max(0, (left + e).floor.to_i), (clip.x * d).floor.to_i)
+    x1 = Math.min(Math.min(@pw, (right - e).ceil.to_i), ((clip.x + clip.w) * d).ceil.to_i)
+    y = Math.max(Math.max(0, (top + e).floor.to_i), (clip.y * d).floor.to_i)
+    y1 = Math.min(Math.min(@ph, (bottom - e).ceil.to_i), ((clip.y + clip.h) * d).ceil.to_i)
+    while y < y1
+      inside = y >= top - e && y + 1 <= bottom + e
+      x = x0
+      while x < x1
+        yield y * @pw + x, inside && x >= left - e && x + 1 <= right + e
+        x += 1
+      end
+      y += 1
+    end
+  end
+
+  def code(c : Color) : Int64
+    ((c.r.to_i64 * 256 + c.g) * 256 + c.b) * 256 + c.a
+  end
+
+  def mix(under : Int64, over : Int64) : Int64
+    (under * 7 + over) % 1_000_000_007
+  end
+
+  @under = [] of {Array(Int64), Float32}
+  @pw : Int32
+  @ph : Int32
+  @clips : Array(Rect) = [Rect.new(0_f32, 0_f32, W.to_f32, H.to_f32)]
+end
+
+# Paints what prepare returns, then checks it against a repaint of the whole window.
+def check(ui : Ui, pc : PixelCanvas, what : String) : Rect?
+  r = ui.prepare
+  ui.paint_damage if r
+  partial = pc.cells.dup
+  ui.repaint_all
+  if f = ui.prepare
+    ui.paint(f)
+  end
+  expect pc.cells == partial, "#{what} at density #{pc.density}: the partial repaint matches a full one"
+  r
+end
+
+def press(ui : Ui, x : Float32, y : Float32) : Nil
+  ui.dispatch MouseMove.new(x, y)
+  ui.dispatch MouseDown.new(x, y, MouseButton::Left)
+  ui.dispatch MouseUp.new(x, y, MouseButton::Left)
+end
+
+def centre(w : Widget) : Tuple(Float32, Float32)
+  {w.bounds.x + w.bounds.w / 2, w.bounds.y + w.bounds.h / 2}
+end
+
+def run(density : Float32) : Nil
+  tb = Textbox.new("name")
+  one = Button.new("One")
+  two = Button.new("Two")
+  chk = Checkbox.new("Check")
+  dd = Dropdown.new(["a", "b", "c"])
+  status = Label.new("status")
+  list = Box.new(Axis::Column)
+  30.times { |i| list.add(Label.new("row #{i}")) }
+  scroll = Scroll.new(list)
+  scroll.sizing = Sizing.fill
+  root = Box.new(Axis::Column, [tb, Box.new(Axis::Row, [one, two, chk] of Widget), dd, status, scroll] of Widget)
+  pc = PixelCanvas.new(density)
+  ui = Ui.new(root, pc, MemoryClipboard.new)
+  ui.resize(W.to_f32, H.to_f32)
+
+  first = check(ui, pc, "first frame")
+  expect_eq first, Rect.new(0_f32, 0_f32, W.to_f32, H.to_f32), "the first frame covers the window"
+
+  root.invalidate
+  expect check(ui, pc, "relayout, nothing moved").nil?, "nothing to paint when nothing changed"
+
+  x, y = centre(one)
+  ui.dispatch MouseMove.new(x, y)
+  if r = check(ui, pc, "hover")
+    expect r.w * r.h < W * H / 4, "hovering a button repaints about the button (#{r.inspect})"
+  else
+    expect false, "hovering a button repaints it"
+  end
+  x, y = centre(two)
+  ui.dispatch MouseMove.new(x, y)
+  check(ui, pc, "hover moves to the next button")
+  ui.dispatch MouseMove.new(300_f32, 230_f32)
+  check(ui, pc, "hover leaves")
+
+  x, y = centre(chk)
+  press(ui, x, y)
+  check(ui, pc, "checkbox toggled")
+
+  x, y = centre(tb)
+  press(ui, x, y)
+  check(ui, pc, "textbox focused")
+  ui.dispatch TextInput.new("hello")
+  check(ui, pc, "typed")
+  ui.dispatch KeyDown.new(Key::Backspace, Mods.new)
+  check(ui, pc, "backspace")
+
+  status.text = "a much longer status line"
+  check(ui, pc, "label grows")
+  status.text = "s"
+  check(ui, pc, "label shrinks: the old text is erased")
+
+  x, y = centre(scroll)
+  ui.dispatch Wheel.new(x, y, -3_f32)
+  check(ui, pc, "scrolled down")
+  ui.dispatch Wheel.new(x, y, 1_f32)
+  check(ui, pc, "scrolled up")
+
+  # The wheel takes the pointer elsewhere before the frame: the hover it leaves behind
+  # goes in this frame, with its style.
+  x, y = centre(dd)
+  ui.dispatch MouseMove.new(x, y)
+  x, y = centre(scroll)
+  ui.dispatch Wheel.new(x, y, 1_f32)
+  check(ui, pc, "hover, then a wheel elsewhere")
+
+  x, y = centre(dd)
+  press(ui, x, y)
+  check(ui, pc, "dropdown opened")
+  if o = ui.overlay
+    x, y = centre(o.children[0].children[2])
+    ui.dispatch MouseMove.new(x, y)
+    check(ui, pc, "hover in the popup")
+    press(ui, x, y)
+  end
+  check(ui, pc, "dropdown closed")
+
+  ui.show_modal(Box.new(Axis::Column, [Label.new("Sure?"), Button.new("OK")] of Widget))
+  check(ui, pc, "modal shown")
+  ui.close_modal
+  check(ui, pc, "modal closed")
+
+  # The top and the bottom change at once: two small areas, not all between them.
+  bottom = Label.new("bottom")
+  root.add(bottom)
+  check(ui, pc, "label added")
+  tb.text = "top"
+  bottom.text = "changed"
+  if check(ui, pc, "top and bottom changed")
+    # check repainted everything after it: the same change again, to look at its parts.
+    tb.text = "again"
+    bottom.text = "and again"
+    ui.prepare
+    area = ui.damage_parts.sum { |r| r.w * r.h }
+    expect ui.damage_parts.size == 2, "two changes far apart are two parts (#{ui.damage_parts.inspect})"
+    expect area < W * H / 4, "which leave most of the window alone (#{area} of #{W * H})"
+    ui.paint_damage
+  else
+    expect false, "changing two labels repaints them"
+  end
+
+  # Many changes in a frame, of all sizes and places.
+  seed = 7_u32
+  120.times do |i|
+    3.times do
+      seed = seed &* 1103515245_u32 &+ 12345_u32
+      k = ((seed >> 16) % 6_u32).to_i32
+      n = ((seed >> 20) % 30_u32).to_i32
+      case k
+      when 0 then status.text = "s" * (n + 1)
+      when 1 then bottom.text = "b" * (n // 2 + 1)
+      when 2 then list.children[n % list.children.size].as(Label).text = "row #{i}"
+      when 3 then ui.dispatch Wheel.new(100_f32, 150_f32, n % 2 == 0 ? 1_f32 : -1_f32)
+      when 4 then ui.dispatch MouseMove.new((n * 10).to_f32, (n * 7).to_f32)
+      else        list.children.size > 20 ? list.remove(list.children[n % 20]) : list.add(Label.new("added #{i}"))
+      end
+    end
+    check(ui, pc, "random changes #{i}")
+  end
+
+  list.remove(list.children[0])
+  check(ui, pc, "row removed")
+
+  ui.resize(300_f32, 220_f32)
+  expect_eq check(ui, pc, "resized"), Rect.new(0_f32, 0_f32, 300_f32, 220_f32), "a resize repaints everything"
+end
+
+# Three boxes side by side, where only the first changes. At a fractional density they
+# share a column of pixels with it: the second touches it, inside a clip of its own, and
+# the third (below) is a tenth of a unit away.
+def neighbours(density : Float32) : Nil
+  pc = PixelCanvas.new(density)
+  list = DisplayList.new(pc)
+  all = Rect.new(0_f32, 0_f32, W.to_f32, H.to_f32)
+  2.times do |k|
+    list.begin(all)
+    list.fill_rect(all, Color.new(240_u8, 240_u8, 240_u8))
+    list.fill_rect(Rect.new(10_f32, 10_f32, 21_f32, 41_f32), Color.new((k * 200).to_u8, 0_u8, 0_u8))
+    beside = Rect.new(31_f32, 10_f32, 20_f32, 20_f32)
+    list.push_clip(beside)
+    list.fill_rect(beside, Color.new(0_u8, 200_u8, 0_u8))
+    list.pop_clip
+    list.fill_rect(Rect.new(31.1_f32, 31_f32, 20_f32, 20_f32), Color.new(0_u8, 0_u8, 200_u8))
+    list.replay(pc, all, false) if k == 0
+  end
+  list.parts.each { |r| list.replay(pc, r, true) }
+  partial = pc.cells.dup
+  list.replay(pc, all, false)
+  expect pc.cells == partial, "neighbours that share a pixel at density #{density}: the partial repaint matches a full one"
+end
+
+# A faded box over a plain one: what changes inside it, its opacity, and what it covers.
+def faded(density : Float32) : Nil
+  pc = PixelCanvas.new(density)
+  one = Button.new("One")
+  status = Label.new("inside")
+  inner = Box.new(Axis::Column, [status, Button.new("Two")] of Widget)
+  card = Box.new(Axis::Column, [one, inner] of Widget)
+  below = Label.new("below")
+  ui = Ui.new(Box.new(Axis::Column, [card, below] of Widget), pc, MemoryClipboard.new)
+  sheet = Stylesheet.parse(".half { opacity: 0.5; background: #123456 } .some { opacity: 0.25 } .none { opacity: 0 } button:hover { opacity: 0.75 }")
+  unless sheet.is_a?(Stylesheet)
+    expect false, "#{sheet}"
+    return
+  end
+  ui.stylesheet = sheet
+  ui.resize(W.to_f32, H.to_f32)
+  check(ui, pc, "plain")
+  card.add_class("half")
+  check(ui, pc, "a box fades")
+  inner.add_class("some")
+  check(ui, pc, "a box in it fades too")
+  status.text = "changed inside"
+  if r = check(ui, pc, "text inside changes")
+    expect r.h < card.bounds.h, "only a part of the box is repainted (#{r.inspect})"
+  else
+    expect false, "text inside changes something"
+  end
+  x, y = centre(one)
+  ui.dispatch MouseMove.new(x, y)
+  check(ui, pc, "a button in it fades under the pointer")
+  below.text = "outside"
+  check(ui, pc, "text outside changes")
+  inner.remove_class("some")
+  check(ui, pc, "the inner one is plain again")
+  card.add_class("none")
+  check(ui, pc, "at 0 it is gone")
+  before = one.bounds
+  card.remove_class("none")
+  check(ui, pc, "and back")
+  expect one.bounds == before, "it kept its place"
+  card.remove_class("half")
+  check(ui, pc, "all plain again")
+end
+
+# Text that hangs LOW under its line and reaches BACK before it, as piled marks do.
+LOW  = 9_f32
+BACK = 6_f32
+
+class DeepCanvas < PixelCanvas
+  pub def text(x : Float32, y : Float32, s : String, c : Color) : Nil
+    super
+    return if s == "."
+    fill_rect(Rect.new((x - BACK).round, (y + 12).round, 4_f32, 4_f32 + LOW), c)
+  end
+
+  pub def text_ink(s : String, font : Font) : Rect
+    m = measure(s, font)
+    Rect.new(-BACK, 0_f32, m.w + BACK, m.h + LOW)
+  end
+end
+
+def deep(d : Float32) : Nil
+  [Font.new, Font.new(15_f32, true), Font.new(15_f32, spacing: 3_f32), Font.new(15_f32, leading: 8_f32), Font.new(15_f32, spacing: 3_f32, leading: 30_f32)].each_with_index do |font, i|
+    pc = DeepCanvas.new(d)
+    label = Label.new("deep")
+    label.font = font
+    ui = Ui.new(Box.new(Axis::Column, [Label.new("above"), label, Label.new("below")] of Widget, padding: 20_f32), pc, MemoryClipboard.new)
+    ui.resize(W.to_f32, H.to_f32)
+    check(ui, pc, "deep text, font #{i}")
+    label.text = "."
+    check(ui, pc, "deep text became short, font #{i}")
+  end
+end
+
+def main : Int32
+  [1_f32, 1.25_f32, 1.5_f32].each do |d|
+    neighbours(d)
+    faded(d)
+    deep(d)
+    run(d)
+  end
+  0
+end
+
+exit main

@@ -1,0 +1,153 @@
+# Scrolling by parts of a notch, as trackpads and fine wheels do, through XInput 2.1. A
+# wheel is an axis there, whose value grows as it turns; the core protocol only has a
+# button press for each whole notch. libXi is loaded when it is there, as it is on every
+# desktop; without it, or with an older server, kilim scrolls by notches.
+#
+# XIDeviceEvent (LP64, UInt64 words): w5 time, w6 (deviceid, sourceid), w13 and w14 the
+# pointer in the window (Float64), w16 bytes in the mask of w17: which buttons are down, w18
+# bytes in the mask of w19: which axes changed, w20 their values (Float64), one for each
+# bit set.
+
+@[Unsafe("calls libXi through function pointers and reads its structures")]
+module kilim/x11_scroll
+
+import kilim/x11::*
+
+XI_ALL_DEVICES = 0
+XI_ALL_MASTER_DEVICES = 1
+XI_MOTION = 6
+RTLD_LAZY = 1
+# Classes in an XIDeviceInfo, and a scroll class's direction.
+VALUATOR_CLASS = 2
+SCROLL_CLASS = 3
+VERTICAL = 1
+
+struct XIEventMask
+  def initialize(@device : Int32, @size : Int32, @mask : UInt8*)
+  end
+end
+
+# A device's wheel.
+class Axis
+  getter number : Int32
+  # A notch down.
+  getter notch : Float64
+  property value : Float64
+
+  def initialize(@number : Int32, @notch : Float64, @value : Float64)
+  end
+end
+
+pub class X11Scroll
+  # XInput's events are GenericEvents with this extension number.
+  getter opcode : Int32
+
+  # nil when the system scrolls by notches only. From here on win's pointer moves come as
+  # XInput's events, not as MotionNotify, but for those while a button is held.
+  pub def self.start(dpy : Void*, win : UInt64) : X11Scroll?
+    opcode = 0
+    event = 0
+    error = 0
+    return nil if LibX11.XQueryExtension(dpy, "XInputExtension".to_unsafe, pointerof(opcode), pointerof(event), pointerof(error)) == 0
+    lib_xi = LibX11.dlopen("libXi.so.6".to_unsafe, RTLD_LAZY)
+    return nil if lib_xi.address == 0
+    major = 2
+    minor = 1
+    ok = xi(lib_xi, "XIQueryVersion", Proc(Void*, Int32*, Int32*, Int32)).call(dpy, pointerof(major), pointerof(minor)) == 0
+    return nil unless ok && (major > 2 || major == 2 && minor >= 1)
+    bits = (1 << XI_MOTION).to_u8
+    mask = XIEventMask.new(XI_ALL_MASTER_DEVICES, 1, pointerof(bits))
+    xi(lib_xi, "XISelectEvents", Proc(Void*, UInt64, Void*, Int32, Int32)).call(dpy, win, pointerof(mask).as(Void*), 1)
+    new(dpy, lib_xi, opcode)
+  end
+
+  def initialize(@dpy : Void*, @lib_xi : Void*, @opcode : Int32)
+    @wheels = {} of Int32 => Axis?
+    @stepped = 0xFFFF_FFFF_FFFF_FFFF_u64
+  end
+
+  # Where every wheel stands: what turned while the window did not hear of it is not its.
+  pub def read_wheels : Nil
+    @wheels.clear
+    n = 0
+    list = xi(@lib_xi, "XIQueryDevice", Proc(Void*, Int32, Int32*, Void*)).call(@dpy, XI_ALL_DEVICES, pointerof(n))
+    return if list.address == 0
+    # XIDeviceInfo, 40 bytes: deviceid at 0, num_classes at 28, classes at 32.
+    n.times do |i|
+      info = list.as(UInt8*) + i * 40
+      device = info.as(Int32*).value
+      @wheels[device] = nil
+      classes = (info + 32).as(Void**).value.as(UInt8**)
+      count = (info + 28).as(Int32*).value
+      count.times do |j|
+        c = classes[j]
+        # XIScrollClassInfo: type at 0, number 8, scroll_type 12, increment 16.
+        next unless c.as(Int32*)[0] == SCROLL_CLASS && c.as(Int32*)[3] == VERTICAL
+        number = c.as(Int32*)[2]
+        notch = (c + 16).as(Float64*).value
+        count.times do |k|
+          v = classes[k]
+          # XIValuatorClassInfo: type at 0, number 8, value 40.
+          next unless v.as(Int32*)[0] == VALUATOR_CLASS && v.as(Int32*)[2] == number && notch != 0
+          @wheels[device] = Axis.new(number, notch, (v + 40).as(Float64*).value)
+        end
+      end
+    end
+    xi(@lib_xi, "XIFreeDeviceInfo", Proc(Void*, Nil)).call(list)
+  end
+
+  # The notches a motion (XIDeviceEvent) turned the wheel, up positive; 0 when it did not.
+  pub def turned(e : UInt64*) : Float32
+    source = (e[6] >> 32).to_i32
+    unless @wheels.has_key?(source)
+      # Come since.
+      read_wheels
+      @wheels[source] = nil unless @wheels.has_key?(source)
+    end
+    axis = @wheels[source]
+    return 0_f32 unless axis && changed?(e, axis.number)
+    at = 0
+    axis.number.times { |i| at += 1 if changed?(e, i) }
+    value = Pointer(Float64).new(e[20])[at]
+    notches = (value - axis.value) / axis.notch
+    axis.value = value
+    @stepped = e[5]
+    -notches.to_f32
+  end
+
+  # Did the pointer itself move? Its axes are the first two.
+  pub def moved?(e : UInt64*) : Bool
+    changed?(e, 0) || changed?(e, 1)
+  end
+
+  # Is a button of the mouse down: left, middle or right, bits 1 to 3?
+  pub def held?(e : UInt64*) : Bool
+    e[16] & 0xFFFF_FFFF_u64 != 0_u64 && Pointer(UInt8).new(e[17]).value.to_i32 & 0b1110 != 0
+  end
+
+  def changed?(e : UInt64*, axis : Int32) : Bool
+    size = (e[18] & 0xFFFF_FFFF_u64).to_i32
+    axis < size * 8 && Pointer(UInt8).new(e[19])[axis >> 3].to_i32 & (1 << (axis & 7)) != 0
+  end
+
+  # Is this press of a wheel button (its time) the server's copy of a turn already taken?
+  pub def told?(time : UInt64) : Bool
+    return true if time == @stepped
+    # It is not when a button is held: X then keeps the turns to itself.
+    read_wheels
+    false
+  end
+
+  @dpy : Void*
+  @lib_xi : Void*
+  # By device; nil for one without a wheel.
+  @wheels : Hash(Int32, Axis?)
+  # The server's time of the last turn.
+  @stepped : UInt64
+end
+
+# libXi's function name.
+def xi(lib_xi : Void*, name : String, type : P.class) : P forall P
+  pair = {LibX11.dlsym(lib_xi, name.to_unsafe), Pointer(Void).new(0_u64)}
+  pointerof(pair).as(P*).value
+end

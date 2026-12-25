@@ -1,0 +1,193 @@
+# D2dDevice.quick_start: the first window draws at once with the software rasterizer, and goes on with the graphics
+# card's device once a thread has made it. No frame between the two is empty, see-through or opaque, also for a window
+# that is hidden meanwhile and one that opens later; the frames after it are drawn on the new device. A device lost in
+# between, and a loop that ends first, leave nothing behind. Windows only; elsewhere it only checks that it builds.
+
+@[Unsafe("reads the test windows' pixels through the Win32 API")]
+module test/quick_start_test
+
+import kilim/testing::*
+
+{% if flag?(:win32) && !flag?(:sdl) %}
+  import kilim/win32::*
+  import kilim/app::{App}
+  import kilim/clock::{Clock}
+  import kilim/d2d_device::{D2dDevice}
+  import kilim/win_window::{WinApp, WinWindow, WindowOptions}
+  import kilim/geom::{Rect, Size}
+  import kilim/canvas::{Canvas, Color}
+  import kilim/widget::*
+
+  @[Link("user32")]
+  lib LibQuickTest
+    fun PrintWindow(hwnd : Void*, dc : Void*, flags : UInt32) : Int32
+  end
+
+  FIRST = Color.new(200_u8, 60_u8, 20_u8)
+  THEN  = Color.new(20_u8, 90_u8, 200_u8)
+
+  class Plain < Widget
+    property colour : Color = FIRST
+
+    pub def preferred(c : Canvas) : Size
+      Size.new(10_f32, 10_f32)
+    end
+
+    pub def draw(c : Canvas) : Nil
+      c.fill_rect(bounds, @colour)
+      c.text(8_f32, 8_f32, "some text", THEN)
+    end
+  end
+
+  # The middle of the client area as the compositor has it now, 0xRRGGBB.
+  def middle(win : WinWindow) : String
+    r = LibWin::RectI.new
+    LibWin.GetClientRect(win.handle, pointerof(r))
+    screen = LibWin.GetDC(null)
+    mem = LibWin.CreateCompatibleDC(screen)
+    LibWin.ReleaseDC(null, screen)
+    bmi = LibWin::BitmapInfoHeader.new
+    bmi.size = 40_u32
+    bmi.width = r.right
+    bmi.height = -r.bottom
+    bmi.planes = 1_u16
+    bmi.bit_count = 32_u16
+    bits = null
+    dib = LibWin.CreateDIBSection(mem, pointerof(bmi), 0_u32, pointerof(bits), null, 0_u32)
+    old = LibWin.SelectObject(mem, dib)
+    LibQuickTest.PrintWindow(win.handle, mem, 3_u32)
+    p = bits.as(UInt32*)[(r.bottom // 2) * r.right + r.right // 2] & 0xFFFFFF_u32
+    LibWin.SelectObject(mem, old)
+    LibWin.DeleteObject(dib)
+    LibWin.DeleteDC(mem)
+    p.to_s(16)
+  end
+
+  def hex(c : Color) : String
+    ((c.r.to_u32 << 16) | (c.g.to_u32 << 8) | c.b.to_u32).to_s(16)
+  end
+
+  def moves(translucent : Bool) : Nil
+    kind = translucent ? "see-through" : "opaque"
+    D2dDevice.fresh
+    D2dDevice.quick_start = true
+    face = Plain.new
+    win = WinWindow.new("quick", 300, 200, face, WindowOptions.new(translucent: translucent, convertible: true))
+    hidden = WinWindow.new("hidden", 300, 200, Plain.new, WindowOptions.new(translucent: translucent, convertible: true))
+    hidden.step
+    hidden.hide
+    device = D2dDevice.shared
+    expect device.software?, "#{kind}: the first frame waited for the card"
+    expect device.waits_for_card?, "#{kind}: nobody waits for the card"
+    WinWindow.wait_shown
+    expect_eq middle(win), hex(FIRST), "#{kind}: the first frame"
+    WinApp.make_card_device
+    WinApp.make_card_device
+    odd = [] of String
+    looks = 0
+    late : WinWindow? = nil
+    start = Clock.now_ms
+    while Clock.now_ms - start < 20_000.0
+      WinApp.step
+      # Every look is at what the compositor has at that moment: also right after the device changed.
+      c = middle(win)
+      looks += 1
+      odd << c unless c == hex(FIRST)
+      unless device.waits_for_card?
+        late = WinWindow.new("late", 300, 200, Plain.new, WindowOptions.new(translucent: translucent)) if late.nil?
+        break if looks > 40
+      end
+    end
+    expect !device.waits_for_card?, "#{kind}: the card's device did not come"
+    expect odd.empty?, "#{kind}: #{odd.size} of #{looks} looks found another colour: #{odd.first(4)}"
+    puts "#{kind}: #{looks} looks, #{device.software? ? "no usable card here" : "on the card now"}"
+    face.colour = THEN
+    win.ui.repaint_all
+    hidden.show(activate: false)
+    3.times { WinApp.step }
+    WinWindow.wait_shown
+    expect_eq middle(win), hex(THEN), "#{kind}: a frame after the change"
+    expect_eq middle(hidden), hex(FIRST), "#{kind}: the window that was hidden"
+    expect_eq middle(late.as(WinWindow)), hex(FIRST), "#{kind}: a window made later"
+    # The new device can be lost as any other.
+    win.canvas.lose_device
+    win.ui.repaint_all
+    WinApp.step
+    3.times { WinApp.step }
+    WinWindow.wait_shown
+    expect_eq middle(win), hex(THEN), "#{kind}: after a lost device"
+
+    [win, hidden, late.as(WinWindow)].each { |w| w.close }
+  end
+
+  # The compositor makes frames of its own between the change and the window's next frame: they show the last one.
+  def keeps_last_frame(translucent : Bool) : Nil
+    kind = translucent ? "see-through" : "opaque"
+    D2dDevice.fresh
+    D2dDevice.quick_start = true
+    face = Plain.new
+    win = WinWindow.new("quick", 300, 200, face, WindowOptions.new(translucent: translucent, convertible: true))
+    WinWindow.wait_shown
+    device = D2dDevice.shared
+    expect device.start_card.address != 0, "#{kind}: no thread"
+    # PrintWindow has the window paint first, and this looks at what is there without that.
+    deaf = true
+    win.on_message { |msg, _wp, _lp| deaf && (msg == WM_PAINT || msg == 0x0317_u32) ? 0_i64 : nil }
+    changed = device.take_card
+    2.times { LibDwm.DwmFlush }
+    expect_eq middle(win), hex(FIRST), "#{kind}: between the devices"
+    deaf = false
+    if changed
+      expect !win.canvas.attached?, "#{kind}: the window still draws on the old device"
+      face.colour = THEN
+      win.ui.repaint_all
+      WinApp.step
+      WinWindow.wait_shown
+      expect_eq middle(win), hex(THEN), "#{kind}: the first frame on the new device"
+    end
+    win.close
+  end
+
+  # The software device is lost while the card's is being made.
+  def lost_meanwhile : Nil
+    D2dDevice.fresh
+    D2dDevice.quick_start = true
+    win = WinWindow.new("quick", 300, 200, Plain.new, WindowOptions.new(translucent: true))
+    WinApp.make_card_device
+    D2dDevice.shared.lose
+    start = Clock.now_ms
+    while D2dDevice.shared.waits_for_card? && Clock.now_ms - start < 20_000.0
+      WinApp.step
+    end
+    3.times { WinApp.step }
+    WinWindow.wait_shown
+    expect_eq middle(win), hex(FIRST), "lost while the card's device was made"
+    win.close
+  end
+
+  # The loop ends at once: the thread is waited for.
+  def over_at_once : Nil
+    D2dDevice.fresh
+    D2dDevice.quick_start = true
+    win = WinWindow.new("quick", 300, 200, Plain.new)
+    WinApp.make_card_device
+    win.close
+    App.run
+    expect D2dDevice.shared.card_due?, "the thread was not over"
+  end
+{% end %}
+
+def main : Int32
+  {% if flag?(:win32) && !flag?(:sdl) %}
+    moves(true)
+    moves(false)
+    keeps_last_frame(true)
+    keeps_last_frame(false)
+    lost_meanwhile
+    over_at_once
+  {% end %}
+  puts "quick start ok"
+  0
+end
+
+exit main

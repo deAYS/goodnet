@@ -1,0 +1,208 @@
+# A file another program holds open for a moment (src/settings/file_swap and the files read and
+# swapped through it): a file let go within the wait is read and moved; a file held past it ends
+# as it did before, untouched, and is never read as missing or damaged. Prints `file swap retry
+# ok` and exits 0, or the reason and 1.
+
+@[Unsafe("opens a file with no sharing mode through kernel32, as another program holding it would")]
+module tests/settings/file_swap_retry_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/time::{Time}
+import github.com/tuntii/kilim/kilim/win32::{wide}
+import src/extensions/files::{ExtFiles}
+import src/extensions/index::{ExtensionIndex, ExtRecord, UNREADABLE_LINE}
+import src/settings/file_swap::{FileSwap}
+import src/settings/settings_file::{SettingsFile, KeepHistory}
+import tests/support/session_rig::{temp_folder, remove_folder}
+
+@[Link("kernel32")]
+lib LibRetry
+  fun CreateFileW(name : UInt16*, access : Int32, share : Int32, security : Void*, disposition : Int32, flags : Int32, template : Void*) : Void*
+  fun CloseHandle(handle : Void*) : Int32
+  fun GetLastError : Int32
+end
+
+GENERIC_READ = -2147483648
+SHARE_ALL = 7
+OPEN_EXISTING = 3
+INVALID_HANDLE = 0xFFFFFFFFFFFFFFFF_u64
+
+def fail(why : String) : NoReturn
+  puts "file swap retry FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+# The Windows error an open of the file gives while it is held (0 when it opens).
+def open_error(path : String) : Int32
+  h = LibRetry.CreateFileW(wide(path).to_unsafe, GENERIC_READ, SHARE_ALL, Pointer(Void).new(0_u64), OPEN_EXISTING, 0, Pointer(Void).new(0_u64))
+  return LibRetry.GetLastError if h.address == INVALID_HANDLE || h.address == 0_u64
+  LibRetry.CloseHandle(h)
+  0
+end
+
+# Runs work while the file is held open with no sharing by a task of its own, which lets go
+# after ms. The work starts once the file is held.
+def while_held(path : String, ms : Int32, &work : -> Nil) : Nil
+  ready = false
+  group do |g|
+    g.spawn(unit: :same) do
+      h = LibRetry.CreateFileW(wide(path).to_unsafe, GENERIC_READ, 0, Pointer(Void).new(0_u64), OPEN_EXISTING, 0, Pointer(Void).new(0_u64))
+      fail("the test could not hold #{path}") if h.address == INVALID_HANDLE || h.address == 0_u64
+      ready = true
+      sleep(ms)
+      LibRetry.CloseHandle(h)
+      nil
+    end
+    while !ready
+      sleep(1)
+    end
+    puts "held for #{ms} ms: an open gives error #{open_error(path)}"
+    work.call
+  end
+end
+
+def sample_record(name : String) : ExtRecord
+  ExtRecord.new("a" * 32, name, "1.1")
+end
+
+# A file let go within the wait: the reads and the move go through.
+def released_in_time(dir : String) : Nil
+  index_path = File.join(dir, "released-index.json")
+  expect(ExtensionIndex.new(index_path).write([sample_record("One")]), "the index could not be written")
+  settings_path = File.join(dir, "released-settings.json")
+  File.write(settings_path, "{\"keep_history\":\"1y\"}\n")
+
+  idx = ExtensionIndex.new("")
+  keep = KeepHistory::Days90
+  problems = [] of String
+  while_held(index_path, 60) do
+    idx = ExtensionIndex.new(index_path)
+  end
+  expect(idx.records.size == 1 && !idx.locked? && idx.lines.size == 0, "the index held for 60 ms was not read (open error #{open_error(index_path)})")
+
+  while_held(settings_path, 60) do
+    s = SettingsFile.new(settings_path)
+    keep = s.keep_history
+    problems = s.problems
+  end
+  expect(keep == KeepHistory::Year && problems.size == 0, "the settings held for 60 ms were not read (#{problems})")
+
+  text = ""
+  while_held(settings_path, 60) do
+    text = FileSwap.read_text(settings_path) || ""
+  end
+  expect(text == "{\"keep_history\":\"1y\"}\n", "read_text of a file held for 60 ms gave #{text.bytesize} bytes")
+
+  from = File.join(dir, "move-from.json")
+  to = File.join(dir, "move-to.json")
+  File.write(from, "new\n")
+  File.write(to, "old\n")
+  moved = false
+  while_held(to, 60) do
+    moved = FileSwap.move(from, to)
+  end
+  expect(moved && File.read(to) == "new\n" && !File.exists?(from), "the move over a file held for 60 ms did not happen")
+
+  # A package's folder with one file still open, as a virus scanner leaves it.
+  package = File.join(dir, "package")
+  placed = File.join(dir, "placed")
+  Dir.mkdir_p(package)
+  File.write(File.join(package, "manifest.json"), "{}")
+  moved = false
+  while_held(File.join(package, "manifest.json"), 60) do
+    moved = ExtFiles.move(package, placed)
+  end
+  expect(moved && File.exists?(File.join(placed, "manifest.json")) && !Dir.exists?(package), "a folder with a file held for 60 ms was not moved")
+  expect(FileSwap.retry_ms(1175, 0) > 0 && FileSwap.retry_ms(2, 0) == 0 && FileSwap.retry_ms(32, 5) == 0, "the wrong errors are tried again")
+  puts "a file let go within the wait is read and moved"
+end
+
+# A file held past the wait: the same result as before, and the file is untouched.
+def held_past_limit(dir : String) : Nil
+  index_path = File.join(dir, "held-index.json")
+  expect(ExtensionIndex.new(index_path).write([sample_record("One")]), "the held index could not be written")
+  before = File.read(index_path)
+
+  idx = ExtensionIndex.new("")
+  while_held(index_path, 400) do
+    idx = ExtensionIndex.new(index_path)
+  end
+  expect(idx.locked? && idx.records.size == 0 && idx.lines.size == 1 && idx.lines[0] == UNREADABLE_LINE, "an index held past the wait is not held as unreadable")
+  expect(File.read(index_path) == before && !File.exists?(index_path + ".bad") && !File.exists?(index_path + ".bak"), "an index held past the wait was changed or set aside")
+
+  settings_path = File.join(dir, "held-settings.json")
+  File.write(settings_path, "{\"keep_history\":\"1y\"}\n")
+  problems = [] of String
+  while_held(settings_path, 400) do
+    s = SettingsFile.new(settings_path)
+    s.keep_history
+    problems = s.problems
+  end
+  expect(problems.size == 1 && problems[0].includes?("could not be read"), "settings held past the wait gave #{problems}")
+  expect(File.exists?(settings_path) && !File.exists?(settings_path + ".bad"), "settings held past the wait were set aside")
+
+  from = File.join(dir, "held-from.json")
+  to = File.join(dir, "held-to.json")
+  File.write(from, "new\n")
+  File.write(to, "old\n")
+  moved = true
+  while_held(to, 400) do
+    moved = FileSwap.move(from, to)
+  end
+  expect(!moved && File.read(from) == "new\n" && File.read(to) == "old\n", "a move onto a file held past the wait did not stay as it was")
+
+  started = Time.monotonic
+  text = "unset"
+  while_held(settings_path, 400) do
+    text_read = FileSwap.read_text(settings_path)
+    text = text_read.is_a?(String) ? "read" : "nil"
+  end
+  waited = (Time.monotonic - started).total_milliseconds
+  expect(text == "nil", "read_text of a file held past the wait gave #{text}")
+  expect(waited >= 150.0, "read_text of a held file gave up after #{waited.round} ms")
+  puts "a file held past the wait ends as it did before, untouched"
+end
+
+# A missing file, another error: nothing waits. A folder in place of a file is access denied, which
+# can be permanent: it waits the limit and ends as it did before, the folder kept.
+def other_outcomes(dir : String) : Nil
+  started = Time.monotonic
+  missing = FileSwap.read_text(File.join(dir, "nothing-here.json"))
+  elapsed = (Time.monotonic - started).total_milliseconds
+  expect(missing.nil? && elapsed < 100.0, "a missing file was read or waited (#{elapsed.round} ms)")
+
+  started = Time.monotonic
+  invalid = FileSwap.read_text(File.join(dir, "bad?name.json"))
+  elapsed = (Time.monotonic - started).total_milliseconds
+  expect(invalid.nil? && elapsed < 100.0, "an invalid name waited (#{elapsed.round} ms)")
+
+  started = Time.monotonic
+  moved = FileSwap.move(File.join(dir, "nothing-here.json"), File.join(dir, "elsewhere.json"))
+  elapsed = (Time.monotonic - started).total_milliseconds
+  expect(!moved && elapsed < 100.0, "a move of a missing file waited (#{elapsed.round} ms)")
+
+  folder = File.join(dir, "a-folder.json")
+  Dir.mkdir_p(folder)
+  started = Time.monotonic
+  asfile = FileSwap.read_text(folder)
+  elapsed = (Time.monotonic - started).total_milliseconds
+  expect(asfile.nil? && elapsed >= 150.0 && Dir.exists?(folder), "a folder read as a file gave up after #{elapsed.round} ms or was changed")
+  puts "a missing file or another error ends at once; access denied waits the limit"
+end
+
+def main : Int32
+  dir = temp_folder("file-swap-retry")
+  released_in_time(dir)
+  held_past_limit(dir)
+  other_outcomes(dir)
+  remove_folder(dir)
+  puts "file swap retry ok"
+  0
+end
+
+exit main

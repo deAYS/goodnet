@@ -1,0 +1,570 @@
+# Ui draws each frame into a DisplayList, compares it with the frame before and
+# repaints from it only the area where the two differ.
+
+module kilim/display_list
+
+import std/float
+import std/math::{Math}
+import kilim/geom::{Rect, Size}
+import kilim/image
+import kilim/canvas::{Canvas, Color, Font, Face, Shape, Image, Photo, SLANT}
+
+FILL   = 0_u8
+STROKE = 1_u8
+LINE   = 2_u8
+TEXT   = 3_u8
+CLIP   = 4_u8
+UNCLIP = 5_u8
+IMAGE  = 6_u8
+RFILL  = 7_u8
+RSTROKE = 8_u8
+CLEAR  = 9_u8
+FADE   = 10_u8
+UNFADE = 11_u8
+BOLD   = 12_u8
+SHAPE  = 13_u8
+STROKE_SHAPE = 14_u8
+GRADIENT = 15_u8
+PICTURE = 16_u8
+RADIAL = 17_u8
+REPLACE = 18_u8
+REPLACE_ROUND = 19_u8
+REPLACE_SHAPE = 20_u8
+
+BLACK = Color.new(0_u8, 0_u8, 0_u8)
+
+NO_INK = Rect.new(0_f32, 0_f32, 0_f32, 0_f32)
+
+# `parts` keeps at most this many areas, and joins two if that adds no more than
+# PART_WASTE square units: painting those costs less than one more pass over the list.
+PARTS_MAX  =        8
+PART_WASTE = 4096_f32
+# Past this many bytes of images, those no longer on screen are forgotten: a canvas
+# keeps its own copy of each it drew. About two 4K screens.
+IMAGES_MAX = 64_000_000_i64
+# How many texts' inks are kept; the oldest goes first.
+INKS_MAX = 4096
+# How far `parts` looks for the next command two frames share.
+RESYNC = 8
+
+struct Cmd
+  getter kind : UInt8
+  # A rect's x, y, w, h; a line's x1, y1, x2, y2; text's x, y; a fade's opacity.
+  getter a : Float32
+  getter b : Float32
+  getter c : Float32
+  getter d : Float32
+  getter color : Color
+  getter text : String
+  # Where it can put pixels, inside the clip it was drawn in (empty for clips; for both
+  # ends of a fade, where all between them can).
+  getter ink : Rect
+  # An image command's image; two are the same command only with the same Photo.
+  getter image : Photo?
+  # A text command's font.
+  getter font : Font
+  # A rounded rect's corner radius; a PICTURE's opacity.
+  getter radius : Float32
+  # A rounded outline's width (1: the one-pixel outline); a STROKE_SHAPE's.
+  getter width : Float32
+  # The path of a SHAPE.
+  getter shape : Shape?
+  # The picture of a PICTURE.
+  getter picture : Image?
+  # The right-hand or outer colour of a GRADIENT or a RADIAL, whose other one is `color`.
+  getter to : Color
+
+  def initialize(@kind : UInt8, @a : Float32, @b : Float32, @c : Float32, @d : Float32, @color : Color, @text : String, @ink : Rect, @image : Photo? = nil, @font : Font = Font.new, @radius : Float32 = 0_f32, @width : Float32 = 1_f32, @shape : Shape? = nil, @picture : Image? = nil, @to : Color = BLACK)
+  end
+end
+
+pub class DisplayList < Canvas
+  # The real canvas measures text; nothing is drawn on it until `replay`.
+  def initialize(@real : Canvas)
+    @cmds = [] of Cmd
+    @was = [] of Cmd
+    @parts = [] of Rect
+    @clips = [] of Rect
+    @images = {} of UInt64 => Tuple(Photo, Int64)
+    @inks = {} of Tuple(String, Float32, Bool, Bool, Float32, Float32, Face?) => Rect
+  end
+
+  # Starts a new frame on a surface of that size; the last one is kept for `damage`.
+  pub def begin(surface : Rect) : Nil
+    trim_images
+    @frame += 1
+    v = @real.text_version
+    drop_inks if v != @inks_version
+    @inks_version = v
+    @was, @cmds = @cmds, @was
+    @cmds.clear
+    @clips.clear
+    @clips << surface
+    @fades.clear
+  end
+
+  # Where this frame differs from the last, as one rect; nil if they are the same.
+  pub def damage : Rect?
+    d : Rect? = nil
+    parts.each { |r| d = (a = d) ? join(a, r) : r }
+    d
+  end
+
+  # Where this frame differs from the last: the ink of every command only one of them
+  # has. Two changes far apart are two parts. The array is reused by the next call.
+  pub def parts : Array(Rect)
+    @parts.clear
+    i = j = 0
+    while i < @was.size && j < @cmds.size
+      if @was[i] == @cmds[j]
+        i += 1
+        j += 1
+        next
+      end
+      # The nearest commands that are the same again; without any, one replaced the other.
+      di = dj = 1
+      near = RESYNC * 2 + 1
+      p = 0
+      while p <= RESYNC && i + p < @was.size
+        q = 0
+        while q <= RESYNC && p + q < near && j + q < @cmds.size
+          if @was[i + p] == @cmds[j + q]
+            near = p + q
+            di = p
+            dj = q
+          end
+          q += 1
+        end
+        p += 1
+      end
+      di.times { |k| changed(@was[i + k].ink) }
+      dj.times { |k| changed(@cmds[j + k].ink) }
+      i += di
+      j += dj
+    end
+    while i < @was.size
+      changed(@was[i].ink)
+      i += 1
+    end
+    while j < @cmds.size
+      changed(@cmds[j].ink)
+      j += 1
+    end
+    @parts
+  end
+
+  # Draws on c, inside r, the commands of this frame whose ink reaches r.
+  pub def replay(c : Canvas, r : Rect, clip : Bool) : Nil
+    if clip
+      r = whole_pixels(r)
+      c.push_clip(r)
+    end
+    # Fades open that do not reach r: nothing in them is drawn, and no layer is made.
+    skip = 0
+    @cmds.each do |m|
+      if skip > 0
+        skip += 1 if m.kind == FADE
+        skip -= 1 if m.kind == UNFADE
+        next
+      end
+      case m.kind
+      when FADE
+        if m.ink.overlaps?(r)
+          # A layer is as large as the clip.
+          c.push_clip(m.ink)
+          c.push_opacity(m.a)
+        else
+          skip = 1
+        end
+      when UNFADE
+        c.pop_opacity
+        c.pop_clip
+      when CLIP
+        c.push_clip(Rect.new(m.a, m.b, m.c, m.d))
+      when UNCLIP
+        c.pop_clip
+      else
+        next unless m.ink.overlaps?(r)
+        case m.kind
+        when FILL
+          c.fill_rect(Rect.new(m.a, m.b, m.c, m.d), m.color)
+        when STROKE
+          c.stroke_rect(Rect.new(m.a, m.b, m.c, m.d), m.color)
+        when RFILL
+          c.fill_round_rect(Rect.new(m.a, m.b, m.c, m.d), m.radius, m.color)
+        when RSTROKE
+          if m.width == 1
+            c.stroke_round_rect(Rect.new(m.a, m.b, m.c, m.d), m.radius, m.color)
+          else
+            c.stroke_round_rect(Rect.new(m.a, m.b, m.c, m.d), m.radius, m.color, m.width)
+          end
+        when LINE
+          c.line(m.a, m.b, m.c, m.d, m.color)
+        when CLEAR
+          c.clear_transparent(Rect.new(m.a, m.b, m.c, m.d).intersect(r))
+        when IMAGE
+          if img = m.image
+            c.draw_image(img, Rect.new(m.a, m.b, m.c, m.d))
+          end
+        when BOLD
+          c.text(m.a, m.b, m.text, m.color, true)
+        when PICTURE
+          if pic = m.picture
+            c.draw_image(pic, Rect.new(m.a, m.b, m.c, m.d), m.radius)
+          end
+        when SHAPE, STROKE_SHAPE, REPLACE_SHAPE
+          if sh = m.shape
+            case m.kind
+            when SHAPE        then c.fill_shape(sh, m.color)
+            when STROKE_SHAPE then c.stroke_shape(sh, m.color, m.width)
+            else                   c.replace_shape(sh, m.color)
+            end
+          end
+        when GRADIENT
+          c.fill_gradient_rect(Rect.new(m.a, m.b, m.c, m.d), m.color, m.to)
+        when RADIAL
+          c.fill_radial_gradient(m.a, m.b, m.c, m.color, m.to)
+        when REPLACE
+          c.replace_rect(Rect.new(m.a, m.b, m.c, m.d), m.color)
+        when REPLACE_ROUND
+          c.replace_round_rect(Rect.new(m.a, m.b, m.c, m.d), m.radius, m.color)
+        else
+          m.font.default? ? c.text(m.a, m.b, m.text, m.color) : c.text(m.a, m.b, m.text, m.color, m.font)
+        end
+      end
+    end
+    c.pop_clip if clip
+  end
+
+  # r out to the edges of the device pixels it reaches, as a canvas clips: a neighbour with
+  # a part of such a pixel is drawn there again too. Short of the edge by 1/256 of a pixel,
+  # or rounding could take the canvas one further.
+  def whole_pixels(r : Rect) : Rect
+    d = density
+    e = 1_f32 / 256
+    x = ((r.x * d).floor + e) / d
+    y = ((r.y * d).floor + e) / d
+    Rect.new(x, y, (((r.x + r.w) * d).ceil - e) / d - x, (((r.y + r.h) * d).ceil - e) / d - y)
+  end
+
+  pub def clear_transparent(r : Rect) : Nil
+    add(CLEAR, r.x, r.y, r.w, r.h, Color.new(0_u8, 0_u8, 0_u8, 0_u8), "", r)
+  end
+
+  pub def forget_image(img : Photo) : Nil
+    @image_bytes -= image_cost(img) if @images.delete(img.object_id)
+    @real.forget_image(img)
+  end
+
+  # Gradients are rendered here (Canvas#fill_gradient), at the real canvas's pixels.
+  pub def density : Float32
+    @real.density
+  end
+
+  # NoInline here and below for the program's size, as in Style#paint_shadow.
+  @[NoInline]
+  pub def fill_rect(r : Rect, c : Color) : Nil
+    add(FILL, r.x, r.y, r.w, r.h, c, "", r)
+  end
+
+  # Strokes and lines are one device pixel wide, at most one unit.
+  @[NoInline]
+  pub def stroke_rect(r : Rect, c : Color) : Nil
+    add(STROKE, r.x, r.y, r.w, r.h, c, "", r.inset(-1_f32))
+  end
+
+  # Antialiased edges reach a pixel past the bounds.
+  @[NoInline]
+  pub def fill_round_rect(r : Rect, radius : Float32, c : Color) : Nil
+    add(RFILL, r.x, r.y, r.w, r.h, c, "", r.inset(-1_f32), Font.new, radius)
+  end
+
+  # An opaque colour is recorded as the plain fill it is.
+  pub def replace_rect(r : Rect, c : Color) : Nil
+    return fill_rect(r, c) if c.a == 255_u8
+    add(REPLACE, r.x, r.y, r.w, r.h, c, "", r)
+  end
+
+  pub def replace_round_rect(r : Rect, radius : Float32, c : Color) : Nil
+    return fill_round_rect(r, radius, c) if c.a == 255_u8
+    add(REPLACE_ROUND, r.x, r.y, r.w, r.h, c, "", r.inset(-1_f32), Font.new, radius)
+  end
+
+  pub def replace_shape(s : Shape, c : Color) : Nil
+    return fill_shape(s, c) if c.a == 255_u8
+    path(REPLACE_SHAPE, s, c, s.bounds.inset(-1_f32), 1_f32)
+  end
+
+  pub def fill_shape(s : Shape, c : Color) : Nil
+    path(SHAPE, s, c, s.bounds.inset(-1_f32), 1_f32)
+  end
+
+  # Half the width either side of the path, and the antialiased pixel past it.
+  pub def stroke_shape(s : Shape, c : Color, width : Float32) : Nil
+    path(STROKE_SHAPE, s, c, s.bounds.inset(-(width / 2 + 1)), width)
+  end
+
+  def path(kind : UInt8, s : Shape, c : Color, extent : Rect, width : Float32) : Nil
+    return if s.ops.empty?
+    ink = extent.intersect(@clips.last)
+    return if ink.w <= 0 || ink.h <= 0
+    @cmds << Cmd.new(kind, 0_f32, 0_f32, 0_f32, 0_f32, c, "", ink, width: width, shape: s)
+  end
+
+  pub def fill_gradient_rect(r : Rect, from : Color, to : Color) : Nil
+    ink = r.intersect(@clips.last)
+    return if ink.w <= 0 || ink.h <= 0
+    @cmds << Cmd.new(GRADIENT, r.x, r.y, r.w, r.h, from, "", ink, to: to)
+  end
+
+  # What the real canvas draws; the radial ramp is recorded only where it draws one.
+  pub def radial_gradients? : Bool
+    @real.radial_gradients?
+  end
+
+  pub def fill_radial_gradient(cx : Float32, cy : Float32, radius : Float32, inner : Color, outer : Color) : Nil
+    ink = Rect.new(cx - radius, cy - radius, 2_f32 * radius, 2_f32 * radius).intersect(@clips.last)
+    return if ink.w <= 0 || ink.h <= 0
+    @cmds << Cmd.new(RADIAL, cx, cy, radius, 0_f32, inner, "", ink, to: outer)
+  end
+
+  pub def draw_image(img : Image, r : Rect, opacity : Float32) : Nil
+    return unless img.ok?
+    ink = r.intersect(@clips.last)
+    return if ink.w <= 0 || ink.h <= 0
+    @cmds << Cmd.new(PICTURE, r.x, r.y, r.w, r.h, BLACK, "", ink, radius: opacity, picture: img)
+  end
+
+  # At once: nothing of this frame draws the picture, and the last one is not drawn again.
+  pub def let_go(serial : Int32) : Nil
+    @real.let_go(serial)
+  end
+
+  @[NoInline]
+  pub def stroke_round_rect(r : Rect, radius : Float32, c : Color) : Nil
+    add(RSTROKE, r.x, r.y, r.w, r.h, c, "", r.inset(-1_f32), Font.new, radius)
+  end
+
+  @[NoInline]
+  pub def stroke_round_rect(r : Rect, radius : Float32, c : Color, width : Float32) : Nil
+    return unless width > 0
+    add(RSTROKE, r.x, r.y, r.w, r.h, c, "", r.inset(-1_f32), Font.new, radius, width)
+  end
+
+  @[NoInline]
+  pub def line(x1 : Float32, y1 : Float32, x2 : Float32, y2 : Float32, c : Color) : Nil
+    x = x1 < x2 ? x1 : x2
+    y = y1 < y2 ? y1 : y2
+    add(LINE, x1, y1, x2, y2, c, "", Rect.new(x, y, (x2 - x1).abs + 1, (y2 - y1).abs + 1).inset(-1_f32))
+  end
+
+  pub def text(x : Float32, y : Float32, s : String, c : Color) : Nil
+    text(x, y, s, c, Font.new)
+  end
+
+  @[NoInline]
+  pub def text(x : Float32, y : Float32, s : String, c : Color, font : Font) : Nil
+    return if s.empty?
+    r = ink_of(s, font)
+    add(TEXT, x, y, 0_f32, 0_f32, c, s, Rect.new(x + r.x, y + r.y, r.w, r.h), font)
+  end
+
+  pub def text(x : Float32, y : Float32, s : String, c : Color, bold : Bool) : Nil
+    return text(x, y, s, c) unless bold
+    return if s.empty?
+    r = ink_of(s, Font.new(bold: true))
+    add(BOLD, x, y, 0_f32, 0_f32, c, s, Rect.new(x + r.x, y + r.y, r.w, r.h))
+  end
+
+  # Where s drawn at 0, 0 can leave pixels: its line and its glyphs. Kept, as every frame
+  # asks again for all the text it shows.
+  def ink_of(s : String, font : Font) : Rect
+    key = {s, font.size, font.bold, font.italic, font.spacing, font.leading, font.face}
+    if r = @inks[key]?
+      return r
+    end
+    # A leading below the face's own draws glyphs above and below the line (spaced_text
+    # centres them); a negative spacing draws characters past both ends of the measure.
+    core = font.core
+    lh = line_height(font)
+    ch = line_height(core)
+    dy = (lh - ch) / 2
+    out = font.spacing < 0 ? -font.spacing * (s.size - 1) : 0_f32
+    r = Rect.new(-out, Math.min(0_f32, dy), measure(s, font).w + 2 * out, Math.max(lh, ch))
+    if font.spacing == 0
+      r = join(r, ink_at(0_f32, dy, s, core))
+    else
+      x = 0_f32
+      s.each_char do |c|
+        t = c.to_s
+        r = join(r, ink_at(x, dy, t, core))
+        x += measure(t, core).w + font.spacing
+      end
+    end
+    # Smoothed edges and rounding to pixels go a little further; bold ones more.
+    r = r.inset(font.bold ? -3_f32 : -2_f32)
+    # Italic leans out at the top, and below the baseline to the left.
+    r = Rect.new(r.x - r.h * SLANT, r.y, r.w + 2 * r.h * SLANT, r.h) if font.italic
+    @inks.shift? if @inks.size >= INKS_MAX
+    @inks[key] = r
+    r
+  end
+
+  # Text measures otherwise from now on.
+  pub def drop_inks : Nil
+    @inks.clear
+  end
+
+  def ink_at(x : Float32, y : Float32, s : String, core : Font) : Rect
+    k = @real.text_ink(s, core)
+    Rect.new(x + k.x, y + k.y, k.w, k.h)
+  end
+
+  pub def draw_image(img : Photo, r : Rect) : Nil
+    ink = r.intersect(@clips.last)
+    return if ink.w <= 0 || ink.h <= 0
+    @cmds << Cmd.new(IMAGE, r.x, r.y, r.w, r.h, Color.new(0_u8, 0_u8, 0_u8), "", ink, img)
+    # To the end of the hash: its first entry left the screen longest ago.
+    @image_bytes += image_cost(img) unless @images.delete(img.object_id)
+    @images[img.object_id] = {img, @frame}
+  end
+
+  pub def measure(s : String) : Size
+    @real.measure(s)
+  end
+
+  pub def measure(s : String, bold : Bool) : Size
+    @real.measure(s, bold)
+  end
+
+  pub def measure(s : String, font : Font) : Size
+    @real.measure(s, font)
+  end
+
+  pub def line_height : Float32
+    @real.line_height
+  end
+
+  pub def line_height(font : Font) : Float32
+    @real.line_height(font)
+  end
+
+  @[NoInline]
+  pub def push_clip(r : Rect) : Nil
+    @clips << @clips.last.intersect(r)
+    @cmds << Cmd.new(CLIP, r.x, r.y, r.w, r.h, Color.new(0_u8, 0_u8, 0_u8), "", NO_INK)
+  end
+
+  pub def pop_clip : Nil
+    @clips.pop if @clips.size > 1
+    @cmds << Cmd.new(UNCLIP, 0_f32, 0_f32, 0_f32, 0_f32, Color.new(0_u8, 0_u8, 0_u8), "", NO_INK)
+  end
+
+  @[NoInline]
+  pub def push_opacity(a : Float32) : Nil
+    @fades << @cmds.size
+    @cmds << Cmd.new(FADE, a, 0_f32, 0_f32, 0_f32, Color.new(0_u8, 0_u8, 0_u8), "", NO_INK)
+  end
+
+  # Both ends get the ink of what is between them: a change of opacity repaints that.
+  pub def pop_opacity : Nil
+    return unless start = @fades.pop?
+    all : Rect? = nil
+    i = start + 1
+    while i < @cmds.size
+      k = @cmds[i].ink
+      all = (a = all) ? join(a, k) : k if k.w > 0 && k.h > 0
+      i += 1
+    end
+    unless ink = all
+      @cmds.truncate(0, start)
+      return
+    end
+    black = Color.new(0_u8, 0_u8, 0_u8)
+    @cmds[start] = Cmd.new(FADE, @cmds[start].a, 0_f32, 0_f32, 0_f32, black, "", ink)
+    @cmds << Cmd.new(UNFADE, 0_f32, 0_f32, 0_f32, 0_f32, black, "", ink)
+  end
+
+  pub def visible?(r : Rect) : Bool
+    r.overlaps?(@clips.last)
+  end
+
+  # Commands that cannot show (clipped away, or empty) are not kept.
+  @[NoInline]
+  def add(kind : UInt8, a : Float32, b : Float32, c : Float32, d : Float32, color : Color, s : String, extent : Rect, font : Font = Font.new, radius : Float32 = 0_f32, width : Float32 = 1_f32) : Nil
+    ink = extent.intersect(@clips.last)
+    return if ink.w <= 0 || ink.h <= 0
+    @cmds << Cmd.new(kind, a, b, c, d, color, s, ink, nil, font, radius, width)
+  end
+
+  # Lets go of the frames and their images: the window closed, and its canvas has
+  # released its copies.
+  pub def close : Nil
+    @cmds.clear
+    @was.clear
+    @images.clear
+    @inks.clear
+    @image_bytes = 0_i64
+  end
+
+  # Forgets the images that left the screen longest ago, past IMAGES_MAX. Those of the
+  # last frame stay, however large.
+  def trim_images : Nil
+    while @image_bytes > IMAGES_MAX
+      oldest : Photo? = nil
+      @images.each_value do |e|
+        oldest = e[0] if e[1] != @frame
+        break
+      end
+      return unless img = oldest
+      forget_image(img)
+    end
+  end
+
+  def image_cost(img : Photo) : Int64
+    img.width.to_i64 * img.height * 4
+  end
+
+  # Adds r to the parts: joined to the one it fits best, or on its own.
+  def changed(r : Rect) : Nil
+    return unless r.w > 0 && r.h > 0
+    best = -1
+    least = 0_f32
+    @parts.each_with_index do |a, k|
+      j = join(a, r)
+      waste = j.w * j.h - a.w * a.h - r.w * r.h
+      if best < 0 || waste < least
+        best = k
+        least = waste
+      end
+    end
+    if best >= 0 && (least <= PART_WASTE || @parts.size >= PARTS_MAX)
+      @parts[best] = join(@parts[best], r)
+    else
+      @parts << r
+    end
+  end
+
+  def join(a : Rect, r : Rect) : Rect
+    x = a.x < r.x ? a.x : r.x
+    y = a.y < r.y ? a.y : r.y
+    rr = a.x + a.w > r.x + r.w ? a.x + a.w : r.x + r.w
+    bb = a.y + a.h > r.y + r.h ? a.y + a.h : r.y + r.h
+    Rect.new(x, y, rr - x, bb - y)
+  end
+
+  @real : Canvas
+  @cmds : Array(Cmd)
+  @was : Array(Cmd)
+  @parts : Array(Rect)
+  @clips : Array(Rect)
+  # Where in @cmds each open fade starts.
+  @fades = [] of Int32
+  # The images drawn and not forgotten, each with the last frame that drew it.
+  @images : Hash(UInt64, Tuple(Photo, Int64))
+  @image_bytes : Int64 = 0_i64
+  @inks : Hash(Tuple(String, Float32, Bool, Bool, Float32, Float32, Face?), Rect)
+  # The real canvas's text_version that @inks are of.
+  @inks_version : Int32 = 0
+  @frame : Int64 = 0_i64
+end

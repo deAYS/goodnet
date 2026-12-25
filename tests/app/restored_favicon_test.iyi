@@ -1,0 +1,128 @@
+# The icons of restored tabs: a normal window keeps the icon of a page's host, and a tab
+# restored asleep draws that icon (at most ICON_SIDE pixels) before its page loads. A private
+# window keeps nothing, and a host with no kept icon restores with none. Pages are served from
+# a temporary folder as https://gn.test/ and https://other.test/ (no network, no real icon
+# request: the request is answered by the test). Prints `restored favicon ok` and exits 0, or
+# the reason and 1.
+
+module tests/app/restored_favicon_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import github.com/tuntii/kilim/kilim/canvas::{Image}
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/app/placement::{Monitor, Place}
+import src/frame/palette::{ThemeChoice}
+import src/session/session_model::{SessionData, SavedWindow, SavedTab, SavedEntry, SavedClosed}
+import src/store/shortcut_art::{ShortcutArt, SHORTCUT_FOLDER, ICON_SIDE}
+import src/tabs/tab::{Tab}
+import src/web/web_view::{WebView}
+import tests/support/private_rig::{Rig}
+import tests/support/session_rig::{temp_folder}
+
+GN = "https://gn.test/"
+OTHER = "https://other.test/"
+RED = 0xFFFF0000_u32
+BLUE = 0xFF0000FF_u32
+
+def expect(ok : Bool, what : String) : Nil
+  Rig.expect(ok, what)
+end
+
+def square(n : Int32, v : UInt32) : Image
+  Image.new(n, n, Array(UInt32).new(n * n, v))
+end
+
+# The width of the tab's icon, or 0 when it has none.
+def icon_width(t : Tab) : Int32
+  f = t.favicon
+  f ? f.width : 0
+end
+
+def live_ids(app : GoodnetApp) : Array(Int32)
+  app.live.map { |w| w.id }
+end
+
+def main : Int32
+  Rig.name = "restored favicon"
+  HeldKeys.fake = [] of Int32
+  dir = temp_folder("restored-favicon")
+  pages = File.join(dir, "pages")
+  Dir.mkdir_p(pages)
+  File.write(File.join(pages, "icon.html"), "<!doctype html><title>icon</title>")
+  File.write(File.join(pages, "plain.html"), "<!doctype html><title>plain</title>")
+  WebView.map_host("gn.test", pages)
+  WebView.map_host("other.test", pages)
+  store = File.join(dir, "store")
+  art = ShortcutArt.new(File.join(store, SHORTCUT_FOLDER))
+  Dir.mkdir_p(File.join(dir, "keep"))
+  app = GoodnetApp.new(File.join(dir, "data"), ThemeChoice::Light, -> { false }, agent_root: File.join(dir, "agents"), private_root: File.join(dir, "temp"), state_path: File.join(dir, "state.json"), session_path: File.join(dir, "keep", "session.json"), store_dir: store)
+  app.notice = ->(_text : String) { nil }
+  app.monitor_source = -> { [Monitor.new("D1", 96, 0, 0, 1920, 1040, true)] }
+  app.place_applier = ->(_bw : BrowserWindow, _p : Place) { nil }
+  app.maximizer = ->(_bw : BrowserWindow) { nil }
+  WebView.favicon_requester = ->(_v : WebView, _px : Int32) { nil }
+
+  # A normal window's page sends an icon of 64 pixels: the store keeps it at ICON_SIDE.
+  nw = app.open(GN + "icon.html")
+  Rig.loaded(nw, nw.active_tab, "icon")
+  Rig.settle(nw, 400)
+  page = Rig.page_of(nw.active_tab)
+  page.test_favicon_changed
+  page.test_favicon(square(64, RED))
+  expect(icon_width(nw.active_tab) == 64, "the icon did not arrive: #{icon_width(nw.active_tab)}")
+  kept = art.icon("gn.test")
+  expect(kept.is_a?(Image) && kept.width == ICON_SIDE && kept.height == ICON_SIDE, "the kept icon is not #{ICON_SIDE} pixels square")
+  puts "store: a 64 pixel icon of a normal window is kept at #{ICON_SIDE} pixels"
+
+  # A private window's page sends an icon: nothing is kept for its host.
+  p = app.open_private(OTHER + "plain.html")
+  fail_now("no private window") unless p
+  Rig.loaded(p, p.active_tab, "plain")
+  Rig.settle(p, 400)
+  pp = Rig.page_of(p.active_tab)
+  pp.test_favicon_changed
+  pp.test_favicon(square(32, BLUE))
+  expect(icon_width(p.active_tab) == 32, "the private tab did not take its icon for itself")
+  expect(!File.exists?(art.icon_path("other.test")), "a private window kept an icon")
+  puts "private: its icon is shown but nothing is written"
+
+  # A restart: the saved tabs come back, the first one asleep. It draws the kept icon; the
+  # second, whose host has none, draws none.
+  before = live_ids(app)
+  icon_tab = SavedTab.new(GN + "icon.html", "icon", false, [SavedEntry.new(GN + "icon.html", "icon")], 0)
+  shown = SavedTab.new(GN + "plain.html", "plain", false, [SavedEntry.new(GN + "plain.html", "plain")], 0)
+  plain_other = SavedTab.new(OTHER + "plain.html", "plain", false, [SavedEntry.new(OTHER + "plain.html", "plain")], 0)
+  data = SessionData.new([SavedWindow.new(nil, nil, [icon_tab, shown, plain_other], 1)], 0, [] of SavedClosed, 0_i64, false)
+  count = app.restore_session(data, true)
+  expect(count == 3, "restore brought back #{count} tabs")
+  made = app.live.reject { |w| before.includes?(w.id) }
+  expect(made.size == 1, "#{made.size} windows were made")
+  bw = made[0]
+  restored = bw.tabs.tabs.find { |t| t.url == GN + "icon.html" }
+  fail_now("the saved tab is not there") unless restored
+  expect(restored.asleep, "the restored tab is not asleep")
+  expect(icon_width(restored) == ICON_SIDE, "the restored tab draws #{icon_width(restored)} pixels, not its kept icon")
+  expect(restored.favicon_origin == "https://gn.test", "the restored icon belongs to #{restored.favicon_origin.inspect}")
+  others = bw.tabs.tabs.find { |t| t.url == OTHER + "plain.html" }
+  fail_now("the other saved tab is not there") unless others
+  expect(others.favicon.nil?, "a tab with no kept icon draws one")
+  puts "restore: the sleeping tab draws its kept icon; a host with none draws none"
+
+  WebView.favicon_requester = nil
+  app.live.each { |w| w.close_empty }
+  Rig.pump(bw, "the windows to close", 60000) { app.live.empty? }
+  app.run
+  HeldKeys.fake = nil
+  Rig.remove(dir)
+  puts "restored favicon ok"
+  0
+end
+
+def fail_now(why : String) : NoReturn
+  Rig.fail(why)
+end
+
+exit main

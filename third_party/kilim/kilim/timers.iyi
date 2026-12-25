@@ -1,0 +1,182 @@
+# Timers for the event loop. The clock is passed in (milliseconds, monotonic), so
+# the windows own the real clock and tests use a fake one.
+
+module kilim/timers
+
+import kilim/theme::{BLINK_MS}
+
+class Entry
+  getter id : Int32
+  getter interval : Int32
+  getter repeat : Bool
+  getter fn : -> Nil
+  property due : Int64
+  property live : Bool = true
+
+  def initialize(@id : Int32, @interval : Int32, @repeat : Bool, @due : Int64, @fn : -> Nil)
+  end
+end
+
+pub class Timers
+  def initialize
+    @items = [] of Entry
+    @next_id = 1
+  end
+
+  # Runs fn after interval_ms (and again every interval_ms when repeat). Returns an id for cancel.
+  pub def add(interval_ms : Int32, repeat : Bool, now_ms : Int64, &fn : -> Nil) : Int32
+    # A zero interval would be due again at once: a repeating one would spin the loop.
+    interval_ms = 1 if interval_ms < 1
+    id = @next_id
+    @next_id += 1
+    @items << Entry.new(id, interval_ms, repeat, now_ms + interval_ms, fn)
+    id
+  end
+
+  # Safe from inside a timer's own block, and for ids that already ran or never existed.
+  pub def cancel(id : Int32) : Nil
+    # Marked dead as well as removed: a fire in progress holds a copy of the due list.
+    @items.each { |e| e.live = false if e.id == id }
+    @items = @items.reject { |e| e.id == id }
+  end
+
+  # Milliseconds until the next timer is due (0 when overdue); nil when there are none.
+  pub def next_in(now_ms : Int64) : Int32?
+    best = nil
+    @items.each do |e|
+      d = e.due - now_ms
+      d = 0_i64 if d < 0_i64
+      best = d if best.nil? || d < best
+    end
+    return nil unless best
+    best.to_i
+  end
+
+  # Runs every due timer. A repeating one is rescheduled from now_ms, so a long pause
+  # costs one run, not one per missed interval. Blocks may add and cancel timers.
+  pub def fire(now_ms : Int64) : Bool
+    due = @items.select { |e| e.due <= now_ms }
+    return false if due.empty?
+    due.each do |e|
+      next unless e.live
+      if e.repeat
+        e.due = now_ms + e.interval
+      else
+        e.live = false
+        @items = @items.reject { |x| x.id == e.id }
+      end
+      e.fn.call
+    end
+    true
+  end
+
+  @items : Array(Entry)
+  @next_id : Int32
+end
+
+# Something the loop moves once per display frame (a Tween, kilim/animation). The
+# window it belongs to steps it, and ends it when the window closes, hides or minimises.
+pub abstract class Mover
+  # One frame at now (Clock ms) on a display of `period` ms. Once the window has
+  # presented a frame (presented), a gap since the last frame above
+  # max(2 periods, 50 ms) jumps to the end. False once it has ended.
+  pub abstract def frame(now : Float64, period : Float64, presented : Bool) : Bool
+  # Jumps to the end at once.
+  pub abstract def finish : Nil
+  pub abstract def live? : Bool
+
+  # Whether the window repaints as a whole after each of its frames. One that invalidates what it
+  # changed itself, and has frames that change nothing, answers false.
+  pub def repaints_window? : Bool
+    true
+  end
+end
+
+# A window's animations. A frame allocates nothing unless one of them ended.
+pub class Movers
+  def initialize
+    @items = [] of Mover
+  end
+
+  pub def add(a : Mover) : Nil
+    @items << a
+  end
+
+  pub def live? : Bool
+    @items.any? { |a| a.live? }
+  end
+
+  # Steps every animation; one added by a step block waits for the next frame. Whether the window
+  # is to repaint as a whole after it.
+  pub def frame(now : Float64, period : Float64, presented : Bool) : Bool
+    n = @items.size
+    ended = false
+    repaint = false
+    i = 0
+    while i < n && i < @items.size
+      repaint = true if @items[i].repaints_window?
+      ended = true unless @items[i].frame(now, period, presented)
+      i += 1
+    end
+    @items = @items.select { |a| a.live? } if ended
+    repaint
+  end
+
+  # Ends every animation at its end, and those their on_done blocks start meanwhile.
+  pub def finish_all : Nil
+    i = 0
+    while i < @items.size
+      @items[i].finish
+      i += 1
+    end
+    @items.clear
+  end
+
+  @items : Array(Mover)
+end
+
+# What the event loop needs between events: the timers and the caret blink, which keeps
+# its own cadence. Backend-free; the windows only supply the clock and the wait call.
+pub class Pacer
+  getter timers : Timers
+
+  def initialize
+    @timers = Timers.new
+    # When the caret next blinks (clock ms); -1 while it is not armed.
+    @blink_at = -1_i64
+  end
+
+  # Milliseconds to wait for events: until the caret blinks (when a text field wants
+  # it) or the next timer, whichever is first; -1 for no limit.
+  pub def wait_ms(now_ms : Int64, text : Bool) : Int32
+    wait = -1
+    if text
+      @blink_at = now_ms + BLINK_MS if @blink_at < 0_i64
+      wait = (@blink_at > now_ms ? @blink_at - now_ms : 0_i64).to_i
+    else
+      @blink_at = -1_i64
+    end
+    if t = @timers.next_in(now_ms)
+      wait = t if wait < 0 || t < wait
+    end
+    wait
+  end
+
+  # After a wait: true when the caret should blink. It keeps its cadence whatever woke
+  # the loop, so a mouse drag or a stream of inbox values does not freeze it; only
+  # restart_blink (typing) moves the deadline. idle (the wait timed out) is no longer
+  # needed and stays for existing callers.
+  pub def blink?(now_ms : Int64, text : Bool, idle : Bool) : Bool
+    return false unless text && @blink_at >= 0_i64 && now_ms >= @blink_at
+    @blink_at = now_ms + BLINK_MS
+    true
+  end
+
+  # A key or typed text: the caret stays on for a full interval before it blinks again.
+  pub def restart_blink(now_ms : Int64) : Nil
+    @blink_at = now_ms + BLINK_MS if @blink_at >= 0_i64
+  end
+
+  @timers : Timers
+  @blink_at : Int64
+end

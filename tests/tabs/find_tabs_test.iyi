@@ -1,0 +1,153 @@
+# "Find in all tabs" asks the pages, with made-up pages and a clock of the test's own:
+# - 200 tabs are asked at most ASK_AT_ONCE at a time, all of them, and each answer is there at once;
+# - a page that does not answer holds its place for ANSWER_MS only and is listed as such; an answer that comes later
+#   still counts, a second one does not;
+# - a new text drops the search before: its answers and its time limits do nothing;
+# - a sleeping tab and one whose page stopped are listed and never asked;
+# - what a page answers is data: control and direction characters go, a long line is cut, a wild number is bounded, and
+#   anything that is no answer is none.
+# Prints `find tabs ok` and exits 0, or the reason and 1.
+
+module tests/tabs/find_tabs_test
+
+import src/tabs/find_tabs::{FindTabs, Reach, Unsearched, read_answer, ASK_AT_ONCE, ANSWER_MS}
+import src/tabs/tab::{Tab}
+
+def expect(ok : Bool, what : String) : Nil
+  return if ok
+  puts "find_tabs FAIL: #{what}"
+  exit 1
+end
+
+class Pages
+  getter tabs : Array(Tab) = [] of Tab
+  # The pages asked and not answered yet, in order; every tab ever asked.
+  getter open : Array(Tuple(Tab, String, Proc(String, Nil))) = [] of Tuple(Tab, String, Proc(String, Nil))
+  getter asked : Array(Int32) = [] of Int32
+  getter changes : Int32 = 0
+  getter most : Int32 = 0
+  @timers : Array(Tuple(Int32, Proc(Nil))) = [] of Tuple(Int32, Proc(Nil))
+  @now : Int32 = 0
+  property reach : Proc(Tab, Reach) = ->(_t : Tab) { Reach::Page }
+
+  def initialize(n : Int32)
+    n.times { |i| @tabs << Tab.new(1, "https://gn.test/#{i}") }
+  end
+
+  def find : FindTabs
+    f = FindTabs.new(-> { @tabs }, ->(t : Tab, s : String, done : Proc(String, Nil)) { ask(t, s, done); nil },
+      ->(ms : Int32, fn : Proc(Nil)) { @timers << {@now + ms, fn}; nil }, -> { @changes += 1; nil })
+    f.reach = ->(t : Tab) { @reach.call(t) }
+    f
+  end
+
+  def ask(t : Tab, s : String, done : Proc(String, Nil)) : Nil
+    @asked << t.id
+    @open << {t, s, done}
+    @most = @open.size if @open.size > @most
+  end
+
+  # The oldest page still asked answers.
+  def answer(text : String) : Proc(String, Nil)
+    a = @open.shift
+    a[2].call(text)
+    a[2]
+  end
+
+  def pass(ms : Int32) : Nil
+    @now += ms
+    due = @timers.select { |t| t[0] <= @now }
+    @timers = @timers.reject { |t| t[0] <= @now }
+    due.each { |t| t[1].call }
+  end
+end
+
+HIT = "{\"count\":3,\"line\":\"a line with the word\",\"cut\":false}"
+MISS = "{\"count\":0,\"line\":\"\",\"cut\":false}"
+
+def check_many : Nil
+  p = Pages.new(200)
+  f = p.find
+  f.start(" word ")
+  expect(f.text == "word" && f.total == 200 && f.searching? && p.open.size == ASK_AT_ONCE, "at the start #{p.open.size} pages are asked of #{f.total}")
+  n = 0
+  until p.open.empty?
+    p.answer(n % 10 == 0 ? HIT : MISS)
+    n += 1
+    expect(f.found.size == (n + 9) // 10, "after #{n} answers there are #{f.found.size} rows")
+  end
+  expect(n == 200 && p.most == ASK_AT_ONCE && p.asked.uniq.size == 200 && !f.searching?, "#{n} answered, at most #{p.most} at once, #{p.asked.uniq.size} tabs asked")
+  expect(f.found.size == 20 && f.unsearched.empty? && f.found[0].count == 3 && f.found[0].tab == p.tabs[0], "#{f.found.size} found, #{f.unsearched.size} not searched")
+  p.pass(ANSWER_MS * 2)
+  expect(f.found.size == 20 && f.unsearched.empty?, "the time limits of answered pages did something")
+  puts "many: 200 pages, #{ASK_AT_ONCE} at a time"
+end
+
+def check_slow : Nil
+  p = Pages.new(ASK_AT_ONCE + 2)
+  f = p.find
+  f.start("word")
+  p.pass(ANSWER_MS - 1)
+  expect(p.asked.size == ASK_AT_ONCE && f.unsearched.empty?, "a page was given up too early")
+  p.pass(1)
+  expect(p.asked.size == ASK_AT_ONCE + 2 && f.unsearched.size == ASK_AT_ONCE && f.unsearched.all? { |x| x.why == Unsearched::NoAnswer }, "hung pages: #{p.asked.size} asked, #{f.unsearched.size} listed")
+  late = p.answer(HIT)
+  expect(f.found.size == 1 && f.unsearched.size == ASK_AT_ONCE - 1 && f.found[0].tab == p.tabs[0], "a late answer: #{f.found.size} found, #{f.unsearched.size} listed")
+  late.call(HIT)
+  expect(f.found.size == 1 && f.done == ASK_AT_ONCE, "a second answer counted: #{f.found.size}, #{f.done} done")
+  while p.open.size > 0
+    p.answer(MISS)
+  end
+  expect(!f.searching? && f.done == f.total && f.unsearched.empty?, "in the end #{f.done} of #{f.total}, #{f.unsearched.size} listed")
+
+  # A new text while pages are being asked.
+  old = Pages.new(3)
+  g = old.find
+  g.start("first")
+  stale = old.open.dup
+  g.start("second")
+  stale.each { |a| a[2].call(HIT) }
+  expect(g.found.empty? && g.done == 0, "an answer to the text before counted")
+  old.pass(ANSWER_MS - 1)
+  g.start("w")
+  expect(g.total == 0 && !g.searching? && g.found.empty?, "one letter is looked for")
+  old.pass(5)
+  expect(g.unsearched.empty?, "the limit of a search that was dropped lists a tab")
+  g.start("\u{732B}")
+  expect(g.total == 3, "a word of one sign is not looked for")
+  puts "slow: given up after #{ANSWER_MS} ms, late answers count, a dropped search does nothing"
+end
+
+def check_not_asked : Nil
+  p = Pages.new(4)
+  p.reach = ->(t : Tab) { [Reach::Asleep, Reach::Page, Reach::Stopped, Reach::Nothing][p.tabs.index(t) || 3] }
+  f = p.find
+  f.start("word")
+  expect(p.asked == [p.tabs[1].id] && f.total == 1, "asked #{p.asked.size} tabs")
+  expect(f.unsearched.map { |x| x.why } == [Unsearched::Asleep, Unsearched::Stopped], "listed: #{f.unsearched.map { |x| x.why }}")
+  p.answer("pdf")
+  expect(f.unsearched.last.why == Unsearched::Pdf && f.found.empty?, "a PDF is #{f.unsearched.last.why}")
+  puts "not asked: asleep and stopped tabs"
+end
+
+def check_answers : Nil
+  ["", "null", "[]", "{", "\"x\"", "{\"count\":\"3\",\"line\":\"x\"}", "{\"count\":3}", "{\"line\":\"x\"}", "<b>"].each do |s|
+    expect(read_answer(s).nil?, "#{s.inspect} is taken for an answer")
+  end
+  r = read_answer("{\"count\":99999999999,\"line\":\"a\\u202Eb\\u0007c\\u200Bd#{"x" * 5000}\"}")
+  expect(!r.nil? && r[0] == 99 && r[1].starts_with?("ab cd") && r[1].size == 300, "a wild answer gives #{r ? {r[0], r[1].size, r[1][0, 8]} : nil}")
+  r = read_answer("{\"count\":-5,\"line\":\"<img src=x onerror=alert(1)>\"}")
+  expect(!r.nil? && r[0] == 0 && r[1] == "<img src=x onerror=alert(1)>", "markup is not kept as text: #{r}")
+  puts "answers: only data, cleaned and cut"
+end
+
+def main : Int32
+  check_many
+  check_slow
+  check_not_asked
+  check_answers
+  puts "find tabs ok"
+  0
+end
+
+exit main

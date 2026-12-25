@@ -1,0 +1,302 @@
+# What an agent's work leaves alone, and how its tabs live, with a real window and real pages
+# served from a temporary folder as https://gn.test/ and https://b.test/ (no network, no real
+# input, nothing brought forward):
+# - an agent's views are InPrivate (their cookies stay in memory), the user's are not, and
+#   downloads still go to the agent folder;
+# - the agent stage is a tool window that is never activated and sits on no monitor;
+# - clicking and typing in a staged tab leave the foreground window and the keyboard focus as
+#   they were;
+# - an agent's tab_show moves the user's view but not the user's keyboard: the address box keeps
+#   the focus, and no page takes it;
+# - a tab shown while its view is still being made ends up in the page frame, visible;
+# - agent tabs start muted, and the user can unmute them;
+# - a staged view with no tool call for a minute is hidden to the engine, and a call shows it
+#   again before it runs;
+# - element references in a cross-site frame survive DevTools going idle (the frame gets a new
+#   session: the reference follows it);
+# - tabs kept after Stop are the user's own: off the stage, unmuted, placed afresh, and their
+#   page shows in the window's page area.
+# Prints `agent_focus ok` and exits 0, or the reason and 1.
+
+@[Unsafe("reads the stage window's styles and the focus through Win32")]
+module tests/app/agent_focus_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/random::{Random}
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import github.com/tuntii/kilim/kilim/win32::*
+import src/agent/agent_session::{AgentSession}
+import src/agent/environment::{LOCK_NAME, pending_folders}
+import src/agent/mcp::{Session, Grant}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/app/native::{tick_ms}
+import src/frame/palette::{ThemeChoice}
+import src/tabs/tab::{Tab, MutedReason}
+import src/web/web_view::{WebView}
+import tests/support/agent_rig::{AgentRig}
+import tests/support/page_shot::{shows?}
+
+@[Link("user32")]
+lib LibFocusTest
+  fun IsChild(parent : Void*, child : Void*) : Int32
+  fun MonitorFromRect(rect : LibWin::RectI*, flags : UInt32) : Void*
+  fun GetWindowRect(hwnd : Void*, r : LibWin::RectI*) : Int32
+end
+
+HOST = "https://gn.test/"
+GREEN = 0x20a040_u32
+EX_TOOLWINDOW = 0x80_i64
+EX_NOACTIVATE = 0x08000000_i64
+GWL_EXSTYLE_INDEX = -20
+SPIN = "<script>window.__raf=0;(function f(){window.__raf++;requestAnimationFrame(f)})()</script>"
+
+PAGES = [
+  {"red.html", "<!doctype html><title>red</title><body style='margin:0;background:#d02020'></body>"},
+  {"blue.html", "<!doctype html><title>blue</title><body style='margin:0;background:#2040d0'>#{SPIN}</body>"},
+  {"green.html", "<!doctype html><title>green</title><body style='margin:0;background:#20a040'></body>"},
+  {"form.html", "<!doctype html><title>form</title><body><input id=t aria-label='Field'> <button onclick=\"document.title='hit'\">Hit</button></body>"},
+  {"main.html", "<!doctype html><title>main</title><body style='margin:0'><iframe src='https://b.test/frame.html' width=300 height=100></iframe></body>"},
+  {"frame.html", "<!doctype html><title>frame</title><button onclick=\"document.body.appendChild(document.createTextNode('CLICKED-IN-FRAME'))\">Frame button</button>"},
+]
+
+def fail(why : String) : NoReturn
+  puts "agent_focus FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def page_of(t : Tab) : WebView
+  p = t.page
+  fail("tab #{t.id} has no page") unless p
+  p
+end
+
+def ask(rig : AgentRig, t : Tab, js : String, what : String) : String
+  got = [] of String
+  page_of(t).run_script(js) { |r| got << r; nil }
+  rig.pump(what, 10000) { got.size > 0 }
+  got[0]
+end
+
+# The reference of the first line of a snapshot that has the text.
+def ref_of(rig : AgentRig, id : Int32, text : String) : String
+  r = rig.ok(rig.call("snapshot", "{\"tab\":#{id}}"), "snapshot")
+  row = rig.texts(r)[1].split('\n').find { |l| l.starts_with?("e") && l.includes?(text) }
+  fail("no #{text} in the snapshot: #{rig.texts(r)[1][0, 400]}") unless row
+  row.split(' ')[0]
+end
+
+def stage_styles(bw : BrowserWindow) : Nil
+  s = bw.pages.stage || fail("no stage")
+  h = s.ptr
+  ex = LibWin.GetWindowLongPtrW(h, GWL_EXSTYLE_INDEX)
+  expect((ex & EX_TOOLWINDOW) != 0 && (ex & EX_NOACTIVATE) != 0, "the stage's extended style is 0x#{ex.to_s(16)}, want WS_EX_TOOLWINDOW and WS_EX_NOACTIVATE")
+  r = LibWin::RectI.new
+  LibFocusTest.GetWindowRect(h, pointerof(r))
+  expect(LibFocusTest.MonitorFromRect(pointerof(r), 0_u32).address == 0, "the stage touches a monitor: #{r.left},#{r.top} to #{r.right},#{r.bottom}")
+  expect(LibWin.GetForegroundWindow.address != h.address && LibWin.GetFocus.address != h.address, "the stage is the foreground window or has the focus")
+  puts "the stage is a tool window (no activation) at #{r.left},#{r.top}, on no monitor, and neither in front nor focused"
+end
+
+def main : Int32
+  HeldKeys.fake = [] of Int32
+  dir = File.join(Dir.tempdir, "goodnet-test-#{Random.rand(1_000_000_000)}")
+  pages = File.join(dir, "pages")
+  Dir.mkdir_p(pages)
+  PAGES.each { |p| File.write(File.join(pages, p[0]), p[1]) }
+  WebView.map_host("gn.test", pages)
+  WebView.map_host("b.test", pages)
+  app = GoodnetApp.new(File.join(dir, "data"), ThemeChoice::Light, -> { false }, agent_root: File.join(dir, "agents"), agent_downloads: File.join(dir, "dl"))
+  GoodnetApp.restart_window_ms = 3_600_000_i64
+  bw = app.open(HOST + "red.html")
+  user = bw.active_tab
+  start = tick_ms
+  until user.title == "red" && !user.loading && user.last_nav_ok == true
+    fail("the user's page did not load") if tick_ms - start > 60000
+    bw.window.step
+    sleep(10)
+  end
+  now = [1_000_000_i64]
+  bw.pages.clock = -> { now[0] }
+
+  s = Session.new(7)
+  s.client_name = "Helper"
+  s.grant = Grant::Allowed
+  app.mcp.sessions[7] = s
+  agent = app.agent_session(s)
+  rig = AgentRig.new(app, bw)
+
+  blue_id = rig.open_loaded(HOST + "blue.html")
+  blue = agent.find_tab(blue_id) || fail("no blue tab")
+  expect(blue.staged && bw.active_tab == user, "the agent's tab is not on the stage")
+  stage_styles(bw)
+  expect(page_of(blue).private? && !page_of(user).private?, "InPrivate: agent view #{page_of(blue).private?}, user view #{page_of(user).private?}")
+  puts "an agent's view is InPrivate and the user's is not"
+
+  muted_by_default(bw, blue)
+  untouched(rig, bw, agent, user)
+  keyboard_stays(rig, bw, agent, user, blue)
+  shown_while_made(rig, bw, agent, user)
+  idle_and_back(rig, bw, agent, blue, now)
+  refs_after_idle(rig, agent)
+  kept_tabs(rig, bw, agent, user)
+
+  ending(rig, app, agent)
+  puts "agent_focus ok"
+  0
+end
+
+# An agent's tab starts muted; unmuting is the user's choice and sticks.
+def muted_by_default(bw : BrowserWindow, tab : Tab) : Nil
+  expect(tab.muted == MutedReason::Agent && page_of(tab).muted?, "an agent's tab is not muted by default: #{tab.muted.inspect}, page muted #{page_of(tab).muted?}")
+  bw.toggle_mute(tab.id)
+  expect(tab.muted.nil? && !page_of(tab).muted?, "unmuting an agent's tab did not work")
+  bw.toggle_mute(tab.id)
+  expect(tab.muted == MutedReason::User && page_of(tab).muted?, "muting it again did not work")
+  tab.muted = MutedReason::Agent
+  page_of(tab).muted = true
+  puts "an agent's tab starts muted (page and tab) and the user's unmute and mute apply to it"
+end
+
+# Clicking and typing in a staged tab leave the foreground window and the focus alone.
+def untouched(rig : AgentRig, bw : BrowserWindow, agent : AgentSession, user : Tab) : Nil
+  id = rig.open_loaded(HOST + "form.html")
+  tab = agent.find_tab(id) || fail("no form tab")
+  expect(tab.staged, "the form tab is not staged")
+  field = ref_of(rig, id, "Field")
+  button = ref_of(rig, id, "Hit")
+  front = LibWin.GetForegroundWindow.address
+  focus = LibWin.GetFocus.address
+  rig.ok(rig.call("click", "{\"tab\":#{id},\"ref\":\"#{button}\"}"), "click")
+  rig.ok(rig.call("type", "{\"tab\":#{id},\"ref\":\"#{field}\",\"text\":\"hello\"}"), "type")
+  rig.settle(200)
+  expect(ask(rig, tab, "document.title", "the title") == "\"hit\"", "the click did not reach the page")
+  expect(ask(rig, tab, "document.getElementById('t').value", "the field") == "\"hello\"", "the typing did not reach the page")
+  expect(LibWin.GetForegroundWindow.address == front, "an agent's click or typing changed the foreground window")
+  expect(LibWin.GetFocus.address == focus, "an agent's click or typing changed the keyboard focus")
+  expect(bw.active_tab == user && tab.staged, "the user's view moved")
+  puts "a click and typing on a staged tab left the foreground window and the focus as they were"
+  rig.ok(rig.call("tab_close", "{\"tab\":#{id}}"), "tab_close")
+end
+
+# tab_show moves the user's view, not their keyboard.
+def keyboard_stays(rig : AgentRig, bw : BrowserWindow, agent : AgentSession, user : Tab, blue : Tab) : Nil
+  bw.window.ui.focus(bw.address_box)
+  expect(bw.address_box.focused, "the address box could not be focused")
+  focus = LibWin.GetFocus.address
+  front = LibWin.GetForegroundWindow.address
+  rig.ok(rig.call("tab_show", "{\"tab\":#{blue.id}}"), "tab_show")
+  rig.settle(200)
+  expect(bw.active_tab == blue && !blue.staged, "tab_show did not show the tab")
+  expect(bw.address_box.focused, "tab_show took the focus from the address box")
+  now_focus = LibWin.GetFocus.address
+  expect(now_focus == focus, "tab_show changed the Win32 focus")
+  if now_focus != 0
+    frame = bw.pages.frame_handle
+    expect(frame.nil? || LibFocusTest.IsChild(frame.ptr, Pointer(Void).new(now_focus)) == 0, "a page's window has the focus after tab_show")
+  end
+  expect(LibWin.GetForegroundWindow.address == front, "tab_show changed the foreground window")
+  puts "tab_show showed the agent's tab and the address box kept the keyboard; no page's window has the focus"
+  bw.window.ui.focus(nil)
+  bw.activate(user.id)
+  expect(blue.staged, "the tab did not go back to the stage")
+end
+
+# A tab shown while its view is still being made ends up in the page frame, visible.
+def shown_while_made(rig : AgentRig, bw : BrowserWindow, agent : AgentSession, user : Tab) : Nil
+  tab = agent.open_tab(HOST + "green.html") || fail("no tab")
+  expect(!tab.creating.nil? && tab.staged, "the view is not being made on the stage (creating #{!tab.creating.nil?}, staged #{tab.staged})")
+  expect(agent.show_tab(tab.id) && bw.active_tab == tab, "show_tab did not show the tab")
+  rig.pump("the page", 60000) { tab.title == "green" && !tab.loading && tab.last_nav_ok == true }
+  expect(!tab.staged, "a tab shown while its view was made stayed staged")
+  ok, seen = shows?(bw, GREEN)
+  expect(ok, "the page is not in the frame: the page area has #{seen}")
+  puts "a tab shown while its view was being made is in the page frame and visible (the area is green)"
+  bw.activate(user.id)
+  rig.ok(rig.call("tab_close", "{\"tab\":#{tab.id}}"), "tab_close")
+end
+
+# A staged view nobody works on for a minute is hidden to the engine; a call shows it first.
+def idle_and_back(rig : AgentRig, bw : BrowserWindow, agent : AgentSession, tab : Tab, now : Array(Int64)) : Nil
+  expect(tab.staged && !tab.dormant && bw.pages.agent_timer?, "the stage's idle timer is not set")
+  expect(ask(rig, tab, "document.visibilityState", "visibility") == "\"visible\"", "a staged page is not visible to the engine")
+  now[0] += 30_000
+  bw.pages.idle_agents
+  expect(!tab.dormant, "a view was hidden after 30 s")
+  now[0] += 31_000
+  bw.pages.idle_agents
+  expect(tab.dormant, "a view was not hidden after 61 s")
+  rig.settle(100)
+  expect(ask(rig, tab, "document.visibilityState", "visibility") == "\"hidden\"", "an idle staged page is still visible to the engine")
+  id = rig.send("read_text", "{\"tab\":#{tab.id}}")
+  expect(!tab.dormant, "the call did not show the view before it ran")
+  rig.ok(rig.await(id, "read_text"), "read_text")
+  expect(ask(rig, tab, "document.visibilityState", "visibility") == "\"visible\"", "the page is hidden after a call")
+  puts "a staged view with no call for 61 s is hidden to the engine (visibilityState hidden) and the next call shows it again before it runs"
+end
+
+# A reference in a cross-site frame still works after DevTools went idle and the frame got a
+# new session.
+def refs_after_idle(rig : AgentRig, agent : AgentSession) : Nil
+  id = rig.open_loaded(HOST + "main.html")
+  tab = agent.find_tab(id) || fail("no tab")
+  # The idle time is read when DevTools is used, so it is set before the snapshot.
+  page_of(tab).dev_timing(3000, 600)
+  button = ref_of(rig, id, "Frame button")
+  rig.settle(2000)
+  r = rig.call("click", "{\"tab\":#{id},\"ref\":\"#{button}\"}")
+  rig.ok(r, "click in the frame after DevTools was idle")
+  rig.settle(300)
+  t = rig.ok(rig.call("read_text", "{\"tab\":#{id}}"), "read_text")
+  expect(rig.texts(t)[1].includes?("CLICKED-IN-FRAME"), "the click did not reach the frame: #{rig.texts(t)[1][0, 300]}")
+  again = ref_of(rig, id, "Frame button")
+  expect(again == button, "the frame's button is #{again} in a new snapshot, was #{button}")
+  puts "a reference in a cross-site frame (#{button}) still works, and is the same, after DevTools went idle and attached the frame again"
+  rig.ok(rig.call("tab_close", "{\"tab\":#{id}}"), "tab_close")
+end
+
+# The end of a session: the folder is deleted off the window's thread, so no step of the loop
+# takes long, and the lock and the note are gone with it.
+def ending(rig : AgentRig, app : GoodnetApp, agent : AgentSession) : Nil
+  folder = agent.environment.folder
+  files = count_files(folder)
+  expect(File.exists?(File.join(folder, LOCK_NAME)) && pending_folders(File.dirname(folder)) == [folder], "the folder has no lock file or note while the session lives")
+  rig.reset_longest
+  app.mcp.stop
+  rig.pump("the agent's folder to go", 40000) { !Dir.exists?(folder) }
+  rig.pump("the environment to end", 10000) { agent.environment.state.closed? }
+  expect(pending_folders(File.dirname(folder)).empty?, "the note stayed after a clean end")
+  puts "ending the session deleted #{files} files; the longest step of the window's loop meanwhile was #{rig.longest_ms.round(1)} ms"
+end
+
+def count_files(path : String) : Int32
+  n = 0
+  Dir.children(path).each do |name|
+    p = File.join(path, name)
+    n += Dir.exists?(p) ? count_files(p) : 1
+  end
+  n
+end
+
+# Kept tabs are the user's own: nothing of the stage stays on them, and their page shows.
+def kept_tabs(rig : AgentRig, bw : BrowserWindow, agent : AgentSession, user : Tab) : Nil
+  id = rig.open_loaded(HOST + "green.html")
+  tab = agent.find_tab(id) || fail("no tab")
+  expect(tab.staged && !tab.placed.nil? || tab.staged, "the green tab is not on the stage")
+  agent.halt
+  bw.end_agent_session(agent.id, true)
+  expect(!tab.agent_tab? && !tab.staged && tab.placed.nil? && tab.muted.nil?, "a kept tab is not the user's: agent #{tab.agent_tab?}, staged #{tab.staged}, placed #{tab.placed.inspect}, muted #{tab.muted.inspect}")
+  bw.activate(tab.id)
+  rig.pump("the kept tab's page", 60000) { !tab.page.nil? && tab.title == "green" && !tab.loading && tab.last_nav_ok == true }
+  ok, seen = shows?(bw, GREEN)
+  expect(ok, "the kept tab's page does not show in the page area: it has #{seen}")
+  puts "a kept tab is the user's (not staged, placed afresh, unmuted) and its page shows in the page area"
+  bw.activate(user.id)
+end
+
+exit main

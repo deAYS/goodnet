@@ -1,0 +1,639 @@
+# What goodnet says to an AI agent: the Model Context Protocol over newline-delimited
+# JSON-RPC 2.0, in both of its eras. The current one (2026-07-28) has no handshake: every
+# request carries its version and client in `_meta`, and `server/discover` says what
+# goodnet offers. The older one (2025-06-18 and 2025-11-25) starts with `initialize`.
+# Both can list and call tools.
+#
+# JSON comes from the standard library, which refuses malformed text, duplicate keys and
+# nesting past 256 levels; goodnet also refuses a message over 4 MB and nesting past 32.
+# Protocol faults are JSON-RPC errors; a tool that fails answers with isError set.
+#
+# Nothing runs for an agent until the user has allowed it. The program behind a connection
+# is read when it connects. The first tools/call of a connection asks (through `on_ask`,
+# the app shows a card) and answers "waiting for the user"; the choices are Allow, Always
+# allow this program (kept in memory by path and the signer's certificate, and only for a
+# signed program outside the user's writable folders that is not an interpreter), and
+# Deny. Stop ends every session and takes every grant back. A session may do a few
+# actions a second; waiting does not count.
+
+module src/agent/mcp
+
+import std/json::{JSON, Any}
+import src/agent/access::{AgentAccess, Peer, json_string}
+import src/agent/pipe::{test_mode?}
+import src/agent/program::{Program, program_of, clean}
+import src/app/native::{tick_ms}
+import src/app/version::{VERSION}
+
+pub MODERN_VERSION = "2026-07-28"
+pub LEGACY_VERSION = "2025-11-25"
+pub LEGACY_VERSIONS = ["2025-06-18", "2025-11-25"]
+# The most one message may be.
+pub MAX_MESSAGE_BYTES = 4_194_304
+# The deepest nesting goodnet reads.
+pub MAX_DEPTH = 32
+# Actions a session may start in any second.
+pub ACTIONS_PER_SECOND = 5
+pub WAITING_TEXT = "Waiting for the user to allow this agent in goodnet. Try again once they have answered."
+pub DENIED_TEXT = "The user did not allow this agent to use goodnet."
+pub RATE_TEXT = "Too many actions at once: goodnet allows 5 a second. Wait a moment and try again."
+pub NO_NAME = "An AI agent"
+# A program told no this often in this long (milliseconds) is refused without a card until the time is up.
+REFUSALS = 3
+REFUSAL_MS = 60_000_i64
+META_VERSION = "io.modelcontextprotocol/protocolVersion"
+META_CLIENT = "io.modelcontextprotocol/clientInfo"
+META_SERVER = "io.modelcontextprotocol/serverInfo"
+
+pub enum Era
+  Unknown
+  Legacy
+  Modern
+end
+
+# Where a connection stands with the user.
+pub enum Grant
+  Fresh
+  Asking
+  Allowed
+  Denied
+  Ended
+end
+
+pub enum Choice
+  Allow
+  Always
+  Deny
+end
+
+# What a tool gives back: content blocks (JSON text each) and whether it failed.
+pub class ToolResult
+  getter blocks : Array(String)
+  getter error : Bool
+
+  def initialize(@blocks : Array(String), @error : Bool = false)
+  end
+
+  pub def self.text(s : String) : ToolResult
+    ToolResult.new([text_block(s)])
+  end
+
+  pub def self.failure(s : String) : ToolResult
+    ToolResult.new([text_block(s)], true)
+  end
+end
+
+# A reply a tool gives later: the first answer is sent, any other is ignored, so a tool that
+# answers from two paths (its work and its time limit) cannot answer twice.
+pub class Reply
+  @send : Proc(ToolResult, Nil)
+  @sent : Bool = false
+
+  def initialize(@send : Proc(ToolResult, Nil))
+  end
+
+  pub def sent? : Bool
+    @sent
+  end
+
+  pub def give(r : ToolResult) : Nil
+    return if @sent
+    @sent = true
+    @send.call(r)
+  end
+end
+
+pub def text_block(s : String) : String
+  "{\"type\":\"text\",\"text\":#{json_string(s)}}"
+end
+
+# One connection's state.
+pub class Session
+  getter conn : Int32
+  property era : Era = Era::Unknown
+  property grant : Grant = Grant::Fresh
+  property client_name : String = ""
+  property client_version : String = ""
+  property program : Program? = nil
+  # The last tool it ran and the address of the tab it works in, for the bar.
+  property last_action : String = ""
+  property host : String = ""
+  # The number of its last action among those of every session; 0 before its first.
+  property acted : Int64 = 0_i64
+  property stamps : Array(Int64) = [] of Int64
+  # Whether `program` was read (it may be nil because Windows would not say).
+  property identified : Bool = false
+  # The user's choice on the consent card for this session: its tabs may go to localhost and
+  # the user's network. Off unless the box was ticked.
+  property allow_local : Bool = false
+
+  def initialize(@conn : Int32)
+  end
+
+  # The name to show: what the client called itself, else a plain default.
+  pub def name : String
+    @client_name.empty? ? NO_NAME : @client_name
+  end
+end
+
+pub class Tool
+  getter name : String
+  getter description : String
+  # The input schema, as JSON text.
+  getter schema : String
+  # Whether a call is an action for the rate limit; waiting tools say no.
+  getter counts : Bool
+  getter run : Proc(Session, Hash(String, Any), ToolResult)
+  # A tool that answers later (it waits for a page): started with the session, its arguments
+  # and the reply to give once; `run` is not used for it.
+  getter start : Proc(Session, Hash(String, Any), Reply, Nil)?
+
+  def initialize(@name : String, @description : String, @schema : String, @counts : Bool, @run : Proc(Session, Hash(String, Any), ToolResult),
+                 @start : Proc(Session, Hash(String, Any), Reply, Nil)? = nil)
+  end
+
+  pub def self.later(name : String, description : String, schema : String, counts : Bool, start : Proc(Session, Hash(String, Any), Reply, Nil)) : Tool
+    Tool.new(name, description, schema, counts, ->(s : Session, a : Hash(String, Any)) { ToolResult.failure("This tool answers later.") }, start)
+  end
+end
+
+pub class ToolRegistry
+  getter tools : Array(Tool) = [] of Tool
+
+  pub def add(t : Tool) : Nil
+    @tools << t
+  end
+
+  pub def find(name : String) : Tool?
+    @tools.each { |t| return t if t.name == name }
+    nil
+  end
+
+  # The tools goodnet offers. For now there are none of its own; the test mode adds a
+  # harmless `ping`.
+  pub def self.standard : ToolRegistry
+    r = ToolRegistry.new
+    if test_mode?
+      r.add(ping_tool)
+    end
+    r
+  end
+end
+
+pub def ping_tool : Tool
+  Tool.new("ping", "Answers pong. Does nothing else.", "{\"type\":\"object\",\"properties\":{}}", true,
+    ->(s : Session, a : Hash(String, Any)) { ToolResult.text("pong") })
+end
+
+pub class McpHost
+  getter sessions : Hash(Int32, Session) = {} of Int32 => Session
+  getter tools : ToolRegistry
+  # A card is needed for this session: show who asks and take Allow, Always or Deny.
+  property on_ask : Proc(Session, Nil)? = nil
+  # The session's card is moot (the connection ended, or Stop): take it down.
+  property on_withdraw : Proc(Session, Nil)? = nil
+  # Who is live, or what the bar shows, changed.
+  property on_change : Proc(Nil)? = nil
+  # A session the user had allowed is over: its connection ended, or Stop was pressed (the
+  # flag). It is told once, before the session is forgotten or dropped.
+  property on_end : Proc(Session, Bool, Nil)? = nil
+  # How the program asking is read from the connection's process id; tests replace it.
+  property identify : Proc(UInt32, Program?) = ->(pid : UInt32) { program_of(pid) }
+  @always : Hash(String, Bool) = {} of String => Bool
+  # The program of each Deny, and when.
+  @refusals : Array(Tuple(String, Int64)) = [] of Tuple(String, Int64)
+  # The actions of every session so far.
+  @actions : Int64 = 0_i64
+
+  # Where lines for a connection go, and the clock the rate limit reads (milliseconds); tests
+  # replace them.
+  pub def sender : Proc(Int32, String, Bool)
+    @send
+  end
+
+  pub def sender=(f : Proc(Int32, String, Bool)) : Nil
+    @send = f
+  end
+
+  pub def clock=(f : Proc(Int64)) : Nil
+    @clock = f
+  end
+
+  # send writes a line to a connection, drop ends it, pid_of gives the id of the process
+  # at its end (0 when unknown), and clock the time in milliseconds.
+  def initialize(@tools : ToolRegistry, @send : Proc(Int32, String, Bool), @drop : Proc(Int32, Nil),
+                 @pid_of : Proc(Int32, UInt32), @clock : Proc(Int64) = -> { tick_ms })
+  end
+
+  # The host for an access switch: lines it receives are answered through it.
+  pub def self.attach(access : AgentAccess, tools : ToolRegistry = ToolRegistry.standard, clock : Proc(Int64) = -> { tick_ms }) : McpHost
+    host = McpHost.new(tools, ->(c : Int32, l : String) { access.send(c, l) }, ->(c : Int32) { access.end_connection(c); nil },
+      ->(c : Int32) { (p = access.peers[c]?) ? p.pid : 0_u32 }, clock)
+    access.on_message = ->(c : Int32, l : String) { host.handle(c, l); nil }
+    access.on_gone = ->(c : Int32) { host.gone(c); nil }
+    access.on_connect = ->(c : Int32) { host.connect(c); nil }
+    access.on_oversize = ->(c : Int32) { host.too_large(c); nil }
+    access.on_off = -> { host.forget_answers; nil }
+    host
+  end
+
+  # Sessions the user allowed and that are still going.
+  pub def live : Array(Session)
+    @sessions.values.select { |s| s.grant.allowed? }
+  end
+
+  # The one the bar shows: the live session that did something last (the newest one
+  # until any has).
+  pub def active : Session?
+    best = nil
+    @sessions.values.each do |s|
+      next unless s.grant.allowed?
+      best = s if best.nil? || s.acted >= best.acted
+    end
+    best
+  end
+
+  pub def always?(p : Program) : Bool
+    @always.has_key?(p.key)
+  end
+
+  # A client connected: the program behind it is read now, not at its first call.
+  pub def connect(conn : Int32) : Nil
+    identify_session(@sessions[conn] ||= Session.new(conn))
+  end
+
+  def identify_session(s : Session) : Nil
+    return if s.identified
+    s.identified = true
+    s.program = @identify.call(@pid_of.call(s.conn))
+  end
+
+  # A line over the cap was thrown away: the client is told.
+  pub def too_large(conn : Int32) : Nil
+    @send.call(conn, error_line("null", -32600, "The message is too large: goodnet reads at most 4 MB."))
+  end
+
+  # The connection ended.
+  pub def gone(conn : Int32) : Nil
+    s = @sessions.delete(conn)
+    return if s.nil?
+    withdraw(s) if s.grant.asking?
+    ended(s, false) if s.grant.allowed?
+    s.grant = Grant::Ended if s.grant.allowed?
+    changed
+  end
+
+  # The user's answer to a session's card.
+  pub def answer(s : Session, choice : Choice) : Nil
+    return unless s.grant.asking?
+    case choice
+    when Choice::Deny
+      s.grant = Grant::Denied
+      note_refusal(s)
+    when Choice::Always
+      if (p = s.program) && p.always_offered?
+        @always[p.key] = true
+      end
+      s.grant = Grant::Allowed
+    else
+      s.grant = Grant::Allowed
+    end
+    changed
+  end
+
+  # A Deny is noted by the program; the ones of the last minute are kept.
+  def note_refusal(s : Session) : Nil
+    now = @clock.call
+    @refusals = @refusals.select { |r| now - r[1] < REFUSAL_MS }
+    @refusals << {program_key(s), now}
+  end
+
+  # Whether the user has just told this program no so often that a card more would only be in their way.
+  def refused_enough?(s : Session) : Bool
+    now = @clock.call
+    key = program_key(s)
+    @refusals.count { |r| r[0] == key && now - r[1] < REFUSAL_MS } >= REFUSALS
+  end
+
+  def program_key(s : Session) : String
+    (p = s.program) ? p.key : ""
+  end
+
+  # Every answer the user gave about a program, Always and Deny, is forgotten.
+  pub def forget_answers : Nil
+    @always.clear
+    @refusals.clear
+  end
+
+  # Ends every session and takes every grant back, "always" included, also the ones of
+  # programs that are not connected now: the next connection asks again.
+  pub def stop : Nil
+    forget_answers
+    @sessions.values.each do |s|
+      next if s.grant.ended?
+      withdraw(s) if s.grant.asking?
+      was = s.grant.allowed?
+      s.grant = Grant::Ended
+      ended(s, true) if was
+      @drop.call(s.conn)
+    end
+    changed
+  end
+
+  def ended(s : Session, stopped : Bool) : Nil
+    if f = @on_end
+      f.call(s, stopped)
+    end
+  end
+
+  # What the bar says the session did last, in place of a tool's name: used when the
+  # agent's pages stopped.
+  pub def note_stopped(s : Session, text : String) : Nil
+    s.last_action = text
+    s.host = ""
+    changed
+  end
+
+  # The tab the session is working in changed its address.
+  pub def note_host(s : Session, host : String) : Nil
+    s.host = clean(host, 120)
+    changed
+  end
+
+  def changed : Nil
+    if f = @on_change
+      f.call
+    end
+  end
+
+  def withdraw(s : Session) : Nil
+    if f = @on_withdraw
+      f.call(s)
+    end
+  end
+
+  # One line in: the line to send back, or nil when nothing is owed.
+  pub def respond(conn : Int32, line : String) : String?
+    return error_line("null", -32600, "The message is too large: goodnet reads at most 4 MB.") if line.bytesize > MAX_MESSAGE_BYTES
+    return nil if line.strip.empty?
+    return error_line("null", -32700, "Parse error: the message nests too deeply.") if too_deep?(line)
+    doc = JSON.parse?(line)
+    return error_line("null", -32700, "Parse error: the message is not valid JSON.") if doc.nil?
+    h = doc.as_h?
+    return error_line("null", -32600, "Invalid request: a message is a JSON object (batches are not supported).") if h.nil?
+    id = "null"
+    has_id = false
+    if raw = h["id"]?
+      if raw.as_s? || raw.as_i64?
+        id = raw.to_json
+        has_id = true
+      else
+        return error_line("null", -32600, "Invalid request: the id is a string or an integer.")
+      end
+    end
+    version = h["jsonrpc"]?
+    return error_line(id, -32600, "Invalid request: jsonrpc must be \"2.0\".") if version.nil? || version.as_s? != "2.0"
+    # A reply from the client to something goodnet asked: goodnet asks nothing.
+    return nil unless h.has_key?("method")
+    method = h["method"].as_s?
+    return error_line(id, -32600, "Invalid request: the method is a string.") if method.nil?
+    s = (@sessions[conn] ||= Session.new(conn))
+    return nil if s.grant.ended?
+    # A notification (notifications/initialized and the rest) is never answered.
+    return nil unless has_id
+    params = {} of String => Any
+    if p = h["params"]?
+      unless p.raw.nil?
+        ph = p.as_h?
+        return error_line(id, -32602, "Invalid params: params is a JSON object.") if ph.nil?
+        params = ph
+      end
+    end
+    if bad = version_fault(s, params)
+      return error_line(id, -32022, "Unsupported protocol version", bad)
+    end
+    case method
+    when "server/discover" then discover(s, id)
+    when "initialize"      then initialize_session(s, id, params)
+    when "ping"            then result_line(s, id, "")
+    when "tools/list"      then list_tools(s, id)
+    when "tools/call"      then call_tool(s, id, params)
+    else
+      error_line(id, -32601, "Method not found: #{clean(method, 60)}")
+    end
+  end
+
+  # Answers a line on its connection.
+  pub def handle(conn : Int32, line : String) : Nil
+    if r = respond(conn, line)
+      @send.call(conn, r)
+    end
+  end
+
+  # Nesting deeper than MAX_DEPTH, counted outside strings.
+  def too_deep?(line : String) : Bool
+    depth = 0
+    in_string = false
+    escaped = false
+    line.each_char do |c|
+      if in_string
+        if escaped
+          escaped = false
+        elsif c == '\\'
+          escaped = true
+        elsif c == '"'
+          in_string = false
+        end
+      elsif c == '"'
+        in_string = true
+      elsif c == '{' || c == '['
+        depth += 1
+        return true if depth > MAX_DEPTH
+      elsif c == '}' || c == ']'
+        depth -= 1
+      end
+    end
+    false
+  end
+
+  # The per-request version of the current era, when a request has one: its error data
+  # if goodnet does not speak it; also notes the client.
+  def version_fault(s : Session, params : Hash(String, Any)) : String?
+    meta = params["_meta"]?
+    return nil if meta.nil?
+    mh = meta.as_h?
+    return nil if mh.nil?
+    pv = mh[META_VERSION]?
+    return nil if pv.nil?
+    asked = pv.as_s?
+    if asked.nil? || asked != MODERN_VERSION
+      shown = asked ? clean(asked, 40) : ""
+      return "{\"supported\":[#{json_string(MODERN_VERSION)}],\"requested\":#{json_string(shown)}}"
+    end
+    s.era = Era::Modern
+    if ci = mh[META_CLIENT]?
+      note_client(s, ci)
+    end
+    nil
+  end
+
+  # What the client calls itself. It is what the card asks the user about, so it does not change from then on.
+  def note_client(s : Session, info : Any) : Nil
+    return unless s.grant.fresh?
+    h = info.as_h?
+    return if h.nil?
+    if n = h["name"]?
+      if text = n.as_s?
+        s.client_name = clean(text, 60)
+      end
+    end
+    if v = h["version"]?
+      if text = v.as_s?
+        s.client_version = clean(text, 30)
+      end
+    end
+  end
+
+  # The pieces every result of the current era carries.
+  def lead(s : Session) : String
+    s.era.modern? ? "\"resultType\":\"complete\"," : ""
+  end
+
+  def cache_tail(s : Session) : String
+    s.era.modern? ? ",\"ttlMs\":0,\"cacheScope\":\"private\"" : ""
+  end
+
+  def server_info : String
+    "{\"name\":\"goodnet\",\"version\":#{json_string(VERSION)}}"
+  end
+
+  def discover(s : Session, id : String) : String
+    body = "{\"resultType\":\"complete\",\"supportedVersions\":[#{json_string(MODERN_VERSION)}],\"capabilities\":{\"tools\":{}},"
+    body += "\"_meta\":{#{json_string(META_SERVER)}:#{server_info}},\"ttlMs\":0,\"cacheScope\":\"private\"}"
+    raw_result(id, body)
+  end
+
+  # The older handshake: the client's version if goodnet speaks it, else the newest it does.
+  def initialize_session(s : Session, id : String, params : Hash(String, Any)) : String
+    s.era = Era::Legacy
+    asked = (v = params["protocolVersion"]?) ? v.as_s? : nil
+    version = asked && LEGACY_VERSIONS.includes?(asked) ? asked : LEGACY_VERSION
+    if ci = params["clientInfo"]?
+      note_client(s, ci)
+    end
+    raw_result(id, "{\"protocolVersion\":#{json_string(version)},\"capabilities\":{\"tools\":{}},\"serverInfo\":#{server_info}}")
+  end
+
+  def list_tools(s : Session, id : String) : String
+    list = @tools.tools.map do |t|
+      "{\"name\":#{json_string(t.name)},\"description\":#{json_string(t.description)},\"inputSchema\":#{t.schema}}"
+    end
+    result_line(s, id, "\"tools\":[#{list.join(",")}]", true)
+  end
+
+  def call_tool(s : Session, id : String, params : Hash(String, Any)) : String?
+    name = (n = params["name"]?) ? n.as_s? : nil
+    return error_line(id, -32602, "Invalid params: a tool call names the tool.") if name.nil?
+    args = {} of String => Any
+    if a = params["arguments"]?
+      unless a.raw.nil?
+        ah = a.as_h?
+        return error_line(id, -32602, "Invalid params: arguments is a JSON object.") if ah.nil?
+        args = ah
+      end
+    end
+    # The user comes first: nothing about the tools is acted on before they allowed it.
+    case s.grant
+    when Grant::Fresh
+      start_ask(s)
+    end
+    case s.grant
+    when Grant::Asking
+      return tool_line(s, id, ToolResult.failure(WAITING_TEXT))
+    when Grant::Denied
+      return tool_line(s, id, ToolResult.failure(DENIED_TEXT))
+    when Grant::Allowed
+    else
+      return tool_line(s, id, ToolResult.failure(DENIED_TEXT))
+    end
+    tool = @tools.find(name)
+    return error_line(id, -32602, "Unknown tool: #{clean(name, 60)}") if tool.nil?
+    if tool.counts && !take_action(s)
+      return tool_line(s, id, ToolResult.failure(RATE_TEXT))
+    end
+    s.last_action = tool.name
+    @actions += 1
+    s.acted = @actions
+    if st = tool.start
+      # The answer comes when the tool has it; a session that ended meanwhile hears nothing.
+      conn = s.conn
+      reply = Reply.new(->(r : ToolResult) {
+        if live_session?(s)
+          @send.call(conn, tool_line(s, id, r))
+        end
+        changed
+        nil
+      })
+      st.call(s, args, reply)
+      changed
+      return nil
+    end
+    r = tool.run.call(s, args)
+    changed
+    tool_line(s, id, r)
+  end
+
+  # Whether the session is still the one on its connection, and not over.
+  pub def live_session?(s : Session) : Bool
+    @sessions[s.conn]? == s && s.grant.allowed?
+  end
+
+  # The first call of a connection: the user is asked unless they allowed this program for
+  # good.
+  def start_ask(s : Session) : Nil
+    identify_session(s)
+    if (p = s.program) && always?(p)
+      s.grant = Grant::Allowed
+      changed
+      return
+    end
+    f = @on_ask
+    if f.nil? || refused_enough?(s)
+      s.grant = Grant::Denied
+      return
+    end
+    s.grant = Grant::Asking
+    f.call(s)
+  end
+
+  # Whether the session may start another action now; notes it when it may.
+  def take_action(s : Session) : Bool
+    now = @clock.call
+    s.stamps = s.stamps.select { |t| now - t < 1000 }
+    return false if s.stamps.size >= ACTIONS_PER_SECOND
+    s.stamps << now
+    true
+  end
+
+  def tool_line(s : Session, id : String, r : ToolResult) : String
+    body = "#{lead(s)}\"content\":[#{r.blocks.join(",")}],\"isError\":#{r.error}"
+    raw_result(id, "{" + body + "}")
+  end
+
+  # A result with these members (without the braces), and the era's extras.
+  def result_line(s : Session, id : String, members : String, cacheable : Bool = false) : String
+    inner = lead(s) + members
+    inner += cache_tail(s) if cacheable
+    inner = inner.chomp(',')
+    raw_result(id, "{" + inner + "}")
+  end
+
+  def raw_result(id : String, body : String) : String
+    "{\"jsonrpc\":\"2.0\",\"id\":#{id},\"result\":#{body}}"
+  end
+
+  def error_line(id : String, code : Int32, message : String, data : String? = nil) : String
+    extra = data ? ",\"data\":#{data}" : ""
+    "{\"jsonrpc\":\"2.0\",\"id\":#{id},\"error\":{\"code\":#{code},\"message\":#{json_string(message)}#{extra}}}"
+  end
+end

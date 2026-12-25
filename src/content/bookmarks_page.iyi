@@ -1,0 +1,615 @@
+# The handlers of the bookmarks page: the folder tree with its counts, one folder's rows (or the
+# search's, or Recently deleted's), a move or a reorder, an edit, a delete with its Undo, a restore
+# from Recently deleted with its Undo, the import sources, and opening a bookmark. Every change is
+# made on the browser's bookmark model, so the caps, the alias rules, the undo and the keeper's
+# writes all apply. Titles and addresses leave as data only; the page inserts them as text. A
+# private window sees the same bookmarks, since they are kept. Nothing here reads or
+# writes a file, and nothing opens a page: the app's callbacks do that.
+module src/content/bookmarks_page
+
+import std/json::{Any}
+import src/content/answer::{Answer}
+import src/content/site_icons::{icons_for, ICON_BUDGET}
+import src/nav/url_parts::{host_of, display_url}
+import src/store/aliases::{alias_problem, search_shortcut?}
+import src/store/bookmarks::{Bookmarks, BookmarkNode, ROOT_ID, ROOT_TITLE, MAX_DEPTH, bookmark_url?, web_address?, clean_tags}
+import src/store/import_sources::{Source}
+import src/store/store_native::{search_form}
+
+# How long an Undo note works: a delete or a restore can be undone this long after it was made.
+pub UNDO_MS = 10000_i64
+# The rows of one reply: at most this many, and within this many bytes of text.
+pub ROWS_PAGE = 100
+# The most bookmarks opened at once.
+pub OPEN_MOST = 30
+ROW_BUDGET = 200000
+# The most folders the tree lists.
+TREE_MAX = 400
+# The names of the import sources, as the page shows them; the first is the HTML file.
+HTML_SOURCE = "Bookmarks HTML file…"
+# The most import sources the page may name.
+SOURCES_MAX = 16
+
+# The bytes a reply has used, so a list stops at ROW_BUDGET.
+class Budget
+  getter bytes : Int32 = 0
+
+  def fits?(n : Int32) : Bool
+    @bytes + n <= ROW_BUDGET
+  end
+
+  def take(n : Int32) : Nil
+    @bytes += n
+  end
+end
+
+pub class BookmarksPage
+  @@model : Bookmarks? = nil
+  @@sources : Proc(Array(Source))? = nil
+  @@start_import : Proc(Int32, Bool)? = nil
+  @@open_address : Proc(String, Bool)? = nil
+  @@export : Proc(Bool)? = nil
+  @@icon : Proc(String, String?)? = nil
+  # When each bookmark or folder was deleted, and each restore made, by id: an Undo works only
+  # for UNDO_MS after it.
+  @@removed : Hash(String, Int64) = {} of String => Int64
+  @@restored : Hash(String, Int64) = {} of String => Int64
+  # Where each item lay before its last move: its folder, the item after it there ("" for none), and when it was moved.
+  @@moved : Hash(String, Tuple(String, String, Int64)) = {} of String => Tuple(String, String, Int64)
+  # The pages that watch the list, by their view. Each gets a push when an import has ended.
+  @@watchers : Hash(String, Proc(String, Nil)) = {} of String => Proc(String, Nil)
+
+  # The model the pages read and change, what lists the import sources, what starts an import of
+  # one of them (0 is the HTML file, n the n-th source) and what opens a bookmark's address. Nothing
+  # attached: the pages list nothing and change nothing. icon gives the data address of a host's kept
+  # icon, or nil.
+  pub def self.attach(model : Bookmarks?, sources : Proc(Array(Source))?, start_import : Proc(Int32, Bool)?, open_address : Proc(String, Bool)?, icon : Proc(String, String?)? = nil) : Nil
+    @@model = model
+    @@sources = sources
+    @@start_import = start_import
+    @@open_address = open_address
+    @@icon = icon
+    @@removed = {} of String => Int64
+    @@restored = {} of String => Int64
+    @@moved = {} of String => Tuple(String, String, Int64)
+    nil
+  end
+
+  # bookmarks.watch: the page is pushed when an import has ended, and reads its list again.
+  pub def self.watch(done : Proc(Answer, Nil), push : Proc(String, Nil), view : String) : Nil
+    @@watchers[view] = push unless view.empty?
+    done.call(Answer.done(empty_data))
+    nil
+  end
+
+  # The view is gone or its document changed: its watch is let go.
+  pub def self.drop_view(view : String) : Nil
+    @@watchers.delete(view)
+    nil
+  end
+
+  # Told by the app: an import has ended.
+  pub def self.changed : Nil
+    text = "{\"id\":0,\"ok\":true,\"push\":\"bookmarks\",\"data\":{}}"
+    @@watchers.values.each { |p| p.call(text) }
+    nil
+  end
+
+  # bookmarks.tree: the folders in the order they are shown, each with its depth and how many
+  # bookmarks lie directly in it, and the counts of All bookmarks and Recently deleted.
+  pub def self.tree(h : Hash(String, Any), private_view : Bool) : Answer
+    b = @@model
+    return Answer.refused("unavailable") if b.nil?
+    folders = [] of Any
+    budget = Budget.new
+    root = b.get(ROOT_ID)
+    folders << folder_row(ROOT_ID, root ? root.title : ROOT_TITLE, 0, direct_count(b, ROOT_ID)) if root
+    walk(b, ROOT_ID, 1, folders, budget)
+    wrapped = {} of String => Any
+    wrapped["folders"] = Any.new(folders)
+    wrapped["all"] = Any.new(all_count(b).to_i64)
+    wrapped["deleted"] = Any.new(b.deleted.size.to_i64)
+    Answer.done(Any.new(wrapped))
+  end
+
+  # bookmarks.list: the rows of one folder ("all" for every bookmark, "deleted" for Recently
+  # deleted), or of the search text over every bookmark, from `offset`, at most ROWS_PAGE of them.
+  pub def self.list(h : Hash(String, Any), private_view : Bool) : Answer
+    b = @@model
+    return Answer.refused("unavailable") if b.nil?
+    folder = text_of(h, "folder")
+    return Answer.refused("folder") if folder.nil?
+    offset = int_of(h, "offset")
+    offset = 0_i64 if offset < 0
+    text = search_form((text_of(h, "text") || "").strip)
+    ws = text.split(' ').reject(&.empty?)
+    items = [] of Tuple(BookmarkNode, String)
+    if folder == "deleted" && text.empty?
+      b.deleted.reversed.each { |d| items << {d.node, folder_label(b, d.former_parent)} }
+    elsif !text.empty?
+      b.all_nodes.each do |n|
+        next if n.folder?
+        items << {n, folder_label(b, n.parent_id)} if matches?(n, ws)
+      end
+    elsif folder == "all"
+      b.all_nodes.each { |n| items << {n, folder_label(b, n.parent_id)} unless n.folder? }
+    else
+      return Answer.refused("folder") unless folder == ROOT_ID || b.folder?(folder)
+      b.children(folder).each { |n| items << {n, folder_label(b, n.parent_id)} }
+    end
+    budget = Budget.new
+    rows = [] of Any
+    hosts = [] of String
+    shown = 0
+    i = offset > items.size.to_i64 ? items.size : offset.to_i32
+    while i < items.size && shown < ROWS_PAGE
+      n = items[i][0]
+      label = items[i][1]
+      cost = n.title.bytesize + (n.url || "").bytesize + 160
+      break unless budget.fits?(cost)
+      budget.take(cost)
+      rows << item_row(b, n, label, folder == "deleted" && text.empty?, i)
+      hosts << host_of(n.url || "")
+      shown += 1
+      i += 1
+    end
+    wrapped = {} of String => Any
+    wrapped["rows"] = Any.new(rows)
+    wrapped["icons"] = icons_for(@@icon, hosts, ICON_BUDGET)
+    wrapped["total"] = Any.new(items.size.to_i64)
+    wrapped["more"] = Any.new(i < items.size)
+    wrapped["next"] = Any.new(i.to_i64)
+    Answer.done(Any.new(wrapped))
+  end
+
+  # bookmarks.place: moves a bookmark or folder into a folder, before the item `before` there (or
+  # to the end). Reordering is a move within the folder.
+  pub def self.place(h : Hash(String, Any), private_view : Bool) : Answer
+    b = @@model
+    return Answer.refused("unavailable") if b.nil?
+    id = text_of(h, "item")
+    folder = text_of(h, "folder")
+    return Answer.refused("id") if id.nil? || folder.nil? || !b.get(id)
+    return Answer.refused("folder") unless folder == ROOT_ID || b.folder?(folder)
+    before = text_of(h, "before") || ""
+    return Answer.refused("place") unless move(b, id, folder, before)
+    Answer.done(empty_data)
+  end
+
+  # Places the item and keeps where it lay, for an Undo.
+  def self.move(b : Bookmarks, id : String, folder : String, before : String) : Bool
+    n = b.get(id)
+    return false if n.nil?
+    from = n.parent_id
+    around = b.children(from)
+    at = around.index { |x| x.id == id }
+    after = at ? around[at + 1]? : nil
+    return false unless b.place(id, folder, before)
+    @@moved[id] = {from, after ? after.id : "", b.clock.call}
+    true
+  end
+
+  # bookmarks.undo_place_many: puts moved items back where they lay, the last one moved first, so each finds its place again.
+  pub def self.undo_place_many(h : Hash(String, Any), private_view : Bool) : Answer
+    b = @@model
+    return Answer.refused("unavailable") if b.nil?
+    now = b.clock.call
+    n = 0
+    ids_of(h).reversed.each do |id|
+      spot = @@moved.delete(id)
+      next if spot.nil? || now - spot[2] > UNDO_MS
+      n += 1 if b.place(id, spot[0], spot[1])
+    end
+    return Answer.refused("expired") if n == 0
+    Answer.done(count_data(n))
+  end
+
+  # bookmarks.open_many: opens several bookmarks behind the page, in the order given: those named, or the ones that lie in a
+  # folder. More than OPEN_MOST are not opened, and the reply says how many there are.
+  pub def self.open_many(h : Hash(String, Any), private_view : Bool) : Answer
+    b = @@model
+    fn = @@open_behind
+    return Answer.refused("unavailable") if b.nil? || fn.nil?
+    folder = text_of(h, "folder") || ""
+    nodes = folder.empty? ? ids_of(h).compact_map { |id| b.get(id) } : b.children(folder)
+    urls = nodes.compact_map { |n| n.url }.select { |u| web_address?(u) }
+    wrapped = {} of String => Any
+    wrapped["count"] = Any.new(urls.size.to_i64)
+    wrapped["opened"] = Any.new(urls.size <= OPEN_MOST)
+    urls.each { |u| fn.call(u) } if urls.size <= OPEN_MOST
+    Answer.done(Any.new(wrapped))
+  end
+
+  # bookmarks.shift: one place up (-1) or down (1) among the siblings, for Alt+Up and Alt+Down.
+  pub def self.shift(h : Hash(String, Any), private_view : Bool) : Answer
+    b = @@model
+    return Answer.refused("unavailable") if b.nil?
+    id = text_of(h, "item")
+    step = int_of(h, "step")
+    return Answer.refused("id") if id.nil? || !b.get(id)
+    return Answer.refused("step") unless step == -1 || step == 1
+    return Answer.refused("place") unless b.shift(id, step.to_i32)
+    Answer.done(empty_data)
+  end
+
+  # bookmarks.check_alias: what the alias line says while the user types it: the rule or clash it
+  # breaks (the card's words), else how to use it, else nothing.
+  pub def self.check_alias(h : Hash(String, Any), private_view : Bool) : Answer
+    b = @@model
+    return Answer.refused("unavailable") if b.nil?
+    id = text_of(h, "item") || ""
+    nick = text_of(h, "alias") || ""
+    url = text_of(h, "url") || ""
+    problem = alias_problem_line(b, nick, id)
+    wrapped = {} of String => Any
+    wrapped["problem"] = Any.new(!problem.empty?)
+    wrapped["message"] = Any.new(problem.empty? ? alias_hint(nick, url) : problem)
+    Answer.done(Any.new(wrapped))
+  end
+
+  # bookmarks.update: the edit's fields. A clash or a rule that the alias breaks saves nothing, and
+  # the reply carries the line to show; otherwise the bookmark is changed and saved = true.
+  pub def self.update(h : Hash(String, Any), private_view : Bool) : Answer
+    b = @@model
+    return Answer.refused("unavailable") if b.nil?
+    id = text_of(h, "item")
+    return Answer.refused("id") if id.nil? || id == ROOT_ID
+    n = b.get(id)
+    return Answer.refused("id") if n.nil?
+    title = text_of(h, "title") || ""
+    url = text_of(h, "url") || ""
+    folder = text_of(h, "folder") || ""
+    nick = text_of(h, "alias") || ""
+    tags_text = text_of(h, "tags") || ""
+    return Answer.refused("address") if !n.folder? && !bookmark_url?(url)
+    return Answer.refused("folder") unless folder == ROOT_ID || b.folder?(folder)
+    return Answer.done(saved_data(false, "A folder cannot go inside itself.")) if b.into_itself?(id, folder)
+    line = alias_problem_line(b, nick, id)
+    unless line.empty?
+      return Answer.done(saved_data(false, line))
+    end
+    if tags_text.split(',').any? { |t| t.strip.includes?(" ") }
+      return Answer.done(saved_data(false, "A tag cannot have a space in it. Put a comma between two tags."))
+    end
+    alias_value : String? = nil
+    alias_value = nick unless nick.empty?
+    tags = clean_tags(tags_text.split(','))
+    problem = b.update(id, title, url, folder, tags, alias_value)
+    return Answer.refused("alias") unless problem.nil?
+    Answer.done(saved_data(true, ""))
+  end
+
+  # bookmarks.new_folder: makes a folder at the end of another. The reply names it by its id. A folder with no name, or one
+  # that is as deep as folders go, is not made.
+  pub def self.new_folder(h : Hash(String, Any), private_view : Bool) : Answer
+    b = @@model
+    return Answer.refused("unavailable") if b.nil?
+    title = (text_of(h, "title") || "").strip
+    folder = text_of(h, "folder") || ROOT_ID
+    return Answer.refused("title") if title.empty?
+    return Answer.refused("folder") unless folder == ROOT_ID || b.folder?(folder)
+    made = b.add_folder(title, folder)
+    return Answer.refused("place") if made.nil?
+    wrapped = {} of String => Any
+    wrapped["item"] = Any.new(made.id)
+    Answer.done(Any.new(wrapped))
+  end
+
+  # bookmarks.remove: a bookmark or folder goes to Recently deleted; Undo is possible for UNDO_MS.
+  pub def self.remove(h : Hash(String, Any), private_view : Bool) : Answer
+    b = @@model
+    return Answer.refused("unavailable") if b.nil?
+    id = text_of(h, "item")
+    return Answer.refused("id") if id.nil? || id == ROOT_ID
+    n = b.get(id)
+    return Answer.refused("id") if n.nil?
+    title = n.title
+    now = b.clock.call
+    b.remove(id, now)
+    @@removed[id] = now
+    wrapped = {} of String => Any
+    wrapped["title"] = Any.new(title)
+    Answer.done(Any.new(wrapped))
+  end
+
+  # bookmarks.undo_remove: puts a deleted item back where it was, if its Undo is still due.
+  pub def self.undo_remove(h : Hash(String, Any), private_view : Bool) : Answer
+    b = @@model
+    return Answer.refused("unavailable") if b.nil?
+    id = text_of(h, "item")
+    return Answer.refused("id") if id.nil?
+    at = @@removed[id]?
+    return Answer.refused("expired") if at.nil? || b.clock.call - at > UNDO_MS
+    @@removed.delete(id)
+    return Answer.refused("restore") if b.restore(id).nil?
+    Answer.done(empty_data)
+  end
+
+  # bookmarks.remove_many: several items go to Recently deleted, as remove does one. One that is gone already, or went with
+  # its folder, is passed over. The reply says how many went.
+  pub def self.remove_many(h : Hash(String, Any), private_view : Bool) : Answer
+    b = @@model
+    return Answer.refused("unavailable") if b.nil?
+    now = b.clock.call
+    n = 0
+    ids_of(h).each do |id|
+      next if id == ROOT_ID || b.get(id).nil?
+      b.remove(id, now)
+      @@removed[id] = now
+      n += 1
+    end
+    Answer.done(count_data(n))
+  end
+
+  # bookmarks.undo_remove_many: puts them back, the last one deleted first, so each finds its place again.
+  pub def self.undo_remove_many(h : Hash(String, Any), private_view : Bool) : Answer
+    b = @@model
+    return Answer.refused("unavailable") if b.nil?
+    now = b.clock.call
+    n = 0
+    ids_of(h).reversed.each do |id|
+      at = @@removed.delete(id)
+      next if at.nil? || now - at > UNDO_MS || b.restore(id).nil?
+      n += 1
+    end
+    return Answer.refused("expired") if n == 0
+    Answer.done(count_data(n))
+  end
+
+  # bookmarks.place_many: moves several items into a folder, before the item `before` there or to its end, in the order given. A folder that cannot go there
+  # (into itself, or too deep) stays; the reply says how many moved.
+  pub def self.place_many(h : Hash(String, Any), private_view : Bool) : Answer
+    b = @@model
+    return Answer.refused("unavailable") if b.nil?
+    folder = text_of(h, "folder") || ""
+    return Answer.refused("folder") unless folder == ROOT_ID || b.folder?(folder)
+    before = text_of(h, "before") || ""
+    n = ids_of(h).count { |id| !b.get(id).nil? && move(b, id, folder, before) }
+    Answer.done(count_data(n.to_i32))
+  end
+
+  def self.ids_of(h : Hash(String, Any)) : Array(String)
+    (text_of(h, "items") || "").split(',').reject(&.empty?)
+  end
+
+  def self.count_data(n : Int32) : Any
+    wrapped = {} of String => Any
+    wrapped["count"] = Any.new(n.to_i64)
+    Any.new(wrapped)
+  end
+
+  # bookmarks.restore: takes an item out of Recently deleted, back to its folder (or Bookmarks).
+  # The reply names that folder for the note.
+  pub def self.restore(h : Hash(String, Any), private_view : Bool) : Answer
+    b = @@model
+    return Answer.refused("unavailable") if b.nil?
+    id = text_of(h, "item")
+    return Answer.refused("id") if id.nil?
+    n = b.restore(id)
+    return Answer.refused("restore") if n.nil?
+    @@restored[id] = b.clock.call
+    wrapped = {} of String => Any
+    wrapped["folder"] = Any.new(folder_label(b, n.parent_id))
+    Answer.done(Any.new(wrapped))
+  end
+
+  # bookmarks.undo_restore: takes a restore back, into Recently deleted, while its Undo is due.
+  pub def self.undo_restore(h : Hash(String, Any), private_view : Bool) : Answer
+    b = @@model
+    return Answer.refused("unavailable") if b.nil?
+    id = text_of(h, "item")
+    return Answer.refused("id") if id.nil?
+    at = @@restored[id]?
+    return Answer.refused("expired") if at.nil? || b.clock.call - at > UNDO_MS
+    @@restored.delete(id)
+    return Answer.refused("undo") unless b.undo_restore(id)
+    Answer.done(empty_data)
+  end
+
+  # bookmarks.sources: the names of the import sources, the HTML file first.
+  pub def self.sources(h : Hash(String, Any), private_view : Bool) : Answer
+    names = [] of Any
+    names << Any.new(HTML_SOURCE)
+    found = source_list
+    found.each { |s| names << Any.new(s.name) }
+    wrapped = {} of String => Any
+    wrapped["names"] = Any.new(names)
+    Answer.done(Any.new(wrapped))
+  end
+
+  # bookmarks.import: starts the import of one source from sources (0 is the HTML file). The app
+  # opens the file and runs the import in the window. Not from a private window.
+  pub def self.import_source(h : Hash(String, Any), private_view : Bool) : Answer
+    return Answer.refused("private") if private_view
+    fn = @@start_import
+    return Answer.refused("unavailable") if fn.nil?
+    index = int_of(h, "source")
+    return Answer.refused("source") if index < 0 || index > SOURCES_MAX
+    return Answer.refused("source") if index > 0 && index > source_list.size.to_i64
+    return Answer.refused("import") unless fn.call(index.to_i32)
+    Answer.done(empty_data)
+  end
+
+  # What an export does, which the app attaches: it asks where the file goes and writes it. False when it cannot ask.
+  pub def self.on_export=(fn : Proc(Bool)?) : Nil
+    @@export = fn
+    nil
+  end
+
+  # bookmarks.export: the app asks for a file and writes the bookmarks to it. Not from a private window, which leaves
+  # nothing on the PC.
+  pub def self.export_all(private_view : Bool) : Answer
+    return Answer.refused("private") if private_view
+    fn = @@export
+    return Answer.refused("unavailable") if fn.nil?
+    return Answer.refused("export") unless fn.call
+    Answer.done(empty_data)
+  end
+
+  # What copies a link (true: for a private window's page), and what opens an address behind the page's tab.
+  pub def self.copier=(fn : Proc(String, Bool, Bool)?) : Nil
+    @@copier = fn
+    nil
+  end
+
+  pub def self.open_behind=(fn : Proc(String, Bool)?) : Nil
+    @@open_behind = fn
+    nil
+  end
+
+  @@copier : Proc(String, Bool, Bool)? = nil
+  @@open_behind : Proc(String, Bool)? = nil
+
+  # bookmarks.copy: a bookmark's address on the clipboard.
+  pub def self.copy_address(h : Hash(String, Any), private_view : Bool) : Answer
+    b = @@model
+    fn = @@copier
+    return Answer.refused("unavailable") if b.nil? || fn.nil?
+    id = text_of(h, "item")
+    n = id ? b.get(id) : nil
+    return Answer.refused("id") if n.nil?
+    u = n.url
+    return Answer.refused("address") if u.nil? || u.empty?
+    return Answer.refused("copy") unless fn.call(u, private_view)
+    Answer.done(empty_data)
+  end
+
+  # bookmarks.open: opens a bookmark's address in a tab, when it is a web address.
+  pub def self.open_address(h : Hash(String, Any), private_view : Bool) : Answer
+    b = @@model
+    fn = @@open_address
+    return Answer.refused("unavailable") if b.nil? || fn.nil?
+    id = text_of(h, "item")
+    return Answer.refused("id") if id.nil?
+    n = b.get(id)
+    return Answer.refused("id") if n.nil?
+    u = n.url
+    return Answer.refused("address") if u.nil? || !web_address?(u)
+    v = h["background"]?
+    behind = @@open_behind
+    fn = behind if behind && v && v.as_bool?
+    return Answer.refused("open") unless fn.call(u)
+    Answer.done(empty_data)
+  end
+
+  # The import sources the lister finds now (none without a lister).
+  def self.source_list : Array(Source)
+    fn = @@sources
+    return [] of Source if fn.nil?
+    found = fn.call
+    found.size > SOURCES_MAX ? found[0, SOURCES_MAX] : found
+  end
+
+  # How to use a valid alias, as the card says it, or "" when there is none.
+  def self.alias_hint(nick : String, url : String) : String
+    return "" if nick.empty?
+    if search_shortcut?(url)
+      "Type #{nick} and a space in the address box to search with it."
+    else
+      "Type #{nick} in the address box to open it."
+    end
+  end
+
+  # The line that says an alias cannot be used by this bookmark, or "" when it can.
+  def self.alias_problem_line(b : Bookmarks, nick : String, id : String) : String
+    return "" if nick.empty?
+    p = alias_problem(nick, ->(a : String) { owner_title(b, a, id) })
+    p.nil? ? "" : p[1]
+  end
+
+  # The title of the bookmark that holds an alias, unless it is the bookmark itself.
+  def self.owner_title(b : Bookmarks, a : String, except : String) : String?
+    n = b.by_alias(a)
+    return nil if n.nil? || n.id == except
+    n.title
+  end
+
+  # The name of a folder for the rows: Bookmarks for the root, or one that is gone.
+  def self.folder_label(b : Bookmarks, id : String) : String
+    n = b.get(id)
+    n ? n.title : ROOT_TITLE
+  end
+
+  # Whether every word is in the name, the address, a tag or the alias of a bookmark, in any order (the words are in
+  # their search form already).
+  def self.matches?(n : BookmarkNode, ws : Array(String)) : Bool
+    title = search_form(n.title)
+    url = search_form(n.url || "")
+    nick = n.alias || ""
+    ws.all? { |w| title.includes?(w) || url.includes?(w) || nick.includes?(w) || n.tags.any? { |t| search_form(t).includes?(w) } }
+  end
+
+  # The folders below a folder, depth first, up to TREE_MAX rows and ROW_BUDGET bytes.
+  def self.walk(b : Bookmarks, folder : String, depth : Int32, rows : Array(Any), budget : Budget) : Nil
+    return nil if depth > MAX_DEPTH
+    b.children(folder).each do |n|
+      next if !n.folder? || rows.size >= TREE_MAX
+      cost = n.title.bytesize + 64
+      next unless budget.fits?(cost)
+      budget.take(cost)
+      rows << folder_row(n.id, n.title, depth, direct_count(b, n.id))
+      walk(b, n.id, depth + 1, rows, budget)
+    end
+    nil
+  end
+
+  def self.direct_count(b : Bookmarks, folder : String) : Int32
+    b.children(folder).select { |c| !c.folder? }.size.to_i32
+  end
+
+  def self.all_count(b : Bookmarks) : Int32
+    b.all_nodes.select { |n| !n.folder? }.size.to_i32
+  end
+
+  def self.folder_row(id : String, title : String, depth : Int32, count : Int32) : Any
+    row = {} of String => Any
+    row["id"] = Any.new(id)
+    row["title"] = Any.new(title)
+    row["depth"] = Any.new(depth.to_i64)
+    row["count"] = Any.new(count.to_i64)
+    Any.new(row)
+  end
+
+  # One row of a list: a folder or a bookmark, with its name, address, tags and alias, the folder it
+  # is in (or was in), its place in that folder, and whether it is in Recently deleted.
+  def self.item_row(b : Bookmarks, n : BookmarkNode, label : String, deleted : Bool, at : Int32) : Any
+    row = {} of String => Any
+    row["id"] = Any.new(n.id)
+    row["kind"] = Any.new(n.folder? ? "folder" : "bookmark")
+    row["title"] = Any.new(n.title)
+    row["url"] = Any.new(n.url || "")
+    row["shown"] = Any.new(display_url(n.url || ""))
+    row["host"] = Any.new(host_of(n.url || ""))
+    row["folder"] = Any.new(label)
+    row["alias"] = Any.new(n.alias || "")
+    row["count"] = Any.new(n.folder? ? direct_count(b, n.id).to_i64 : 0_i64)
+    row["position"] = Any.new(at.to_i64)
+    row["deleted"] = Any.new(deleted)
+    row["parent"] = Any.new(n.parent_id)
+    tags = [] of Any
+    n.tags.each { |t| tags << Any.new(t) }
+    row["tags"] = Any.new(tags)
+    Any.new(row)
+  end
+
+  def self.saved_data(saved : Bool, message : String) : Any
+    wrapped = {} of String => Any
+    wrapped["saved"] = Any.new(saved)
+    wrapped["message"] = Any.new(message)
+    Any.new(wrapped)
+  end
+
+  def self.empty_data : Any
+    Any.new({} of String => Any)
+  end
+
+  def self.text_of(h : Hash(String, Any), key : String) : String?
+    v = h[key]?
+    v ? v.as_s? : nil
+  end
+
+  def self.int_of(h : Hash(String, Any), key : String) : Int64
+    v = h[key]?
+    v ? (v.as_i64? || 0_i64) : 0_i64
+  end
+end

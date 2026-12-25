@@ -1,0 +1,774 @@
+# Pulling a tab off a strip (a real browser, pages served as https://gn.test/, windows
+# off-screen; the pointer, the window found under it, showing and moving a window are seams,
+# the mouse reaches the window that began the drag as messages):
+# - 39 units past the strip nothing happens, 41 start a new window with the tab in it, of the
+#   same kind, put so the tab is under the pointer (at two densities), not remembered yet;
+# - over another window's strip the new window hides and that strip shows room at the place
+#   the halfway rule gives; off it the window shows again and the room goes;
+# - a release over a strip lands the tab there, active, its page moved, and the new window
+#   closes; a release elsewhere keeps the new window and remembers its place;
+# - Escape, a lost mouse and a strip that refuses the tab (normal and private never take each
+#   other's) put the tab back at its index and close the new window;
+# - a drag that goes straight over another strip makes no window; a window with one tab makes
+#   none and can only be dropped on a strip, which closes it;
+# - the dragged tab closed (Ctrl+W), its window closed or the target closed during the drag end
+#   it with the tab in one window or closed, never in two or lost;
+# - let go on the pinned tabs of the other strip the tab is pinned there, a pinned one let go beside them is not any more;
+# - the tab menu's Move tab to new window opens a window a step from the last, only for a
+#   tab that may move in a window with two tabs.
+# Prints `tear_off ok` and exits 0, or the reason and 1.
+
+@[Unsafe("sends window messages to the test's own windows through the Win32 API")]
+module tests/app/tear_off_test
+
+import src/frame/ui_size::{UiSize}
+import std/dir::{Dir}
+import std/file::{File}
+import std/random::{Random}
+import github.com/tuntii/kilim/kilim/event::*
+import github.com/tuntii/kilim/kilim/geom::{Rect}
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import github.com/tuntii/kilim/kilim/win32::{WM_MOVE}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/app/native::{client_to_screen, window_id}
+import src/app/shortcuts::{Command}
+import src/app/placement::{Monitor, Place, cascade, monitor_at}
+import src/app/tear_off::{TearOff, TearPhase}
+import src/frame/app_menu::{AppMenuRow}
+import src/frame/palette::{ThemeChoice}
+import src/frame/tab_menu::{TabMenu, MOVE_TO_NEW_WINDOW}
+import src/frame/tab_strip::{TEAR_DISTANCE, TabStyle}
+import src/frame/title_bar::{TABS_X}
+import src/tabs/tab::{Tab}
+import src/web/web_view::{WebView}
+import tests/support/private_rig::{Rig, A_URL, B_URL}
+
+VK_ESCAPE_T = 0x1B_u64
+WM_MOUSEMOVE_T = 0x0200_u32
+WM_LBUTTONUP_T = 0x0202_u32
+WM_CAPTURECHANGED_T = 0x0215_u32
+WM_KEYDOWN_T = 0x0100_u32
+WM_DPICHANGED_T = 0x02E0_u32
+
+@[Link("user32")]
+lib LibTear
+  fun GetWindowRect(hwnd : Void*, r : LibWin::RectI*) : Int32
+  fun SendMessageW(hwnd : Void*, msg : UInt32, wp : UInt64, lp : Int64) : Int64
+end
+
+class Seams
+  @@pointer = [0, 0]
+  @@over : BrowserWindow? = nil
+  @@moves = [] of Tuple(Int32, Int32, Int32)
+  @@shows = [] of Tuple(Int32, Bool)
+
+  def self.pointer : Array(Int32)
+    @@pointer
+  end
+
+  def self.over : BrowserWindow?
+    @@over
+  end
+
+  def self.over=(w : BrowserWindow?)
+    @@over = w
+  end
+
+  def self.moves : Array(Tuple(Int32, Int32, Int32))
+    @@moves
+  end
+
+  def self.shows : Array(Tuple(Int32, Bool))
+    @@shows
+  end
+end
+
+def fail(why : String) : NoReturn
+  Rig.fail(why)
+end
+
+def expect(ok : Bool, what : String) : Nil
+  Rig.expect(ok, what)
+end
+
+def strip(w : BrowserWindow)
+  w.title_bar.tabs
+end
+
+def final(w : BrowserWindow, t : Tab) : Rect
+  r = strip(w).final_rect(t.id)
+  fail("tab #{t.id} has no place") unless r
+  r
+end
+
+# The screen position of a point of the window's client area (units).
+def screen_of(w : BrowserWindow, x : Float32, y : Float32) : Tuple(Int32, Int32)
+  d = w.window.density
+  client_to_screen(w.window, (x * d).round.to_i, (y * d).round.to_i)
+end
+
+def point(p : Tuple(Int32, Int32)) : Nil
+  Seams.pointer[0] = p[0]
+  Seams.pointer[1] = p[1]
+end
+
+# The pointer is on the strip of the window, with the tab being dragged in having its left
+# edge at `edge` (strip units) and being `width` wide.
+def over_strip(w : BrowserWindow, edge : Float32, width : Float32) : Nil
+  b = strip(w).bounds
+  point(screen_of(w, edge + width / 2, b.y + b.h / 2))
+  Seams.over = w
+end
+
+def away : Nil
+  Seams.over = nil
+  point({-31000, -31000})
+end
+
+def mouse(w : BrowserWindow, msg : UInt32) : Nil
+  w.message(msg, 0_u64, 0_i64)
+end
+
+def pump(w : BrowserWindow, what : String, &cond : -> Bool) : Nil
+  Rig.pump(w, what) { cond.call }
+end
+
+def ready(w : BrowserWindow, t : Tab) : Nil
+  pump(w, "the view of tab #{t.id}") { !t.page.nil? && t.creating.nil? }
+end
+
+# Presses the tab and moves a little: the drag begins and the tab is made active, with its
+# view ready (a tab with a view being made does not tear).
+def begin_drag(w : BrowserWindow, t : Tab) : Tuple(Float32, Float32)
+  r = final(w, t)
+  x = r.x + r.w / 2
+  y = r.y + r.h / 2
+  w.window.inject MouseMove.new(x, y)
+  w.window.inject MouseDown.new(x, y, MouseButton::Left)
+  w.window.inject MouseMove.new(x + 6, y)
+  expect(strip(w).dragging_id == t.id, "no drag of tab #{t.id} at #{x},#{y} in #{strip(w).bounds.x},#{strip(w).bounds.y},#{strip(w).bounds.w},#{strip(w).bounds.h}: #{strip(w).dragging_id.inspect} #{w.tabs.tabs.map { |q| q.id }} visible #{w.window.visible?}")
+  ready(w, t)
+  {x + 6, y}
+end
+
+def below(w : BrowserWindow, units : Float32) : Float32
+  b = strip(w).bounds
+  b.y + b.h + units
+end
+
+# The windows open now.
+def snapshot(app : GoodnetApp) : Array(BrowserWindow)
+  app.live.map { |x| x }
+end
+
+# The window the drag made, besides the ones listed.
+def newest(app : GoodnetApp, known : Array(BrowserWindow)) : BrowserWindow?
+  app.live.find { |x| !known.includes?(x) }
+end
+
+def windows(app : GoodnetApp) : Int32
+  app.live.size
+end
+
+def closes(app : GoodnetApp, w : BrowserWindow, n : Int32) : Nil
+  pump(w, "the window count to be #{n}") { app.window_count == n }
+end
+
+def idle(app : GoodnetApp) : Nil
+  expect(app.tear.nil?, "a tear is still on")
+end
+
+def in_one(app : GoodnetApp, t : Tab, where : BrowserWindow, what : String) : Nil
+  held = app.live.select { |x| !x.tabs.find(t.id).nil? }
+  expect(held.size == 1 && held[0] == where, "#{what}: the tab is in #{held.size} windows")
+  expect(t.window_id == where.id, "#{what}: the tab says window #{t.window_id}")
+end
+
+def dpi_changed(w : BrowserWindow, dpi : UInt32) : Nil
+  r = LibWin::RectI.new
+  LibTear.GetWindowRect(w.window.handle, pointerof(r))
+  LibTear.SendMessageW(w.window.handle, WM_DPICHANGED_T, (dpi | (dpi << 16)).to_u64, pointerof(r).address.unsafe_to_i64)
+end
+
+# The new window's top left for a pointer at p: the pointer less the strip's start and half
+# the tab, and half the title row, in the window's pixels.
+def expected_corner(w : BrowserWindow, p : Tuple(Int32, Int32), tab_w : Float32) : Tuple(Int32, Int32)
+  d = w.window.density
+  {p[0] - ((TABS_X + tab_w / 2) * d).round.to_i, p[1] - (UiSize.title_h() / 2 * d).round.to_i}
+end
+
+def last_move(w : BrowserWindow) : Tuple(Int32, Int32)
+  m = Seams.moves.reversed.find { |x| x[0] == w.id }
+  fail("window #{w.id} was never moved") unless m
+  {m[1], m[2]}
+end
+
+# Windows keep enough tabs for the next check.
+def top_up(w : BrowserWindow, n : Int32) : Nil
+  while w.tabs.size < n
+    w.new_tab(A_URL, active: false)
+  end
+end
+
+def distance(app : GoodnetApp, a : BrowserWindow, b : BrowserWindow, where : Hash(Int32, Place), m : Monitor) : Nil
+  top_up(a, 4)
+  top_up(b, 3)
+  t = a.tabs.tabs[1]
+  w = final(a, t).w
+  known = [a, b]
+  # 39 units past the strip is still a reorder drag.
+  begin_drag(a, t)
+  x = final(a, t).x + 20
+  away
+  a.window.inject MouseMove.new(x, below(a, TEAR_DISTANCE - 1))
+  expect(app.tear.nil? && windows(app) == 2 && strip(a).dragging?, "39 units past the strip began a tear")
+  # 41 units start it.
+  point({-30000, -30000})
+  a.window.inject MouseMove.new(x, below(a, TEAR_DISTANCE + 1))
+  tear = app.tear
+  fail("41 units past the strip did not begin a tear") unless tear
+  expect(!strip(a).dragging? && tear.phase == TearPhase::Floating, "the tear is #{tear.phase}")
+  f = newest(app, known)
+  fail("no new window") unless f
+  expect(f.kind == a.kind && f.tabs.size == 1 && f.tabs.tabs[0] == t && t.window_id == f.id, "the new window does not hold the tab")
+  expect(a.tabs.find(t.id).nil? && a.tabs.size == 3, "the old window kept the tab")
+  expect(f.place_held, "the new window's place is kept")
+  expect(last_move(f) == expected_corner(f, {Seams.pointer[0], Seams.pointer[1]}, w), "the new window is at #{last_move(f)}, want #{expected_corner(f, {Seams.pointer[0], Seams.pointer[1]}, w)}")
+  # It follows, at another density too.
+  point({-29000, -28000})
+  mouse(a, WM_MOUSEMOVE_T)
+  expect(last_move(f) == expected_corner(f, {-29000, -28000}, w), "the new window did not follow: #{last_move(f)}")
+  dpi_changed(f, 144_u32)
+  expect((f.window.density - 1.5_f32).abs < 0.01, "the window's density is #{f.window.density}")
+  point({-27000, -26000})
+  mouse(a, WM_MOUSEMOVE_T)
+  expect(last_move(f) == expected_corner(f, {-27000, -26000}, w), "at 1.5 the new window is at #{last_move(f)}, want #{expected_corner(f, {-27000, -26000}, w)}")
+  # Its place is not remembered while it follows the pointer.
+  where[f.id] = Place.new(333, 444, 1000, 700)
+  f.message(WM_MOVE, 0_u64, 0_i64)
+  f.place_tick
+  p = app.placements.place_for([m], m.key)
+  expect(p.nil? || p != where[f.id], "the new window's place was remembered while it follows")
+  puts "distance: 39 units nothing, 41 a new window under the pointer at two densities, following it"
+
+  # Put it back for the next checks.
+  a.message(WM_KEYDOWN_T, VK_ESCAPE_T, 0_i64)
+  closes(app, a, 2)
+  expect(a.tabs.index_of(t.id) == 1, "Escape: the tab is at #{a.tabs.index_of(t.id)}")
+  idle(app)
+end
+
+def targeting(app : GoodnetApp, a : BrowserWindow, b : BrowserWindow) : Nil
+  top_up(a, 4)
+  top_up(b, 3)
+  t = a.tabs.tabs[2]
+  w = final(a, t).w
+  known = [a, b]
+  begin_drag(a, t)
+  away
+  a.window.inject MouseMove.new(final(a, t).x, below(a, TEAR_DISTANCE + 5))
+  tear = app.tear
+  fail("no tear") unless tear
+  f = newest(app, known)
+  fail("no new window") unless f
+  shows = Seams.shows.size
+  # Over the strip of b, the left edge of the tab just past the first tab's middle.
+  r1 = final(b, b.tabs.tabs[1])
+  over_strip(b, r1.x + 5, w)
+  mouse(a, WM_MOUSEMOVE_T)
+  expect(tear.phase == TearPhase::Targeting && tear.target == b, "the tear is #{tear.phase}")
+  expect(Seams.shows.size > shows && Seams.shows.last == {f.id, false}, "the new window was not hidden: #{Seams.shows.last?}")
+  expect(strip(b).gap_at == 1 && strip(b).gap_width == w && !strip(b).ghost_rect.nil?, "the strip shows room at #{strip(b).gap_at}, #{strip(b).gap_width}")
+  # The halfway rule: past the first tab's middle it is index 1, before it index 0.
+  r0 = final(b, b.tabs.tabs[0])
+  over_strip(b, r0.x + 5, w)
+  mouse(a, WM_MOUSEMOVE_T)
+  expect(strip(b).gap_at == 0, "left edge before the first tab's middle: the room is at #{strip(b).gap_at}")
+  last = final(b, b.tabs.tabs.last)
+  over_strip(b, last.x + last.w - 5, w)
+  mouse(a, WM_MOUSEMOVE_T)
+  expect(strip(b).gap_at == b.tabs.size, "left edge past the last tab's middle: the room is at #{strip(b).gap_at}")
+  # Off the strip: the window shows again and the room goes.
+  away
+  mouse(a, WM_MOUSEMOVE_T)
+  expect(tear.phase == TearPhase::Floating && strip(b).gap_at.nil? && strip(b).ghost_rect.nil?, "off the strip the tear is #{tear.phase}")
+  expect(Seams.shows.last == {f.id, true}, "the new window did not show again: #{Seams.shows.last}")
+  puts "targeting: the room follows the halfway rule, the new window hides over a strip and shows off it"
+
+  # A release over the strip lands the tab.
+  over_strip(b, r1.x + 5, w)
+  mouse(a, WM_MOUSEMOVE_T)
+  expect(strip(b).gap_at == 1, "the room is not at 1")
+  mouse(a, WM_LBUTTONUP_T)
+  expect(b.tabs.index_of(t.id) == 1 && b.active_tab == t && t.window_id == b.id, "the tab is at #{b.tabs.index_of(t.id)} of the other window")
+  expect(strip(b).gap_at.nil? && strip(b).ghost_rect.nil?, "the room stays after the drop")
+  closes(app, a, 2)
+  expect(f.window.closed?, "the new window stays")
+  in_one(app, t, b, "drop")
+  idle(app)
+  puts "drop: the tab lands at the room's place, active, and the new window goes"
+  b.close_tab(t.id, false)
+end
+
+def styles_of(app : GoodnetApp, what : String, want : TabStyle) : Nil
+  app.live.each do |w|
+    expect(w.tab_style == want, "#{what}: a window's strip is #{w.tab_style}, want #{want}")
+    expect(strip(w).tab_style == want, "#{what}: a window's strip style is #{strip(w).tab_style}, want #{want}")
+  end
+end
+
+# With the tab style set to Float, a tab pulled out into a new window and held over another
+# strip is drawn in Float at every step, and so is the strip it lands in.
+def styled(app : GoodnetApp, a : BrowserWindow, b : BrowserWindow) : Nil
+  app.set_tab_style(TabStyle::Soft)
+  app.set_tab_style(TabStyle::Float)
+  styles_of(app, "the setting", TabStyle::Float)
+  top_up(a, 2)
+  top_up(b, 2)
+  pump(a, "the new tabs' places") { !strip(a).final_rect(a.tabs.tabs[0].id).nil? && !strip(b).final_rect(b.tabs.tabs[1].id).nil? }
+  t = a.tabs.tabs[0]
+  w = final(a, t).w
+  known = [a, b]
+  begin_drag(a, t)
+  away
+  a.window.inject MouseMove.new(final(a, t).x, below(a, TEAR_DISTANCE + 5))
+  tear = app.tear
+  fail("no tear") unless tear
+  f = newest(app, known)
+  fail("no new window") unless f
+  expect(f.tab_style == TabStyle::Float && strip(f).tab_style == TabStyle::Float, "the new window's style is #{strip(f).tab_style}")
+  styles_of(app, "the new window", TabStyle::Float)
+  r1 = final(b, b.tabs.tabs[1])
+  over_strip(b, r1.x + 5, w)
+  mouse(a, WM_MOUSEMOVE_T)
+  expect(tear.phase == TearPhase::Targeting && tear.target == b, "held over b the tear is #{tear.phase}")
+  styles_of(app, "held over b", TabStyle::Float)
+  mouse(a, WM_MOUSEMOVE_T)
+  styles_of(app, "held still over b", TabStyle::Float)
+  at = strip(b).gap_at || -1
+  mouse(a, WM_LBUTTONUP_T)
+  expect(at >= 0 && b.tabs.index_of(t.id) == at && b.active_tab == t, "the tab did not land in b at #{at}: #{b.tabs.index_of(t.id)} of #{b.tabs.size}")
+  styles_of(app, "after the drop", TabStyle::Float)
+  closes(app, a, 2)
+  in_one(app, t, b, "styled drop")
+  idle(app)
+  puts "styled: a tab dragged out and dropped back is drawn in the Float style at every step"
+  b.close_tab(t.id, false)
+end
+
+def floating_drop(app : GoodnetApp, a : BrowserWindow, b : BrowserWindow, where : Hash(Int32, Place), m : Monitor) : Nil
+  top_up(a, 4)
+  top_up(b, 3)
+  t = a.tabs.tabs[1]
+  known = [a, b]
+  begin_drag(a, t)
+  away
+  a.window.inject MouseMove.new(final(a, t).x, below(a, TEAR_DISTANCE + 5))
+  f = newest(app, known)
+  fail("no new window") unless f
+  where[f.id] = Place.new(111, 222, 1000, 700)
+  mouse(a, WM_LBUTTONUP_T)
+  expect(windows(app) == 3 && !f.window.closed?, "the new window went")
+  expect(!f.place_held && f.tabs.find(t.id) == t && f.active_tab == t, "the window does not keep the tab")
+  p = app.placements.place_for([m], m.key)
+  expect(!p.nil? && p == where[f.id], "the new window's place was not remembered: #{p.inspect}")
+  idle(app)
+  puts "drop elsewhere: the new window stays and its place is remembered"
+  f.close_window
+  closes(app, a, 2)
+end
+
+def spring_back(app : GoodnetApp, a : BrowserWindow, b : BrowserWindow, how : String) : Nil
+  top_up(a, 4)
+  top_up(b, 3)
+  t = a.tabs.tabs[1]
+  index = a.tabs.index_of(t.id)
+  w = final(a, t).w
+  known = [a, b]
+  begin_drag(a, t)
+  away
+  a.window.inject MouseMove.new(final(a, t).x, below(a, TEAR_DISTANCE + 5))
+  f = newest(app, known)
+  fail("#{how}: no new window") unless f
+  if how.ends_with?("targeting")
+    over_strip(b, final(b, b.tabs.tabs[0]).x + 5, w)
+    mouse(a, WM_MOUSEMOVE_T)
+    expect(strip(b).gap_at == 0, "#{how}: no room")
+  end
+  case how
+  when "escape floating", "escape targeting"
+    a.message(WM_KEYDOWN_T, VK_ESCAPE_T, 0_i64)
+  else
+    a.message(WM_CAPTURECHANGED_T, 0_u64, 0_i64)
+  end
+  closes(app, a, 2)
+  expect(a.tabs.index_of(t.id) == index && t.window_id == a.id, "#{how}: the tab is at #{a.tabs.index_of(t.id)}, was #{index}")
+  expect(strip(b).gap_at.nil? && strip(b).ghost_rect.nil?, "#{how}: the room stays")
+  expect(f.window.closed?, "#{how}: the new window stays")
+  in_one(app, t, a, how)
+  idle(app)
+  puts "#{how}: the tab is back at #{index}, the new window closed"
+end
+
+def straight(app : GoodnetApp, a : BrowserWindow, b : BrowserWindow) : Nil
+  top_up(a, 4)
+  top_up(b, 3)
+  t = a.tabs.tabs[1]
+  w = final(a, t).w
+  begin_drag(a, t)
+  over_strip(b, final(b, b.tabs.tabs[0]).x + 5, w)
+  a.window.inject MouseMove.new(final(a, t).x, below(a, TEAR_DISTANCE + 5))
+  tear = app.tear
+  fail("no tear") unless tear
+  expect(windows(app) == 2 && tear.floating.nil? && tear.phase == TearPhase::Targeting, "a drag straight over a strip made a window: #{windows(app)}, #{tear.phase}")
+  expect(strip(b).gap_at == 0, "no room at the strip")
+  mouse(a, WM_LBUTTONUP_T)
+  expect(b.tabs.index_of(t.id) == 0 && b.active_tab == t, "the tab landed at #{b.tabs.index_of(t.id)}")
+  expect(windows(app) == 2, "a window was made")
+  in_one(app, t, b, "straight")
+  idle(app)
+  puts "straight: a drag over another strip makes no window"
+  b.close_tab(t.id, false)
+end
+
+# Let go on the pinned tabs of another window it is pinned there; a pinned one let go beside them is not any more.
+def onto_plate(app : GoodnetApp, a : BrowserWindow, b : BrowserWindow) : Nil
+  top_up(a, 4)
+  top_up(b, 3)
+  pin = b.tabs.tabs[0]
+  pin.pinned = true
+  Rig.settle(b, 300)
+  Rig.settle(a, 300)
+  t = a.tabs.tabs[1]
+  begin_drag(a, t)
+  r = final(b, pin)
+  over_strip(b, r.x + r.w - 6, 0_f32)
+  a.window.inject MouseMove.new(final(a, t).x, below(a, TEAR_DISTANCE + 5))
+  expect(!t.pinned, "pinned before it is let go")
+  mouse(a, WM_LBUTTONUP_T)
+  expect(t.pinned && t.window_id == b.id && b.tabs.index_of(t.id) <= 1, "let go on the pinned tabs it is pinned #{t.pinned}, at #{b.tabs.index_of(t.id)}")
+  in_one(app, t, b, "onto the pinned tabs")
+  idle(app)
+  top_up(a, 3)
+  Rig.settle(a, 300)
+  Rig.settle(b, 300)
+  begin_drag(b, t)
+  over_strip(a, final(a, a.tabs.tabs[1]).x + 5, final(b, t).w)
+  b.window.inject MouseMove.new(final(b, t).x, below(b, TEAR_DISTANCE + 5))
+  mouse(b, WM_LBUTTONUP_T)
+  expect(!t.pinned && t.window_id == a.id, "let go beside the pinned tabs it is pinned #{t.pinned}")
+  in_one(app, t, a, "off the pinned tabs")
+  idle(app)
+  pin.pinned = false
+  puts "onto the pinned tabs of another window: pinned there, and not beside them"
+  a.close_tab(t.id, false)
+end
+
+def single(app : GoodnetApp, b : BrowserWindow) : Nil
+  c = app.open(B_URL)
+  Rig.loaded(c, c.active_tab, "b")
+  t = c.active_tab
+  w = final(c, t).w
+  count = windows(app)
+  begin_drag(c, t)
+  away
+  c.window.inject MouseMove.new(final(c, t).x, below(c, TEAR_DISTANCE + 20))
+  tear = app.tear
+  fail("a window with one tab did not begin a tear toward a strip") unless tear
+  expect(windows(app) == count && tear.floating.nil? && tear.phase == TearPhase::Idle, "a window with one tab made a window: #{windows(app)} #{tear.phase}")
+  # A release elsewhere leaves it.
+  mouse(c, WM_LBUTTONUP_T)
+  expect(windows(app) == count && c.tabs.find(t.id) == t, "a release elsewhere moved the only tab")
+  idle(app)
+  # Over a strip and released: it goes there and its window closes.
+  begin_drag(c, t)
+  c.window.inject MouseMove.new(final(c, t).x, below(c, TEAR_DISTANCE + 20))
+  over_strip(b, final(b, b.tabs.tabs[0]).x + 5, w)
+  mouse(c, WM_MOUSEMOVE_T)
+  expect(tear_phase(app) == TearPhase::Targeting && strip(b).gap_at == 0, "the only tab over a strip does not show room")
+  mouse(c, WM_LBUTTONUP_T)
+  expect(b.tabs.index_of(t.id) == 0, "the only tab landed at #{b.tabs.index_of(t.id)}")
+  closes(app, b, count - 1)
+  expect(c.window.closed?, "the emptied window stays")
+  in_one(app, t, b, "single")
+  idle(app)
+  puts "single: a window with one tab makes no window, a release elsewhere leaves it, over a strip it moves and closes"
+  b.close_tab(t.id, false)
+end
+
+def tear_phase(app : GoodnetApp) : TearPhase
+  t = app.tear
+  fail("no tear") unless t
+  t.phase
+end
+
+# The drag ends early.
+def cut_short(app : GoodnetApp, a : BrowserWindow, b : BrowserWindow) : Nil
+  top_up(a, 4)
+  top_up(b, 3)
+  w_known = snapshot(app)
+  # Ctrl+W on the dragged tab while it floats.
+  t = a.tabs.tabs[1]
+  w = final(a, t).w
+  begin_drag(a, t)
+  away
+  a.window.inject MouseMove.new(final(a, t).x, below(a, TEAR_DISTANCE + 5))
+  f = newest(app, w_known)
+  fail("no new window") unless f
+  f.command(Command::CloseTab)
+  closes(app, a, 2)
+  expect(app.live.none? { |x| !x.tabs.find(t.id).nil? }, "a closed tab is still in a window")
+  expect(app.tear.nil?, "the tear went on after its tab closed")
+  puts "cut short: Ctrl+W on the floating tab ends the drag, the tab is gone"
+
+  # The window the drag began in closes while the tab floats: the tab stays in its window.
+  a2 = app.open(B_URL)
+  Rig.loaded(a2, a2.active_tab, "b")
+  2.times { a2.new_tab(A_URL, active: false) }
+  Rig.settle(a2, 400)
+  t = a2.tabs.tabs[1]
+  w = final(a2, t).w
+  known3 = snapshot(app)
+  begin_drag(a2, t)
+  away
+  a2.window.inject MouseMove.new(final(a2, t).x, below(a2, TEAR_DISTANCE + 5))
+  f = newest(app, known3)
+  fail("no new window") unless f
+  a2.close_window
+  closes(app, b, 3)
+  Rig.pump(b, "the tear to end") { app.tear.nil? }
+  in_one(app, t, f, "the source closed")
+  mouse(f, WM_LBUTTONUP_T)
+  expect(app.tear.nil?, "the tear stays after the source closed")
+  puts "cut short: the window the drag began in closes, the tab stays in the new window"
+  f.close_window
+  closes(app, b, 2)
+end
+
+# The window under the pointer closes while the tab hovers over it, the page asks to close
+# itself, and Ctrl+W comes while the tab is over a strip.
+def cut_short_more(app : GoodnetApp, a : BrowserWindow) : Nil
+  top_up(a, 4)
+  b2 = app.open(B_URL)
+  Rig.loaded(b2, b2.active_tab, "b")
+  2.times { b2.new_tab(A_URL, active: false) }
+  Rig.settle(b2, 400)
+  known = snapshot(app)
+  t = a.tabs.tabs[1]
+  w = final(a, t).w
+  begin_drag(a, t)
+  away
+  a.window.inject MouseMove.new(final(a, t).x, below(a, TEAR_DISTANCE + 5))
+  f = newest(app, known)
+  fail("no new window") unless f
+  tear = app.tear
+  fail("no tear") unless tear
+  over_strip(b2, final(b2, b2.tabs.tabs[0]).x + 5, w)
+  mouse(a, WM_MOUSEMOVE_T)
+  expect(tear.phase == TearPhase::Targeting, "not over the strip")
+  b2.close_window
+  Rig.pump(a, "the target to close") { b2.window.closed? }
+  expect(tear.phase == TearPhase::Floating && tear.target.nil?, "the target closed and the tear is #{tear.phase}")
+  expect(Seams.shows.last == {f.id, true}, "the new window did not show again when the target closed: #{Seams.shows.last?} of #{f.id}")
+  Seams.over = nil
+  # The page asks to close itself: its window is the tab's only one and stays.
+  Rig.ask(f, t, "window.close(); 1", "a page that closes itself")
+  Rig.settle(f, 200)
+  expect(f.tabs.find(t.id) == t && !f.window.closed?, "a page closing itself closed its only tab")
+  mouse(a, WM_MOUSEMOVE_T)
+  mouse(a, WM_LBUTTONUP_T)
+  in_one(app, t, f, "the target closed")
+  idle(app)
+  puts "cut short: the target closing and a page closing itself leave the tab in its window"
+  f.close_window
+  closes(app, a, 2)
+
+  # Ctrl+W while over a strip: the tab goes, the room goes.
+  top_up(a, 4)
+  b3 = app.open(B_URL)
+  Rig.loaded(b3, b3.active_tab, "b")
+  2.times { b3.new_tab(A_URL, active: false) }
+  Rig.settle(b3, 400)
+  known = snapshot(app)
+  t = a.tabs.tabs[1]
+  w = final(a, t).w
+  begin_drag(a, t)
+  away
+  a.window.inject MouseMove.new(final(a, t).x, below(a, TEAR_DISTANCE + 5))
+  f = newest(app, known)
+  fail("no new window") unless f
+  over_strip(b3, final(b3, b3.tabs.tabs[0]).x + 5, w)
+  mouse(a, WM_MOUSEMOVE_T)
+  expect(strip(b3).gap_at == 0, "no room before Ctrl+W")
+  f.command(Command::CloseTab)
+  closes(app, a, 3)
+  expect(app.tear.nil? && strip(b3).gap_at.nil? && strip(b3).ghost_rect.nil?, "the room stays after the tab closed")
+  expect(app.live.none? { |x| !x.tabs.find(t.id).nil? }, "a closed tab is still in a window")
+  puts "cut short: Ctrl+W over a strip ends the drag and takes the room away"
+  b3.close_window
+  closes(app, a, 2)
+end
+
+# A normal tab over a private window's strip: no room, and a release puts it back.
+def private_strip(app : GoodnetApp, a : BrowserWindow) : Nil
+  top_up(a, 4)
+  p = app.open_private(B_URL)
+  fail("no private window") unless p
+  Rig.pump(a, "the private window") { !p.active_tab.page.nil? && p.active_tab.title == "b" && !p.active_tab.loading && p.window.visible? }
+  Rig.settle(p, 300)
+  known = snapshot(app)
+  t = a.tabs.tabs[1]
+  index = a.tabs.index_of(t.id)
+  w = final(a, t).w
+  begin_drag(a, t)
+  away
+  a.window.inject MouseMove.new(final(a, t).x, below(a, TEAR_DISTANCE + 5))
+  f = newest(app, known)
+  fail("no new window") unless f
+  over_strip(p, final(p, p.tabs.tabs[0]).x + 5, w)
+  mouse(a, WM_MOUSEMOVE_T)
+  expect(strip(p).gap_at.nil? && strip(p).ghost_rect.nil?, "a normal tab shows room in a private strip")
+  expect(tear_phase(app) != TearPhase::Targeting, "a private strip is a target")
+  mouse(a, WM_LBUTTONUP_T)
+  closes(app, a, 3)
+  expect(a.tabs.index_of(t.id) == index && p.tabs.find(t.id).nil?, "a release over a private strip left the tab at #{a.tabs.index_of(t.id)}")
+  in_one(app, t, a, "private strip")
+  idle(app)
+
+  # A private tab torn off makes a private window.
+  p.new_tab(A_URL, active: false)
+  Rig.settle(p, 300)
+  pt = p.tabs.tabs[1]
+  known2 = snapshot(app)
+  begin_drag(p, pt)
+  away
+  p.window.inject MouseMove.new(final(p, pt).x, below(p, TEAR_DISTANCE + 5))
+  pf = newest(app, known2)
+  fail("no private new window") unless pf
+  expect(pf.private? && pf.kind.private? && pt.private?, "the new window is not private")
+  expect(pf.tabs.find(pt.id) == pt, "the private tab is not in its window")
+  a.window.inject MouseMove.new(0_f32, 0_f32)
+  # Over a normal strip it is not taken.
+  over_strip(a, final(a, a.tabs.tabs[0]).x + 5, 100_f32)
+  mouse(p, WM_MOUSEMOVE_T)
+  expect(strip(a).gap_at.nil?, "a private tab shows room in a normal strip")
+  p.message(WM_KEYDOWN_T, VK_ESCAPE_T, 0_i64)
+  closes(app, a, 3)
+  in_one(app, pt, p, "private escape")
+  puts "private strip: normal and private tabs show no room in each other's strips and are put back; a private tab tears into a private window"
+  p.close_window
+  closes(app, a, 2)
+end
+
+# The menu's Move tab to new window.
+def menu_row(app : GoodnetApp, a : BrowserWindow, places : Array(Tuple(Int32, Place)), where : Hash(Int32, Place), m : Monitor) : Nil
+  top_up(a, 3)
+  t = a.tabs.tabs[1]
+  r = final(a, t)
+  a.open_tab_menu(t.id, Rect.new(r.x + 4, r.y + 4, 1_f32, 1_f32))
+  menu = TabMenu.shown
+  fail("no tab menu") unless menu
+  row = menu.row(MOVE_TO_NEW_WINDOW)
+  fail("the row is missing for a tab that can move: #{menu.rows.map { |x| x.label }}") unless row
+  count = windows(app)
+  prev = app.live.reversed.find { |x| x.kind == a.kind }
+  fail("no previous window") unless prev
+  want = cascade(where[prev.id]? || Place.new(0, 0, 1000, 700), m)
+  row.choose
+  a.window.step
+  expect(windows(app) == count + 1, "the row made #{windows(app) - count} windows")
+  nw = app.live.last
+  expect(nw != a && nw.tabs.find(t.id) == t && a.tabs.find(t.id).nil? && nw.tabs.size == 1, "the new window does not hold the tab")
+  got = places.reversed.find { |x| x[0] == nw.id }
+  expect(!got.nil? && got[1].x == want.x && got[1].y == want.y, "the new window was put at #{got ? got[1].x : -1},#{got ? got[1].y : -1}, want #{want.x},#{want.y}")
+  expect(!nw.place_held && nw.active_tab == t, "the new window is held or the tab is not shown")
+  in_one(app, t, nw, "menu row")
+  puts "menu row: Move tab to new window opens a window a step from the last with the tab"
+  nw.close_window
+  closes(app, a, count)
+
+  # Not for a refused tab, not for a window with one tab.
+  top_up(a, 3)
+  x = a.tabs.tabs[2]
+  x.crashed = true
+  a.open_tab_menu(x.id, Rect.new(r.x + 4, r.y + 4, 1_f32, 1_f32))
+  menu = TabMenu.shown
+  fail("no tab menu") unless menu
+  expect(menu.row(MOVE_TO_NEW_WINDOW).nil?, "the row is offered for a crashed tab")
+  if pop = menu.popup
+    pop.close
+  end
+  a.window.step
+  x.crashed = false
+  one = app.open(B_URL)
+  Rig.loaded(one, one.active_tab, "b")
+  Rig.settle(one, 300)
+  one.open_tab_menu(one.active_tab.id, Rect.new(60_f32, 8_f32, 1_f32, 1_f32))
+  menu = TabMenu.shown
+  fail("no tab menu") unless menu
+  expect(menu.row(MOVE_TO_NEW_WINDOW).nil?, "the row is offered in a window with one tab")
+  if pop = menu.popup
+    pop.close
+  end
+  one.window.step
+  puts "menu row: absent for a tab that cannot move and for a window with one tab"
+  one.close_window
+  closes(app, a, count)
+end
+
+def main : Int32
+  Rig.name = "tear_off"
+  HeldKeys.fake = [] of Int32
+  dir = Rig.pages_folder
+  troot = File.join(dir, "temp")
+  Dir.mkdir_p(troot)
+  m = Monitor.new("\\\\.\\DISPLAY1", 96, 0, 0, 1920, 1040, true)
+  app = GoodnetApp.new(File.join(dir, "data"), ThemeChoice::Light, -> { false }, agent_root: troot, private_root: troot)
+  app.monitor_source = -> { [m] }
+  app.pointer_source = ->(_l : Array(Monitor)) { m.key.as(String?) }
+  where = {} of Int32 => Place
+  app.place_reader = ->(bw : BrowserWindow) { where[bw.id]? || Place.new(0, 0, 1000, 700) }
+  places = [] of Tuple(Int32, Place)
+  app.place_applier = ->(bw : BrowserWindow, p : Place) { places << {bw.id, p}; nil }
+  app.pointer = -> { {Seams.pointer[0], Seams.pointer[1]} }
+  app.window_finder = ->(x : Int32, y : Int32, ours : Array(UInt64)) { (o = Seams.over) ? window_id(o.window).as(UInt64?) : nil }
+  app.window_shower = ->(w : BrowserWindow, on : Bool) { Seams.shows << {w.id, on}; nil }
+  app.mover = ->(w : BrowserWindow, x : Int32, y : Int32) { Seams.moves << {w.id, x, y}; nil }
+  a = app.open(B_URL)
+  Rig.loaded(a, a.active_tab, "b")
+  3.times { a.new_tab(A_URL, active: false) }
+  a.activate(a.tabs.tabs[0].id)
+  b = app.open(B_URL)
+  Rig.loaded(b, b.active_tab, "b")
+  2.times { b.new_tab(A_URL, active: false) }
+  b.activate(b.tabs.tabs[0].id)
+  Rig.settle(b, 300)
+  Rig.pump(a, "the windows' strips") { strip(a).bounds.w > 0 && strip(b).bounds.w > 0 }
+
+  distance(app, a, b, where, m)
+  targeting(app, a, b)
+  styled(app, a, b)
+  floating_drop(app, a, b, where, m)
+  spring_back(app, a, b, "escape floating")
+  spring_back(app, a, b, "escape targeting")
+  spring_back(app, a, b, "lost capture floating")
+  spring_back(app, a, b, "lost capture targeting")
+  straight(app, a, b)
+  onto_plate(app, a, b)
+  single(app, b)
+  cut_short(app, a, b)
+  cut_short_more(app, a)
+  private_strip(app, a)
+  menu_row(app, a, places, where, m)
+
+  b.window.after(20000) { Rig.fail("the windows did not close"); nil }
+  app.quit
+  app.run
+  HeldKeys.fake = nil
+  Rig.remove(dir)
+  puts "tear_off ok"
+  0
+end
+
+exit main

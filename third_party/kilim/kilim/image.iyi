@@ -1,0 +1,287 @@
+# A picture to draw: `Canvas#draw_image` scales it into a rectangle, and the
+# image widget (kilim/image_view) shows one. Pixels are kept as every native
+# backend takes them: 8-bit blue, green, red, alpha, alpha premultiplied, rows
+# top to bottom, so a backend uploads them as they are.
+#
+# An image never changes after it is made, so it is Share: one made on a worker
+# thread can be handed to the UI thread through an inbox. `from_jpeg` runs on
+# any thread. `from_png` cannot run on another thread yet: iyi 0.22's std/png
+# keeps tables in module state that a parallel task may not reach, so decode
+# PNGs on the UI thread.
+
+module kilim/image
+
+import std/math::{Math}
+import std/png::{Png, PngFile}
+import kilim/jpeg
+import kilim/color::{Color}
+
+pub class Image
+  getter width : Int32
+  getter height : Int32
+  # width * height * 4 bytes: B, G, R, A, premultiplied.
+  getter bgra : String
+
+  # From premultiplied BGRA bytes, as `bgra` holds them.
+  def initialize(@width : Int32, @height : Int32, @bgra : String)
+  end
+
+  # From straight (not premultiplied) RGBA bytes, as most decoders answer them.
+  # nil if *rgba* is not width * height * 4 bytes.
+  pub def self.from_rgba(width : Int32, height : Int32, rgba : String) : Image?
+    return nil if width <= 0 || height <= 0 || rgba.bytesize != width * height * 4
+    bytes = String.build(rgba.bytesize) do |io|
+      i = 0
+      n = rgba.bytesize
+      while i < n
+        a = rgba.byte_at(i + 3).to_i32
+        io.write_byte(premultiply(rgba.byte_at(i + 2).to_i32, a))
+        io.write_byte(premultiply(rgba.byte_at(i + 1).to_i32, a))
+        io.write_byte(premultiply(rgba.byte_at(i).to_i32, a))
+        io.write_byte(a.to_u8)
+        i += 4
+      end
+    end
+    Image.new(width, height, bytes)
+  end
+
+  # A PNG file's bytes, read with std/png; nil if it is not a PNG std/png can read.
+  pub def self.from_png(data : String) : Image?
+    f = Png.decode(data)
+    return nil unless f.is_a?(PngFile)
+    from_rgba(f.image.width, f.image.height, f.image.to_rgba8)
+  end
+
+  # A JPEG file's bytes, read with kilim/jpeg: baseline and extended
+  # sequential files; nil for progressive ones and anything it cannot read.
+  pub def self.from_jpeg(data : String) : Image?
+    p = Kilim::Jpeg.decode(data)
+    return nil if p.nil?
+    from_rgba(p.width, p.height, p.rgba)
+  end
+
+  # c * a / 255, rounded.
+  def self.premultiply(c : Int32, a : Int32) : UInt8
+    return c.to_u8 if a == 255
+    ((c * a + 127) // 255).to_u8
+  end
+
+  # The pixel at x, y as {r, g, b, a}, premultiplied.
+  pub def pixel(x : Int32, y : Int32) : Tuple(UInt8, UInt8, UInt8, UInt8)
+    i = (y * @width + x) * 4
+    {@bgra.byte_at(i + 2), @bgra.byte_at(i + 1), @bgra.byte_at(i), @bgra.byte_at(i + 3)}
+  end
+
+  # --- copies for painting: all pure, none changes self ---------------------------
+
+  # A larger copy, bilinear: each new pixel blends the four source pixels
+  # around its centre (premultiplied, so edges do not darken).
+  def grown(w : Int32, h : Int32) : Image
+    sw = @width
+    sh = @height
+    src = @bgra
+    fx = sw.to_f64 / w
+    fy = sh.to_f64 / h
+    bytes = String.build(w * h * 4) do |io|
+      h.times do |y|
+        v = ((y + 0.5) * fy - 0.5).clamp(0.0, (sh - 1).to_f64)
+        y0 = v.floor.to_i
+        y1 = Math.min(y0 + 1, sh - 1)
+        ty = v - y0
+        w.times do |x|
+          u = ((x + 0.5) * fx - 0.5).clamp(0.0, (sw - 1).to_f64)
+          x0 = u.floor.to_i
+          x1 = Math.min(x0 + 1, sw - 1)
+          tx = u - x0
+          4.times do |ch|
+            a = src.byte_at((y0 * sw + x0) * 4 + ch).to_f64
+            b = src.byte_at((y0 * sw + x1) * 4 + ch).to_f64
+            c = src.byte_at((y1 * sw + x0) * 4 + ch).to_f64
+            d = src.byte_at((y1 * sw + x1) * 4 + ch).to_f64
+            top = a + (b - a) * tx
+            bot = c + (d - c) * tx
+            io.write_byte((top + (bot - top) * ty).round.clamp(0.0, 255.0).to_u8)
+          end
+        end
+      end
+    end
+    Image.new(w, h, bytes)
+  end
+
+  # A copy w x h pixels big (each at least 1): the average of the pixels each new
+  # one covers when it shrinks, a blend of the four nearest when it grows.
+  pub def scaled(w : Int32, h : Int32) : Image
+    w = 1 if w < 1
+    h = 1 if h < 1
+    return self if w == @width && h == @height
+    return Image.new(w, h, "\0" * (w * h * 4)) if @width == 0 || @height == 0
+    return grown(w, h) if w >= @width && h >= @height
+    # Shrinks one side and grows the other: shrink first, then grow.
+    return scaled(Math.min(w, @width), Math.min(h, @height)).grown(w, h) if w > @width || h > @height
+    sw = @width
+    sh = @height
+    src = @bgra
+    bytes = String.build(w * h * 4) do |io|
+      y = 0
+      while y < h
+        y0 = y * sh // h
+        y1 = Math.max((y + 1) * sh // h, y0 + 1)
+        x = 0
+        while x < w
+          x0 = x * sw // w
+          x1 = Math.max((x + 1) * sw // w, x0 + 1)
+          sb = sg = sr = sa = 0
+          yy = y0
+          while yy < y1
+            i = (yy * sw + x0) * 4
+            xx = x0
+            while xx < x1
+              sb += src.byte_at(i).to_i32
+              sg += src.byte_at(i + 1).to_i32
+              sr += src.byte_at(i + 2).to_i32
+              sa += src.byte_at(i + 3).to_i32
+              i += 4
+              xx += 1
+            end
+            yy += 1
+          end
+          n = (x1 - x0) * (y1 - y0)
+          io.write_byte(((sb + n // 2) // n).to_u8)
+          io.write_byte(((sg + n // 2) // n).to_u8)
+          io.write_byte(((sr + n // 2) // n).to_u8)
+          io.write_byte(((sa + n // 2) // n).to_u8)
+          x += 1
+        end
+        y += 1
+      end
+    end
+    Image.new(w, h, bytes)
+  end
+
+  # A blurred copy: a box blur of radius pixels across and then down, three times
+  # (close to a Gaussian), with the edge pixels repeated outwards. radius <= 0: self.
+  pub def blurred(radius : Int32) : Image
+    return self if radius <= 0 || @width == 0 || @height == 0
+    n = @width * @height * 4
+    a = Array(Int32).new(n) { |i| @bgra.byte_at(i).to_i32 }
+    t = Array(Int32).new(n, 0)
+    3.times do
+      box(a, t, @width, @height, radius, 4, @width * 4)
+      box(t, a, @height, @width, radius, @width * 4, 4)
+    end
+    Image.new(@width, @height, String.build(n) { |io| a.each { |v| io.write_byte(v.clamp(0, 255).to_u8) } })
+  end
+
+  # One pass of a running box sum along lines of `len` pixels: `step` bytes apart
+  # within a line, `stride` bytes from one line to the next, for 4 channels.
+  def box(src : Array(Int32), dst : Array(Int32), len : Int32, lines : Int32, r : Int32, step : Int32, stride : Int32) : Nil
+    d = 2 * r + 1
+    line = 0
+    while line < lines
+      base = line * stride
+      ch = 0
+      while ch < 4
+        o = base + ch
+        sum = 0
+        k = -r
+        while k <= r
+          sum += src[o + k.clamp(0, len - 1) * step]
+          k += 1
+        end
+        p = 0
+        while p < len
+          dst[o + p * step] = (sum + d // 2) // d
+          sum += src[o + (p + r + 1).clamp(0, len - 1) * step] - src[o + (p - r).clamp(0, len - 1) * step]
+          p += 1
+        end
+        ch += 1
+      end
+      line += 1
+    end
+  end
+
+  # The colour the image reads as: the mean of its pixels, each weighted by its
+  # alpha and more by how saturated it is, so a white cover with a red logo reads
+  # red-ish. Transparent when every pixel is.
+  pub def average_color : Color
+    wr = wg = wb = wsum = 0_f64
+    asum = 0_f64
+    i = 0
+    n = @width * @height * 4
+    while i < n
+      a = @bgra.byte_at(i + 3).to_i32
+      if a > 0
+        b = @bgra.byte_at(i).to_f64 * 255 / a
+        g = @bgra.byte_at(i + 1).to_f64 * 255 / a
+        r = @bgra.byte_at(i + 2).to_f64 * 255 / a
+        mx = Math.max(r, Math.max(g, b))
+        mn = Math.min(r, Math.min(g, b))
+        sat = mx > 0 ? (mx - mn) / mx : 0_f64
+        w = a.to_f64 * (1 + 3 * sat)
+        wr += r * w
+        wg += g * w
+        wb += b * w
+        wsum += w
+        asum += a
+      end
+      i += 4
+    end
+    return Color.new(0_u8, 0_u8, 0_u8, 0_u8) if wsum <= 0
+    px = (@width * @height).to_f64
+    Color.new((wr / wsum).round.clamp(0, 255).to_u8, (wg / wsum).round.clamp(0, 255).to_u8,
+      (wb / wsum).round.clamp(0, 255).to_u8, (asum / px).round.clamp(0, 255).to_u8)
+  end
+
+  # A copy with its corners cut to a rounded rect of corner radii rx, ry (pixels,
+  # at most half the size), each pixel scaled by how much of it lies inside, so the
+  # edge is smooth. 0: self. Image stays immutable (it crosses threads), so callers
+  # that draw it often keep the result: Canvas#draw_image with a radius does.
+  pub def rounded(rx : Float32, ry : Float32) : Image
+    rx = Math.min(rx, @width / 2_f32)
+    ry = Math.min(ry, @height / 2_f32)
+    return self if rx <= 0 || ry <= 0
+    w = @width
+    h = @height
+    src = @bgra
+    bytes = String.build(w * h * 4) do |io|
+      y = 0
+      while y < h
+        x = 0
+        while x < w
+          cov = Image.coverage(x, y, w, h, rx, ry)
+          i = (y * w + x) * 4
+          if cov >= 1
+            4.times { |c| io.write_byte(src.byte_at(i + c)) }
+          else
+            4.times { |c| io.write_byte((src.byte_at(i + c).to_f32 * cov).round.to_u8) }
+          end
+          x += 1
+        end
+        y += 1
+      end
+    end
+    Image.new(w, h, bytes)
+  end
+
+  # How much of pixel x, y lies inside the rounded rect: 4 x 4 samples in a corner.
+  def self.coverage(x : Int32, y : Int32, w : Int32, h : Int32, rx : Float32, ry : Float32) : Float32
+    return 1_f32 if (x >= rx && x + 1 <= w - rx) || (y >= ry && y + 1 <= h - ry)
+    inside = 0
+    sy = 0
+    while sy < 4
+      py = y + (sy + 0.5_f32) / 4
+      # How far into a corner the sample is, 0 between the corners. Both ends are asked:
+      # with ry half of h they share their centre.
+      dy = Math.max(Math.max(ry - py, py - (h - ry)), 0_f32) / ry
+      sx = 0
+      while sx < 4
+        px = x + (sx + 0.5_f32) / 4
+        dx = Math.max(Math.max(rx - px, px - (w - rx)), 0_f32) / rx
+        inside += 1 if dx * dx + dy * dy <= 1
+        sx += 1
+      end
+      sy += 1
+    end
+    inside / 16_f32
+  end
+end

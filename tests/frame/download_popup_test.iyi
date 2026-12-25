@@ -1,0 +1,434 @@
+# The downloads popup, in a window without pages and no real input (events of the shim made up,
+# files in a folder of the test's own, the opening of a file and the folder only recorded, never
+# done): 400 px wide, the last 5 rows with the buttons their state has; a popup that opened by itself
+# closes after its time unless the pointer is on it; a file moved or deleted is struck through and
+# offers Retry; Open on a risky type shows the risky line with Show in folder as the default button
+# and Run anyway second, and Run anyway is the only way to run it; a file with no mark offers only
+# Show in folder; "Not secure" on a risky download from plain http; Show all opens goodnet://downloads
+# in one tab, and a second Show all finds that tab; the popup follows the three motion levels and the
+# frame loop idles. Run anyway ignores a press in the first 400 ms; no key does what a click does; the
+# popup a key asked for has the window's keys, with a ring where they are, and gives the focus back; the
+# file check and the repaints of a changing popup are throttled; the button leaves a day after its
+# oldest row, by a timer; a private window lists only its own rows. Every timer runs on the fake clock.
+# Prints `download popup ok` and exits 0, or the reason and 1.
+
+module tests/frame/download_popup_test
+
+import std/file::{File}
+import github.com/tuntii/kilim/kilim/animation::{Motion, MotionLevel}
+import github.com/tuntii/kilim/kilim/clock::{Clock}
+import github.com/tuntii/kilim/kilim/event::*
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import github.com/tuntii/kilim/kilim/popup::{Popup}
+import github.com/tuntii/kilim/kilim/testing::{RecordCanvas}
+import src/app/browser_window::{BrowserWindow}
+import src/frame/toolbar_buttons::{ToolbarButtons}
+import src/app/shortcuts::{Command}
+import src/frame/card_keys::{VK_TAB, VK_RETURN, VK_ESCAPE, VK_SPACE, VK_END, VK_RIGHT, VK_UP, VK_DOWN}
+import src/downloads/download_actions::{DownloadActions}
+import src/downloads/download_list::{DownloadList, Download, DlState}
+import src/frame/download_popup::{DownloadPopup, DownloadView, DownloadRow, POPUP_W, POPUP_ROWS, AUTO_CLOSE_MS, RUN_DELAY_MS, LOOK_MS, SHOW_ALL, OPEN_FOLDER, MENU_SHOW}
+import src/app/commands::{DOWNLOADS_URL}
+import src/downloads/download_text::{MARK_LINE, RISKY_LINE}
+import src/tabs/tab_events::{WindowKind}
+import tests/support/download_rig::{shim_row, make_file, popup_size, popup_box, click_at, click_row, click_button, FLAG_AGENT, FLAG_MARK_FAILED, FLAG_PRIVATE}
+import tests/support/fake_timers::{FakeTimers}
+import tests/support/session_rig::{temp_folder, remove_folder}
+
+PERIOD = 10.0
+START = 1000.0
+NOW = 1_760_000_000_000_i64
+HOUR = 3_600_000_i64
+FAKE = [1000.0]
+TIMERS = FakeTimers.new
+
+def fail(why : String) : NoReturn
+  puts "download popup FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+class Seen
+  getter opened : Array(Int32) = [] of Int32
+  getter ran : Array(Int32) = [] of Int32
+  getter shown : Array(Int32) = [] of Int32
+  property folders : Int32 = 0
+  getter copied : Array(String) = [] of String
+  getter retried : Array(String) = [] of String
+  getter controls : Array(Tuple(Int32, Int32)) = [] of Tuple(Int32, Int32)
+  getter notes : Array(String) = [] of String
+  getter undos : Array(Proc(BrowserWindow, Nil)) = [] of Proc(BrowserWindow, Nil)
+
+  # What a step started from is not read by the next.
+  def reset : Nil
+    @opened.clear
+    @ran.clear
+    @shown.clear
+    @copied.clear
+    @retried.clear
+    @controls.clear
+    @notes.clear
+    @undos.clear
+    @folders = 0
+  end
+end
+
+def window(list : DownloadList, seen : Seen, kind : WindowKind = WindowKind::Normal) : BrowserWindow
+  bw = BrowserWindow.new(nil, kind)
+  TIMERS.attach(bw)
+  bw.show(false)
+  bw.window.inject Resize.new(1100_f32, 700_f32)
+  bw.window.step
+  a = DownloadActions.new
+  a.now = -> { NOW + 10_i64 * HOUR + (FAKE[0] - START).to_i64 }
+  a.open = ->(id : Int32) { seen.opened << id; true }
+  a.run_anyway = ->(id : Int32, shown : Int64) { seen.ran << id; true }
+  a.show = ->(id : Int32) { seen.shown << id; true }
+  a.open_folder = -> { seen.folders = seen.folders + 1; true }
+  a.copy_link = ->(url : String, from_private : Bool) { seen.copied << url; true }
+  bw.attach_downloads(list, a)
+  bw.on_downloads { |auto| DownloadPopup.open(bw, auto, bw.key_open); nil }
+  bw.on_downloads_close { DownloadPopup.close(bw); nil }
+  bw.on_note = ->(text : String, undo : Proc(BrowserWindow, Nil), elsewhere : Bool) { seen.notes << text; seen.undos << undo; nil }
+  bw
+end
+
+def run_for(bw : BrowserWindow, ms : Float64) : Nil
+  t = 0.0
+  while t < ms - 0.001
+    t += PERIOD
+    FAKE[0] += PERIOD
+    Clock.fake = FAKE[0]
+    bw.window.step
+    TIMERS.fire
+  end
+end
+
+# The fake clock moves ms at once and the loop looks.
+def jump(bw : BrowserWindow, ms : Float64) : Nil
+  FAKE[0] += ms
+  Clock.fake = FAKE[0]
+  bw.window.step
+  TIMERS.fire
+  bw.window.step
+end
+
+def view_of : DownloadView
+  v = DownloadPopup.shown
+  fail("no popup is up") if v.nil?
+  v
+end
+
+def row_of(v : DownloadView, id : Int32) : DownloadRow
+  r = v.row_for(id)
+  fail("no row #{id}") if r.nil?
+  r
+end
+
+# The popup a key asked for: the keys go over what can be pressed and press it; the one for the mouse has none.
+def by_keys(bw : BrowserWindow, seen : Seen, list : DownloadList) : Nil
+  seen.reset
+  bw.open_downloads(false)
+  expect(!view_of.keyed && !view_of.key(VK_RETURN, false, false), "a popup no key asked for takes keys")
+  view_of.close
+  bw.window.ui.focus(bw.address_box)
+  bw.command(Command::Downloads)
+  v = view_of
+  expect(v.keyed && v.at == {1, "Pause"} && !bw.address_box.focused, "Ctrl+J: keys #{v.keyed}, at #{v.at}, the address box focused #{bw.address_box.focused}")
+  expect(drawn(v).any? { |l| l.starts_with?("stroke_round ") }, "nothing shows where the keys are")
+  key = ->(vk : Int32, repeat : Bool) { expect(bw.key_down(vk, repeat) == 0_i64, "the popup did not take key #{vk}"); nil }
+  key.call(VK_RETURN, true)
+  expect(seen.controls.empty?, "a held Enter pressed Pause")
+  key.call(VK_RETURN, false)
+  expect(seen.controls.size == 1 && seen.controls[0][1] == 0, "Enter on Pause gave #{seen.controls}")
+  key.call(VK_TAB, false)
+  expect(v.at == {1, "Cancel"}, "Tab went to #{v.at}")
+  key.call(VK_DOWN, false)
+  expect(v.at == {2, ""}, "Down went to #{v.at}")
+  key.call(VK_RETURN, false)
+  expect(row_of(v, 2).warning && seen.opened.empty? && v.at == {2, "Show in folder"}, "Enter on the exe: warning #{row_of(v, 2).warning}, at #{v.at}")
+  key.call(VK_RIGHT, false)
+  key.call(VK_SPACE, false)
+  expect(seen.ran.empty?, "Run anyway ran at once")
+  FAKE[0] += 400.0
+  Clock.fake = FAKE[0]
+  # The row changed under the keys: they stay on it.
+  list.apply(1, shim_row(DlState::Paused, NOW + 9 * HOUR + 59 * 60_000_i64, 1000_i64, 620_i64, "C:\\x\\goodnet.zip", "https://github.com/g.zip"))
+  bw.window.step
+  expect(v.at == {2, "Run anyway"}, "another row's change moved the keys to #{v.at}")
+  expect(v.running_count == 0 && !mentions(drawn(v), " running"), "a paused download is counted: #{v.running_count} running")
+  key.call(VK_UP, false)
+  expect(v.at == {1, "Resume"}, "Up went to #{v.at}")
+  key.call(VK_END, false)
+  expect(v.at == {-1, OPEN_FOLDER}, "End went to #{v.at}")
+  key.call(VK_RETURN, false)
+  expect(seen.folders == 1, "Enter on the folder's link opened it #{seen.folders} times")
+  key.call(VK_TAB, false)
+  expect(v.at[0] == 1, "Tab from the last went to #{v.at}")
+  key.call(VK_ESCAPE, false)
+  expect(DownloadPopup.shown.nil? && bw.address_box.focused, "Escape: the popup up #{!DownloadPopup.shown.nil?}, the address box focused #{bw.address_box.focused}")
+  bw.window.ui.focus(nil)
+  list.apply(1, shim_row(DlState::InProgress, NOW + 9 * HOUR + 59 * 60_000_i64, 1000_i64, 620_i64, "C:\\x\\goodnet.zip", "https://github.com/g.zip"))
+  seen.reset
+  puts "keys: Tab, the arrows, Enter, Space and Escape work in the popup a key asked for"
+end
+
+def names_of(r : DownloadRow) : Array(String)
+  r.buttons.map { |b| b.name }
+end
+
+def drawn(v : DownloadView) : Array(String)
+  cv = RecordCanvas.new
+  v.draw(cv)
+  cv.calls
+end
+
+def mentions(calls : Array(String), text : String) : Bool
+  calls.any? { |c| c.includes?(text) }
+end
+
+def near(a : Float32, b : Float32) : Bool
+  (a - b).abs < 1.5_f32
+end
+
+def main : Int32
+  HeldKeys.fake = [] of Int32
+  Motion.level = MotionLevel::Off
+  Clock.fake = FAKE[0]
+  Clock.fake_period = PERIOD
+  dir = temp_folder("download-popup")
+  list = DownloadList.new
+  seen = Seen.new
+  list.control = ->(h : Int32, a : Int32) { seen.controls << {h, a}; true }
+  list.retrier = ->(u : String, r : String) { seen.retried << u; true }
+  bw = window(list, seen)
+
+  zip = File.join(dir, "goodnet.zip")
+  list.apply(1, shim_row(DlState::InProgress, NOW + 9 * HOUR + 59 * 60_000_i64, 1000_i64, 620_i64, zip, "https://github.com/g.zip"))
+  list.apply(2, shim_row(DlState::Complete, NOW + 9 * HOUR + 58 * 60_000_i64, 3000_i64, 3000_i64, make_file(dir, "report.pdf.exe"), "http://tools.example.net/report.pdf.exe", 0, "https://other.example.org/page"))
+  list.apply(3, shim_row(DlState::Complete, NOW + 9 * HOUR + 57 * 60_000_i64, 2400_i64, 2400_i64, make_file(dir, "report.pdf"), "https://example.org/report.pdf"))
+  list.apply(4, shim_row(DlState::Complete, NOW + 9 * HOUR + 56 * 60_000_i64, 900_i64, 900_i64, File.join(dir, "invoice.pdf"), "https://shop.example.com/invoice.pdf"))
+  list.apply(5, shim_row(DlState::Complete, NOW + 9 * HOUR + 40 * 60_000_i64, 100_i64, 100_i64, make_file(dir, "nomark.txt"), "https://gn.test/nomark.txt", FLAG_MARK_FAILED))
+  list.apply(6, shim_row(DlState::Complete, NOW - 20 * HOUR, 8900_i64, 8900_i64, make_file(dir, "lofi.mp3"), "https://archive.org/lofi.mp3"))
+  list.apply(7, shim_row(DlState::Complete, NOW - 60 * HOUR, 80_i64, 80_i64, make_file(dir, "old.txt"), "https://gn.test/old.txt"))
+
+  # 400 px wide, the last 5 rows, the buttons their state has.
+  bw.open_downloads(false)
+  bw.window.step
+  v = view_of
+  w, h = popup_size(v)
+  expect(near(w, POPUP_W) && POPUP_W == 400, "the popup is #{w} wide")
+  expect(v.rows.size == POPUP_ROWS && v.rows.map { |r| r.id } == [1, 2, 3, 4, 5], "the rows are #{v.rows.map { |r| r.id }}")
+  expect(names_of(row_of(v, 1)) == ["Pause", "Cancel"], "the running row has #{names_of(row_of(v, 1))}")
+  expect(names_of(row_of(v, 2)) == ["Show in folder"] && names_of(row_of(v, 3)) == ["Show in folder"], "a finished row has #{names_of(row_of(v, 2))}")
+  expect(names_of(row_of(v, 4)) == ["Retry"], "the row of a moved file has #{names_of(row_of(v, 4))}")
+  expect(names_of(row_of(v, 5)) == ["Show in folder"], "the row with no mark has #{names_of(row_of(v, 5))}")
+  expect(v.show_all.label == SHOW_ALL && v.open_folder.label == OPEN_FOLDER, "the popup has the wrong foot")
+  puts "400 px, the last 5 rows, Pause and Cancel on the running one, Show in folder on the finished ones"
+
+  # The words: the full name, the moved file struck through, the mark line, Not secure.
+  calls = drawn(v)
+  expect(mentions(calls, "report.pdf.exe") && mentions(calls, "File moved or deleted"), "the full name or the moved line is not drawn")
+  expect(calls.any? { |c| c.starts_with?("line ") }, "the moved file is not struck through")
+  expect(mentions(calls, MARK_LINE[0, 17]), "the mark line is not drawn")
+  puts "the full name report.pdf.exe, File moved or deleted struck through, the line for a file with no mark"
+
+  # Pause and Retry call the list.
+  click_button(v, row_of(v, 1), "Pause")
+  expect(seen.controls.size == 1 && seen.controls[0][1] == 0, "Pause did not reach the shim: #{seen.controls}")
+  click_button(v, row_of(v, 4), "Retry")
+  expect(seen.retried == ["https://shop.example.com/invoice.pdf"], "Retry did not start the address again: #{seen.retried}")
+  puts "Pause and Retry reach the list"
+
+  # Open on a plain file calls the opener and closes the popup; on the exe it shows the line first.
+  click_row(v, row_of(v, 2))
+  r2 = row_of(v, 2)
+  expect(r2.warning && seen.opened.empty? && seen.ran.empty?, "Open on the exe ran or did not warn")
+  bw.window.step
+  expect(mentions(drawn(v), "This kind of file"), "the risky line is not drawn")
+  expect(r2.buttons.map { |b| b.name } == ["Show in folder", "Run anyway"] && r2.buttons[0].primary && !r2.buttons[1].primary, "the buttons are #{names_of(r2)}")
+  expect(r2.buttons[0].bounds.x < r2.buttons[1].bounds.x, "Run anyway is not second")
+  expect(RISKY_LINE.starts_with?("This kind of file can run programs on your PC."), "the risky line")
+  # A press in the first 400 ms is ignored; at 400 ms it runs.
+  expect(RUN_DELAY_MS == 400, "the guard is #{RUN_DELAY_MS} ms")
+  click_button(v, r2, "Run anyway")
+  expect(seen.ran.empty? && DownloadPopup.shown != nil, "Run anyway ran at once: #{seen.ran}")
+  FAKE[0] += 399.0
+  Clock.fake = FAKE[0]
+  click_button(v, r2, "Run anyway")
+  expect(seen.ran.empty? && DownloadPopup.shown != nil, "Run anyway ran at 399 ms: #{seen.ran}")
+  FAKE[0] += 1.0
+  Clock.fake = FAKE[0]
+  click_button(v, r2, "Run anyway")
+  expect(seen.ran == [2] && seen.opened.empty? && DownloadPopup.shown.nil?, "Run anyway at 400 ms: ran #{seen.ran}, opened #{seen.opened}")
+  puts "Open on a .exe shows the risky line, Show in folder first and Run anyway second; Run anyway ignores 399 ms and runs it once at 400"
+  seen.reset
+
+  bw.open_downloads(false)
+  bw.window.step
+  v = view_of
+  # No key does what a click does: nothing in the popup takes the focus or answers Enter or Space.
+  kw = v.popup.as(Popup).window
+  c3 = row_of(v, 3).bounds
+  kw.inject MouseMove.new(c3.x + 20_f32, c3.y + c3.h / 2)
+  [Key::Enter, Key::Space].each do |k|
+    kw.inject KeyDown.new(k, Mods.new)
+  end
+  bw.window.step
+  expect(seen.opened.empty? && seen.ran.empty? && seen.shown.empty? && seen.controls.empty? && !DownloadPopup.shown.nil?, "a key acted: opened #{seen.opened}, ran #{seen.ran}")
+  expect(kw.ui.focused.nil? && v.rows.none? { |r| r.focusable? || r.buttons.any? { |b| b.focusable? } } && !v.show_all.focusable?, "a row or button can take the focus")
+  puts "Enter and Space do nothing: rows and buttons take no focus"
+  click_row(v, row_of(v, 3))
+  expect(seen.opened == [3] && DownloadPopup.shown.nil?, "Open on the pdf: #{seen.opened}")
+  seen.reset
+  bw.open_downloads(false)
+  bw.window.step
+  v = view_of
+  click_row(v, row_of(v, 5))
+  expect(seen.opened.empty? && !row_of(v, 5).warning, "Open on a file with no mark called the opener")
+  click_button(v, row_of(v, 5), "Show in folder")
+  expect(seen.shown == [5], "Show in folder: #{seen.shown}")
+  puts "Open calls the opener once for a plain file; a file with no mark only shows in its folder"
+  v.close
+
+  by_keys(bw, seen, list)
+
+  # A running risky file from plain http shows Not secure.
+  list.apply(8, shim_row(DlState::InProgress, NOW + 9 * HOUR + 59 * 60_000_i64 + 30_000_i64, 500_i64, 10_i64, File.join(dir, "setup.exe"), "http://tools.example.net/setup.exe"))
+  bw.open_downloads(false)
+  bw.window.step
+  v = view_of
+  expect(mentions(drawn(v), "Not secure"), "a risky download from http does not say so")
+  expect(v.running_count == 2, "the running count is #{v.running_count}")
+  v.close
+  puts "Not secure for a risky file from plain http"
+
+  # A popup that opened by itself closes after its time, unless the pointer is on it.
+  expect(AUTO_CLOSE_MS == 5000, "the time is #{AUTO_CLOSE_MS}")
+  DownloadPopup.auto_close_ms = 150
+  bw.open_downloads(true)
+  bw.window.step
+  v = view_of
+  c = v.rows[0].bounds
+  v.popup.as(Popup).window.inject MouseMove.new(c.x + 20_f32, c.y + 10_f32)
+  expect(v.hovered_now?, "the pointer is not on the popup")
+  run_for(bw, 500.0)
+  expect(!DownloadPopup.shown.nil?, "the popup closed under the pointer")
+  v.popup.as(Popup).window.ui.leave
+  run_for(bw, 400.0)
+  expect(DownloadPopup.shown.nil?, "the popup stayed after the pointer left")
+  bw.open_downloads(false)
+  bw.window.step
+  v = view_of
+  run_for(bw, 400.0)
+  expect(!DownloadPopup.shown.nil?, "a popup opened by the button closed by itself")
+  v.close
+  DownloadPopup.auto_close_ms = AUTO_CLOSE_MS
+  puts "a popup that opened by itself closes after its time and stays while the pointer is on it; one the user opened stays"
+
+  # The popup looks for the files when it opens, when a state changes and on a tick; a flood of
+  # progress repaints it at most every 250 ms and leaves what it found of a file alone between.
+  expect(LOOK_MS == 250, "the look is every #{LOOK_MS} ms")
+  bw.open_downloads(false)
+  bw.window.step
+  v = view_of
+  progress = ->(got : Int64) { list.apply(1, shim_row(DlState::InProgress, NOW + 9 * HOUR + 59 * 60_000_i64, 1000_i64, got, zip, "https://github.com/g.zip")); nil }
+  progress.call(630_i64)
+  run_for(bw, 20.0)
+  expect(row_of(v, 3).exists, "the pdf is not there to begin with")
+  File.delete(File.join(dir, "report.pdf"))
+  base = v.looks
+  8.times { |i| progress.call(640_i64 + i) }
+  expect(v.looks == base && row_of(v, 3).exists && names_of(row_of(v, 3)) == ["Show in folder"], "progress looked at once: #{v.looks - base} looks, exists #{row_of(v, 3).exists}")
+  run_for(bw, 300.0)
+  expect(v.looks == base + 1, "the flood made #{v.looks - base} looks, want 1")
+  expect(!row_of(v, 3).exists && names_of(row_of(v, 3)) == ["Retry"], "the tick did not find the file gone: #{names_of(row_of(v, 3))}")
+  expect(row_of(v, 1).download.bytes_received == 647, "the row shows #{row_of(v, 1).download.bytes_received} bytes")
+  v.close
+  make_file(dir, "report.pdf")
+  puts "the files are looked for on open, on a state change and on a tick; 8 progress events made 1 look"
+
+  # Show all opens goodnet://downloads in one tab and closes the popup; a second Show all finds the
+  # same tab.
+  bw.open_downloads(false)
+  bw.window.step
+  v = view_of
+  click_at(v, v.show_all.bounds.x + 10_f32, v.show_all.bounds.y + 10_f32)
+  bw.window.step
+  expect(DownloadPopup.shown.nil?, "Show all left the popup up")
+  pages = bw.tabs.tabs.count { |t| t.url.starts_with?(DOWNLOADS_URL) }
+  expect(pages == 1, "Show all opened #{pages} downloads pages")
+  bw.open_downloads(false)
+  bw.window.step
+  v = view_of
+  click_at(v, v.show_all.bounds.x + 10_f32, v.show_all.bounds.y + 10_f32)
+  bw.window.step
+  pages = bw.tabs.tabs.count { |t| t.url.starts_with?(DOWNLOADS_URL) }
+  expect(pages == 1, "a second Show all made #{pages} downloads pages")
+  puts "Show all opens goodnet://downloads in one tab; a second Show all finds the same tab"
+
+  # The three motion levels: the popup opens at each, and the frame loop idles after it closes.
+  [MotionLevel::Full, MotionLevel::Reduced, MotionLevel::Off].each do |level|
+    Motion.level = level
+    bw.open_downloads(false)
+    run_for(bw, 400.0)
+    v = view_of
+    expect(v.open?, "#{level}: the popup did not open")
+    v.close
+    run_for(bw, 400.0)
+    expect(!bw.window.animating?, "#{level}: the frame loop is busy")
+  end
+  Motion.level = MotionLevel::Off
+  puts "the popup opens at the three motion levels and the frame loop idles after it"
+
+  # A private window lists only its own rows.
+  list.apply(301, shim_row(DlState::Complete, NOW + 9 * HOUR, 10_i64, 10_i64, make_file(dir, "priv.txt"), "https://gn.test/priv.txt", FLAG_PRIVATE))
+  pw = window(list, seen, WindowKind::Private)
+  pw.open_downloads(false)
+  pw.window.step
+  pv = view_of
+  expect(pv.rows.size == 1 && pv.rows[0].download.private?, "a private window lists #{pv.rows.map { |r| r.download.filename }}")
+  pv.close
+  pw.window.close
+  puts "a private window lists only its own rows"
+
+  # The button leaves a day after its oldest row, by one timer on the clock: no refresh by hand.
+  ex = DownloadList.new
+  ew = window(ex, Seen.new)
+  # Off in the settings: the button shows only for a download.
+  ew.toolbar_buttons = ToolbarButtons.new(true, true, true, false, true, true)
+  t0 = ew.download_actions.now.call
+  ex.apply(1, shim_row(DlState::Complete, t0 - 2 * HOUR, 10_i64, 10_i64, make_file(dir, "e1.txt"), "https://gn.test/e1.txt"))
+  ex.apply(2, shim_row(DlState::Complete, t0 - HOUR, 10_i64, 10_i64, make_file(dir, "e2.txt"), "https://gn.test/e2.txt"))
+  btn = ew.toolbar.downloads
+  expect(btn.shown? && ew.download_expiry_armed?, "the button is #{btn.shown?} with a timer #{ew.download_expiry_armed?}")
+  jump(ew, 21.0 * HOUR)
+  expect(btn.shown?, "the button left after 21 hours")
+  jump(ew, 1.5 * HOUR)
+  expect(btn.shown? && ew.download_expiry_armed?, "the button left with a row of the last day, timer #{ew.download_expiry_armed?}")
+  jump(ew, 1.0 * HOUR)
+  expect(!btn.shown? && !ew.download_expiry_armed?, "the button stayed #{btn.shown?} or its timer #{ew.download_expiry_armed?}")
+  ex.apply(3, shim_row(DlState::Complete, ew.download_actions.now.call - 1000_i64, 10_i64, 10_i64, make_file(dir, "e3.txt"), "https://gn.test/e3.txt"))
+  expect(btn.shown? && ew.download_expiry_armed?, "a new row did not show the button and set the timer")
+  ex.remove(ex.rows.last.id)
+  expect(!btn.shown? && !ew.download_expiry_armed?, "taking the row off left the timer set")
+  ex.apply(4, shim_row(DlState::Complete, ew.download_actions.now.call - 1000_i64, 10_i64, 10_i64, make_file(dir, "e4.txt"), "https://gn.test/e4.txt"))
+  expect(ew.download_expiry_armed?, "no timer for the new row")
+  ew.window.close
+  expect(!ew.download_expiry_armed?, "closing the window left the timer set")
+  puts "the button leaves a day after its oldest row by a timer that is set again at each look and cancelled on hide and on close"
+
+  bw.window.close
+  remove_folder(dir)
+  Motion.level = MotionLevel::Full
+  Clock.fake = nil
+  Clock.fake_period = nil
+  HeldKeys.fake = nil
+  puts "download popup ok"
+  0
+end
+
+exit main

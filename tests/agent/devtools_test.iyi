@@ -1,0 +1,389 @@
+# The DevTools layer on a hidden page, with real pages served from a temporary folder as
+# https://gn.test/ and https://b.test/ (no network, no real input):
+# - the accessibility tree of a hidden page comes back (about 700 KB, 1300+ nodes) and the
+#   time iyi's JSON takes to parse it on the UI thread is printed;
+# - a click on a hidden page (scroll into view, box model, mouse press and release) reaches
+#   a button the page scrolled to, as a trusted event;
+# - a cross-site frame gets a session of its own, which answers calls for the frame's tree;
+# - a call that never completes ends with a timeout (a short one, set for that call only) and
+#   the next one, under the normal timeout, still works;
+# - after the idle time the frame sessions are detached and DevTools is off, and the next
+#   call turns it on again;
+# - agent mode: the address rules judge hosts the way a browser reads them, and a view in
+#   agent mode cancels navigations of its page and frames to local addresses (reporting
+#   each refusal), while public pages still load.
+# Prints `devtools ok` and exits 0, or the reason and 1.
+
+module tests/agent/devtools_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/json::{JSON, Any}
+import std/random::{Random}
+import std/time::{Time}
+import github.com/tuntii/kilim
+import src/agent/devtools::{DevTools, DevResult}
+import src/agent/environment::{remove_tree}
+import src/web/shim::{hwnd_of, agent_url_allowed, plain_file_name}
+import src/web/web_view::{WebEnv, WebView}
+
+def fail(why : String) : NoReturn
+  puts "devtools FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def index_page : String
+  s = String.build do |b|
+    b << "<!doctype html><title>dt</title><body>"
+    b << "<script>window.__log=[];['mousedown','mouseup','click'].forEach(function(t){document.addEventListener(t,function(e){window.__log.push(t+':'+e.target.id+':'+e.isTrusted)},true)})</script>"
+    b << "<iframe id=cross src='https://b.test/frame.html' width=320 height=110></iframe>"
+    100.times do |i|
+      b << "<div><label>Row #{i} <input id=i#{i} type=text></label> <select id=s#{i}><option>a#{i}</option><option>b#{i}</option></select></div>"
+    end
+    60.times { |i| b << "<a href='#l#{i}'>Link #{i}</a> " }
+    20.times { |i| b << "<button id=b#{i}>Button #{i}</button> " }
+    b << "<div style='height:1500px'></div><button id=bottom>Bottom button</button></body>"
+  end
+  s
+end
+
+PAGES = [
+  {"index.html", ""},
+  {"frame.html", "<!doctype html><title>frame</title><button id=fb>Frame button</button>"},
+  {"plain.html", "<!doctype html><title>plain</title><p>plain"},
+  {"local.html", "<!doctype html><title>local</title><iframe src='http://127.0.0.1:9/inner'></iframe><a id=go href='http://127.0.0.1:9/pg'>x</a>"},
+]
+
+class Run
+  getter win : Kilim::Window::Window
+
+  def initialize(@win : Kilim::Window::Window)
+  end
+
+  def pump(what : String, ms : Int32 = 20000, &cond : -> Bool) : Nil
+    started = Time.monotonic
+    until cond.call
+      fail("still waiting for #{what} after #{ms // 1000} s") if (Time.monotonic - started).total_milliseconds > ms
+      @win.step
+      sleep(5)
+    end
+  end
+
+  def settle(ms : Int32) : Nil
+    started = Time.monotonic
+    while (Time.monotonic - started).total_milliseconds < ms
+      @win.step
+      sleep(5)
+    end
+  end
+
+  def call(dt : DevTools, method : String, params : String = "{}", session : String = "") : DevResult
+    got = [] of DevResult
+    dt.call(method, params, session) { |r| got << r; nil }
+    pump("#{method} to answer", 15000) { got.size > 0 }
+    got[0]
+  end
+
+  # The script's answer without its quotes; nil when none came in `ms` (a script that runs
+  # while the document is being replaced is lost).
+  def script_within(v : WebView, js : String, ms : Int32) : String?
+    got = [] of String
+    v.run_script(js) { |r| got << r; nil }
+    started = Time.monotonic
+    while got.empty? && (Time.monotonic - started).total_milliseconds < ms
+      @win.step
+      sleep(5)
+    end
+    return nil if got.empty?
+    r = got[0]
+    r.size >= 2 && r.starts_with?("\"") ? r[1, r.size - 2] : r
+  end
+
+  def script(v : WebView, js : String) : String
+    script_within(v, js, 10000) || fail("still waiting for the script #{js.inspect} to answer after 10 s")
+  end
+
+  def title(v : WebView, want : String) : Nil
+    pump("title #{want.inspect}") { script_within(v, "document.title", 500) == want }
+  end
+end
+
+def must(x : T?, what : String) : T forall T
+  x || fail(what)
+end
+
+def num(x : Any) : Float64
+  x.as_f? || fail("a number was expected")
+end
+
+# The AX node (as a hash) with this role and name.
+def find_node(nodes : Array(Any), role : String, name : String) : Hash(String, Any)?
+  nodes.each do |n|
+    h = n.as_h?
+    next unless h
+    rv = h["role"]?
+    nv = h["name"]?
+    next unless rv && nv
+    return h if rv.as_s? == role && nv.as_s? == name
+  end
+  nil
+end
+
+# The names an agent's downloads are saved under: a path is cut to its name, characters that
+# show nothing or reorder the name are dropped, and names the shell acts on get ".download".
+def download_names : Nil
+  back = 0x5C.chr
+  bidi = 0x202E.chr
+  zero = 0x200B.chr
+  mark = 0xFEFF.chr
+  want = {
+    "plain.txt" => "plain.txt", "C:#{back}dir#{back}file.txt" => "file.txt", "../up.txt" => "up.txt", "a:b.txt" => "a_b.txt",
+    "desktop.ini" => "desktop.ini.download", "DESKTOP.INI" => "DESKTOP.INI.download", "x.lnk" => "x.lnk.download",
+    "x.URL" => "x.URL.download", "y.scf" => "y.scf.download", "z.library-ms" => "z.library-ms.download", "s.search-ms" => "s.search-ms.download", "w.Website" => "w.Website.download",
+    "w.searchConnector-ms" => "w.searchConnector-ms.download", "evil.lnk." => "evil.lnk.download", "evil.lnk " => "evil.lnk.download",
+    "a#{bidi}gnp.exe" => "agnp.exe", "#{zero}notes#{mark}.txt" => "notes.txt", "x.lnk#{zero}" => "x.lnk.download", "CON" => "_CON", "" => "download",
+  } of String => String
+  want.each do |given, expected|
+    got = plain_file_name(given)
+    expect(got == expected, "a download suggested as #{given.inspect} is saved as #{got.inspect}, want #{expected.inspect}")
+  end
+  puts "download names: #{want.size} suggested names were saved under the expected ones (shell names renamed, format characters dropped)"
+end
+
+def rules_table : Nil
+  public = ["https://example.com/", "http://example.com:8080/a?b#c", "https://1.1.1.1/", "https://8.8.8.8:443", "about:blank",
+            "https://172.15.0.1/", "https://172.32.0.1/", "https://100.63.0.1/", "https://100.128.0.1/", "https://223.255.255.1/", "https://[2606:4700::1111]/", "https://gn.test/index.html",
+            "https://localhost.example.com/", "https://lan.example.com/", "https://home.arpa.example/", "https://user:pw@example.com/", "HTTPS://Example.COM/"]
+  public.each { |u| expect(agent_url_allowed(u, false), "#{u} should be allowed") }
+  local = ["http://localhost/", "http://localhost:3000/x", "http://LOCALHOST./", "http://foo.localhost/", "http://printer.local/", "https://notlocal/", "http://router/", "http://nas.lan/", "http://hub.home.arpa/", "http://intranet.internal/", "http://NOTLOCAL./",
+           "http://127.0.0.1/", "http://127.1/", "http://0x7f.1/", "http://2130706433/", "http://0177.0.0.1/", "http://0.0.0.0/",
+           "http://10.0.0.1/", "http://172.16.0.1/", "http://172.31.255.255/", "http://192.168.1.1/", "http://169.254.169.254/",
+           "http://[::1]/", "http://[::]/", "http://[fc00::1]/", "http://[fd12:3456::1]/", "http://[fe80::1]/",
+           "http://[::ffff:127.0.0.1]/", "http://[::ffff:c0a8:101]/", "http://evil@127.0.0.1/", "http://127.0.0.1\\@example.com/",
+           "http://%31%32%37.0.0.1/", "http://10.0.0.1:8080/", "https://192.168.0.1.:443/",
+           # The addresses a provider or a private network such as Tailscale gives machines, and the rest that is never the web.
+           "http://100.64.0.1/", "http://100.100.100.200/", "http://100.127.255.254/", "http://255.255.255.255/", "http://224.0.0.251/", "http://[fec0::1]/", "http://[ff02::1]/", "http://[::127.0.0.1]/"]
+  local.each do |u|
+    expect(!agent_url_allowed(u, false), "#{u} should be refused")
+    expect(agent_url_allowed(u, true), "#{u} should be allowed when local addresses are")
+  end
+  bad = ["file:///c:/x", "data:text/html,hi", "javascript:alert(1)", "goodnet://settings", "ftp://example.com/", "http://", "http:///x",
+         "http://999.1.1.1/", "http://1.2.3.4.5/", "http://[::1/", "http://[zz::1]/", "http://exa mple.com/", "blob:https://example.com/x", "about:srcdoc", "", "http://example.com:abc/"]
+  bad.each do |u|
+    expect(!agent_url_allowed(u, false), "#{u.inspect} should be refused")
+    expect(!agent_url_allowed(u, true), "#{u.inspect} should be refused even when local addresses are allowed")
+  end
+  puts "address rules: #{public.size} public, #{local.size} local and #{bad.size} unusable addresses judged as expected"
+end
+
+def ax_and_click(run : Run, v : WebView, dt : DevTools) : Nil
+  run.title(v, "dt")
+  r = run.call(dt, "Accessibility.getFullAXTree")
+  expect(r.ok?, "getFullAXTree failed: #{r.failure}")
+  bytes = r.json.bytesize
+  # The best of five parses: the suite runs other tests at the same time, and a parse that
+  # waited for a processor says nothing about the work.
+  doc = nil
+  parse_ms = 1.0e9
+  5.times do
+    t0 = Time.monotonic
+    doc = r.parse
+    took = (Time.monotonic - t0).total_milliseconds
+    parse_ms = took if took < parse_ms
+  end
+  tree = must(doc, "the AX tree did not parse")
+  nodes = tree.as_h["nodes"].as_a
+  expect(nodes.size > 1000, "the AX tree has #{nodes.size} nodes")
+  puts "ax tree: #{bytes} bytes (700 KB before the shim cut it down), #{nodes.size} nodes, cut in #{dt.trim_us} us, parsed by iyi's JSON in #{parse_ms.round(2)} ms (best of 5) on the UI thread"
+  # The budget is 8 ms; the time is printed above, and only a tenfold miss fails, since
+  # slower machines (CI) take longer.
+  expect(parse_ms < 80.0, "parsing the tree took #{parse_ms.round(2)} ms, ten times the 8 ms budget")
+  node = must(find_node(nodes, "button", "Bottom button"), "no button named Bottom button in the tree")
+  backend = must(node["backendDOMNodeId"]?, "the button has no backendDOMNodeId").as_i64
+
+  sc = run.call(dt, "DOM.scrollIntoViewIfNeeded", "{\"backendNodeId\":#{backend}}")
+  expect(sc.ok?, "scrollIntoViewIfNeeded: #{sc.failure}")
+  bm = run.call(dt, "DOM.getBoxModel", "{\"backendNodeId\":#{backend}}")
+  expect(bm.ok?, "getBoxModel: #{bm.failure}")
+  q = must(bm.parse, "getBoxModel did not parse").as_h["model"].as_h["content"].as_a
+  x = (num(q[0]) + num(q[2]) + num(q[4]) + num(q[6])) / 4.0
+  y = (num(q[1]) + num(q[3]) + num(q[5]) + num(q[7])) / 4.0
+  expect(y >= 0.0 && y < 700.0, "the button is at y=#{y} after scrolling")
+  # Without a first mouseMoved the page loses the press. On a hidden page that call takes 5 s,
+  # so the view is shown for it (a few milliseconds) and hidden again.
+  v.visible = true
+  moved = run.call(dt, "Input.dispatchMouseEvent", "{\"type\":\"mouseMoved\",\"x\":#{x},\"y\":#{y}}")
+  v.visible = false
+  expect(moved.ok?, "mouseMoved failed: #{moved.failure}")
+  expect(!v.visible?, "the view should be hidden")
+  started = Time.monotonic
+  down = run.call(dt, "Input.dispatchMouseEvent", "{\"type\":\"mousePressed\",\"x\":#{x},\"y\":#{y},\"button\":\"left\",\"buttons\":1,\"clickCount\":1}")
+  up = run.call(dt, "Input.dispatchMouseEvent", "{\"type\":\"mouseReleased\",\"x\":#{x},\"y\":#{y},\"button\":\"left\",\"buttons\":0,\"clickCount\":1}")
+  took = (Time.monotonic - started).total_milliseconds
+  expect(down.ok? && up.ok?, "the mouse events failed: #{down.failure} #{up.failure}")
+  log = ""
+  waited = Time.monotonic
+  while !log.includes?("click:bottom:true") && (Time.monotonic - waited).total_milliseconds < 5000
+    log = run.script(v, "window.__log.join(',') + ' @' + window.scrollY + ' ' + innerWidth + 'x' + innerHeight")
+    run.settle(50)
+  end
+  expect(log.includes?("click:bottom:true"), "the click did not reach the page at #{x.round},#{y.round}: #{log.inspect}")
+  expect(log.starts_with?("mousedown:bottom:true,mouseup:bottom:true,click:bottom:true "), "the page saw #{log.inspect}")
+  puts "click on a hidden page: trusted mousedown, mouseup and click on the bottom button, press and release in #{took.round} ms"
+end
+
+def frame_session(run : Run, dt : DevTools) : Nil
+  run.pump("a session for the cross-site frame", 10000) { dt.session_count == 1 }
+  list = dt.frame_sessions
+  expect(list.size == 1, "#{list.size} frame sessions")
+  s = list[0]
+  expect(s.type == "iframe", "the session is #{s.type} #{s.url}")
+  # The frame's document may still be loading when its session appears: ask again until the
+  # button is in the tree.
+  nodes = [] of Any
+  started = Time.monotonic
+  loop do
+    r = run.call(dt, "Accessibility.getFullAXTree", "{}", s.id)
+    expect(r.ok?, "the frame's tree failed: #{r.failure}")
+    nodes = must(r.parse, "the frame tree did not parse").as_h["nodes"].as_a
+    break if !find_node(nodes, "button", "Frame button").nil? || (Time.monotonic - started).total_milliseconds > 10000
+    run.settle(50)
+  end
+  expect(!find_node(nodes, "button", "Frame button").nil?, "the frame's own tree has no Frame button")
+  puts "cross-site frame: session #{s.id.size} chars, its tree has #{nodes.size} nodes with the Frame button"
+end
+
+def timeout_path(run : Run, dt : DevTools) : Nil
+  dt.timing(300, 60000)
+  started = Time.monotonic
+  r = run.call(dt, "Runtime.evaluate", "{\"expression\":\"new Promise(function(){})\",\"awaitPromise\":true}")
+  waited = (Time.monotonic - started).total_milliseconds
+  expect(r.timed_out?, "the call that never completes ended with hr=#{r.hr} json=#{r.json.size} bytes")
+  expect(waited >= 250.0 && waited < 3000.0, "the timeout took #{waited.round} ms")
+  expect(r.failure.includes?("in time"), "the failure text is #{r.failure.inspect}")
+  expect(dt.open_calls == 0, "#{dt.open_calls} calls still open after the timeout")
+  # The short timeout is for the call above only: a call after it gets the normal 3 s, as a
+  # busy machine can take longer than 300 ms to answer even 6*7.
+  dt.timing(3000, 60000)
+  ok = run.call(dt, "Runtime.evaluate", "{\"expression\":\"6*7\"}")
+  expect(ok.ok? && ok.json.includes?("\"value\":42"), "the next call after a timeout: #{ok.json} #{ok.failure}")
+  bad = run.call(dt, "No.suchMethod")
+  expect(!bad.ok? && !bad.failure.empty?, "an unknown method answered #{bad.json.inspect}")
+  puts "timeout: the call that never completes ended after #{waited.round} ms, later calls work, an unknown method says #{bad.failure.inspect}"
+end
+
+def idle_path(run : Run, dt : DevTools) : Nil
+  idled = [0]
+  dt.on_idle { idled[0] += 1; nil }
+  expect(dt.on?, "DevTools should be on")
+  dt.timing(3000, 400)
+  r = run.call(dt, "Runtime.evaluate", "{\"expression\":\"1\"}")
+  expect(r.ok?, "a call before the idle time failed")
+  run.pump("DevTools to be released after being idle", 5000) { idled[0] == 1 }
+  expect(!dt.on?, "DevTools is still on after the idle time")
+  expect(dt.session_count == 0 && dt.frame_sessions.empty?, "frame sessions remain after the idle time")
+  again = run.call(dt, "Runtime.evaluate", "{\"expression\":\"2\"}")
+  expect(again.ok? && dt.on?, "a call after the idle time did not turn DevTools on again")
+  dt.timing(3000, 60000)
+  puts "idle: released after 400 ms (frame sessions detached, domains off), the next call turned it on again"
+end
+
+def agent_mode(run : Run, v : WebView) : Nil
+  refused = [] of String
+  done = [] of Bool
+  v.on_refused { |url| refused << url; nil }
+  v.on_nav_done { |ok, _url, _id, _status| done << ok; nil }
+  v.agent_rules(false)
+  v.navigate("https://gn.test/plain.html")
+  run.title(v, "plain")
+  expect(refused.empty?, "a public page was refused: #{refused.inspect}")
+  before = done.size
+  v.navigate("http://127.0.0.1:9/never")
+  run.pump("the refusal of 127.0.0.1") { refused.size == 1 }
+  run.settle(300)
+  expect(refused[0] == "http://127.0.0.1:9/never", "refused #{refused[0].inspect}")
+  expect(done.size == before, "a navigation the host never heard of reported its end")
+  expect(run.script(v, "document.title") == "plain", "the page changed after a refused navigation")
+  # The page itself navigates, and a frame loads a local address.
+  v.navigate("https://gn.test/local.html")
+  run.title(v, "local")
+  run.pump("the refusal of the frame's address") { refused.includes?("http://127.0.0.1:9/inner") }
+  run.script(v, "document.getElementById('go').click(); 1")
+  run.pump("the refusal of the page's own navigation") { refused.includes?("http://127.0.0.1:9/pg") }
+  run.settle(300)
+  expect(run.script(v, "document.title") == "local", "the page left after its own navigation was refused")
+  puts "agent mode: #{refused.size} navigations to local addresses cancelled (host, page and frame), public pages load"
+end
+
+class Setup
+  @env : WebEnv?
+  @view : WebView?
+
+  def initialize(@win : Kilim::Window::Window, @dir : String)
+  end
+
+  def start(&done : WebEnv, WebView -> Nil) : Nil
+    WebEnv.create(File.join(@dir, "profile")) do |env, err|
+      fail("WebEnv.create failed: #{err}") unless env
+      @env = env
+      WebView.create(env, hwnd_of(@win)) do |v|
+        fail("WebView.create gave no view") unless v
+        @view = v
+        done.call(env, v)
+        nil
+      end
+      nil
+    end
+  end
+end
+
+def main : Int32
+  rules_table
+  download_names
+  dir = File.join(Dir.tempdir, "goodnet-test-#{Random.rand(1_000_000_000)}")
+  pages = File.join(dir, "pages")
+  Dir.mkdir_p(pages)
+  PAGES.each { |p| File.write(File.join(pages, p[0]), p[0] == "index.html" ? index_page : p[1]) }
+  WebView.map_host("gn.test", pages)
+  WebView.map_host("b.test", pages)
+  win = Kilim.window("devtools_test", 1000, 700, Kilim.column)
+  win.after(120000) { fail("the test did not finish within 120 s"); nil }
+  run = Run.new(win)
+  ready = [] of WebView
+  envs = [] of WebEnv
+  Setup.new(win, dir).start { |env, v| envs << env; ready << v; nil }
+  # The environment and the view come from the WebView2 runtime, which takes longer on a busy machine
+  # (CI runs two tests at once): the wait is the 60 s the other tests give an environment.
+  run.pump("the view", 60000) { ready.size == 1 }
+  v = ready[0]
+  v.place(0, 0, 1000, 700)
+  # Hidden from the start, as an agent's tab is. DevTools is on before the first navigation,
+  # so the cross-site frame's session is made.
+  v.visible = false
+  dt = DevTools.new(v)
+  first = run.call(dt, "Page.enable")
+  expect(first.ok?, "Page.enable failed: #{first.failure}")
+  v.navigate("https://gn.test/index.html")
+  ax_and_click(run, v, dt)
+  frame_session(run, dt)
+  timeout_path(run, dt)
+  idle_path(run, dt)
+  agent_mode(run, v)
+  v.close
+  envs[0].release
+  tries = 0
+  while Dir.exists?(dir) && tries < 120
+    run.settle(250)
+    remove_tree(dir)
+    tries += 1
+  end
+  puts "temp folder left behind: #{dir}" if Dir.exists?(dir)
+  puts "devtools ok"
+  0
+end
+
+exit main

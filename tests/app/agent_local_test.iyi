@@ -1,0 +1,310 @@
+# What an agent's pages can reach of this PC and its network, by what a name stands for and not only by
+# how it is written: a real window, an agent's own tabs and two servers on 127.0.0.1, one of them
+# judged as a public site through the test seams of the proxy (tests/support/agent_net_seams). No
+# lookup and no network.
+# - ranges: which IP addresses count as local, IPv6 and IPv4 inside it too;
+# - names: a public name that stands for 127.0.0.1 opens nowhere: tab_open, navigate, a redirect, a
+#   link of a page, and the page tools give the hint to the box on the consent card; the server
+#   hears nothing;
+# - page: a public page's fetches, scripts, pictures, frames, popups, workers, WebSockets and
+#   downloads from such a name reach nothing either, and by an address as little; WebRTC, which could
+#   go round the proxy, finds no way out, and a large file of the page's own site comes whole;
+# - moved: a name that stood for a public site and then for this PC is refused from the next connection on;
+# - mixed: of a name with a public and a local address only the public one is used;
+# - box: with local addresses allowed all of it opens, also in a tab that was there before; not
+#   allowed any more, it is refused again and what still comes in is cut off;
+# - others: another program that asks the proxy gets nothing from it;
+# - proxy: the user's own proxy is used, with its exceptions, as soon as it is set, and a name that
+#   stands for this PC is not sent to it.
+# Prints `agent_local ok` and exits 0, or the reason and 1.
+
+module tests/app/agent_local_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/json::{Any}
+import std/random::{Random}
+import std/socket::{IyiSocket}
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import src/agent/agent_session::{AgentSession}
+import src/agent/environment::{remove_tree}
+import src/agent/mcp::{Session, Grant}
+import src/agent/tools::{LOCAL_HINT}
+import src/app/app::{GoodnetApp}
+import src/app/native::{tick_ms}
+import src/frame/palette::{ThemeChoice}
+import src/web/web_view::{WebView}
+import tests/support/agent_net_seams::{name_stands_for, user_proxy, judged, proxy_port}
+import tests/support/agent_rig::{AgentRig}
+import tests/support/download_server::{DownloadServer, pct}
+
+LOCAL = ["127.0.0.1", "127.9.9.9", "0.0.0.0", "10.1.2.3", "172.16.0.1", "172.31.255.255", "192.168.1.1", "169.254.169.254", "100.64.0.1",
+         "224.0.0.251", "255.255.255.255", "::1", "::", "fc00::1", "fd12:3456::1", "fe80::1", "ff02::fb", "::ffff:127.0.0.1", "::ffff:192.168.1.1",
+         "::ffff:0:10.0.0.1", "::10.0.0.1", "64:ff9b::10.0.0.1", "64:ff9b:1::808:808", "2002:c0a8:101::1"]
+OPEN = ["93.184.216.34", "172.32.0.1", "172.15.0.1", "100.128.0.1", "192.169.0.1", "198.18.0.7", "2606:2800:220:1::1", "::ffff:93.184.216.34",
+        "64:ff9b::93.184.216.34", "2002:5db8:d822::1"]
+
+def fail(why : String) : NoReturn
+  puts "agent_local FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+class Case
+  getter rig : AgentRig
+  getter agent : AgentSession
+  # The server of this PC, and the one that plays a public site.
+  getter here : DownloadServer
+  getter site : DownloadServer
+
+  def initialize(@rig : AgentRig, @agent : AgentSession, @here : DownloadServer, @site : DownloadServer)
+  end
+
+  def router(path : String) : String
+    "http://router.example.com:#{@here.port}#{path}"
+  end
+
+  def public_page(body : String) : String
+    "http://site.example.com:#{@site.port}/html?b=#{pct("<!doctype html><title>site</title>" + body)}"
+  end
+
+  def text(res : Any) : String
+    @rig.texts(res).join("\n")
+  end
+
+  def refused(res : Any, what : String) : Nil
+    expect(res["isError"].as_bool && text(res).includes?(LOCAL_HINT), "#{what} said: #{text(res)[0, 500]}")
+  end
+
+  def nothing_heard(what : String) : Nil
+    @rig.settle(300)
+    expect(@here.hits.empty?, "#{what} reached the server on this PC: #{@here.hits}")
+  end
+
+  def read(id : Int32) : String
+    text(@rig.ok(@rig.call("read_text", "{\"tab\":#{id}}"), "read_text"))
+  end
+
+  def navigate(id : Int32, url : String) : Any
+    @rig.call("navigate", "{\"tab\":#{id},\"url\":\"#{url}\"}")
+  end
+
+  def shut(id : Int32) : Nil
+    @rig.ok(@rig.call("tab_close", "{\"tab\":#{id}}"), "tab_close")
+  end
+end
+
+def ranges : Nil
+  LOCAL.each { |a| expect(judged(a) == 1, "#{a} is judged #{judged(a)}, want local") }
+  OPEN.each { |a| expect(judged(a) == 0, "#{a} is judged #{judged(a)}, want public") }
+  puts "ranges: #{LOCAL.size} addresses are local and #{OPEN.size} are not"
+end
+
+def names(c : Case) : Nil
+  id = c.rig.meta(c.rig.ok(c.rig.call("tab_open", "{\"url\":\"#{c.router("/plain.txt")}\"}"), "tab_open"))["tab"].as_i
+  c.refused(c.rig.call("wait_for", "{\"tab\":#{id},\"load\":true,\"timeout_ms\":20000}"), "wait_for of a name on this PC")
+  ["read_text", "snapshot", "screenshot", "console_read"].each { |tool| c.refused(c.rig.call(tool, "{\"tab\":#{id}}"), "#{tool} of a name on this PC") }
+  # Twice the same address, as the second one leaves nothing that changes.
+  2.times { c.refused(c.navigate(id, c.router("/plain.txt")), "navigate to a name on this PC") }
+  c.refused(c.rig.call("reload", "{\"tab\":#{id}}"), "reload of a name on this PC")
+  ["192.168.1.1", "::ffff:10.0.0.1", "fe80::1 169.254.1.1"].each do |a|
+    name_stands_for("other.example.com", a)
+    c.refused(c.navigate(id, "http://other.example.com/"), "navigate to a name on #{a}")
+    c.refused(c.navigate(id, "https://other.example.com/"), "navigate to a name on #{a} over https")
+  end
+  c.refused(c.navigate(id, "http://site.example.com:#{c.site.port}/to?u=#{pct(c.router("/plain.txt"))}"), "a redirect to a name on this PC")
+  c.rig.ok(c.navigate(id, c.public_page("<p>Public words</p>")), "navigate to a public page")
+  expect(c.read(id).includes?("Public words"), "the public page reads: #{c.read(id)}")
+  c.nothing_heard("a name that stands for this PC")
+  c.shut(id)
+  puts "names: a public name that stands for this PC or its network opens nowhere, and the agent hears why"
+end
+
+def page(c : Case) : Nil
+  own = "http://127.0.0.1:#{c.here.port}"
+  script = "var left=0,o=document.getElementById('o');function s(t){o.textContent+=t+' | '}" \
+           "function f(n,u){left++;fetch(u,{mode:'no-cors'}).then(function(){s(n+' came')},function(){s(n+' failed')}).then(function(){if(!--left)s('DONE')})}" \
+           "left++;f('name','#{c.router("/a")}');f('address','#{own}/b');f('localhost','http://localhost:#{c.here.port}/c');f('post','#{c.router("/d")}');" \
+           "new WebSocket('#{c.router("/e").sub("http", "ws")}');" \
+           "var w=new Worker(URL.createObjectURL(new Blob([\"fetch('#{c.router("/f")}',{mode:'no-cors'}).then(function(){postMessage('came')},function(){postMessage('failed')})\"])));" \
+           "w.onmessage=function(e){s('worker '+e.data);if(!--left)s('DONE')};" \
+           "left++;fetch('/size/4000000').then(function(r){return r.text()}).then(function(t){s('large '+t.length);if(!--left)s('DONE')});" \
+           "left++;var p=new RTCPeerConnection({iceServers:[{urls:'stun:127.0.0.1:#{c.here.port}'}]});p.createDataChannel('x');" \
+           "p.onicecandidate=function(e){if(e.candidate)s('WAY OUT '+e.candidate.candidate);else{s('rtc done');if(!--left)s('DONE')}};p.createOffer().then(function(x){p.setLocalDescription(x)});" \
+           "navigator.sendBeacon('#{c.router("/g")}','x');open('#{c.router("/h")}');"
+  body = "<p id=o></p><iframe src='#{c.router("/i")}'></iframe><img src='#{c.router("/j")}'><script src='#{c.router("/k")}'></script>" \
+         "<link rel=stylesheet href='#{own}/l'><video src='#{c.router("/m")}'></video><a id=d href='#{c.router("/size/3000")}' download>file</a>" \
+         "<script>#{script}</script>"
+  id = c.rig.open_loaded(c.public_page(body))
+  c.rig.ok(c.rig.call("wait_for", "{\"tab\":#{id},\"text\":\"DONE\",\"timeout_ms\":20000}"), "wait_for of the page's fetches")
+  words = c.read(id)
+  ["name", "address", "localhost", "post", "worker"].each { |w| expect(words.includes?("#{w} failed"), "the page's fetches say: #{words}") }
+  expect(words.includes?("large 4000000"), "a large file of the page's own site: #{words}")
+  expect(words.includes?("rtc done") && !words.includes?("WAY OUT"), "WebRTC says: #{words}")
+  snap = c.rig.texts(c.rig.ok(c.rig.call("snapshot", "{\"tab\":#{id}}"), "snapshot"))[1]
+  line = snap.split('\n').find { |l| l.starts_with?("e") && l.includes?("file") } || fail("no link in the snapshot: #{snap}")
+  c.rig.call("click", "{\"tab\":#{id},\"ref\":\"#{line.split(' ')[0]}\"}")
+  c.rig.settle(1000)
+  c.nothing_heard("a public page")
+  # Its popup, when it got one, shows nothing either.
+  c.agent.own_tabs.map { |t| t.id }.each { |x| c.shut(x) }
+  puts "page: a public page's fetches, frames, pictures, scripts, workers, WebSockets, popups and downloads reach nothing here"
+end
+
+def moved(c : Case) : Nil
+  name_stands_for("moving.example.com", "!127.0.0.1")
+  port = c.here.port
+  body = "<!doctype html><title>moving</title><p id=o></p><script>function again(){fetch('/size/7').then(function(r){return r.text()}).then(function(t){document.getElementById('o').textContent+='came '+t}," \
+         "function(){document.getElementById('o').textContent+='failed'})}</script><button onclick='again()'>Again</button>"
+  id = c.rig.open_loaded("http://moving.example.com:#{port}/html?b=#{pct(body)}")
+  press = ->{
+    snap = c.rig.texts(c.rig.ok(c.rig.call("snapshot", "{\"tab\":#{id}}"), "snapshot"))[1]
+    line = snap.split('\n').find { |l| l.starts_with?("e") && l.includes?("Again") } || fail("no button in the snapshot: #{snap}")
+    c.rig.ok(c.rig.call("click", "{\"tab\":#{id},\"ref\":\"#{line.split(' ')[0]}\"}"), "click")
+    nil
+  }
+  press.call
+  c.rig.ok(c.rig.call("wait_for", "{\"tab\":#{id},\"text\":\"came xxxxxxx\"}"), "the page's own file while its name is public")
+  c.here.hits.clear
+  name_stands_for("moving.example.com", "127.0.0.1")
+  press.call
+  c.rig.ok(c.rig.call("wait_for", "{\"tab\":#{id},\"text\":\"failed\"}"), "the page's own file once its name stands for this PC")
+  c.nothing_heard("a page whose name was moved to this PC")
+  c.shut(id)
+  puts "moved: a name that is pointed at this PC later is refused then"
+end
+
+def mixed(c : Case) : Nil
+  # Nothing listens on the first one, which is local; the second is taken as public.
+  name_stands_for("mixed.example.com", "127.0.0.1 !127.0.0.1")
+  id = c.rig.open_loaded("http://mixed.example.com:#{c.site.port}/plain.txt")
+  expect(c.read(id).includes?("plain text"), "a name with a public address too reads: #{c.read(id)}")
+  c.shut(id)
+  puts "mixed: of a name with a local and a public address the public one is used"
+end
+
+def box(c : Case) : Nil
+  id = c.rig.open_loaded(c.public_page("<p>Before</p>"))
+  c.agent.allow_local = true
+  ["#{c.router("/plain.txt")}", "http://127.0.0.1:#{c.here.port}/plain.txt", "http://localhost:#{c.here.port}/plain.txt"].each do |url|
+    c.rig.ok(c.navigate(id, url), "navigate to #{url} with local addresses allowed")
+    expect(c.read(id).includes?("plain text"), "#{url} reads: #{c.read(id)}")
+  end
+  c.rig.ok(c.navigate(id, "http://site.example.com:#{c.site.port}/to?u=#{pct(c.router("/plain.txt"))}"), "a redirect with local addresses allowed")
+  expect(c.read(id).includes?("plain text"), "after the redirect: #{c.read(id)}")
+  # A long answer is on its way when the choice is taken back.
+  slow = "<p id=o></p><script>new WebSocket('#{c.router("/socket").sub("http", "ws")}');fetch('#{c.router("/slow?ms=50&n=1200")}',{mode:'no-cors'}).then(function(){document.getElementById('o').textContent='began'})</script>"
+  c.rig.ok(c.navigate(id, c.public_page(slow)), "navigate to a page with a long fetch")
+  c.rig.ok(c.rig.call("wait_for", "{\"tab\":#{id},\"text\":\"began\"}"), "the long fetch")
+  expect(c.here.streaming == 1, "#{c.here.streaming} long answers are on their way")
+  c.rig.pump("a WebSocket to reach the server while it may", 5000) { c.here.hits.includes?("/socket") }
+  c.agent.allow_local = false
+  start = tick_ms
+  while c.here.streaming > 0
+    expect(tick_ms - start < 5000, "an answer from this PC still comes in 5 s after local addresses were not allowed any more")
+    c.rig.step
+    sleep(10)
+  end
+  c.here.hits.clear
+  c.refused(c.navigate(id, c.router("/plain.txt")), "navigate once local addresses are not allowed any more")
+  c.refused(c.navigate(id, "http://127.0.0.1:#{c.here.port}/plain.txt"), "navigate to 127.0.0.1 once local addresses are not allowed any more")
+  c.nothing_heard("an agent whose leave was taken back")
+  c.shut(id)
+  puts "box: local addresses open while they are allowed, in a tab that was there before too, and end when they are not"
+end
+
+def proxy(c : Case) : Nil
+  id = c.rig.open_loaded(c.public_page("<p>Before</p>"))
+  # The site's server plays the proxy: it is asked for whole addresses.
+  user_proxy("http=127.0.0.1:#{c.site.port};https=127.0.0.1:#{c.site.port}", "*.direct.example.com;<local>")
+  c.site.hits.clear
+  c.navigate(id, "http://far.example.com/plain.txt")
+  expect(c.site.hits.includes?("http://far.example.com/plain.txt"), "the user's proxy was asked for #{c.site.hits}")
+  c.navigate(id, "https://far.example.com/plain.txt")
+  expect(c.site.hits.includes?("far.example.com:443"), "the user's proxy was asked for #{c.site.hits} over https")
+  name_stands_for("a.direct.example.com", "!127.0.0.1")
+  c.rig.ok(c.navigate(id, "http://a.direct.example.com:#{c.site.port}/plain.txt"), "navigate to an exception of the user's proxy")
+  c.site.hits.clear
+  c.refused(c.navigate(id, c.router("/plain.txt")), "navigate to a name on this PC with a proxy")
+  c.refused(c.navigate(id, "http://192.168.1.1/"), "navigate to an address of the network with a proxy")
+  expect(c.site.hits.empty?, "the user's proxy was asked for #{c.site.hits}")
+  user_proxy("")
+  c.rig.ok(c.navigate(id, c.public_page("<p>After</p>")), "navigate once the proxy is gone")
+  c.nothing_heard("an agent with the user's proxy")
+  c.shut(id)
+  puts "proxy: the user's proxy and its exceptions are followed as they change, and it is not asked for names on this PC"
+end
+
+def others(c : Case) : Nil
+  id = c.rig.open_loaded(c.public_page("<p>Before</p>"))
+  c.site.hits.clear
+  s = IyiSocket.connect("127.0.0.1", proxy_port)
+  fail("the proxy takes no connection") unless s.is_a?(IyiSocket)
+  s.read_timeout_ms = 5000
+  s.write("GET http://site.example.com:#{c.site.port}/plain.txt HTTP/1.1\r\nHost: x\r\n\r\n")
+  got = s.read(4096)
+  s.close
+  expect(!got.is_a?(String) || got.empty?, "another program was answered: #{got}")
+  expect(c.site.hits.empty?, "another program reached #{c.site.hits} through the agent's proxy")
+  c.shut(id)
+  puts "others: a program that is not goodnet's page engine gets nothing from the proxy"
+end
+
+def run(here : DownloadServer, site : DownloadServer) : Nil
+  HeldKeys.fake = [] of Int32
+  dir = File.join(Dir.tempdir, "goodnet-test-#{Random.rand(1_000_000_000)}")
+  pages = File.join(dir, "pages")
+  Dir.mkdir_p(pages)
+  File.write(File.join(pages, "plain.html"), "<!doctype html><title>plain</title><p>Plain page</p>")
+  WebView.map_host("gn.test", pages)
+  app = GoodnetApp.new(File.join(dir, "data"), ThemeChoice::Light, -> { false }, agent_root: File.join(dir, "agents"), agent_downloads: File.join(dir, "dl"))
+  GoodnetApp.restart_window_ms = 3_600_000_i64
+  bw = app.open("https://gn.test/plain.html")
+  user = bw.active_tab
+  start = tick_ms
+  until user.title == "plain" && !user.loading
+    fail("the user's page did not load") if tick_ms - start > 60000
+    bw.window.step
+    sleep(10)
+  end
+  s = Session.new(7)
+  s.client_name = "Helper"
+  s.grant = Grant::Allowed
+  app.mcp.sessions[7] = s
+  c = Case.new(AgentRig.new(app, bw), app.agent_session(s), here, site)
+  user_proxy("")
+  name_stands_for("router.example.com", "127.0.0.1")
+  name_stands_for("site.example.com", "!127.0.0.1")
+
+  names(c)
+  page(c)
+  moved(c)
+  mixed(c)
+  box(c)
+  others(c)
+  proxy(c)
+
+  app.mcp.gone(7)
+  c.rig.pump("the agent's environment to end", 40000) { c.agent.environment.state.closed? }
+  remove_tree(dir)
+end
+
+def main : Int32
+  ranges
+  here = DownloadServer.new
+  site = DownloadServer.new
+  group do |g|
+    here.start(g)
+    site.start(g)
+    run(here, site)
+    here.stop
+    site.stop
+  end
+  puts "agent_local ok"
+  0
+end
+
+exit main

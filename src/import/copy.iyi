@@ -1,0 +1,245 @@
+# The copy of a browser's database that an import reads. The file is copied with each sidecar that exists, in
+# one pass. If the file or a sidecar changed during the pass, the copy is made once more; a second change is a
+# failure, and nothing is opened. The copy goes into a new folder under the import root, which only the user
+# can read: the folder is created with that access (make_owner_only_folder), never inheriting the parent's. A
+# source (with its sidecars) over COPY_MAX_BYTES is refused, and a copy still going after COPY_MAX_MS fails.
+# A lock file in the folder is held open while the run is on, so a sweep at start removes only the folders no
+# run holds. ImportCopy.release ends the run and removes the folder. Readers take the ImportCopy itself, never
+# a path: a copy is read only while it is readable?.
+@[Unsafe("copies files, holds a lock file open with no sharing and removes folders through kernel32")]
+module src/import/copy
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/random::{Random}
+import std/time::{Time}
+import github.com/tuntii/kilim/kilim/win32::{wide}
+import src/import/copy_names::{allowed_name?, never_read_name?, SIDECARS}
+import src/settings/owner_only::{make_owner_only_folder}
+
+@[Link("kernel32")]
+lib LibCopy
+  fun CopyFileW(from : UInt16*, to : UInt16*, fail_if_exists : Int32) : Int32
+  fun CreateFileW(name : UInt16*, access : Int32, share : Int32, security : Void*, disposition : Int32, flags : Int32, template : Void*) : Void*
+  fun CloseHandle(handle : Void*) : Int32
+  fun DeleteFileW(name : UInt16*) : Int32
+  fun RemoveDirectoryW(name : UInt16*) : Int32
+end
+
+GENERIC_READ_WRITE = -1073741824
+CREATE_NEW = 1
+OPEN_EXISTING = 3
+FILE_ATTRIBUTE_NORMAL = 0x80
+INVALID_HANDLE = 0xFFFFFFFFFFFFFFFF_u64
+# The lock file's name in a copy folder.
+LOCK_NAME = "lock"
+
+pub enum CopyStatus
+  Ok
+  # The name is never read, or is not one an import copies.
+  Refused
+  # The source is not there or is not a file.
+  Missing
+  # The source changed twice during the copy, or the copy could not be made. Nothing is opened.
+  Failed
+  # The source and its sidecars together are over COPY_MAX_BYTES: nothing is copied.
+  TooBig
+end
+
+# A copy that is read: its status, the copy of the source (empty unless Ok), and the copy folder (empty when
+# none was made). release ends the run: the lock is let go and the folder is removed.
+pub class ImportCopy
+  getter status : CopyStatus
+  getter path : String
+  getter folder : String
+  @lock : Void*? = nil
+
+  def initialize(@status : CopyStatus, @path : String, @folder : String, @lock : Void*?)
+  end
+
+  # Whether the copy can be read: it was made, and it is not released.
+  pub def readable? : Bool
+    @status == CopyStatus::Ok && !@path.empty?
+  end
+
+  # Ends the run. Safe to call more than once.
+  pub def release : Nil
+    if h = @lock
+      LibCopy.CloseHandle(h)
+      @lock = nil
+    end
+    remove_folder(@folder) unless @folder.empty?
+    @folder = ""
+    @path = ""
+    nil
+  end
+end
+
+# The most bytes one copy takes (the source and its sidecars together), and the time it may take.
+pub COPY_MAX_BYTES = 536870912_i64
+pub COPY_MAX_MS = 60000_i64
+
+# Copies source, with each sidecar that exists, into a new folder under root, and returns the copy. log, when
+# given, gets the name of each file copied (tests use it to see what was read). between, when given, is called
+# after each copy pass and before the source is checked again (tests use it to change the source mid-copy).
+# max_bytes and budget_ms are the cap and the time (the defaults above); clock gives the time in milliseconds
+# (tests use one of their own; the default is the wall clock).
+pub def make_copy(root : String, source : String, log : Array(String)? = nil, between : Proc(Nil)? = nil,
+                  max_bytes : Int64 = COPY_MAX_BYTES, budget_ms : Int64 = COPY_MAX_MS, clock : Proc(Int64)? = nil) : ImportCopy
+  name = File.basename(source)
+  return ImportCopy.new(CopyStatus::Refused, "", "", nil) if never_read_name?(name) || !allowed_name?(name)
+  info = File.info?(source)
+  return ImportCopy.new(CopyStatus::Missing, "", "", nil) if info.nil? || !info.type.file?
+  dir = File.dirname(source)
+  return ImportCopy.new(CopyStatus::TooBig, "", "", nil) if total_size(dir, present(dir, name)) > max_bytes
+  started = now_ms(clock)
+  late = -> { now_ms(clock) - started > budget_ms }
+  folder = File.join(root, "#{Random.rand(1_000_000_000_000)}")
+  Dir.mkdir_p(root)
+  return ImportCopy.new(CopyStatus::Failed, "", "", nil) unless make_owner_only_folder(folder)
+  lock = hold(File.join(folder, LOCK_NAME), true)
+  return fail_copy(folder, nil) if lock.nil?
+  attempt = 0
+  while attempt < 2
+    attempt += 1
+    before = stamp(dir, name)
+    parts = present(dir, name)
+    return fail_copy(folder, lock, CopyStatus::TooBig) if total_size(dir, parts) > max_bytes
+    copied = copy_pass(dir, folder, parts, log, late)
+    between.call if between
+    after = stamp(dir, name)
+    return fail_copy(folder, lock) if late.call
+    if copied && before == after
+      return ImportCopy.new(CopyStatus::Ok, File.join(folder, name), folder, lock)
+    end
+    clear_copies(folder)
+  end
+  fail_copy(folder, lock)
+end
+
+# The time in milliseconds: the clock's, or the wall clock.
+def now_ms(clock : Proc(Int64)?) : Int64
+  if c = clock
+    c.call
+  else
+    Time.utc.to_unix_ms
+  end
+end
+
+# The size of the parts of dir that exist, summed.
+def total_size(dir : String, parts : Array(String)) : Int64
+  total = 0_i64
+  parts.each do |p|
+    info = File.info?(File.join(dir, p))
+    total += info.size if info
+  end
+  total
+end
+
+# A failed copy: its lock let go and its folder removed.
+def fail_copy(folder : String, lock : Void*?, status : CopyStatus = CopyStatus::Failed) : ImportCopy
+  if h = lock
+    LibCopy.CloseHandle(h)
+  end
+  remove_folder(folder)
+  ImportCopy.new(status, "", "", nil)
+end
+
+# The names of the source and of each sidecar that exists in dir.
+def present(dir : String, name : String) : Array(String)
+  parts = [] of String
+  parts << name if File.exists?(File.join(dir, name))
+  SIDECARS.each do |s|
+    parts << name + s if File.exists?(File.join(dir, name + s))
+  end
+  parts
+end
+
+# The size and write time of the source and of each sidecar, absent ones marked, so that a change of any of
+# them (including a sidecar that appears or goes) shows.
+def stamp(dir : String, name : String) : String
+  text = stamp_of(File.join(dir, name))
+  SIDECARS.each do |s|
+    text += "|" + stamp_of(File.join(dir, name + s))
+  end
+  text
+end
+
+def stamp_of(path : String) : String
+  info = File.info?(path)
+  return "-" if info.nil? || !info.type.file?
+  "#{info.size}:#{info.modification_time}"
+end
+
+# Copies each part from dir into folder. False when one copy fails or late (the time is up) comes before a part.
+# A copy that gets through is logged.
+def copy_pass(dir : String, folder : String, parts : Array(String), log : Array(String)?, late : Proc(Bool)) : Bool
+  i = 0
+  while i < parts.size
+    return false if late.call
+    p = parts[i]
+    return false if LibCopy.CopyFileW(wide(File.join(dir, p)).to_unsafe, wide(File.join(folder, p)).to_unsafe, 1) == 0
+    log << p if log
+    i += 1
+  end
+  true
+end
+
+# Removes the copied files of a folder, keeping its lock.
+def clear_copies(folder : String) : Nil
+  Dir.children(folder).each do |n|
+    next if n == LOCK_NAME
+    LibCopy.DeleteFileW(wide(File.join(folder, n)).to_unsafe)
+  end
+  nil
+end
+
+# Removes a copy folder: its files (the lock is let go before this), then the folder itself.
+def remove_folder(folder : String) : Nil
+  return unless Dir.exists?(folder)
+  Dir.children(folder).each do |n|
+    LibCopy.DeleteFileW(wide(File.join(folder, n)).to_unsafe)
+  end
+  LibCopy.RemoveDirectoryW(wide(folder).to_unsafe)
+  nil
+end
+
+# Opens path with no sharing, so another run or the sweep cannot open it while it is held. create makes the
+# file; otherwise it must be there. nil when it cannot be held.
+def hold(path : String, create : Bool) : Void*?
+  disposition = create ? CREATE_NEW : OPEN_EXISTING
+  h = LibCopy.CreateFileW(wide(path).to_unsafe, GENERIC_READ_WRITE, 0, Pointer(Void).new(0_u64), disposition, FILE_ATTRIBUTE_NORMAL, Pointer(Void).new(0_u64))
+  return nil if h.address == 0_u64 || h.address == INVALID_HANDLE
+  h
+end
+
+# Whether a run holds folder: its lock file is there and cannot be opened. A folder with no lock is not held.
+def held?(folder : String) : Bool
+  lock = File.join(folder, LOCK_NAME)
+  return false unless File.exists?(lock)
+  h = hold(lock, false)
+  return true if h.nil?
+  LibCopy.CloseHandle(h)
+  false
+end
+
+# The age a folder must reach before the start sweep may remove it when no run holds it: ten minutes.
+pub SWEEP_MIN_AGE_MS = 600000_i64
+
+# Removes the copy folders under root that no run holds (a run that ended or crashed). A folder younger than
+# min_age_ms is kept, so a run that is only starting is not cut. Returns how many folders were removed.
+pub def sweep_copies(root : String, min_age_ms : Int64) : Int32
+  return 0 unless Dir.exists?(root)
+  now = Time.utc.to_unix_ms
+  removed = 0
+  Dir.children(root).each do |n|
+    folder = File.join(root, n)
+    next unless Dir.exists?(folder)
+    info = File.info?(folder)
+    next if info.nil? || now - info.modification_time * 1000_i64 < min_age_ms
+    next if held?(folder)
+    remove_folder(folder)
+    removed += 1
+  end
+  removed
+end

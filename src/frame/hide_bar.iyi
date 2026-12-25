@@ -1,0 +1,484 @@
+# "Hide this part": the part under the pointer gets a blue edge over the page, and a bar at the foot of the page asks "Hide this on
+# <site>?" with Less, More and Hide. Less and More go to the smaller and the larger box a person sees there; a press on the page
+# chooses the part there, and the page hears nothing of it. Hide keeps the part away on the site from then on, and a note offers
+# Undo. By keyboard: Up and Down for More and Less, Left and Right for the part before and after, Tab to the buttons, Enter hides,
+# Escape leaves.
+#
+# Which parts there are, what a rule is made of and what must stay is for the script in the page (native/wvshim/hide_script.h);
+# this is what is seen of it. The edges and the sheet that takes the mouse are windows of their own (src/app/page_cover).
+
+module src/frame/hide_bar
+
+import std/json::{JSON, Any}
+import github.com/tuntii/kilim/kilim/animation::{Tween}
+import github.com/tuntii/kilim/kilim/canvas::{Canvas, Color}
+import github.com/tuntii/kilim/kilim/event::*
+import github.com/tuntii/kilim/kilim/geom::{Rect, Size}
+import github.com/tuntii/kilim/kilim/popup::{Popup}
+import github.com/tuntii/kilim/kilim/theme::{Theme}
+import github.com/tuntii/kilim/kilim/widget::{Widget, Context}
+import src/app/browser_window::{BrowserWindow, CardKeys}
+import src/app/page_cover::{PageCover}
+import src/frame/bar_button::{BarButton, BUTTON_H}
+import src/frame/card_keys::{VK_LEFT, VK_UP, VK_RIGHT, VK_DOWN}
+import src/frame/palette::{Palette}
+import src/frame/restore_note::{RestoreNote, NOTE_OK}
+import src/frame/text_fit::{fit_text, fit_host}
+import src/store/hidden_parts::{HiddenParts, hide_site}
+import src/tabs/tab::{Tab}
+import src/tabs/tab_events::{TabEvents, TabEvent, TabEventKind, TabField}
+
+PAD_L = 16_f32
+PAD_R = 10_f32
+BAR_H = 48_f32
+BUTTON_GAP = 8_f32
+TEXT_GAP = 16_f32
+# From the bar to the side of the page it stands at.
+FOOT = 16_f32
+# The edge goes to another part in this time, and fades in and out in that.
+EDGE_MS = 150_f32
+FADE_MS = 120_f32
+# A notch of the wheel over the page, in pixels.
+NOTCH = 100.0
+
+pub HIDE_NOTHING = "There is nothing here to hide."
+pub HIDE_MOST = "That is most of the page."
+pub HIDE_UNKNOWN = "This part has nothing to know it by."
+
+# What the script says of the part that is chosen.
+struct Chosen
+  getter boxes : Array(Rect)
+  getter less : Bool
+  getter more : Bool
+  # "most" and "not": why it cannot be hidden; "" for one that can.
+  getter no : String
+  # How many parts go with it, itself included.
+  getter like : Int32
+  getter name : String
+
+  def initialize(@boxes : Array(Rect), @less : Bool, @more : Bool, @no : String, @like : Int32, @name : String)
+  end
+end
+
+pub class HideBar < Widget
+  @@shown : HideBar? = nil
+
+  getter window : BrowserWindow
+  getter tab : Tab
+  getter popup : Popup? = nil
+  getter less : BarButton
+  getter more : BarButton
+  getter hide : BarButton
+  getter chosen : Chosen
+  # A key was used: the ring shows where the keys are.
+  getter keyed : Bool
+  getter cover : PageCover
+  # The edges as they are drawn on their way, and that way.
+  @edges : Array(Rect) = [] of Rect
+  @strength : Float32 = 0_f32
+  @glide : Tween? = nil
+  @fade : Tween? = nil
+  @listener : Int32 = -1
+  @asking : Bool = false
+  @over : Bool = false
+
+  pub def self.shown : HideBar?
+    @@shown
+  end
+
+  # Starts to choose in the tab's page: at x, y (pixels of the page), or, with none, where the keys are in it, else in its middle.
+  pub def self.open(window : BrowserWindow, tab : Tab, x : Int32? = nil, y : Int32? = nil, keyed : Bool = false) : Nil
+    if bar = @@shown
+      bar.close
+    end
+    return unless tab.hideable? && tab == window.active_tab
+    window.pages.hide_call(tab, "pick(#{x || -1}, #{y || -1})") do |said|
+      if tab == window.active_tab && !window.closing?
+        c = HideBar.read(window, said)
+        c ? HideBar.new(window, tab, c, keyed).up : HideBar.nothing(window)
+      end
+      nil
+    end
+  end
+
+  def self.nothing(window : BrowserWindow) : Nil
+    RestoreNote.open(window, HIDE_NOTHING, -> { nil }, label: NOTE_OK)
+    window.card_closed
+  end
+
+  def self.read(window : BrowserWindow, said : String) : Chosen?
+    doc = JSON.parse?(said)
+    h = doc ? doc.as_h? : nil
+    return nil if h.nil?
+    at = h["at"]?
+    boxes = at ? window.pages.boxes_of(at) : [] of Rect
+    return nil if boxes.empty?
+    like = (n = h["like"]?) ? (n.as_i64? || 1_i64).to_i32 : 1
+    Chosen.new(boxes, flag(h, "less"), flag(h, "more"), word(h, "no"), like, word(h, "name"))
+  end
+
+  def self.flag(h : Hash(String, Any), name : String) : Bool
+    v = h[name]?
+    v ? v.as_bool? == true : false
+  end
+
+  def self.word(h : Hash(String, Any), name : String) : String
+    v = h[name]?
+    v ? (v.as_s? || "") : ""
+  end
+
+  def initialize(@window : BrowserWindow, @tab : Tab, @chosen : Chosen, @keyed : Bool)
+    @cover = PageCover.new(@window.window)
+    look = -> { palette }
+    ring = -> { @keyed }
+    press = ->(b : BarButton) { pressed_on(b); nil }
+    @less = BarButton.new("Less", look, ring, press)
+    @more = BarButton.new("More", look, ring, press)
+    @hide = BarButton.new("Hide", look, ring, press, primary: true)
+    buttons.each { |b| b.parent = self }
+    take(@chosen)
+  end
+
+  def buttons : Array(BarButton)
+    [@less, @more, @hide]
+  end
+
+  pub def children : Array(Widget)
+    buttons.map { |b| b.as(Widget) }
+  end
+
+  pub def palette : Palette
+    @window.title_bar.palette
+  end
+
+  def pressed_on(b : BarButton) : Nil
+    case b
+    when @less then step(-1)
+    when @more then step(1)
+    else            hide_it
+    end
+  end
+
+  # ---- The bar is up ----
+
+  def up : Nil
+    @@shown = self
+    w = width(@window.window.canvas)
+    foot = foot?
+    p = Popup.open(@window.window, self, anchor(w, foot), below: !foot, keep: true, theme: @window.popup_theme, anchor_now: -> { closed? ? nil : anchor(w, foot) })
+    p.pointer_highlights = false
+    @popup = p
+    keys = CardKeys.new(p,
+      -> { p.open? && Popup.current(@window.window) == p },
+      -> { press_key },
+      -> { close },
+      ->(forward : Bool) { move(forward) },
+      -> { press_key },
+      ->(vk : Int32) { arrow(vk) })
+    @window.card_keys = keys
+    p.on_closed do
+      @window.card_keys = nil if @window.card_keys == keys
+      gone
+      nil
+    end
+    @window.guard_popup(p)
+    p.window.ui.focus(first_button)
+    @window.take_card_focus
+    @listener = TabEvents.listen { |e| heard(e); nil }
+    @window.pages.on_hide_boxes { |t, boxes| t == @tab ? moved(boxes) : nil; nil }
+    @cover.on_press { |x, y| choose_at(x, y); nil }
+    @cover.on_wheel { |x, y, dx, dy| roll(x, y, dx, dy); nil }
+    @cover.place = -> { @window.placed }
+    if at = @window.placed
+      @cover.lay(at)
+    end
+    @edges = @chosen.boxes
+    fade(1_f32)
+    @window.tell_soon
+  end
+
+  def closed? : Bool
+    @over
+  end
+
+  # Where it stands: at the foot of the page, or at its top when the part is at the foot.
+  def anchor(w : Float32, foot : Bool) : Rect
+    area = @window.host.bounds
+    x = area.x + ((area.w - w) / 2).round
+    foot ? Rect.new(x, area.y + area.h - FOOT, w, 0_f32) : Rect.new(x, area.y + FOOT, w, 0_f32)
+  end
+
+  def foot? : Bool
+    area = @window.host.bounds
+    d = @window.window.density
+    r = @chosen.boxes[0]
+    low = (r.y + r.h) / d > area.h - FOOT - BAR_H - FOOT
+    # One that is at both ends stands under the bar either way.
+    !low || r.y / d < FOOT + BAR_H + FOOT
+  end
+
+  pub def close : Nil
+    if p = @popup
+      p.close("the hide bar ended") if p.open?
+    end
+  end
+
+  def gone : Nil
+    return if @over
+    @over = true
+    @@shown = nil if @@shown == self
+    TabEvents.unlisten(@listener) if @listener >= 0
+    @listener = -1
+    @window.pages.hide_call(@tab, "end()") { |_said| nil } if @tab.hideable?
+    @cover.let_go
+    fade(0_f32)
+    @window.card_closed
+  end
+
+  def heard(e : TabEvent) : Nil
+    case e.kind
+    when TabEventKind::Activated
+      close if e.window_id == @window.id && e.tab_id != @tab.id
+    when TabEventKind::Removed, TabEventKind::Detached
+      close if e.tab_id == @tab.id
+    when TabEventKind::Updated
+      close if e.tab_id == @tab.id && !@tab.hideable?
+    end
+  end
+
+  # ---- What it says ----
+
+  pub def site : String
+    hide_site(@tab.committed) || ""
+  end
+
+  pub def words(c : Canvas, room : Float32) : String
+    return HIDE_MOST if @chosen.no == "most"
+    return HIDE_UNKNOWN unless @chosen.no.empty?
+    head = @chosen.like > 1 ? "Hide these #{@chosen.like} on " : "Hide this on "
+    left = room - c.measure(head).w - c.measure("?").w
+    "#{head}#{fit_host(site, left) { |s| c.measure(s).w }}?"
+  end
+
+  # For one who hears it: which part has the edge, and what can be done.
+  pub def spoken : String
+    d = @window.window.density
+    r = @chosen.boxes[0]
+    name = @chosen.name.empty? ? "A part without words" : @chosen.name
+    size = "#{(r.w / d).round.to_i} wide, #{(r.h / d).round.to_i} high"
+    why = @chosen.no.empty? ? (@chosen.like > 1 ? ". #{@chosen.like} like it" : "") : ". #{@chosen.no == "most" ? HIDE_MOST : HIDE_UNKNOWN}"
+    "#{name}, #{size}#{why}"
+  end
+
+  # ---- Where it is ----
+
+  def buttons_w(c : Canvas) : Float32
+    w = 0_f32
+    buttons.each { |b| w += b.preferred(c).w }
+    w + 2 * BUTTON_GAP
+  end
+
+  # Wide enough for all it may say, so that nothing moves under the pointer as it steps through the parts.
+  def width(c : Canvas) : Float32
+    most = @window.host.bounds.w - 2 * FOOT
+    longest = ["Hide these 88 on #{site}?", HIDE_MOST, HIDE_UNKNOWN].map { |s| c.measure(s).w }.max
+    w = PAD_L + longest.ceil + TEXT_GAP + buttons_w(c) + PAD_R + 2
+    w > most ? most : w
+  end
+
+  pub def preferred(c : Canvas) : Size
+    Size.new(width(c) - 2, BAR_H - 2)
+  end
+
+  pub def layout(r : Rect, c : Canvas) : Nil
+    super
+    x = r.x + r.w - PAD_R
+    buttons.reversed.each do |b|
+      w = b.preferred(c).w
+      b.place(Rect.new(x - w, r.y + ((r.h - BUTTON_H) / 2).round, w, BUTTON_H), c)
+      x -= w + BUTTON_GAP
+    end
+  end
+
+  pub def draw(c : Canvas) : Nil
+    p = palette
+    b = bounds
+    c.fill_rect(b, p.menu)
+    room = @less.bounds.x - TEXT_GAP / 2 - b.x - PAD_L
+    c.text(b.x + PAD_L, b.y + ((b.h - c.line_height) / 2).round, fit_text(c, words(c, room), room), @chosen.no.empty? ? p.text : p.muted)
+    buttons.each { |w| w.draw(c) }
+  end
+
+  # ---- The part ----
+
+  def ask(call : String) : Nil
+    return if @asking || @over
+    @asking = true
+    @window.pages.hide_call(@tab, call) do |said|
+      @asking = false
+      c = HideBar.read(@window, said)
+      if c && !@over
+        take(c)
+        glide(c.boxes)
+        @window.tell_soon
+      end
+      nil
+    end
+  end
+
+  def take(c : Chosen) : Nil
+    @chosen = c
+    @less.enabled = c.less
+    @more.enabled = c.more
+    @hide.enabled = c.no.empty?
+    invalidate
+    p = @popup
+    return if p.nil? || @over
+    f = p.window.ui.focused
+    p.window.ui.focus(first_button) if f.nil? || !f.focusable?
+  end
+
+  def first_button : BarButton
+    return @hide if @hide.enabled
+    @less.enabled ? @less : @more
+  end
+
+  # To the smaller (-1) or the larger (1) box.
+  pub def step(d : Int32) : Nil
+    ask("step(#{d})")
+  end
+
+  # To the part before (-1) or after (1).
+  pub def turn(d : Int32) : Nil
+    ask("turn(#{d})")
+  end
+
+  pub def choose_at(x : Int32, y : Int32) : Nil
+    @keyed = false
+    ask("pick(#{x}, #{y})")
+  end
+
+  # The wheel over the page scrolls it, as it would without the sheet.
+  def roll(x : Int32, y : Int32, dx : Float64, dy : Float64) : Nil
+    p = @tab.page
+    return if p.nil? || @over
+    d = @window.window.density
+    p.devtools("Input.dispatchMouseEvent", "{\"type\":\"mouseWheel\",\"x\":#{(x / d).round.to_i},\"y\":#{(y / d).round.to_i},\"deltaX\":#{(dx * NOTCH).round.to_i},\"deltaY\":#{(-dy * NOTCH).round.to_i}}")
+  end
+
+  pub def hide_it : Nil
+    return if @over || @asking || !@hide.enabled
+    @asking = true
+    window = @window
+    tab = @tab
+    window.pages.hide_chosen(tab) do |kept|
+      @asking = false
+      close
+      if kept
+        HideBar.note(window, kept[0], kept[1])
+      else
+        RestoreNote.open(window, HIDE_UNKNOWN, -> { nil }, label: NOTE_OK)
+      end
+      nil
+    end
+  end
+
+  # Says what was hidden, and offers Undo.
+  def self.note(window : BrowserWindow, site : String, id : Int32) : Nil
+    parts = window.pages.hidden_parts
+    RestoreNote.open(window, "Hidden on #{site}", -> { parts.remove(site, id) if parts; nil })
+  end
+
+  # ---- The keys ----
+
+  def press_key : Nil
+    @keyed = true
+    p = @popup
+    f = p ? p.window.ui.focused : nil
+    f.is_a?(BarButton) ? f.choose : hide_it
+    invalidate
+  end
+
+  def move(forward : Bool) : Nil
+    @keyed = true
+    invalidate
+    p = @popup
+    return if p.nil?
+    list = buttons.select { |b| b.enabled }
+    return if list.empty?
+    i = list.index { |b| b == p.window.ui.focused } || 0
+    p.window.ui.focus(list[(i + (forward ? 1 : -1)) % list.size])
+    @window.tell_soon
+  end
+
+  def arrow(vk : Int32) : Bool
+    case vk
+    when VK_UP    then step(1)
+    when VK_DOWN  then step(-1)
+    when VK_LEFT  then turn(-1)
+    when VK_RIGHT then turn(1)
+    else               return false
+    end
+    @keyed = true
+    invalidate
+    true
+  end
+
+  # ---- The edges ----
+
+  # The page tells where the part is now, as it is scrolled or laid out anew: no boxes when it is gone.
+  def moved(boxes : Array(Rect)) : Nil
+    return if @over
+    if boxes.empty?
+      close
+      return
+    end
+    @chosen = Chosen.new(boxes, @chosen.less, @chosen.more, @chosen.no, @chosen.like, @chosen.name)
+    if at = @window.placed
+      @cover.lay(at) if at != @cover.page
+    end
+    glide(boxes, false)
+  end
+
+  def glide(to : Array(Rect), soft : Bool = true) : Nil
+    if t = @glide
+      t.cancel
+      @glide = nil
+    end
+    from = @edges.empty? ? to[0] : @edges[0]
+    unless soft
+      show(to)
+      return
+    end
+    @glide = Tween.run(@window.window, 0_f32, 1_f32, EDGE_MS, movement: true) do |v|
+      show(to.map_with_index { |r, i| i == 0 ? between(from, r, v) : between(shrunk(r), r, v) })
+      nil
+    end
+  end
+
+  def shrunk(r : Rect) : Rect
+    Rect.new(r.x + r.w * 0.02_f32, r.y + r.h * 0.02_f32, r.w * 0.96_f32, r.h * 0.96_f32)
+  end
+
+  def between(a : Rect, b : Rect, v : Float32) : Rect
+    Rect.new(a.x + (b.x - a.x) * v, a.y + (b.y - a.y) * v, a.w + (b.w - a.w) * v, a.h + (b.h - a.h) * v)
+  end
+
+  def show(edges : Array(Rect)) : Nil
+    @edges = edges
+    @cover.show(edges, @strength, palette.primary)
+  end
+
+  def fade(to : Float32) : Nil
+    if t = @fade
+      t.cancel
+    end
+    t = Tween.run(@window.window, @strength, to, FADE_MS) do |v|
+      @strength = v
+      show(@edges)
+      nil
+    end
+    @fade = t
+    t.on_done { @cover.close; nil } if to == 0_f32
+  end
+end

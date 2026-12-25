@@ -1,0 +1,440 @@
+# Sleeping tabs. Pages are served from a temporary folder as https://gn.test/ (no network);
+# the pages' clock is a fake one, set by the test.
+# - Tabs are hidden by switching with BrowserWindow#activate under the fake clock. A tab
+#   hidden for under 30 minutes keeps its view; after 30 minutes the timer's check (called
+#   once) asks each page whether it may be left and closes the views of those that agree;
+#   they keep their id, title and committed address; the views are counted.
+# - The active tab, an audible tab, a tab with a dialog, one with a pending leave check,
+#   one that is loading, crashed, being asked, or whose view is being made, one whose
+#   committed address is not http or https, and one with a child tab that has a view or a
+#   popup window never sleep; neither does the opener of a new window whose view is still
+#   being made.
+# - A tab the shim saw using a device, a connection, text edited or a download (test_busy
+#   injects the event) never sleeps; a new document clears it, a
+#   download keeps it until the download ends. A real page calling navigator.hid.requestDevice
+#   (it rejects) makes the tab busy and still gets the original rejection; a page posting a
+#   report with a wrong nonce changes nothing.
+# - A page with a beforeunload handler keeps its view when goodnet asks: no
+#   dialog or mark is shown, and the timer tries again after another 30 minutes.
+# - The once-a-minute timer is set while a hidden tab has a view and gone when none has.
+# - Showing a sleeping tab makes its view, which opens the committed address; the text
+#   typed in its address box is kept, and its name tells it was unloaded.
+# - A zoomed tab keeps its zoom asleep, and its page has it again from its first script on,
+#   once and not twice, on the next page too; another tab of the site is not zoomed.
+# - One measured run prints the views, and the private memory of this test's own
+#   msedgewebview2 processes, before and after five tabs sleep. It asserts nothing about it.
+# Prints `sleep ok` and exits 0, or the reason and 1.
+
+module tests/app/sleep_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/process::{Process}
+import std/random::{Random}
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/app/native::{tick_ms}
+import src/frame/palette::{ThemeChoice}
+import src/frame/restore_note::{RestoreNote}
+import src/tabs/page_dialogs::{PageDialog, DialogKind}
+import src/tabs/tab::{Tab}
+import src/tabs/tab_rest::{UnloadAfter, ASK_AGAIN_MS}
+import src/web/web_view::{WebView}
+import tests/support/page_click::{PageClick}
+
+# The setting these tests run with: a tab hidden this long is unloaded.
+SLEEP_AFTER_MS = 1_800_000_i64
+HOST = "https://gn.test/"
+COVER = "<style>html,body{margin:0;height:100%}button{position:fixed;left:0;top:0;width:100%;height:100%;display:block}</style>"
+
+def fail(why : String) : NoReturn
+  puts "sleep FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def page_of(t : Tab) : WebView
+  p = t.page
+  fail("tab #{t.id} has no page") unless p
+  p
+end
+
+def pump(bw : BrowserWindow, what : String, ms : Int32 = 30000, &cond : -> Bool) : Nil
+  start = tick_ms
+  until cond.call
+    fail("still waiting for #{what} after #{ms} ms") if tick_ms - start > ms
+    bw.window.step
+    sleep(10)
+  end
+end
+
+def settle(bw : BrowserWindow, ms : Int32) : Nil
+  start = tick_ms
+  while tick_ms - start < ms
+    bw.window.step
+    sleep(10)
+  end
+end
+
+def loaded(bw : BrowserWindow, t : Tab, what : String) : Nil
+  pump(bw, what) { !t.page.nil? && !t.loading && t.last_nav_ok == true && !t.committed.empty? }
+end
+
+# The test's own msedgewebview2 processes (their command line names its data folder) and
+# their private bytes, through powershell; nil when it cannot be read.
+def memory(marker : String, file : String) : Tuple(Int32, Int64)?
+  File.delete(file) if File.exists?(file)
+  script = "$m = '#{marker}'; $n = 0; $b = 0; " \
+           "foreach ($p in (Get-CimInstance Win32_Process -Filter \"Name='msedgewebview2.exe'\")) { " \
+           "if ($p.CommandLine -like \"*--user-data-dir=*$m*\") { $q = Get-Process -Id $p.ProcessId -ErrorAction SilentlyContinue; " \
+           "if ($q) { $n++; $b += $q.PrivateMemorySize64 } } }; " \
+           "Set-Content -Path '#{file}' -Value \"$n $b\""
+  Process.run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script])
+  return nil unless File.exists?(file)
+  parts = File.read(file).strip.split(' ')
+  return nil unless parts.size == 2
+  n = parts[0].to_i?
+  b = parts[1].to_i64?
+  return nil unless n && b
+  {n, b}
+end
+
+def mb(b : Int64) : String
+  "#{(b / 1048576).to_i} MB"
+end
+
+# The number a script of the tab's page gives, to a thousandth.
+def number(bw : BrowserWindow, t : Tab, js : String) : Float64
+  got = [] of String
+  page_of(t).run_script("Math.round(1000 * #{js})") { |r| got << r; nil }
+  pump(bw, js) { got.size > 0 }
+  (got[0].to_i? || -1000) / 1000.0
+end
+
+def near?(a : Float64, b : Float64) : Bool
+  (a - b).abs < 0.02
+end
+
+# Lets so much time pass, with the look at the tabs that comes once in a while in it.
+def pass_time(app : GoodnetApp, clock : Array(Int64), ms : Int64) : Nil
+  left = ms
+  while left > 0
+    step = left < 300_000_i64 ? left : 300_000_i64
+    clock[0] += step
+    left -= step
+    app.tab_saver.check
+  end
+end
+
+def main : Int32
+  HeldKeys.fake = [] of Int32
+  dir = File.join(Dir.tempdir, "goodnet-test-#{Random.rand(1_000_000_000)}")
+  pages = File.join(dir, "pages")
+  Dir.mkdir_p(pages)
+  File.write(File.join(pages, "unload.html"), "<!doctype html><title>unload</title>" + COVER + "<button onclick=\"document.title = 'clicked'\">x</button><script>addEventListener('beforeunload', e => { e.preventDefault(); e.returnValue = '' })</script>")
+  File.write(File.join(pages, "popper.html"), "<!doctype html><title>popper</title>" + COVER + "<button onclick=\"window.open('p3.html', '', 'width=300,height=300')\">pop</button>")
+  File.write(File.join(pages, "opener.html"), "<!doctype html><title>opener</title>" + COVER + "<button onclick=\"window.open('p1.html')\">tab</button>")
+  File.write(File.join(pages, "hid.html"), "<!doctype html><title>hid</title><script>" + "if (!navigator.hid) { document.title = 'nohid' } else { navigator.hid.requestDevice({ filters: [] }).then(() => { document.title = 'resolved' }, e => { document.title = 'rejected ' + e.name }) }</script>")
+  File.write(File.join(pages, "wrong.html"), "<!doctype html><title>wrong</title><script>" + "const w = chrome.webview; w?.postMessage('goodnet-busy:wrong:h'); w?.postMessage('goodnet-busy:'); w?.postMessage('goodnet-busy::hh'); document.title = 'posted'</script>")
+  File.write(File.join(pages, "zoom.html"), "<!doctype html><title>zoom</title><script>window.atFirst = devicePixelRatio</script>")
+  5.times { |i| File.write(File.join(pages, "p#{i + 1}.html"), "<!doctype html><title>page #{i + 1}</title>") }
+  WebView.map_host("gn.test", pages)
+  app = GoodnetApp.new(File.join(dir, "data"), ThemeChoice::Light, -> { false })
+  first = HOST + "opener.html"
+  bw = app.open(first)
+  clock = [1_000_000_i64]
+  bw.pages.clock = -> { clock[0] }
+  app.tab_saver.clock = -> { clock[0] }
+  app.tab_saver.how = UnloadAfter::Minutes30
+  t0 = bw.active_tab
+  loaded(bw, t0, "the first page")
+  tabs = [t0]
+  5.times do |i|
+    t = bw.new_tab(HOST + "p#{i + 1}.html")
+    loaded(bw, t, "page #{i + 1}")
+    tabs << t
+  end
+  bw.activate(t0.id)
+  settle(bw, 300)
+  now = clock[0]
+  expect(bw.pages.view_count == 6, "#{bw.pages.view_count} views, want 6")
+  expect(bw.pages.sleep_timer?, "the timer is not set with hidden tabs that have views")
+
+  # Under 30 minutes: nothing sleeps. After: the active tab never does.
+  pass_time(app, clock, SLEEP_AFTER_MS - 1)
+  settle(bw, 500)
+  expect(bw.pages.view_count == 6, "a tab slept before 30 minutes")
+  expect(!bw.pages.sleepable?(t0) && !bw.pages.put_to_sleep(t0), "the active tab may sleep")
+  puts "timing: no tab sleeps before 30 minutes, the active one never"
+
+  # Tabs that may not sleep.
+  a, b, c = tabs[1], tabs[2], tabs[3]
+  a.audible = true
+  d = PageDialog.new(DialogKind::Alert, first, "hello", "")
+  b.add_dialog(d)
+  c.leaving = true
+  later = now + SLEEP_AFTER_MS
+  [a, b, c].each do |t|
+    expect(!bw.pages.sleepable?(t) && !bw.pages.put_to_sleep(t), "tab #{t.id} may sleep: audible #{t.audible}, dialogs #{t.dialogs.size}, leaving #{t.leaving}")
+  end
+  expect(bw.pages.view_count == 6, "a tab that may not sleep lost its view")
+  a.audible = false
+  b.remove_dialog(d)
+  c.leaving = false
+  expect(bw.pages.sleepable?(a) && bw.pages.sleepable?(b) && bw.pages.sleepable?(c), "the tabs do not sleep again once free")
+  a.loading = true
+  expect(!bw.pages.sleepable?(a) && !bw.pages.put_to_sleep(a), "a loading tab may sleep")
+  a.loading = false
+  a.crashed = true
+  expect(!bw.pages.sleepable?(a) && !bw.pages.put_to_sleep(a), "a crashed tab may sleep")
+  a.crashed = false
+  a.ask_timer = 7
+  expect(!bw.pages.sleepable?(a) && !bw.pages.put_to_sleep(a), "a tab with its ask timer set may sleep")
+  a.ask_timer = -1
+  page_of(a).ask_leave { |_left| nil }
+  expect(bw.pages.asking?(a) && !bw.pages.sleepable?(a) && !bw.pages.put_to_sleep(a), "a tab being asked may sleep")
+  pump(bw, "the check to end") { !bw.pages.asking?(a) }
+  settle(bw, 500)
+  was = a.committed
+  ["about:blank", "data:text/html,x", "file:///c:/x.html", ""].each do |u|
+    a.committed = u
+    expect(!bw.pages.sleepable?(a) && !bw.pages.put_to_sleep(a), "a tab at #{u.inspect} may sleep")
+  end
+  a.committed = was
+  expect(bw.pages.view_count == 6 && bw.pages.sleepable?(a), "the guards left a tab unable to sleep")
+  puts "guards: audible, dialog, pending leave check, loading, crashed, asking and a non-web address keep the view"
+
+  # A tab the shim saw using something: devices, connections, edited text, downloads.
+  page_of(a).test_busy(64)
+  expect(a.busy == 64 && !bw.pages.sleepable?(a) && !bw.pages.put_to_sleep(a), "a busy tab may sleep")
+  page_of(a).run_script("location.href = '#{HOST}p3.html'") { |_r| nil }
+  pump(bw, "the new document of the busy tab") { a.committed == HOST + "p3.html" && !a.loading }
+  expect(a.busy == 0 && bw.pages.sleepable?(a), "a new document left the tab busy (#{a.busy})")
+  page_of(a).test_busy(128)
+  expect(a.busy == 128 && !bw.pages.sleepable?(a) && !bw.pages.put_to_sleep(a), "a tab with a download may sleep")
+  page_of(a).test_busy(0)
+  expect(a.busy == 0 && bw.pages.sleepable?(a), "the tab stayed awake after its download ended")
+  hid = bw.new_tab(HOST + "hid.html")
+  loaded(bw, hid, "the hid page")
+  pump(bw, "the hid page to answer") { hid.title.starts_with?("rejected") || hid.title == "resolved" || hid.title == "nohid" }
+  expect(hid.title != "nohid", "this WebView2 has no navigator.hid")
+  expect(hid.title.starts_with?("rejected "), "the page got #{hid.title.inspect}, not the original rejection")
+  pump(bw, "the hid call to be seen") { hid.busy == 1 }
+  bw.activate(t0.id)
+  settle(bw, 300)
+  expect(!bw.pages.sleepable?(hid) && !bw.pages.put_to_sleep(hid), "a tab that asked for a HID device may sleep")
+  bw.close_tab(hid.id)
+  wrong = bw.new_tab(HOST + "wrong.html")
+  loaded(bw, wrong, "the wrong-nonce page")
+  pump(bw, "the page's posts") { wrong.title == "posted" }
+  settle(bw, 500)
+  bw.activate(t0.id)
+  settle(bw, 300)
+  expect(wrong.busy == 0 && bw.pages.sleepable?(wrong), "a report with a wrong nonce made the tab busy (#{wrong.busy})")
+  bw.close_tab(wrong.id)
+  settle(bw, 300)
+  puts "busy: devices, edits and downloads keep a tab awake; a new document clears them; a wrong nonce counts for nothing"
+
+  # A tab whose view is being made, and the opener of a window being made.
+  extra = bw.new_tab(HOST + "p5.html", active: false)
+  WebView.hold_creation
+  bw.pages.ensure(extra)
+  expect(!extra.creating.nil? && !bw.pages.sleepable?(extra), "a tab with a view being made may sleep")
+  WebView.release_creation
+  pump(bw, "the extra view") { !extra.page.nil? }
+  bw.close_tab(extra.id)
+  bw.activate(t0.id)
+  settle(bw, 300)
+  before = bw.tabs.size
+  WebView.hold_creation
+  PageClick.click_until(bw, t0, "left", "the new window") { bw.tabs.size == before + 1 }
+  child = bw.active_tab
+  expect(child != t0 && !child.creating.nil?, "the new tab's view is not being made")
+  expect(!bw.pages.sleepable?(t0) && !bw.pages.put_to_sleep(t0), "an opener with a window held may sleep")
+  WebView.release_creation
+  pump(bw, "the new window's view") { !child.page.nil? }
+  bw.close_tab(child.id)
+  bw.activate(t0.id)
+  settle(bw, 300)
+  puts "held: a view being made, and the opener of a window being made, never sleep"
+
+  # A child tab with a view, and a popup window, keep their opener awake.
+  opener = tabs[4]
+  kid = bw.new_tab(HOST + "p2.html", active: false, opener: opener)
+  bw.pages.ensure(kid)
+  pump(bw, "the child's view") { !kid.page.nil? }
+  expect(kid.opener_id == opener.id && !bw.pages.sleepable?(opener) && !bw.pages.put_to_sleep(opener), "the opener of a tab with a view may sleep")
+  bw.close_tab(kid.id)
+  expect(bw.pages.sleepable?(opener), "the opener could not sleep after its child closed")
+  pop = bw.new_tab(HOST + "popper.html")
+  loaded(bw, pop, "popper")
+  windows = bw.popups.size
+  PageClick.click_until(bw, pop, "left", "the popup window") { bw.popups.size == windows + 1 }
+  bw.activate(t0.id)
+  settle(bw, 500)
+  expect(!bw.pages.sleepable?(pop) && !bw.pages.sleep_soon(pop) { |_s| nil } && !pop.probing, "the opener of a popup window may sleep")
+  bw.popups.each { |w| w.close }
+  expect(bw.pages.sleepable?(pop), "the opener could not sleep after its popup closed")
+  bw.close_tab(pop.id)
+  settle(bw, 300)
+  puts "held: a child tab with a view and a popup window keep the opener awake"
+
+  # One tab by itself.
+  views = bw.pages.view_count
+  answers = [] of Bool
+  expect(bw.pages.sleep_soon(tabs[5]) { |slept| answers << slept; nil } && tabs[5].probing, "the page was not asked")
+  expect(!bw.pages.sleep_soon(tabs[5]) { |_s| nil }, "a page that is being asked is asked again")
+  pump(bw, "the tab to sleep") { tabs[5].asleep }
+  expect(answers == [true] && tabs[5].page.nil? && bw.pages.view_count == views - 1, "the view is still there, the answers are #{answers}")
+  bw.activate(tabs[5].id)
+  pump(bw, "the page of the woken tab") { !tabs[5].page.nil? && tabs[5].committed == HOST + "p5.html" && !tabs[5].loading }
+  bw.activate(t0.id)
+  settle(bw, 300)
+  puts "one: its page is looked at and asked, once, and its view closed"
+
+  # The memory run: five tabs sleep.
+  marker = "goodnet-test-" + dir.split("goodnet-test-").last.split('/').first.split('\\').first
+  mem_file = File.join(dir, "memory.txt")
+  settle(bw, 1500)
+  views_before = bw.pages.view_count
+  mem_before = memory(marker, mem_file)
+  ids = tabs[1..5].map { |t| t.id }
+  titles = tabs[1..5].map { |t| t.title }
+  urls = tabs[1..5].map { |t| t.committed }
+  tabs[1].draft = "typed words"
+  pass_time(app, clock, SLEEP_AFTER_MS + 1)
+  start = tick_ms
+  until bw.pages.view_count == 1
+    if tick_ms - start > 15000
+      fail("the pages were not closed: " + tabs.map { |t| "#{t.id}: page #{!t.page.nil?} asleep #{t.asleep} probing #{t.probing} timer #{t.ask_timer} hidden #{t.hidden_at.inspect} loading #{t.loading} sleepable #{bw.pages.sleepable?(t)}" }.join("; "))
+    end
+    bw.window.step
+    sleep(10)
+  end
+  views_after = bw.pages.view_count
+  expect(views_after == 1 && views_before == 6, "views went from #{views_before} to #{views_after}, want 6 to 1")
+  expect(tabs[1..5].map { |t| t.id } == ids && tabs[1..5].map { |t| t.title } == titles && tabs[1..5].map { |t| t.committed } == urls, "a sleeping tab lost its id, title or address")
+  expect(tabs[1..5].all? { |t| t.asleep && t.page.nil? && t.creating.nil? }, "a tab still has a view")
+  expect(tabs[1].draft == "typed words", "the draft was lost")
+  expect(tabs[1].spoken_name.ends_with?(", unloaded"), "the sleeping tab's name is #{tabs[1].spoken_name}")
+  expect(!bw.pages.sleep_timer?, "the timer is still set with no hidden tab that has a view")
+  settle(bw, 4000)
+  mem_after = memory(marker, mem_file)
+  if mem_before && mem_after
+    puts "memory: #{views_before} views before, #{views_after} after; our msedgewebview2: #{mem_before[0]} processes #{mb(mem_before[1])} private before, #{mem_after[0]} processes #{mb(mem_after[1])} after"
+  else
+    puts "memory: #{views_before} views before, #{views_after} after; process memory could not be read"
+  end
+
+  # Waking.
+  docs = tabs[1].documents
+  bw.activate(tabs[1].id)
+  expect(bw.address_box.text == "typed words", "the typed text is #{bw.address_box.text.inspect} after waking")
+  pump(bw, "the woken page") { !tabs[1].page.nil? && tabs[1].documents > docs && !tabs[1].loading && tabs[1].last_nav_ok == true }
+  settle(bw, 300)
+  expect(tabs[1].committed == urls[0] && !tabs[1].asleep, "waking left #{tabs[1].committed}, asleep #{tabs[1].asleep}")
+  expect(bw.address_box.text == "typed words", "the box shows #{bw.address_box.text.inspect} after the wake commit")
+  bw.activate(t0.id)
+  expect(tabs[1].draft == "typed words", "the draft is #{tabs[1].draft.inspect} after the wake commit and a switch away")
+  bw.activate(tabs[1].id)
+  expect(bw.address_box.text == "typed words", "the typed text is #{bw.address_box.text.inspect} after switching back")
+  got = [] of String
+  page_of(tabs[1]).run_script("location.href") { |r| got << r; nil }
+  pump(bw, "the address of the woken page") { got.size > 0 }
+  expect(got[0].includes?(urls[0]), "the woken page is at #{got[0]}, want #{urls[0]}")
+  expect(bw.pages.view_count == 2 && bw.pages.sleep_timer?, "after waking: #{bw.pages.view_count} views, timer #{bw.pages.sleep_timer?}")
+  puts "waking: the view is made and opens the committed address, the typed text stays, the timer is set again"
+
+  # A page that objects to being left keeps its view, shows nothing, and is tried again
+  # after another 30 minutes.
+  u = bw.new_tab(HOST + "unload.html")
+  loaded(bw, u, "unload")
+  PageClick.click_until(bw, u, "left", "the page's click") { u.title == "clicked" }
+  bw.activate(tabs[1].id)
+  settle(bw, 300)
+  pass_time(app, clock, SLEEP_AFTER_MS + 1)
+  expect(u.probing, "the timer did not ask the page")
+  pump(bw, "the check to end") { !u.probing && u.ask_timer < 0 }
+  settle(bw, 500)
+  expect(!u.page.nil? && !u.asleep && u.dialogs.empty? && !u.attention && bw.dialog_card.nil?, "a page that objected was slept or showed something")
+  expect(RestoreNote.shown.nil?, "the timer's own check says something")
+  pass_time(app, clock, ASK_AGAIN_MS - 1000)
+  expect(!u.probing, "the page is asked again too soon")
+  pass_time(app, clock, 1000_i64)
+  expect(u.probing, "the page is not asked again")
+  pump(bw, "the check to end") { !u.probing && u.ask_timer < 0 }
+  got = [] of String
+  page_of(u).run_script("6 * 7") { |r| got << r; nil }
+  pump(bw, "the page to answer") { got.size > 0 }
+  expect(bw.pages.sleep_soon(u) { |_s| nil } && u.probing, "the page was not asked again")
+  pump(bw, "the check to end") { !u.probing && u.ask_timer < 0 }
+  settle(bw, 500)
+  expect(!u.page.nil? && !u.asleep && u.dialogs.empty? && !u.attention && bw.dialog_card.nil?, "a page that objected twice was slept or showed something")
+  puts "objection: a page with a beforeunload handler stays awake and nothing is shown"
+  bw.close_tab(u.id, ask: false)
+
+  # A typed address that stood goes back to the committed one when the tab sleeps; Reload
+  # on a sleeping tab wakes it.
+  v = bw.new_tab(HOST + "p4.html", active: false)
+  bw.pages.ensure(v)
+  loaded(bw, v, "page 4")
+  want = v.committed
+  v.typed_url = HOST + "p3.html"
+  v.url = HOST + "p3.html"
+  v.draft = "kept draft"
+  expect(bw.pages.put_to_sleep(v), "the tab with a typed address did not sleep")
+  expect(v.url == want && v.typed_url.nil? && v.draft == "kept draft", "asleep: url #{v.url}, typed #{v.typed_url.inspect}, draft #{v.draft.inspect}")
+  bw.reload_tab(v)
+  pump(bw, "Reload to wake the tab") { !v.page.nil? && !v.asleep && !v.loading && v.last_nav_ok == true }
+  expect(v.committed == want && v.hidden_at == clock[0], "woken by Reload at #{v.committed}, hidden at #{v.hidden_at.inspect}")
+  bw.close_tab(v.id)
+  puts "reload: a sleeping tab wakes at its committed address; a typed address goes back to it when the tab sleeps"
+
+  z = bw.new_tab(HOST + "zoom.html")
+  loaded(bw, z, "the zoom page")
+  base = number(bw, z, "devicePixelRatio")
+  bw.zoom_in
+  bw.zoom_in
+  bw.zoom_in
+  pump(bw, "the zoom") { z.zoom_percent == 150 && near?(number(bw, z, "devicePixelRatio"), base * 1.5) }
+  bw.activate(t0.id)
+  settle(bw, 300)
+  expect(bw.pages.put_to_sleep(z), "the zoomed tab did not sleep")
+  expect(z.zoom_percent == 150, "the sleeping tab is at #{z.zoom_percent} %")
+  bw.activate(z.id)
+  loaded(bw, z, "the zoom page after its sleep")
+  settle(bw, 500)
+  atfirst = number(bw, z, "window.atFirst")
+  expect(near?(atfirst, base * 1.5), "the woken page began at #{atfirst} pixels a unit, want #{base * 1.5}")
+  expect(near?(number(bw, z, "devicePixelRatio"), base * 1.5) && z.zoom_percent == 150 && bw.zoom_percent == 150, "the woken tab is at #{z.zoom_percent} %, its page at #{number(bw, z, "devicePixelRatio")}")
+  bw.submit(HOST + "p2.html")
+  pump(bw, "the next page") { z.committed == HOST + "p2.html" && !z.loading }
+  settle(bw, 300)
+  expect(near?(number(bw, z, "devicePixelRatio"), base * 1.5) && z.zoom_percent == 150, "the next page is at #{z.zoom_percent} %")
+  other = bw.new_tab(HOST + "zoom.html")
+  loaded(bw, other, "another tab of the site")
+  settle(bw, 300)
+  expect(near?(number(bw, other, "devicePixelRatio"), base) && other.zoom_percent == 100, "another tab of the site is at #{other.zoom_percent} %")
+  bw.close_tab(other.id)
+  puts "zoom: a tab at 150 % sleeps and wakes at 150 %, its page from the start"
+
+  bw.window.after(10000) { fail("the window did not close"); nil }
+  bw.tabs.tabs.dup.each { |t| bw.close_tab(t.id) }
+  app.run
+
+  tries = 0
+  while Dir.exists?(dir) && tries < 40
+    Process.run("cmd.exe", ["/c", "rd", "/s", "/q", dir])
+    sleep(250) if Dir.exists?(dir)
+    tries += 1
+  end
+  puts "temp folder left behind: #{dir}" if Dir.exists?(dir)
+  puts "sleep ok"
+  0
+end
+
+exit main

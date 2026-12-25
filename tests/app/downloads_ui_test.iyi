@@ -1,0 +1,259 @@
+# The downloads button and popup with the real engine and a local http server (127.0.0.1;
+# files go to a temporary folder, the opening of a file and of folders is only recorded, never
+# done): a download that starts in the tab being looked at opens the popup by itself and the focus
+# stays where it was; one that starts in a tab not looked at puts a dot on the button and opens
+# nothing, and so does one in a window that is not the active one; Ctrl+J and the app menu open the list; Open on a plain file calls the opener once, on
+# a risky type (.js) shows the risky line first and Run anyway calls the opener once with that
+# said, and Run anyway on a file with no mark or one that is gone is refused; Show in folder and Open Downloads folder call their own seams with the path; a private
+# window's popup lists the private rows and a normal window's does not, and after the last
+# private window closes they are gone. Prints `downloads ui ok` and exits 0, or the reason and 1.
+
+module tests/app/downloads_ui_test
+
+import std/json::{Any}
+import std/dir::{Dir}
+import std/file::{File}
+import github.com/tuntii/kilim/kilim/popup::{Popup}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/app/native::{tick_ms}
+import src/app/shortcuts::{Command}
+import src/downloads/download_list::{Download, DlState, ShimRow}
+import src/frame/app_menu::{AppMenu}
+import src/frame/download_popup::{DownloadPopup, DownloadView, DownloadRow}
+import src/tabs/tab::{Tab}
+import tests/support/download_rig::{click_row, click_button}
+import tests/support/download_server::{DownloadServer, pct}
+import tests/support/private_rig::{Rig}
+import tests/support/record_rig::{HOST, Folders, make_app}
+
+def expect(ok : Bool, what : String) : Nil
+  Rig.expect(ok, what)
+end
+
+START = tick_ms
+
+def lap : String
+  "[#{(tick_ms - START) // 1000} s]"
+end
+
+def attachment(name : String, size : Int32 = 3000) : String
+  "/size/#{size}?h=" + pct("attachment; filename=\"#{name}\"")
+end
+
+def view_of : DownloadView
+  v = DownloadPopup.shown
+  Rig.fail("no popup is up") if v.nil?
+  v.as(DownloadView)
+end
+
+def row_named(v : DownloadView, name : String) : DownloadRow
+  v.rows.each { |r| return r if r.download.filename == name }
+  Rig.fail("no row named #{name}: #{v.rows.map { |r| r.download.filename }}")
+end
+
+def finished(bw : BrowserWindow, app : GoodnetApp, count : Int32, what : String) : Download
+  Rig.pump(bw, what, 30000) { app.downloads.rows.size >= count && !app.downloads.rows[count - 1].running? }
+  app.downloads.rows[count - 1]
+end
+
+def run(app : GoodnetApp, bw : BrowserWindow, t : Tab, srv : DownloadServer, dl : String, f : Folders) : Nil
+  opened = [] of Tuple(String, Bool)
+  shown = [] of String
+  folders = [] of String
+  app.file_opener = ->(path : String, anyway : Bool) { opened << {path, anyway}; true }
+  app.folder_shower = ->(path : String) { shown << path; true }
+  app.folder_opener = ->(path : String) { folders << path; nil }
+  DownloadPopup.auto_close_ms = 400
+  btn = bw.toolbar.downloads
+  # Off in the settings: the button shows only for a download.
+  expect(app.choose_setting("toolbar.downloads", Any.new(false)), "the downloads button was not turned off")
+  # The test window is off the screen and never the active one: it says when it is.
+  active = [true]
+  bw.window_active = -> { active[0] }
+
+  # A start in the tab being looked at opens the popup by itself; the focus stays.
+  expect(!btn.shown?, "the button shows with no download")
+  focus = bw.window.ui.focused
+  address = bw.address_box.focused
+  bw.submit(srv.url(attachment("a.txt")))
+  Rig.pump(bw, "the popup to open by itself", 30000) { !DownloadPopup.shown.nil? }
+  v = view_of
+  expect(v.auto && v.window == bw && btn.shown? && !btn.dot, "the popup is auto #{v.auto}, button #{btn.shown?}, dot #{btn.dot}")
+  expect(bw.window.ui.focused == focus && bw.address_box.focused == address && v.popup.as(Popup).window.ui.focused.nil?, "the popup took the focus")
+  expect(!DownloadPopup.shown.nil? && Popup.current(bw.window) == v.popup, "the window's popup is not the downloads popup")
+  a = finished(bw, app, 1, "the first download")
+  expect(a.state == DlState::Complete && a.filename == "a.txt", "the first download is #{a.filename} #{a.state}")
+  Rig.pump(bw, "the popup to close by itself", 15000) { DownloadPopup.shown.nil? }
+  puts "#{lap} " + "a start in the active tab opens the popup by itself, the focus stays, and it closes by itself"
+
+  # The button opens it for good; a click on a plain file's row calls the opener once.
+  bw.toggle_downloads
+  Rig.pump(bw, "the popup", 5000) { !DownloadPopup.shown.nil? }
+  v = view_of
+  expect(!v.auto, "a popup opened by the button closes by itself")
+  Rig.settle(bw, 700)
+  expect(!DownloadPopup.shown.nil?, "a popup the user opened closed by itself")
+  row = row_named(v, "a.txt")
+  expect(row.buttons.map { |b| b.name } == ["Show in folder"], "the row has #{row.buttons.map { |b| b.name }}")
+  click_button(v, row, "Show in folder")
+  expect(shown == [a.path], "Show in folder gave #{shown}")
+  click_row(v, row)
+  expect(opened == [{a.path, false}] && DownloadPopup.shown.nil?, "Open gave #{opened}")
+  puts "#{lap} " + "Show in folder calls its seam with the path; Open on a plain file calls the opener once"
+
+  # Open Downloads folder.
+  bw.toggle_downloads
+  Rig.pump(bw, "the popup", 5000) { !DownloadPopup.shown.nil? }
+  v = view_of
+  v.open_folder.choose
+  expect(folders == [dl], "Open Downloads folder gave #{folders}")
+  bw.toggle_downloads
+  expect(DownloadPopup.shown.nil?, "Ctrl+J did not close the popup")
+  puts "#{lap} " + "Open Downloads folder opens the folder the files go to"
+
+  # A start in a tab not looked at puts a dot and opens nothing.
+  count = app.downloads.size
+  other = bw.new_tab(HOST + "start.html", true)
+  Rig.loaded(bw, other, "start")
+  bw.activate(t.id)
+  Rig.pump(bw, "the first tab to show", 15000) { bw.active_tab == t }
+  Rig.ask(bw, other, "location.href = " + srv.url(attachment("bg.txt")).inspect + "; 1", "the background tab's download")
+  Rig.pump(bw, "the background download", 30000) { app.downloads.size > count }
+  finished(bw, app, count + 1, "the background download to end")
+  expect(DownloadPopup.shown.nil? && btn.dot, "a start out of view: popup #{!DownloadPopup.shown.nil?}, dot #{btn.dot}")
+  bw.page_command(Command::Downloads.value)
+  Rig.pump(bw, "Ctrl+J", 5000) { !DownloadPopup.shown.nil? }
+  expect(!btn.dot, "opening the popup left the dot")
+  bw.page_command(Command::Downloads.value)
+  expect(DownloadPopup.shown.nil?, "Ctrl+J did not close it")
+  puts "#{lap} " + "a start out of view only puts the dot; Ctrl+J opens the list, clears the dot and closes it"
+
+  # A start in the tab being looked at does not replace an open card: the card stays up and the
+  # dot shows instead; Escape closes the card.
+  bw.open_clear_card
+  Rig.pump(bw, "the clear card", 5000) { !Popup.current(bw.window).nil? }
+  card = Popup.current(bw.window)
+  count = app.downloads.size
+  bw.submit(srv.url(attachment("under-card.txt")))
+  Rig.pump(bw, "the download under the card", 30000) { app.downloads.size > count }
+  finished(bw, app, count + 1, "the download under the card to end")
+  expect(DownloadPopup.shown.nil? && btn.dot && Popup.current(bw.window) == card, "a download replaced the card: popup #{!DownloadPopup.shown.nil?}, dot #{btn.dot}")
+  bw.page_command(Command::ClosePopup.value)
+  Rig.pump(bw, "the card to close", 3000) { Popup.current(bw.window).nil? }
+  bw.page_command(Command::Downloads.value)
+  Rig.pump(bw, "Ctrl+J after the card", 5000) { !DownloadPopup.shown.nil? }
+  bw.page_command(Command::Downloads.value)
+  expect(DownloadPopup.shown.nil?, "Ctrl+J did not close the popup after the card")
+  puts "#{lap} " + "a start in the tab being looked at does not replace an open card: the dot shows, and Escape closes the card"
+
+  # A window that is not the active one only gets the dot, even for the tab being looked at.
+  active[0] = false
+  count = app.downloads.size
+  bw.submit(srv.url(attachment("inactive.txt")))
+  Rig.pump(bw, "the download of an inactive window", 30000) { app.downloads.size > count }
+  finished(bw, app, count + 1, "the download of an inactive window to end")
+  expect(DownloadPopup.shown.nil? && btn.dot, "an inactive window: popup #{!DownloadPopup.shown.nil?}, dot #{btn.dot}")
+  active[0] = true
+  bw.toggle_downloads
+  Rig.pump(bw, "the list", 5000) { !DownloadPopup.shown.nil? }
+  expect(!btn.dot, "opening the list left the dot")
+  view_of.close
+  puts "#{lap} " + "a start in a window that is not the active one only puts the dot"
+
+  # The app menu reaches the list.
+  AppMenu.open(bw)
+  m = AppMenu.shown
+  Rig.fail("no app menu") if m.nil?
+  r = m.row("Downloads")
+  Rig.fail("the app menu has no Downloads row") if r.nil?
+  r.choose
+  Rig.pump(bw, "the list from the app menu", 5000) { !DownloadPopup.shown.nil? }
+  view_of.close
+  puts "#{lap} " + "the app menu's Downloads row opens the list"
+
+  # A risky type: Open shows the line, Run anyway calls the opener once.
+  count = app.downloads.size
+  bw.submit(srv.url(attachment("run.js", 50)))
+  js = finished(bw, app, count + 1, "the .js download")
+  # The popup its start opened closes by itself; a toggle while it is up would only shut it.
+  Rig.pump(bw, "the .js download's popup to close by itself", 15000) { !bw.downloads_open? }
+  bw.toggle_downloads
+  Rig.pump(bw, "the popup", 5000) { !DownloadPopup.shown.nil? }
+  v = view_of
+  jrow = row_named(v, "run.js")
+  opened.clear
+  click_row(v, jrow)
+  expect(jrow.warning && opened.empty?, "Open on run.js: warning #{jrow.warning}, opened #{opened}")
+  expect(jrow.buttons.map { |b| b.name } == ["Show in folder", "Run anyway"], "the buttons are #{jrow.buttons.map { |b| b.name }}")
+  click_button(v, jrow, "Run anyway")
+  expect(opened.empty? && !DownloadPopup.shown.nil?, "Run anyway ran at once: #{opened}")
+  Rig.settle(bw, 450)
+  click_button(v, jrow, "Run anyway")
+  expect(opened == [{js.path, true}] && DownloadPopup.shown.nil?, "Run anyway gave #{opened}")
+  puts "#{lap} " + "Open on run.js shows the risky line first; Run anyway calls the opener once with that said"
+
+  # A private window lists its own rows, and a normal window does not.
+  priv = app.open_private(HOST + "start.html")
+  expect(!priv.nil?, "no private window")
+  pw = priv.as(BrowserWindow)
+  Rig.pump(pw, "the private window", 30000) { pw.active_tab.title == "start" && !pw.active_tab.loading && pw.window.visible? }
+  count = app.downloads.size
+  pw.submit(srv.url(attachment("priv-list.bin", 2000)))
+  Rig.pump(pw, "the private download", 30000) { app.downloads.size > count && !app.downloads.rows.last.running? }
+  pw.toggle_downloads
+  Rig.pump(pw, "the private popup", 5000) { !DownloadPopup.shown.nil? }
+  pv = view_of
+  expect(pv.window == pw && pv.rows.size == 1 && pv.rows[0].download.filename == "priv-list.bin", "the private popup lists #{pv.rows.map { |r| r.download.filename }}")
+  pv.close
+  bw.toggle_downloads
+  Rig.pump(bw, "the normal popup", 5000) { !DownloadPopup.shown.nil? }
+  nv = view_of
+  expect(nv.window == bw && nv.rows.none? { |r| r.download.private? } && nv.rows.size == 5, "the normal popup lists #{nv.rows.map { |r| r.download.filename }}")
+  nv.close
+  pw.close_window
+  Rig.pump(bw, "the private row to go", 30000) { app.downloads.rows.none? { |x| x.private? } }
+  puts "#{lap} " + "a private window's popup lists only its own rows, and they are gone with the window"
+
+  # Run anyway is refused for a file with no mark and for one that is gone, and allowed for the rest.
+  opened.clear
+  unmarked = File.join(dl, "unmarked.js")
+  File.write(unmarked, "x")
+  plain = File.join(dl, "plain.js")
+  File.write(plain, "x")
+  ended = ->(path : String, flags : Int32) { ShimRow.new(1000_i64, 2000_i64, 1_i64, 1_i64, DlState::Complete, flags, "https://gn.test/" + File.basename(path), "", path, "text/javascript") }
+  app.downloads.apply(9001, ended.call(unmarked, 4))
+  app.downloads.apply(9002, ended.call(File.join(dl, "gone.js"), 0))
+  app.downloads.apply(9003, ended.call(plain, 0))
+  id_of = ->(name : String) { app.downloads.rows.find { |x| x.filename == name }.as(Download).id }
+  expect(!app.run_download_anyway(id_of.call("unmarked.js"), -1_i64) && !app.run_download_anyway(id_of.call("gone.js"), -1_i64) && opened.empty?, "Run anyway on an unmarked or a missing file opened #{opened}")
+  expect(!app.open_download(id_of.call("unmarked.js")) && opened.empty?, "Open on an unmarked file opened #{opened}")
+  expect(app.run_download_anyway(id_of.call("plain.js"), -1_i64) && opened == [{plain, true}], "Run anyway on a marked file gave #{opened}")
+  puts "#{lap} " + "Run anyway is refused for a file with no mark and for one that is gone"
+end
+
+def main : Int32
+  Rig.name = "downloads_ui"
+  f = Folders.new("dlui")
+  dl = File.join(f.root, "downloads")
+  Dir.mkdir_p(dl)
+  f.page("start.html", "<!doctype html><title>start</title>")
+  app = make_app(f, "", dl)
+  bw = app.open(HOST + "start.html")
+  t = bw.active_tab
+  Rig.pump(bw, "the first page", 60000) { !t.page.nil? && !t.loading && t.last_nav_ok == true && app.store.open? && app.downloads.size == 0 }
+  srv = DownloadServer.new
+  group do |g|
+    srv.start(g)
+    run(app, bw, t, srv, dl, f)
+    srv.stop
+  end
+  DownloadPopup.auto_close_ms = 5000
+  app.quit
+  Rig.pump(bw, "the window to close", 30000) { bw.window.closed? }
+  Rig.remove(f.root)
+  puts "downloads ui ok"
+  0
+end
+
+exit main

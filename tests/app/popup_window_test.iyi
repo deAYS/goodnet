@@ -1,0 +1,725 @@
+# Sign-in popups. The bar's address parts: the
+# host in lower case and ASCII without credentials, the rest, and https; blob: and
+# filesystem: show the inner URL's host, never as https; a label too long for Punycode
+# shows the host as it came, as not secure; a long look-alike host is cut at its start
+# so its end shows; the bar draws the lock or "Not secure", "Not secure" alone for a page
+# without an address, and nothing before there is a page. A popup's page area is the
+# size asked for, kept between the minimum and its monitor, and the window goes where
+# asked, or centred on the opener, inside the opener monitor's work area. Pages are
+# served from a temporary folder as https://gn.test/ and http://gn.test/ (no network);
+# clicks are DevTools mouse events at (10, 10) on a button covering the page. A click on
+# window.open(B, '', 'width=500,height=600') opens a popup window, not a tab, asking for
+# the activation (quiet mode keeps it inactive), with a page area of 500 x 600 units,
+# "Loading" in its title row and an empty bar until B commits (also after the request is
+# answered, whatever title the first empty document gets), "about:blank" as not secure
+# once a navigation ended with nothing committed, then B's host with the lock (or "Not
+# secure" for http), and window.opener set. A request without a click does not ask for
+# the activation. After a certificate error the lock is gone until a page of another
+# origin commits, and never comes back for that origin. It cannot be maximized or made
+# smaller than its minimum. Its page's window.close() closes it and leaves the opener as
+# it was; its page's unsized window.open opens a tab right of the opener tab; Ctrl+W
+# (from the frame or the page) closes it and F5 reloads it; 50 x 50 asks for less than
+# the minimum and gets 240 x 180; closing the opener's window closes it. A popup whose
+# view is still being made closes, its request blocked, when its opener's page
+# navigates, its tab closes or its window closes; the browser goes on answering. A
+# permission its page asks for shows the card in the popup: Escape in the page refuses it
+# and keeps nothing, Block is kept for the site. A popup whose page asks before it is left
+# navigates once its visitor says Leave. (Its dialogs: popup_dialogs_test.)
+# Prints `popup_window ok` and exits 0, or the reason and 1.
+
+@[Unsafe("sends window messages to the test's own windows through the Win32 API")]
+module tests/app/popup_window_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/process::{Process}
+import std/random::{Random}
+import github.com/tuntii/kilim/kilim/geom::{Rect}
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import github.com/tuntii/kilim/kilim/testing::{RecordCanvas}
+import github.com/tuntii/kilim/kilim/win32::*
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/app/native::{tick_ms, active?}
+import src/app/popup_window::{PopupWindow, popup_page_size, popup_origin, POPUP_LOADING, POPUP_BLANK}
+import src/app/shortcuts::{Command, VK_F6}
+import src/frame/palette::{ThemeChoice}
+import src/frame/site_permission_card::{SitePermissionCard, CLICK_MS}
+import src/frame/themes::{ThemeFamily, AccentChoice, palette_for}
+import src/frame/blocked_mark::{BlockedPanel}
+import src/frame/popup_bar::{PopupBar, address_parts, readable_rest, NOT_SECURE, POPUP_MIN_W, POPUP_MIN_H}
+import src/frame/text_fit::{fit_host}
+import src/nav/url_parts::{origin_of}
+import src/tabs/new_window_router::{PopupPermissions}
+import src/tabs/tab::{Tab}
+import src/web/shim::{WV_EVENT_TITLE, WV_EVENT_NAV_START, WV_EVENT_COMMIT, WV_EVENT_NAV_DONE, WV_EVENT_CERT_ERROR, WV_EVENT_ACCELERATOR}
+import src/web/web_view::{NewWindowRequest, WebView}
+import tests/support/page_click::{PageClick}
+import tests/support/view_seams::{test_accelerator}
+
+HOST = "https://gn.test/"
+OPENER = HOST + "opener.html"
+SMALL = HOST + "small.html"
+PLAIN = HOST + "plain.html"
+POPUP = HOST + "popup.html"
+PLAIN_POPUP = "http://gn.test/popup.html?plain"
+CHILD = HOST + "child.html"
+
+# A button over the whole page.
+COVER = "<style>html,body{margin:0;height:100%}button{position:fixed;left:0;top:0;width:100%;height:100%;display:block}</style>"
+
+PAGES = [
+  {"opener.html", "<!doctype html><title>opener</title>" + COVER + "<button onclick=\"window.open('popup.html', '', 'width=500,height=600')\">open</button>"},
+  {"small.html", "<!doctype html><title>small</title>" + COVER + "<button onclick=\"window.open('popup.html?small', '', 'width=50,height=50')\">open</button>"},
+  {"plain.html", "<!doctype html><title>plain</title>" + COVER + "<button onclick=\"window.open('http://gn.test/popup.html?plain', '', 'width=500,height=600')\">open</button>"},
+  {"popup.html", "<!doctype html>" + COVER + "<script>document.title = String(window.opener != null)</script><button onclick=\"window.open('child.html')\">tab</button>"},
+  {"child.html", "<!doctype html><title>child</title>"},
+]
+
+VK_CONTROL_T = 0x11
+VK_W_T = 0x57
+VK_F5_T = 0x74
+VK_RETURN_T = 0x0D
+
+def fail(why : String) : NoReturn
+  puts "popup_window FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def pump(bw : BrowserWindow, what : String, &cond : -> Bool) : Nil
+  start = tick_ms
+  until cond.call
+    fail("still waiting for #{what} after 30 s") if tick_ms - start > 30000
+    bw.window.step
+    sleep(10)
+  end
+end
+
+def settle(bw : BrowserWindow, ms : Int32) : Nil
+  start = tick_ms
+  while tick_ms - start < ms
+    bw.window.step
+    sleep(10)
+  end
+end
+
+def page_of(t : Tab) : WebView
+  p = t.page
+  fail("tab #{t.id} has no page") unless p
+  p
+end
+
+# Clicks the tab's page until the page saw the click, then waits for what it leads to.
+def click_until(bw : BrowserWindow, t : Tab, what : String, &done : -> Bool) : Nil
+  PageClick.click_until(bw, t, "left", what) { done.call }
+  pump(bw, what) { done.call }
+end
+
+def run_script(t : Tab, js : String) : Nil
+  page_of(t).devtools("Runtime.evaluate", "{\"expression\":\"#{js}\"}")
+end
+
+# The page answers a script within 5 s.
+def answers(bw : BrowserWindow, t : Tab, what : String) : Nil
+  got = [] of String
+  page_of(t).run_script("6 * 7") { |r| got << r; nil }
+  start = tick_ms
+  until got.size > 0
+    fail("#{what}: the page did not answer a script in 5 s") if tick_ms - start > 5000
+    bw.window.step
+    sleep(10)
+  end
+  expect(got[0] == "42", "#{what}: the script gave #{got[0].inspect}")
+end
+
+def loaded(bw : BrowserWindow, t : Tab, title : String) : Nil
+  pump(bw, "tab #{t.id} titled #{title}") { t.title == title && !t.loading && t.last_nav_ok == true }
+end
+
+def fresh(bw : BrowserWindow, t : Tab) : Nil
+  t.opened_at.clear
+  bw.router.opened_at.clear
+end
+
+# A click on the opener's page opens one popup window, returned with its view made; the
+# opener's strip gains no tab.
+def click_opens_popup(bw : BrowserWindow, opener : Tab) : PopupWindow
+  bw.activate(opener.id)
+  fresh(bw, opener)
+  settle(bw, 100)
+  tabs = bw.tabs.size
+  before = bw.popups.size
+  WebView.hold_creation
+  click_until(bw, opener, "a popup window") { bw.popups.size == before + 1 }
+  pw = bw.popups[bw.popups.size - 1].as(PopupWindow)
+  expect(bw.tabs.size == tabs, "the popup opened #{bw.tabs.size - tabs} tabs in the opener's strip")
+  expect(pw.tab.page.nil? && !pw.tab.nav_committed, "the popup's view was made before the click was checked: the test is too late")
+  expect(pw.bar.url == "" && !pw.bar.page, "the bar shows #{pw.bar.url.inspect} before the page committed")
+  expect(pw.title_row.title == POPUP_LOADING, "the title row shows #{pw.title_row.title.inspect} before the page committed")
+  WebView.release_creation
+  pump(bw, "the popup's page") { !pw.tab.page.nil? }
+  pump(bw, "the popup's commit") { pw.tab.nav_committed }
+  pw
+end
+
+# A click on the tab's page asks for a window; the request is held by the test, and
+# the page's later requests go to the window again.
+def held_request(bw : BrowserWindow, t : Tab) : NewWindowRequest
+  got = [] of NewWindowRequest
+  p = page_of(t)
+  p.on_new_window { |r| got << r; nil }
+  bw.activate(t.id)
+  fresh(bw, t)
+  settle(bw, 100)
+  click_until(bw, t, "the held request") { got.size > 0 }
+  p.on_new_window { |r| bw.new_window(t, r); nil }
+  fresh(bw, t)
+  got[0]
+end
+
+# The held request routed: a popup window whose view is being made.
+def popup_for(bw : BrowserWindow, t : Tab, req : NewWindowRequest) : PopupWindow
+  before = bw.popups.size
+  bw.new_window(t, req)
+  expect(bw.popups.size == before + 1, "#{bw.popups.size - before} popups for the held request")
+  pw = bw.popups[bw.popups.size - 1].as(PopupWindow)
+  expect(pw.tab.page.nil? && !pw.tab.creating.nil?, "the popup's view is not being made")
+  pw
+end
+
+# A navigation of the tab's page, as its events would report it: started, committed at
+# url and ended.
+def navigated(p : WebView, url : String) : Nil
+  id = p.started + 1
+  p.event(WV_EVENT_NAV_START, id, "")
+  p.event(WV_EVENT_COMMIT, id, url)
+  p.event(WV_EVENT_NAV_DONE, 1 | (id << 1), url)
+end
+
+def area_size(pw : PopupWindow) : Tuple(Float32, Float32)
+  b = pw.host.bounds
+  {b.w, b.h}
+end
+
+def draw_texts(bar : PopupBar, width : Float32 = 400_f32) : Array(String)
+  c = RecordCanvas.new
+  bar.bounds = Rect.new(0_f32, 0_f32, width, 30_f32)
+  bar.draw(c)
+  c.calls
+end
+
+def pure_checks : Nil
+  expect(address_parts("https://accounts.google.com/signin?x=1") == {"accounts.google.com", "/signin?x=1", true}, "https parts: #{address_parts("https://accounts.google.com/signin?x=1")}")
+  expect(address_parts("http://a.example/") == {"a.example", "/", false}, "http parts: #{address_parts("http://a.example/")}")
+  # The rest shows escaped letters as letters, and keeps ASCII escapes and anything that could hide text escaped.
+  [{"/?q=%C5%9Fehir+%C4%9F%C3%BC", "/?q=şehir+ğü"}, {"/a%20b%2Fc", "/a%20b%2Fc"}, {"/%E2%80%AEevil", "/%E2%80%AEevil"},
+   {"/%E2%80%8Bx", "/%E2%80%8Bx"}, {"/%D7%90", "/%D7%90"}, {"/%C5", "/%C5"}, {"/%C5%41", "/%C5%41"}, {"/%ED%A0%80", "/%ED%A0%80"},
+   {"/%F0%9F%98%80", "/😀"}, {"/%c5%9f", "/ş"}, {"/%C2%A0", "/%C2%A0"}, {"/ş%C5%9F%", "/şş%"}].each do |pair|
+    got = readable_rest(pair[0])
+    expect(got == pair[1], "readable_rest(#{pair[0]}) is #{got}, want #{pair[1]}")
+  end
+  expect(address_parts("data:text/html,x")[0] == "data:", "data: host: #{address_parts("data:text/html,x")[0]}")
+  expect(address_parts("about:blank")[0] == "about:", "about: host: #{address_parts("about:blank")[0]}")
+  expect(address_parts("file:///C:/x.html") == {"file:", "/C:/x.html", false}, "file: parts: #{address_parts("file:///C:/x.html")}")
+  expect(address_parts("https://accounts.google.com@evil.example/x") == {"https://accounts.google.com@evil.example/x", "", false}, "credentials: #{address_parts("https://accounts.google.com@evil.example/x")}")
+  expect(address_parts("https://A.Example:8443/p") == {"a.example:8443", "/p", true}, "port and case: #{address_parts("https://A.Example:8443/p")}")
+  expect(address_parts("https://bücher.example/")[0] == "xn--bcher-kva.example", "IDN: #{address_parts("https://bücher.example/")[0]}")
+  expect(address_parts("https://münchen.example/")[0] == "xn--mnchen-3ya.example", "IDN: #{address_parts("https://münchen.example/")[0]}")
+  # Cyrillic а (U+0430) in place of the Latin a.
+  expect(address_parts("https://\u{430}pple.com/")[0] == "xn--pple-43d.com", "mixed script: #{address_parts("https://\u{430}pple.com/")[0]}")
+
+  cut = fit_host("accounts.google.com.evil.example", 120_f32) { |s| s.size * 7_f32 }
+  expect(cut.starts_with?("…") && cut.ends_with?("evil.example"), "the cut host is #{cut.inspect}")
+  expect(cut.size * 7 <= 120, "the cut host #{cut.inspect} is wider than the room")
+  whole = fit_host("accounts.google.com", 200_f32) { |s| s.size * 7_f32 }
+  expect(whole == "accounts.google.com", "a host that fits is #{whole.inspect}")
+  tiny = fit_host("a-very-long-registrable-name.example", 70_f32) { |s| s.size * 7_f32 }
+  expect(tiny.starts_with?("…") && tiny.ends_with?("example") && tiny.size * 7 <= 70, "a host in little room is #{tiny.inspect}")
+
+  # The end of a name that says nothing by itself is not all that is left where more fits.
+  expect(fit_host("www.youtube.com", 70_f32) { |s| s.size * 7_f32 } == "…utube.com", "youtube in little room is #{fit_host("www.youtube.com", 70_f32) { |s| s.size * 7_f32 }}")
+  expect(fit_host("www.thistles.com.au", 98_f32) { |s| s.size * 7_f32 } == "…istles.com.au", "thistles in little room is #{fit_host("www.thistles.com.au", 98_f32) { |s| s.size * 7_f32 }}")
+
+  bar = PopupBar.new(palette_for(ThemeFamily::Graphite, true, AccentChoice::Goodnet))
+  expect(!draw_texts(bar).any? { |c| c.starts_with?("text") }, "an empty bar draws text")
+  bar.url = "https://accounts.google.com/signin"
+  calls = draw_texts(bar)
+  expect(bar.lock? && !bar.warning?, "https: lock #{bar.lock?}, warning #{bar.warning?}")
+  expect(calls.any? { |c| c.ends_with?(",accounts.google.com") } && calls.any? { |c| c.ends_with?(",/signin") }, "https draws #{calls}")
+  expect(!calls.any? { |c| c.ends_with?(NOT_SECURE) } && calls.count { |c| c.starts_with?("stroke_shape") } == 2, "https draws #{calls}")
+  bar.url = "http://a.example/"
+  calls = draw_texts(bar)
+  expect(!bar.lock? && bar.warning?, "http: lock #{bar.lock?}, warning #{bar.warning?}")
+  expect(calls.any? { |c| c.ends_with?(NOT_SECURE) } && !calls.any? { |c| c.starts_with?("stroke_shape") }, "http draws #{calls}")
+  # RecordCanvas measures 8 per character: 400 - 24 - 21 leaves 355 for the host.
+  bar.url = "https://accounts.google.com." + "x" * 40 + ".evil.example/signin"
+  calls = draw_texts(bar)
+  expect(bar.shown_host.starts_with?("…") && bar.shown_host.ends_with?("evil.example"), "the long host is drawn as #{bar.shown_host.inspect}")
+  expect(!calls.any? { |c| c.ends_with?("/signin") }, "the rest is drawn after a cut host: #{calls}")
+  bar.url = "https://" + "accounts.google.com-" * 20 + "@evil.example/signin"
+  calls = draw_texts(bar)
+  expect(bar.host == "evil.example" && bar.rest == "/signin" && calls.any? { |c| c.ends_with?(",evil.example") }, "a user name is drawn: #{bar.host.inspect}, #{calls}")
+  puts "the bar shows the host in ASCII, cut at its start, with the lock or Not secure"
+
+  # blob: and filesystem: name the inner URL's host, never with the lock.
+  blob = "blob:https://accounts.google.com.evil.example/uuid"
+  expect(address_parts(blob) == {"accounts.google.com.evil.example", "/uuid", false}, "blob: parts: #{address_parts(blob)}")
+  expect(address_parts("filesystem:https://a.example/temporary/x") == {"a.example", "/temporary/x", false}, "filesystem: parts: #{address_parts("filesystem:https://a.example/temporary/x")}")
+  expect(address_parts("blob:https://accounts.google.com@evil.example/x") == {"blob:https://accounts.google.com@evil.example/x", "", false}, "blob: credentials: #{address_parts("blob:https://accounts.google.com@evil.example/x")}")
+  expect(address_parts("blob:null/uuid")[0] == "blob:", "an opaque blob: host: #{address_parts("blob:null/uuid")[0]}")
+  # 240 - 24 - 88 leaves 128: "…evil.example" (104) fits, "…com.evil.example" (136) does not.
+  bar.url = blob
+  calls = draw_texts(bar, 240_f32)
+  expect(bar.shown_host.starts_with?("…") && bar.shown_host.ends_with?("evil.example"), "the narrow blob: host is drawn as #{bar.shown_host.inspect}")
+  expect(!bar.lock? && bar.warning? && calls.any? { |c| c.ends_with?(NOT_SECURE) }, "blob: draws #{calls}")
+  puts "blob: and filesystem: show their inner host, cut at its start, as not secure"
+
+  # Punycode takes labels of up to 63 characters; a longer one is shown as it came.
+  long = "ü" * 64
+  expect(address_parts("https://#{long}.example/") == {"#{long}.example", "/", false}, "a 64-character label: #{address_parts("https://#{long}.example/")}")
+  wide = "\u{10FFFF}" * 63
+  parts = address_parts("https://#{wide}.example/")
+  expect(parts[0].starts_with?("xn--") && parts[0].ends_with?(".example") && parts[2], "a 63-character label: #{parts}")
+  mixed = "a\u{10FFFF}" * 31 + "\u{80}"
+  expect(address_parts("https://#{mixed}/")[0].starts_with?("xn--"), "a mixed 63-character label: #{address_parts("https://#{mixed}/")[0]}")
+  puts "Punycode stops at 63 characters a label and never overflows"
+
+  # A page without an address, about:blank, and a certificate error.
+  bar.unnamed
+  calls = draw_texts(bar)
+  expect(bar.page && !bar.lock? && bar.warning? && bar.host.empty?, "an unnamed page: lock #{bar.lock?}, warning #{bar.warning?}, host #{bar.host.inspect}")
+  expect(calls.count { |c| c.starts_with?("text") } == 1 && calls.any? { |c| c.ends_with?(NOT_SECURE) }, "an unnamed page draws #{calls}")
+  bar.url = POPUP_BLANK
+  calls = draw_texts(bar)
+  expect(bar.warning? && calls.any? { |c| c.ends_with?(",about:") } && calls.any? { |c| c.ends_with?(",blank") }, "about:blank draws #{calls}")
+  bar.url = "https://accounts.google.com/signin"
+  bar.trusted = false
+  calls = draw_texts(bar)
+  expect(!bar.lock? && bar.warning? && calls.any? { |c| c.ends_with?(NOT_SECURE) } && !calls.any? { |c| c.starts_with?("stroke_shape") }, "a distrusted https page draws #{calls}")
+  bar.trusted = true
+  bar.url = ""
+  expect(!bar.page && !bar.warning? && !draw_texts(bar).any? { |c| c.starts_with?("text") }, "no page draws text")
+  puts "the bar shows Not secure alone without an address, about:blank, and no lock after a certificate error"
+
+  expect(popup_page_size(false, 0, 0, 1000, 1000) == {500, 600}, "no size: #{popup_page_size(false, 0, 0, 1000, 1000)}")
+  expect(popup_page_size(true, 3000, 3000, 1800, 900) == {1800, 900}, "too big: #{popup_page_size(true, 3000, 3000, 1800, 900)}")
+  expect(popup_page_size(true, 50, 50, 1800, 900) == {POPUP_MIN_W, POPUP_MIN_H}, "too small: #{popup_page_size(true, 50, 50, 1800, 900)}")
+  opener = {100, 100, 1280, 800}
+  work = {0, 0, 1920, 1040}
+  expect(popup_origin(nil, 516, 700, opener, work) == {482, 150}, "centred: #{popup_origin(nil, 516, 700, opener, work)}")
+  expect(popup_origin({300, 80}, 516, 700, opener, work) == {300, 80}, "asked: #{popup_origin({300, 80}, 516, 700, opener, work)}")
+  expect(popup_origin({-300, 80}, 516, 700, opener, work) == {0, 80}, "left of the monitor: #{popup_origin({-300, 80}, 516, 700, opener, work)}")
+  expect(popup_origin({5000, 5000}, 516, 700, opener, work) == {1404, 340}, "past the monitor: #{popup_origin({5000, 5000}, 516, 700, opener, work)}")
+  left = {-1080, -406, 1080, 1880}
+  expect(popup_origin({-900, -300}, 516, 700, {-1000, -300, 900, 900}, left) == {-900, -300}, "on a monitor left of the main one: #{popup_origin({-900, -300}, 516, 700, {-1000, -300, 900, 900}, left)}")
+  puts "a popup gets the size asked for within its limits, where asked or centred, on the opener's monitor"
+end
+
+# A sized popup: its own window of the size asked for, its address once committed, its
+# opener kept, no tab in the strip.
+def sized_popup(bw : BrowserWindow, a : Tab) : PopupWindow
+  pw = click_opens_popup(bw, a)
+  expect(pw.asked_active, "a popup opened on a click did not ask for the activation")
+  expect(!active?(pw.window), "quiet mode let the popup window be activated")
+  w, h = area_size(pw)
+  expect(w == 500 && h == 600, "the page area is #{w} x #{h}")
+  r = pw.tab.placed
+  d = pw.window.density
+  expect(!r.nil? && r[2] == (500 * d).round.to_i && r[3] == (600 * d).round.to_i, "the page is placed at #{r}")
+  pump(bw, "the popup's commit") { pw.tab.committed == POPUP }
+  expect(pw.bar.host == "gn.test" && pw.bar.rest == "/popup.html", "the bar shows #{pw.bar.host.inspect} #{pw.bar.rest.inspect}")
+  expect(pw.bar.lock? && !pw.bar.warning?, "https: lock #{pw.bar.lock?}, warning #{pw.bar.warning?}")
+  pump(bw, "the popup's title") { pw.tab.title == "true" }
+  expect(pw.title_row.title == "true", "the title row shows #{pw.title_row.title.inspect}")
+  expect(!pw.window.options.resizable && pw.window.options.custom_frame, "the popup window is resizable or has the system's frame")
+  expect(bw.active_tab == a && bw.tabs.find(pw.tab.id).nil?, "the popup's tab is in the opener's strip")
+  puts "a sized window.open opens a popup window of that size, its bar on the committed host, window.opener set"
+  pw
+end
+
+# Never maximized, never smaller than the minimum page area.
+def fixed_size(bw : BrowserWindow, pw : PopupWindow) : Nil
+  LibWin.SendMessageW(pw.window.handle, WM_SYSCOMMAND, SC_MAXIMIZE, 0_i64)
+  settle(bw, 50)
+  expect(!pw.window.maximized?, "the popup window maximized")
+  LibWin.SetWindowPos(pw.window.handle, null, 0, 0, 50, 50, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)
+  settle(bw, 50)
+  w, h = area_size(pw)
+  expect(w >= POPUP_MIN_W && h >= POPUP_MIN_H, "the page area went down to #{w} x #{h}")
+  puts "the popup window does not maximize or shrink below #{POPUP_MIN_W} x #{POPUP_MIN_H}"
+end
+
+# Its page's unsized window.open opens a tab right of the opener tab.
+def tab_from_popup(bw : BrowserWindow, a : Tab, pw : PopupWindow) : Nil
+  fresh(bw, a)
+  pw.tab.opened_at.clear
+  before = bw.tabs.tabs.dup
+  click_until(bw, pw.tab, "a tab from the popup") { bw.tabs.size == before.size + 1 }
+  c = bw.tabs.tabs.find { |x| !before.includes?(x) }
+  fail("no tab from the popup") unless c
+  expect(bw.tabs.index_of(c.id) == bw.tabs.index_of(a.id) + 1, "the popup's tab went to #{bw.tabs.index_of(c.id)}")
+  expect(c.opener_id == a.id, "the popup's tab has opener #{c.opener_id}")
+  expect(!pw.closed? && bw.popups.size == 1, "the popup window closed")
+  loaded(bw, c, "child")
+  puts "an unsized window.open in the popup opens a tab right of the opener tab"
+  bw.close_tab(c.id)
+end
+
+# window.close() in the popup closes its window; the opener stays as it was.
+def popup_closes_itself(bw : BrowserWindow, a : Tab, pw : PopupWindow) : Nil
+  tabs = bw.tabs.size
+  run_script(pw.tab, "window.close()")
+  pump(bw, "the popup window to close") { pw.closed? }
+  expect(bw.popups.empty?, "#{bw.popups.size} popups left")
+  expect(!bw.window.closed? && bw.tabs.size == tabs && bw.active_tab == a, "the opener's window changed")
+  p = pw.tab.page
+  expect(!p.nil? && p.closed?, "the popup's view is open")
+  answers(bw, a, "the opener after its popup closed")
+  puts "window.close() in the popup closes its window and leaves the opener"
+end
+
+# Ctrl+W in the popup's frame closes it; F5 reloads its page.
+def popup_keys(bw : BrowserWindow, a : Tab) : Nil
+  pw = click_opens_popup(bw, a)
+  pump(bw, "the popup's title") { pw.tab.title == "true" && !pw.tab.loading }
+  p = page_of(pw.tab)
+  started = p.started
+  HeldKeys.fake = [] of Int32
+  LibWin.SendMessageW(pw.window.handle, WM_KEYDOWN, VK_F5_T.to_u64, 0_i64)
+  pump(bw, "the reload") { p.started > started }
+  HeldKeys.fake = [VK_CONTROL_T]
+  LibWin.SendMessageW(pw.window.handle, WM_KEYDOWN, VK_W_T.to_u64, 0_i64)
+  HeldKeys.fake = [] of Int32
+  pump(bw, "Ctrl+W to close the popup") { pw.closed? }
+  expect(!bw.window.closed? && bw.active_tab == a, "Ctrl+W in the popup closed more than the popup")
+  # Ctrl+W while the page has the focus comes as the page's accelerator command.
+  pw = click_opens_popup(bw, a)
+  page_of(pw.tab).event(WV_EVENT_ACCELERATOR, Command::CloseTab.value, "")
+  pump(bw, "Ctrl+W from the page to close the popup") { pw.closed? }
+  expect(!bw.window.closed? && bw.active_tab == a && bw.popups.empty?, "Ctrl+W in the popup's page closed more than the popup")
+  puts "F5 reloads the popup's page and Ctrl+W, from the frame or the page, closes the popup"
+end
+
+# The request taken and routed by the test, so the popup exists before its
+# page does. Until the page commits, the title row reads "Loading" whatever title the
+# first empty document gets, and the bar is empty, also once the request is answered;
+# once a navigation ended with nothing committed, it shows about:blank as not secure.
+def popup_unseen(bw : BrowserWindow, a : Tab) : Nil
+  WebView.hold_creation
+  req = held_request(bw, a)
+  pw = popup_for(bw, a, req)
+  expect(pw.tab.page.nil?, "the popup's view was made before the test looked: the test is too late")
+  expect(pw.bar.url == "" && !pw.bar.page && pw.title_row.title == POPUP_LOADING, "before its view: bar #{pw.bar.url.inspect}, title #{pw.title_row.title.inspect}")
+  WebView.release_creation
+  pump(bw, "the request answered") { req.answered? }
+  expect(!pw.tab.nav_committed && pw.tab.committed == "", "the page committed as the request was answered: the test is too late")
+  expect(pw.bar.url == "" && !pw.bar.page, "answered, not committed: the bar shows #{pw.bar.url.inspect}")
+  p = page_of(pw.tab)
+  p.event(WV_EVENT_TITLE, 0, "Sign in - Google Accounts")
+  expect(pw.title_row.title == POPUP_LOADING, "a title before the commit shows: #{pw.title_row.title.inspect}")
+  # A navigation that ends with nothing committed (cancelled, a download, a 204).
+  p.event(WV_EVENT_NAV_DONE, 0, "")
+  expect(!pw.tab.nav_committed, "the page committed before the navigation's end: the test is too late")
+  expect(pw.bar.url == POPUP_BLANK && pw.bar.warning? && !pw.bar.lock?, "nothing committed: the bar shows #{pw.bar.url.inspect}, warning #{pw.bar.warning?}")
+  expect(pw.title_row.title == POPUP_LOADING, "nothing committed: the title row shows #{pw.title_row.title.inspect}")
+  pump(bw, "the popup's commit") { pw.tab.committed == POPUP }
+  expect(pw.bar.host == "gn.test" && pw.bar.lock?, "committed: the bar shows #{pw.bar.host.inspect}")
+  pump(bw, "the popup's own title") { pw.title_row.title == "true" }
+  puts "until the popup's page commits, its title row reads Loading and its bar is empty or about:blank"
+  pw.close
+end
+
+# A certificate error takes the lock away until a page of another origin commits, and
+# for good from its origin. A commit without an address (data:) shows Not secure alone.
+def popup_marks(bw : BrowserWindow, a : Tab) : Nil
+  pw = click_opens_popup(bw, a)
+  pump(bw, "the popup's page loaded") { pw.tab.committed == POPUP && !pw.tab.loading }
+  expect(pw.bar.lock?, "the https popup shows no lock")
+  p = page_of(pw.tab)
+  p.event(WV_EVENT_CERT_ERROR, 0, POPUP)
+  expect(!pw.bar.lock? && pw.bar.warning?, "a certificate error left the lock")
+  navigated(p, POPUP + "?again")
+  expect(pw.tab.committed == POPUP + "?again" && !pw.bar.lock?, "the same origin got the lock back")
+  navigated(p, "https://other.test/x")
+  expect(pw.bar.host == "other.test" && pw.bar.lock?, "another origin's clean commit has no lock")
+  navigated(p, POPUP)
+  expect(pw.bar.host == "gn.test" && !pw.bar.lock? && pw.bar.warning?, "the origin with the error got the lock back")
+  navigated(p, "")
+  expect(pw.bar.page && pw.bar.url == "" && !pw.bar.lock? && pw.bar.warning?, "a data: commit: page #{pw.bar.page}, url #{pw.bar.url.inspect}, warning #{pw.bar.warning?}")
+  puts "a certificate error takes the lock away; a page without an address is not secure"
+  pw.close
+end
+
+# A request without a click (its site allowed) opens a popup that does not ask for the
+# activation.
+def unclicked_popup(bw : BrowserWindow, a : Tab) : Nil
+  PopupPermissions.allow("https://gn.test")
+  fresh(bw, a)
+  req = NewWindowRequest.new(POPUP, false, true, nil, nil, 500, 600, false)
+  before = bw.popups.size
+  bw.new_window(a, req)
+  expect(bw.popups.size == before + 1, "an allowed request without a click opened no popup")
+  pw = bw.popups[bw.popups.size - 1].as(PopupWindow)
+  expect(!pw.asked_active, "a popup without a click asked for the activation")
+  PopupPermissions.clear
+  # No page asked for this one: once its view is made it has nothing to show.
+  pump(bw, "the popup without a page to close") { pw.closed? }
+  fresh(bw, a)
+  puts "a popup without a click does not ask for the activation"
+end
+
+# The opener's page navigates while the popup's view is being made. The view's creation
+# is held until the popup has closed, so the navigation always comes first.
+def opener_navigates_early(bw : BrowserWindow, a : Tab) : Nil
+  x = bw.new_tab(OPENER)
+  loaded(bw, x, "opener")
+  req = held_request(bw, x)
+  WebView.hold_creation
+  page_of(x).navigate(CHILD)
+  pw = popup_for(bw, x, req)
+  made = pw.tab.creating
+  pump(bw, "the popup to close as its opener navigated") { pw.closed? }
+  WebView.release_creation
+  settle(bw, 300)
+  expect(pw.tab.page.nil?, "the popup's view was made before the opener navigated: the test is too late")
+  expect(req.blocked? && !req.held?, "the request: blocked #{req.blocked?}, held #{req.held?}")
+  expect(!made.nil? && made.closed?, "the view being made was not closed")
+  answers(bw, a, "another page after the opener navigated")
+  loaded(bw, x, "child")
+  puts "a popup whose opener navigates before its view exists closes, its request blocked"
+  bw.close_tab(x.id)
+end
+
+# The opener's tab closes while the popup's view is being made.
+def opener_tab_closes_early(bw : BrowserWindow, a : Tab) : Nil
+  x = bw.new_tab(OPENER)
+  loaded(bw, x, "opener")
+  req = held_request(bw, x)
+  pw = popup_for(bw, x, req)
+  made = pw.tab.creating
+  bw.close_tab(x.id)
+  pump(bw, "the popup to close with its opener's tab") { pw.closed? }
+  expect(pw.tab.page.nil? && req.blocked? && !req.held?, "the request: blocked #{req.blocked?}, held #{req.held?}, view made #{!pw.tab.page.nil?}")
+  expect(!made.nil? && made.closed?, "the view being made was not closed")
+  answers(bw, a, "another page after the opener's tab closed")
+  puts "a popup whose opener's tab closes before its view exists closes, its request blocked"
+end
+
+# The page of a popup asks for the location, in script n.
+def popup_ask(bw : BrowserWindow, pw : PopupWindow, n : Int32) : SitePermissionCard
+  page_of(pw.tab).run_script("navigator.geolocation.getCurrentPosition(() => { document.title = 'given #{n}' }, () => { document.title = 'refused #{n}' }); 0") { |_r| nil }
+  pump(bw, "the popup's permission card") { !pw.permission.nil? }
+  # The card takes no key at once.
+  settle(bw, CLICK_MS.to_i32 + 100)
+  card = pw.permission
+  fail("the popup's permission card went by itself") unless card
+  card
+end
+
+def popup_permission(bw : BrowserWindow, a : Tab) : Nil
+  pw = click_opens_popup(bw, a)
+  pump(bw, "the popup's title") { pw.tab.title == "true" && !pw.tab.loading }
+  p = page_of(pw.tab)
+  card = popup_ask(bw, pw, 1)
+  expect(card.heading == "https://gn.test wants to use location" && !card.embedded?, "the card says #{card.heading}")
+  expect(bw.site_permission.nil?, "the opener shows the popup's card")
+  expect(test_accelerator(p, 0x1B, 0, false) == Command::ClosePopup.value, "the page keeps Escape with the card up")
+  p.event(WV_EVENT_ACCELERATOR, Command::ClosePopup.value, "")
+  pump(bw, "the refusal after Escape") { pw.tab.title == "refused 1" }
+  expect(pw.permission.nil? && pw.tab.permissions.empty?, "Escape left the card or the request")
+  expect(test_accelerator(p, 0x1B, 0, false) == 0, "Escape is taken from the page without a card")
+  # Nothing was kept: the page asks again. Another popup of the window (here none of its own) aside,
+  # a card closed without an answer comes back.
+  card = popup_ask(bw, pw, 2)
+  if up = card.popup
+    up.close("the test")
+  end
+  pump(bw, "the card to come back") { !pw.permission.nil? && pw.permission != card }
+  settle(bw, CLICK_MS.to_i32 + 100)
+  # F6 in the page takes the keys to the card.
+  expect(test_accelerator(p, VK_F6, 0, false) == Command::NextPart.value, "the page keeps F6 with the card up")
+  p.event(WV_EVENT_ACCELERATOR, Command::NextPart.value, "")
+  expect(pw.permission.as(SitePermissionCard).keys_here, "F6 did not take the keys to the popup's card")
+  settle(bw, CLICK_MS.to_i32 + 100)
+  LibWin.SendMessageW(pw.window.handle, WM_KEYDOWN, VK_RETURN_T.to_u64, 1_i64)
+  pump(bw, "the refusal after Block") { pw.tab.title == "refused 2" }
+  kept = [] of Int32
+  done = [] of Int32
+  p.site_permissions("https://gn.test") { |list, got| list.each { |x| kept << x }; done << got; nil }
+  pump(bw, "the site's settings") { done.size == 1 }
+  expect(kept.size > 0, "Block in the popup is not kept for the site")
+  puts "a popup's permission request has its card: Escape keeps nothing, Block is kept for the site"
+  pw.close
+end
+
+# A page that asks before it is left: Leave lets it go.
+def popup_leaves(bw : BrowserWindow, a : Tab) : Nil
+  pw = click_opens_popup(bw, a)
+  pump(bw, "the popup's title") { pw.tab.title == "true" && !pw.tab.loading }
+  asked = [] of Int32
+  page_of(pw.tab).dev_call("Runtime.evaluate", "{\"expression\":\"addEventListener('beforeunload', e => { e.preventDefault(); e.returnValue = '' })\",\"userGesture\":true}") { |hr, _json| asked << hr; nil }
+  pump(bw, "the page's leave check") { asked.size == 1 }
+  run_script(pw.tab, "location.href = 'child.html'")
+  pump(bw, "the leave question") { !pw.dialog.nil? }
+  if card = pw.dialog
+    card.accept
+  end
+  pump(bw, "the popup's next page") { pw.tab.committed == CHILD }
+  puts "a popup whose page asks before it is left navigates"
+  pw.close
+end
+
+# An http page shows "Not secure" and no lock.
+def plain_popup(bw : BrowserWindow) : Nil
+  x = bw.new_tab(PLAIN)
+  loaded(bw, x, "plain")
+  pw = click_opens_popup(bw, x)
+  pump(bw, "the http popup's commit") { !pw.tab.committed.empty? }
+  expect(pw.tab.committed == PLAIN_POPUP, "the http popup committed #{pw.tab.committed}")
+  expect(pw.bar.host == "gn.test" && !pw.bar.lock? && pw.bar.warning?, "http: host #{pw.bar.host.inspect}, lock #{pw.bar.lock?}, warning #{pw.bar.warning?}")
+  puts "an http popup shows Not secure and no lock"
+  pw.close
+  bw.close_tab(x.id)
+end
+
+# 50 x 50 gets the minimum page area.
+def small_popup(bw : BrowserWindow) : Nil
+  x = bw.new_tab(SMALL)
+  loaded(bw, x, "small")
+  pw = click_opens_popup(bw, x)
+  w, h = area_size(pw)
+  expect(w == POPUP_MIN_W && h == POPUP_MIN_H, "a 50 x 50 popup's page area is #{w} x #{h}")
+  puts "a 50 x 50 popup gets #{POPUP_MIN_W} x #{POPUP_MIN_H}"
+  pw.close
+  bw.close_tab(x.id)
+end
+
+# Closing the browser window that opened it closes the popup.
+def opener_window_closes(app : GoodnetApp, bw : BrowserWindow, a : Tab) : Nil
+  w = app.open(OPENER)
+  x = w.active_tab
+  loaded(w, x, "opener")
+  pw = click_opens_popup(w, x)
+  w.close_tab(x.id)
+  pump(bw, "the opener's window to close") { w.window.closed? }
+  pump(bw, "the popup to close with it") { pw.closed? }
+  answers(bw, a, "a page of another window")
+  puts "closing the opener's window closes its popup"
+end
+
+# The opener's window closes while the popup's view is being made.
+def opener_window_closes_early(app : GoodnetApp, bw : BrowserWindow, a : Tab) : Nil
+  w = app.open(OPENER)
+  x = w.active_tab
+  loaded(w, x, "opener")
+  req = held_request(w, x)
+  pw = popup_for(w, x, req)
+  made = pw.tab.creating
+  # The window is destroyed here: asking its page first would let the view be made.
+  w.window.close
+  pump(bw, "the opener's window to close") { w.window.closed? }
+  pump(bw, "the popup to close with it") { pw.closed? }
+  expect(pw.tab.page.nil?, "the popup's view was made before its opener's window closed: the test is too late")
+  expect(!made.nil? && made.closed?, "the view being made was not closed")
+  expect(req.blocked? && !req.held?, "the request: blocked #{req.blocked?}, held #{req.held?}")
+  answers(bw, a, "a page of another window")
+  puts "closing the opener's window while the popup's view is made closes the popup and its view"
+end
+
+# A window a popup asked for without a click is blocked against the popup's origin: the
+# panel names it and Always allow grants it.
+def popup_blocked_origin(bw : BrowserWindow, a : Tab) : Nil
+  fresh(bw, a)
+  pw = click_opens_popup(bw, a)
+  pump(bw, "the popup's commit") { pw.tab.nav_committed }
+  pw.tab.committed = "https://popup.example/page"
+  req = NewWindowRequest.new("about:blank#blocked", false, false, nil, nil, 0, 0, false)
+  bw.popup_request(pw.tab, a, req)
+  expect(req.blocked?, "the request was not blocked")
+  expect(a.blocked.size == 1, "#{a.blocked.size} blocked")
+  expect(a.blocked[0].origin == "https://popup.example", "the blocked window's origin is #{a.blocked[0].origin.inspect}")
+  expect(a.blocked_origin == "https://popup.example", "the tab's blocked origin is #{a.blocked_origin.inspect}")
+  panel = BlockedPanel.new(bw, a)
+  expect(panel.sentence.starts_with?("popup.example tried"), "the panel says #{panel.sentence.inspect}")
+  bw.allow_blocked(a, true, a.blocked_origin)
+  expect(PopupPermissions.allowed?("https://popup.example") && !PopupPermissions.allowed?(origin_of(a.committed)), "Always allow granted the wrong site")
+  PopupPermissions.clear
+  expect(a.blocked.empty?, "the blocked windows stayed")
+  puts "a popup's blocked window is held against the popup's origin"
+  pw.close
+end
+
+# The tab a popup's request names has closed: its new tab goes right of the active tab.
+def popup_opener_gone(bw : BrowserWindow, a : Tab) : Nil
+  fresh(bw, a)
+  x = bw.new_tab(OPENER, active: false)
+  y = bw.new_tab(OPENER, active: false)
+  gone = bw.new_tab(OPENER, active: false)
+  bw.close_tab(gone.id)
+  expect(bw.tabs.find(gone.id).nil? && bw.active_tab == a, "the setup is wrong")
+  req = NewWindowRequest.new("about:blank#gone", true, false, nil, nil, 0, 0, false)
+  before = bw.tabs.tabs.dup
+  bw.popup_request(a, gone, req)
+  c = bw.tabs.tabs.find { |t| !before.includes?(t) }
+  fail("the request opened no tab") unless c
+  expect(bw.tabs.index_of(c.id) == bw.tabs.index_of(a.id) + 1, "the tab went to #{bw.tabs.index_of(c.id)}, not right of the active tab")
+  puts "a popup's request whose opener tab is gone opens its tab right of the active tab"
+  bw.close_tab(c.id)
+  bw.close_tab(y.id)
+  bw.close_tab(x.id)
+end
+
+def main : Int32
+  pure_checks
+  dir = File.join(Dir.tempdir, "goodnet-test-#{Random.rand(1_000_000_000)}")
+  pages = File.join(dir, "pages")
+  Dir.mkdir_p(pages)
+  PAGES.each { |p| File.write(File.join(pages, p[0]), p[1]) }
+  WebView.map_host("gn.test", pages)
+  app = GoodnetApp.new(File.join(dir, "data"), ThemeChoice::Light, -> { false })
+  bw = app.open(OPENER)
+  a = bw.active_tab
+  loaded(bw, a, "opener")
+
+  pw = sized_popup(bw, a)
+  fixed_size(bw, pw)
+  tab_from_popup(bw, a, pw)
+  popup_closes_itself(bw, a, pw)
+  popup_keys(bw, a)
+  popup_unseen(bw, a)
+  popup_marks(bw, a)
+  popup_leaves(bw, a)
+  popup_permission(bw, a)
+  unclicked_popup(bw, a)
+  opener_navigates_early(bw, a)
+  opener_tab_closes_early(bw, a)
+  plain_popup(bw)
+  small_popup(bw)
+  opener_window_closes(app, bw, a)
+  opener_window_closes_early(app, bw, a)
+  popup_blocked_origin(bw, a)
+  popup_opener_gone(bw, a)
+
+  bw.window.after(10000) { fail("the window did not close"); nil }
+  while bw.tabs.size > 1
+    bw.close_tab(bw.tabs.tabs[bw.tabs.size - 1].id)
+  end
+  bw.close_tab(a.id)
+  app.run
+
+  tries = 0
+  while Dir.exists?(dir) && tries < 40
+    Process.run("cmd.exe", ["/c", "rd", "/s", "/q", dir])
+    sleep(250) if Dir.exists?(dir)
+    tries += 1
+  end
+  puts "temp folder left behind: #{dir}" if Dir.exists?(dir)
+  puts "popup_window ok"
+  0
+end
+
+exit main

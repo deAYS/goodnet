@@ -1,0 +1,141 @@
+# The Import card on the first-run page (src/frame/first_run.iyi, src/app/first_run.iyi), with a Chrome profile
+# in the import root: the card reads no browser file until Find browsers is pressed, then shows the same counts
+# as Settings' Import section (the plan's), the sign-in and open-tabs lines are drawn before the Import button, a
+# run with nothing ticked is refused and starts nothing, and a press on Import runs the import job and ends with
+# its summary. Off-screen, no real input, no network. Prints `first run import ok` and exits 0, or the reason and 1.
+
+module tests/app/first_run_import_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import github.com/tuntii/kilim/kilim/testing::{RecordCanvas}
+import src/app/first_run::{import_rows}
+import src/frame/first_run::{FirstRunPage, CODE_FIND, CODE_IMPORT, CODE_TICK, Hit, IMPORT_BUTTON_TEXT}
+import src/frame/new_tab::{grid_top}
+import src/import/import_plan::{ImportPlan, count_of, NOTHING_LINE}
+import tests/support/import_rig::{make_db, typed_history}
+import tests/support/private_rig::{Rig}
+import tests/support/record_rig::{Folders, make_app}
+
+BOOKMARKS = "{\"roots\":{\"bookmark_bar\":{\"children\":[{\"date_added\":\"1\",\"id\":\"1\",\"name\":\"Alpha\",\"type\":\"url\",\"url\":\"https://alpha.test/\"},{\"date_added\":\"2\",\"id\":\"2\",\"name\":\"Beta\",\"type\":\"url\",\"url\":\"https://beta.test/\"}],\"name\":\"Bookmarks bar\",\"type\":\"folder\"}},\"version\":1}"
+
+# A Chrome profile with a History database and a Bookmarks file, under the import root.
+def chrome_fixture(local : String) : Bool
+  dir = File.join(local, "Google\\Chrome\\User Data\\Default")
+  Dir.mkdir_p(dir)
+  File.write(File.join(dir, "Bookmarks"), BOOKMARKS)
+  make_db(File.join(dir, "History"), typed_history([["https://a.test/", "A"], ["https://b.test/", "B"]], [[1_i64, 1_i64, 13340000000000000_i64, 1_i64], [2_i64, 2_i64, 13340000000000001_i64, 0_i64], [3_i64, 1_i64, 13340000002000000_i64, 0_i64]]), false)
+end
+
+# The centre of a control's rect, for a press.
+def centre(h : Hit) : Tuple(Float32, Float32)
+  {h.rect.x + h.rect.w / 2_f32, h.rect.y + h.rect.h / 2_f32}
+end
+
+# The first control with this code in the last drawing.
+def control(page : FirstRunPage, code : Int32) : Hit
+  h = page.hits.find { |x| x.code == code }
+  Rig.fail("no control #{code}") if h.nil?
+  h.as(Hit)
+end
+
+# Presses a control of the page where it was last drawn.
+def press(page : FirstRunPage, code : Int32) : Nil
+  at = centre(control(page, code))
+  Rig.expect(page.press(at[0], at[1]), "the press on control #{code} was not taken")
+end
+
+# The index of the first drawn text that holds the words, or -1.
+def drawn_at(calls : Array(String), words : String) : Int32
+  i = 0
+  while i < calls.size
+    return i if calls[i].includes?(words)
+    i += 1
+  end
+  -1
+end
+
+def main : Int32
+  Rig.name = "first run import"
+  f = Folders.new("first-run-import")
+  local = File.join(f.root, "local")
+  Rig.expect(chrome_fixture(local), "the History fixture was not written")
+  app = make_app(f)
+  app.first_run_wanted = true
+  app.import_root = local
+  reads = [] of String
+  app.import_host.read_log = reads
+  bw = app.open
+  Rig.pump(bw, "the first-run page") { bw.new_tab_page.first_run_showing? }
+  page = bw.new_tab_page.first_run.as(FirstRunPage)
+  Rig.pump(bw, "the page drawn") { bw.new_tab_page.draws > 0 }
+  Rig.settle(bw, 100)
+  Rig.expect(reads.empty? && page.rows.empty?, "the page read or counted before Find browsers: #{reads.inspect}")
+
+  # Find browsers runs the scan: the profile is read and counted.
+  press(page, CODE_FIND)
+  Rig.pump(bw, "the profile counted") { !page.rows.empty? }
+  Rig.expect(reads.includes?("History") && reads.includes?("Bookmarks"), "Find browsers read #{reads.inspect}")
+  Rig.settle(bw, 100)
+
+  # The counts are the plan's, in the same words Settings uses.
+  profile = app.import_host.state.plan.as(ImportPlan).profiles[0]
+  parts = [] of String
+  parts << count_of(profile.visits, "visit", "visits") if profile.visits >= 0
+  parts << count_of(profile.bookmarks, "bookmark", "bookmarks") if profile.bookmarks >= 0
+  expected = parts.join(", ")
+  Rig.expect(page.rows[0].counts == expected, "the card shows #{page.rows[0].counts.inspect}, Settings #{expected.inspect}")
+  Rig.expect(import_rows(app.import_host.state.plan)[0].counts == expected, "the rows of the plan disagree")
+  puts "the card shows the counts of Settings: #{expected}"
+
+  # The sign-in and open-tabs lines come before the Import button.
+  rc = RecordCanvas.new
+  b = bw.new_tab_page.bounds
+  page.draw(rc, bw.title_bar.palette, b, grid_top(b.w, b.h))
+  at_sign_in = drawn_at(rc.calls, "Logins do not move")
+  at_never = drawn_at(rc.calls, "Open tabs are not")
+  at_button = drawn_at(rc.calls, IMPORT_BUTTON_TEXT)
+  Rig.expect(at_sign_in >= 0 && at_never >= 0 && at_button >= 0, "a line or the Import button is not drawn")
+  Rig.expect(at_sign_in < at_button && at_never < at_button, "the lines are not before Import")
+  puts "the sign-in and open-tabs lines show before Import"
+
+  # With nothing ticked, Import is refused: nothing starts and the card says nothing is ticked.
+  press(page, CODE_TICK)
+  Rig.expect(!page.rows[0].ticked, "the box did not untick the profile")
+  press(page, CODE_IMPORT)
+  Rig.settle(bw, 100)
+  Rig.expect(!app.import_host.state.running && app.import_host.state.summary.empty?, "an import ran with nothing ticked")
+  Rig.expect(page.import_status == NOTHING_LINE, "the card says #{page.import_status.inspect}")
+  puts "an import with nothing ticked is refused"
+
+  # Ticked again, Import runs the job and ends with its summary.
+  press(page, CODE_TICK)
+  Rig.expect(page.rows[0].ticked, "the box did not tick the profile")
+  press(page, CODE_IMPORT)
+  Rig.pump(bw, "the import to end", 30000) { !app.import_host.state.running && !app.import_host.state.summary.empty? }
+  summary = app.import_host.state.summary
+  Rig.expect(summary.includes?("Imported"), "the summary is #{summary.inspect}")
+  said = page.import_status
+  Rig.expect(said.starts_with?("Imported") && said.ends_with?(" from Chrome."), "the card says #{said.inspect}, wanted the summary with no profile name and no count of none")
+  puts "Import runs the job: #{said}"
+
+  # What the card says about the run stands inside it, line under line, and the button has gone.
+  Rig.settle(bw, 100)
+  rc = RecordCanvas.new
+  page.draw(rc, bw.title_bar.palette, b, grid_top(b.w, b.h))
+  Rig.expect(page.hits.none? { |h| h.code == CODE_IMPORT }, "Import selected is still there after the import")
+  card = page.cards[2]
+  shown = rc.calls.select { |l| l.starts_with?("text ") }.map { |l| l.split(' ', 2)[1].split(',', 3) }.select { |t| said.includes?(t[2]) && t[2] != page.rows[0].label }
+  Rig.expect(shown.map { |t| t[2].strip }.join(" ") == said, "the card draws #{shown.map { |t| t[2] }.inspect}")
+  shown.each do |t|
+    x = t[0].to_f.to_f32
+    Rig.expect(x >= card.x && x + rc.measure(t[2]).w <= card.x + card.w, "#{t[2].inspect} runs out of the card")
+  end
+  puts "the line about the run fits the card"
+
+  Rig.remove(f.root)
+  puts "first run import ok"
+  0
+end
+
+exit main

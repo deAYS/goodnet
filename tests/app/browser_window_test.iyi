@@ -1,0 +1,228 @@
+# The browser window driven through injected input: a typed data URL loads and stays
+# in the address box, its title in the tab, a second page then the back button
+# returns to the first and enables forward, and a host that does not exist leaves its
+# URL in the box, as its error page committed it.
+# Closing the window closes the page. Prints `browser_window ok` and exits 0, or the
+# reason and 1.
+
+@[Unsafe("posts WM_CLOSE to the test window")]
+module tests/app/browser_window_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/process::{Process}
+import std/random::{Random}
+import github.com/tuntii/kilim/kilim/widget::{Widget}
+import github.com/tuntii/kilim/kilim/event::*
+import github.com/tuntii/kilim/kilim/win32::*
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow, window_title, start_failure, RUNTIME_MISSING}
+
+ONE_URL = "data:text/html,<title>one</title>"
+TWO_URL = "data:text/html,<title>two</title>"
+EARLY_URL = "data:text/html,<title>early</title>"
+
+@[Link("user32")]
+lib LibFocus
+  fun GetFocus : Void*
+  fun SetFocus(hwnd : Void*) : Void*
+  fun GetWindow(hwnd : Void*, cmd : UInt32) : Void*
+  fun GetWindowTextW(hwnd : Void*, text : UInt16*, max : Int32) : Int32
+end
+
+GW_CHILD         = 5_u32
+WM_LBUTTONDOWN_T = 0x0201_u32
+
+def fail(why : String) : NoReturn
+  puts "browser_window FAIL: #{why}"
+  exit 1
+end
+
+# The window's system title, as the taskbar and screen readers see it.
+def system_title(bw : BrowserWindow) : String
+  buf = Pointer(UInt16).malloc(256)
+  n = LibFocus.GetWindowTextW(bw.window.handle, buf, 256)
+  from_wide(buf, n)
+end
+
+def check_window_title : Nil
+  { {"", "goodnet"}, {"one", "one - goodnet"}, {"a - b", "a - b - goodnet"} }.each do |page, want|
+    got = window_title(page)
+    fail("window_title(#{page.inspect}) is #{got.inspect}, want #{want.inspect}") unless got == want
+  end
+end
+
+# The browser environment failing to start: without a runtime, how to get one; with one,
+# the HRESULT and where the log is.
+def check_start_failure : Nil
+  got = start_failure(nil, "0x80070002")
+  fail("start_failure without a runtime is #{got.inspect}") unless got == RUNTIME_MISSING
+  got = start_failure("131.0.2903.70", "0x8007139F")
+  want = "goodnet could not start (0x8007139F). Details are in %LOCALAPPDATA%\\goodnet\\logs\\goodnet.log."
+  fail("start_failure with a runtime is #{got.inspect}, want #{want.inspect}") unless got == want
+end
+
+class Driver
+  def initialize(@bw : BrowserWindow)
+    @waiting = "the start page"
+  end
+
+  def waiting : String
+    @waiting
+  end
+
+  def click(w : Widget) : Nil
+    b = w.bounds
+    x = b.x + b.w / 2
+    y = b.y + b.h / 2
+    @bw.window.inject MouseDown.new(x, y, MouseButton::Left)
+    @bw.window.inject MouseUp.new(x, y, MouseButton::Left)
+  end
+
+  # Replaces the address box's text as a user would, then presses Enter.
+  def type_address(text : String) : Nil
+    click(@bw.address_box)
+    fail("a click did not focus the address box") unless @bw.address_box.focused
+    @bw.window.inject KeyDown.new(Key::A, Mods.new(primary: true))
+    @bw.window.inject TextInput.new(text)
+    fail("address text #{@bw.address_text.inspect} after typing #{text.inspect}") unless @bw.address_text == text
+    @bw.window.inject KeyDown.new(Key::Enter, Mods.new)
+  end
+
+  # Polls every 50 ms until cond holds; the 30 s limit reports what was awaited.
+  def wait(what : String, cond : -> Bool, &next_step : -> Nil) : Nil
+    @waiting = what
+    if cond.call
+      next_step.call
+    else
+      @bw.window.after(50) { wait(what, cond, &next_step); nil }
+    end
+  end
+
+  # Submitted before the view exists: the typed page loads in place of the start page
+  # and the box keeps the typed text.
+  def start : Nil
+    fail("the view was ready before the early submit") unless @bw.page.nil?
+    type_address(EARLY_URL)
+    fail("address text #{@bw.address_text.inspect} after the early Enter, expected the typed data URL") unless @bw.address_text == EARLY_URL
+    wait("the early page", -> { @bw.page_title == "early" && @bw.last_nav_ok == true }) { early_loaded }
+  end
+
+  def early_loaded : Nil
+    fail("address text #{@bw.address_text.inspect} once the early page loaded, expected the typed data URL") unless @bw.address_text == EARLY_URL
+    puts "typed before the view: title early, address kept"
+    first_page
+  end
+
+  def first_page : Nil
+    type_address(ONE_URL)
+    fail("address text #{@bw.address_text.inspect} after Enter, expected the typed data URL") unless @bw.address_text == ONE_URL
+    wait("title one", -> { @bw.page_title == "one" }) { second_page }
+  end
+
+  def second_page : Nil
+    fail("address text #{@bw.address_text.inspect} once loaded, expected the typed data URL") unless @bw.address_text == ONE_URL
+    fail("the tab is titled #{@bw.title_bar.tabs.tab.label.inspect}, want \"one\"") unless @bw.title_bar.tabs.tab.label == "one"
+    fail("the window is titled #{system_title(@bw).inspect}, want \"one - goodnet\"") unless system_title(@bw) == "one - goodnet"
+    puts "typed data URL: title one in the tab, address kept, window titled one - goodnet"
+    type_address(TWO_URL)
+    wait("title two and back enabled", -> { @bw.page_title == "two" && @bw.back_button.enabled }) { go_back }
+  end
+
+  def go_back : Nil
+    fail("forward enabled before going back") if @bw.forward_button.enabled
+    click(@bw.back_button)
+    wait("title one and forward enabled after back", -> { @bw.page_title == "one" && @bw.forward_button.enabled }) { back_to_start }
+  end
+
+  # From the early data page, forward to another data URL, which reports an empty
+  # URL: nothing typed stands for it, so the box is empty.
+  def back_to_start : Nil
+    puts "back: title one, forward enabled"
+    click(@bw.back_button)
+    wait("title early after a second back", -> { @bw.page_title == "early" }) do
+      click(@bw.forward_button)
+      wait("title one after forward", -> { @bw.page_title == "one" }) do
+        @bw.window.after(500) { bad_host; nil }
+        nil
+      end
+      nil
+    end
+  end
+
+  def bad_host : Nil
+    fail("the address box shows #{@bw.address_text.inspect} after forward to a data URL") unless @bw.address_text == "data:text/html,<title>one</title>"
+    puts "forward to a data URL: address #{@bw.address_text.inspect}"
+    type_address("nonexistent.invalid")
+    fail("address text #{@bw.address_text.inspect} after Enter, expected https://nonexistent.invalid") unless @bw.address_text == "https://nonexistent.invalid"
+    wait("the failed navigation", -> { @bw.last_nav_ok == false }) do
+      # The error page commits at the URL that failed, as WebView2 writes it; it may
+      # report again, and the box must still hold that URL after.
+      @bw.window.after(1500) { after_failure; nil }
+      nil
+    end
+  end
+
+  # Win32 focus on the empty window behind the page: the main window has it again at once, as every key would end there.
+  # Then none at all, and a click on the toolbar: the main window takes it, so typed keys reach the address box.
+  def click_returns_focus : Nil
+    main = @bw.window.handle
+    child = LibFocus.GetWindow(main, GW_CHILD)
+    fail("the main window has no child window for the page") if child.address == 0
+    LibFocus.SetFocus(child)
+    fail("the empty window behind the page keeps Win32 focus") unless LibFocus.GetFocus.address == main.address
+    LibFocus.SetFocus(Pointer(Void).new(0_u64))
+    fail("could not take Win32 focus from the main window") if LibFocus.GetFocus.address == main.address
+    b = @bw.address_box.bounds
+    lp = ((b.y + b.h / 2).to_i64 << 16) | (b.x + b.w / 2).to_i64
+    LibWin.SendMessageW(main, WM_LBUTTONDOWN_T, 1_u64, lp)
+    fail("Win32 focus did not return to the main window after a click") unless LibFocus.GetFocus.address == main.address
+    puts "behind the page and after a click outside it: Win32 focus on the window"
+  end
+
+  def after_failure : Nil
+    fail("address text #{@bw.address_text.inspect} after the failed navigation, expected https://nonexistent.invalid/") unless @bw.address_text == "https://nonexistent.invalid/"
+    page = @bw.page
+    fail("the page went away after a failed navigation") unless page && !page.closed?
+    puts "bad host: address #{@bw.address_text}, window alive"
+    click_returns_focus
+    LibWin.PostMessageW(@bw.window.handle, WM_CLOSE, 0_u64, 0_i64)
+  end
+end
+
+def main : Int32
+  dir = File.join(Dir.tempdir, "goodnet-test-#{Random.rand(1_000_000_000)}")
+  app = GoodnetApp.new(dir)
+  bw = app.open("about:blank")
+  fail("start address #{bw.address_text.inspect}, expected about:blank") unless bw.address_text == "about:blank"
+  fail("the window is titled #{system_title(bw).inspect} before any page, want \"goodnet\"") unless system_title(bw) == "goodnet"
+  check_window_title
+  check_start_failure
+  driver = Driver.new(bw)
+  bw.window.after(30000) { fail("still waiting for #{driver.waiting} after 30 s"); nil }
+  # After the first layout, still well before the view is created.
+  bw.window.after(1) { driver.start; nil }
+  # Added after the window's own handler, so this sees WM_DESTROY once that has run.
+  closed_in_loop = false
+  bw.window.on_message do |msg, _wp, _lp|
+    if msg == WM_DESTROY
+      page = bw.page
+      closed_in_loop = page ? page.closed? : false
+    end
+    nil
+  end
+  app.run
+  fail("the page was still open when its window was destroyed") unless closed_in_loop
+  # The browser processes let go of the profile folder shortly after the release.
+  tries = 0
+  while Dir.exists?(dir) && tries < 40
+    Process.run("cmd.exe", ["/c", "rd", "/s", "/q", dir])
+    sleep(250) if Dir.exists?(dir)
+    tries += 1
+  end
+  puts "temp folder left behind: #{dir}" if Dir.exists?(dir)
+  puts "browser_window ok"
+  0
+end
+
+exit main

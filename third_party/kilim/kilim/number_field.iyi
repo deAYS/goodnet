@@ -1,0 +1,368 @@
+# A text box for a number: it reads what is typed, keeps the value in its range, and steps.
+
+module kilim/number_field
+
+import std/float
+import std/math::{Math}
+import kilim/geom::{Rect, Size}
+import kilim/canvas::{Canvas}
+import kilim/event::*
+import kilim/widget::*
+import kilim/theme::*
+import kilim/style::{Cursor}
+import kilim/css::{HOVER, ACTIVE, DISABLED}
+import kilim/read_field::{ReadField, pace}
+import kilim/default_sheet::{more_rules}
+
+# Why a text is not taken.
+pub enum Problem
+  Empty
+  NotNumber
+  # More decimals than the field has.
+  TooFine
+  TooLow
+  TooHigh
+end
+
+# The value is kept as a count of its smallest digit (125 for 12.5), so that steps add up:
+# three of 0.1 are 0.3. Up to here a Float64 holds each such count.
+LIMIT        = 9_007_199_254_740_992_i64
+MAX_DECIMALS =                         9
+
+# The states an arrow is drawn in; disabled: the value is at that end.
+@[SafeReach("set before the first parallel task starts, then only read")]
+ARROW_STATES = [0_u8, HOVER, HOVER | ACTIVE, DISABLED]
+
+def decimals_of(x : Float64) : Int32
+  d = 0
+  p = 1.0
+  while d < MAX_DECIMALS && (x * p).round / p != x
+    d += 1
+    p *= 10
+  end
+  d
+end
+
+# What apps name. The rest is in NumberFieldBody, which only comes along where one is made.
+pub abstract class NumberField < ReadField
+  # Says in the app's words why a typed text (the second argument) was not taken.
+  property explain : (Problem, String -> String)? = nil
+
+  pub def self.new(value : Float64 = 0.0, min : Float64? = nil, max : Float64? = nil, step : Float64 = 1.0, decimals : Int32? = nil, on_value : (Float64 -> Nil)? = nil) : NumberField forall T
+    NumberFieldBody(Nil).new(value, min, max, step, decimals, on_value)
+  end
+
+  pub abstract def value : Float64
+  # Sets the value from code, rounded to its decimals and kept in the range; on_change is
+  # not called.
+  pub abstract def value=(v : Float64) : Nil
+end
+
+NUMBER_RULES = <<-CSS
+  number::arrow { width: 22; color: widget(muted-color); radius: var(--half-radius); }
+  number::arrow:hover { background: var(--button-hover); color: widget(color); }
+  number::arrow:active { background: var(--button-pressed); }
+  number::arrow:disabled { background: transparent; color: var(--disabled-border); }
+  CSS
+
+class NumberFieldBody(T) < NumberField
+  def initialize(value : Float64 = 0.0, min : Float64? = nil, max : Float64? = nil, step : Float64 = 1.0, decimals : Int32? = nil, @on_value : (Float64 -> Nil)? = nil)
+    super("", "")
+    more_rules(NUMBER_RULES)
+    d = 0
+    [step, min || 0.0, max || 0.0].each { |x| d = Math.max(d, decimals_of(x)) }
+    @decimals = (decimals || d).clamp(0, MAX_DECIMALS)
+    @scale = 1_i64
+    @decimals.times { @scale *= 10 }
+    @low = min ? units(min) : -LIMIT
+    @high = Math.max(max ? units(max) : LIMIT, @low)
+    @by = Math.max(units(step.abs), 1_i64)
+    @units = units(value).clamp(@low, @high)
+    @sizing = Sizing.fit
+    show
+  end
+
+  pub def value : Float64
+    @units.to_f / @scale.to_f
+  end
+
+  pub def value=(v : Float64) : Nil
+    return if v != v
+    n = units(v).clamp(@low, @high)
+    return if n == @units
+    @units = n
+    show
+  end
+
+  def units(v : Float64) : Int64
+    return 0_i64 if v != v
+    (v * @scale.to_f).round.clamp(-LIMIT.to_f, LIMIT.to_f).to_i64
+  end
+
+  def written(n : Int64) : String
+    a = n.abs
+    s = "#{n < 0 ? "-" : ""}#{a // @scale}"
+    rest = a % @scale
+    return s if rest == 0
+    "#{s}.#{rest.to_s.rjust(@decimals, '0').rstrip('0')}"
+  end
+
+  pub def written : String
+    written(@units)
+  end
+
+  # The count s stands for, or why it is not taken.
+  def read(s : String) : Int64 | Problem
+    s = s.strip
+    return Problem::Empty if s.empty?
+    n = 0_i64
+    minus = false
+    digits = false
+    # Digits after the separator; -1 before it.
+    after = -1
+    first = true
+    s.each_char do |ch|
+      if first && (ch == '-' || ch == '\u2212' || ch == '+')
+        minus = ch != '+'
+      elsif after < 0 && (ch == '.' || ch == ',')
+        after = 0
+      elsif ch >= '0' && ch <= '9'
+        digits = true
+        after += 1 if after >= 0
+        # Past the limit it is out of range whatever follows.
+        n = n * 10 + (ch.ord - 48) if n <= LIMIT && after <= @decimals
+      else
+        return Problem::NotNumber
+      end
+      first = false
+    end
+    return Problem::NotNumber unless digits
+    # Not rounded, nor its zeros dropped: 1.000 is a thousand to many.
+    return Problem::TooFine if after > @decimals
+    (@decimals - Math.max(after, 0)).times { n *= 10 if n <= LIMIT }
+    n = -n if minus
+    return Problem::TooLow if n < @low
+    return Problem::TooHigh if n > @high
+    n
+  end
+
+  pub def taken?(s : String) : Bool
+    !read(s).is_a?(Problem)
+  end
+
+  pub def refusal(s : String) : String
+    p = read(s)
+    return "" unless p.is_a?(Problem)
+    if f = @explain
+      return f.call(p, s)
+    end
+    s = brief(s)
+    why = case p
+          when Problem::Empty     then "A number is needed"
+          when Problem::NotNumber then "\"#{s}\" is not a number"
+          when Problem::TooFine
+            @decimals == 0 ? "#{s}: whole numbers only" : "#{s}: at most #{@decimals} decimal#{@decimals == 1 ? "" : "s"}"
+          when Problem::TooLow then "#{s} is less than #{written(@low)}"
+          else                      "#{s} is more than #{written(@high)}"
+          end
+    "#{why}. #{written(@units)} stays."
+  end
+
+  pub def accept(s : String) : Nil
+    n = read(s)
+    take(n) unless n.is_a?(Problem)
+  end
+
+  # A change by the user: on_change runs if the value moved.
+  def take(n : Int64) : Nil
+    moved = n != @units
+    @units = n
+    show
+    return unless moved
+    if f = @on_value
+      f.call(value)
+    end
+  end
+
+  # k steps from what is typed, or from the value if that is no number.
+  def step(k : Int32) : Nil
+    n = read(text)
+    n = @units if n.is_a?(Problem)
+    take((n + k * @by).clamp(@low, @high))
+  end
+
+  pub def style_type : String
+    "number"
+  end
+
+  pub def part_type : String
+    "number"
+  end
+
+  pub def part_state_sets(part : String) : Array(UInt8)
+    part == "arrow" ? ARROW_STATES : super
+  end
+
+  pub def settle(ui : Context) : Nil
+    settle_text(ui)
+  end
+
+  def changed : Nil
+    super
+    reread
+  end
+
+  pub def state_bits : UInt8
+    marked(super)
+  end
+
+  def tail : Float32
+    mark_room + part_style("arrow").width
+  end
+
+  # As wide as its longest value; without a bound, as nine digits.
+  pub def preferred(c : Canvas) : Size
+    w = 0_f32
+    [@low, @high].each do |n|
+      n = n // 10_000_000 if n.abs == LIMIT
+      s = @decimals == 0 ? "" : ".#{"0" * @decimals}"
+      w = Math.max(w, c.measure("#{n < 0 ? "-" : ""}#{n.abs // @scale}#{s}").w)
+    end
+    p = style.padding
+    Size.new(Math.max(style.min_width, p.l + w.ceil + 1 + p.r + tail), style.height)
+  end
+
+  # 1 on the upper arrow, -1 on the lower one, 0 elsewhere.
+  def arrow_at(x : Float32, y : Float32) : Int32
+    b = bounds
+    return 0 unless b.contains?(x, y) && x >= b.x + b.w - part_style("arrow").width
+    y < b.y + b.h / 2 ? 1 : -1
+  end
+
+  pub def pointer_shape : Cursor
+    @over == 0 ? super : Cursor::Default
+  end
+
+  pub def pointer_move(x : Float32, y : Float32) : Bool
+    if from = @from
+      @meant = true if (x - from[0]).abs + (y - from[1]).abs >= DRAG_THRESHOLD
+    else
+      @from = {x, y}
+    end
+    a = arrow_at(x, y)
+    return false if a == @over
+    @over = a
+    true
+  end
+
+  pub def hovered=(v : Bool) : Nil
+    super
+    return if v
+    @from = nil
+    @meant = false
+    @over = 0
+    @turned = 0_f32
+  end
+
+  pub def draw(c : Canvas) : Nil
+    super
+    b = bounds
+    ax = b.x + b.w - part_style("arrow").width
+    draw_mark(c, ax)
+    return unless ax < b.x + b.w
+    draw_arrow(c, 1, Rect.new(ax, b.y + 2, b.x + b.w - ax - 2, b.h / 2 - 2))
+    draw_arrow(c, -1, Rect.new(ax, b.y + b.h / 2, b.x + b.w - ax - 2, b.h / 2 - 2))
+  end
+
+  def draw_arrow(c : Canvas, a : Int32, r : Rect) : Nil
+    st = 0_u8
+    if @units == (a > 0 ? @high : @low)
+      st = DISABLED
+    elsif a == @over
+      st = pressed ? HOVER | ACTIVE : HOVER
+    end
+    s = part_style("arrow", st)
+    x = r.x + r.w / 2
+    y = r.y + r.h / 2
+    d = a * 1.5_f32
+    s.faded(c) do
+      s.paint_background(c, r, part_radius(s.radius, 0_f32))
+      c.line(x - 3, y + d, x, y - d, s.color)
+      c.line(x, y - d, x + 3, y + d, s.color)
+    end
+  end
+
+  pub def handle(e : Event, ui : Context) : Bool
+    case e
+    when Wheel
+      # Only with the focus, and only if the pointer was put here: a page that scrolls
+      # brings the field under one that rests.
+      return false unless focused && @meant
+      turn(e.dy)
+      true
+    when MouseDown
+      @meant = true
+      a = e.button.left? ? arrow_at(e.x, e.y) : 0
+      return super if a == 0
+      @arrow = a
+      @over = a
+      self.pressed = true
+      step(a)
+      true
+    when MouseMove
+      return super unless pressed
+      @over = arrow_at(e.x, e.y)
+      invalidate
+      true
+    when MouseUp
+      return super unless pressed
+      self.pressed = false
+      true
+    when KeyDown
+      case e.key
+      when Key::Up, Key::Down
+        @repeats = e.repeat ? @repeats + 1 : 0
+        step(e.key.up? ? pace(@repeats) : -pace(@repeats))
+      when Key::PageUp   then step(10)
+      when Key::PageDown then step(-10)
+      else
+        r = read_key(e, ui)
+        return r.nil? ? super : r
+      end
+      true
+    else
+      super
+    end
+  end
+
+  pub def held(n : Int32) : Bool
+    step(@arrow * pace(n)) if @over == @arrow
+    true
+  end
+
+  # The wheel turned: a notch is a step, parts of one add up.
+  def turn(dy : Float32) : Nil
+    @turned = 0_f32 if @turned * dy < 0
+    @turned += dy
+    n = @turned.to_i
+    @turned -= n
+    step(n) if n != 0
+  end
+
+  @on_value : (Float64 -> Nil)?
+  @decimals : Int32
+  @scale : Int64
+  @low : Int64
+  @high : Int64
+  @by : Int64
+  @units : Int64
+  # The arrow pressed, and the one under the pointer.
+  @arrow : Int32 = 0
+  @over : Int32 = 0
+  # Where the pointer was first seen on the field, and whether it was moved there since.
+  @from : Tuple(Float32, Float32)? = nil
+  @meant : Bool = false
+  @turned : Float32 = 0_f32
+  # How often the held arrow key repeated.
+  @repeats : Int32 = 0
+end

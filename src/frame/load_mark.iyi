@@ -1,0 +1,181 @@
+# The mark of a tab whose page is loading: a thin ring round the page's icon in the accent colour, with a short arc that
+# goes round slowly. It comes only once a page has taken WAIT_MS, so one that is there at once shows nothing. When the
+# page is ready the arc closes to a whole ring, which fades. Under Reduced and Off, and after LONG_MS, the ring is whole
+# and stands still.
+#
+# One timer of the window turns the arcs of all its tabs every STEP_MS: a tween would wake the loop with every frame of the
+# display, 320 times a second on a fast one. Each step paints the frame once, which costs about a millisecond whatever has
+# changed, so a page that never ends does not turn its arc for ever. A tab that is not drawn (scrolled away, in the
+# layout that is not shown) steps nothing.
+
+module src/frame/load_mark
+
+import github.com/tuntii/kilim/kilim/animation::{Tween, Ease, Motion}
+import github.com/tuntii/kilim/kilim/canvas::{Canvas, Color}
+import github.com/tuntii/kilim/kilim/clock::{Clock}
+import github.com/tuntii/kilim/kilim/geom::{Rect}
+import github.com/tuntii/kilim/kilim/theme::{Theme}
+import github.com/tuntii/kilim/kilim/win_window::{WinWindow}
+import src/frame/icons::{Pen, GRID}
+import src/frame/palette::{lerp}
+
+pub WAIT_MS = 300
+pub LONG_MS = 10000.0_f64
+pub STEP_MS = 33
+TURN_MS = 1600.0_f64
+FADE_MS = 160_f32
+CLOSE_MS = 260_f32
+# The arc is closed by this share of CLOSE_MS and fades in the rest.
+CLOSED_AT = 0.5_f32
+# The arc, in degrees; the whole ring under it, and one that stands still, show this much of the colour.
+ARC = 100_f32
+TRACK = 0.22_f32
+STILL = 0.6_f32
+RING_R = 10_f32
+RING_W = 1.75_f32
+
+pub class LoadMark
+  # How much of the mark shows, 0 to 1, how much of the ring the arc is, in degrees, and where it begins.
+  getter level : Float32 = 0_f32
+  getter sweep : Float32 = ARC
+  getter angle : Float32 = 0_f32
+  # How often the arc was turned; tests read it.
+  getter turns : Int32 = 0
+  @on : Bool = false
+  @since : Float64 = 0.0
+  @timer : Int32 = -1
+  @window : WinWindow? = nil
+  @tween : Tween? = nil
+  @seen : Bool = false
+  # The window's timer turns it.
+  property turning : Bool = false
+
+  # The page loads (on), or is ready; without a window the mark is there and gone at once.
+  pub def to(on : Bool, window : WinWindow?) : Nil
+    return if on == @on
+    @on = on
+    if (w = @window) && @timer >= 0
+      w.cancel_timer(@timer)
+      @timer = -1
+    end
+    @window = window
+    return ready unless on
+    @since = Clock.now_ms
+    # The mark of the page before is still there: it goes on.
+    return come if @level > 0 || window.nil?
+    @timer = window.after(WAIT_MS) { @timer = -1; come; nil }
+  end
+
+  # Whether a page that loads is only waited for so far.
+  pub def waiting? : Bool
+    @timer >= 0
+  end
+
+  def come : Nil
+    @sweep = ARC
+    from = @level
+    run(FADE_MS) { |v| @level = lerp(from, 1_f32, v); nil }
+  end
+
+  def ready : Nil
+    return if @level <= 0
+    level = @level
+    sweep = @sweep
+    run(CLOSE_MS) do |v|
+      @sweep = lerp(sweep, 360_f32, Ease::Out.at(v / CLOSED_AT))
+      @level = v <= CLOSED_AT ? level : level * (1_f32 - (v - CLOSED_AT) / (1_f32 - CLOSED_AT))
+      nil
+    end
+  end
+
+  def run(ms : Float32, &step : Float32 -> Nil) : Nil
+    if t = @tween
+      t.cancel
+    end
+    w = @window
+    return step.call(1_f32) if w.nil?
+    @tween = Tween.run(w, 0_f32, 1_f32, ms, Ease::Linear, false, &step)
+  end
+
+  # Whether the arc goes round now.
+  def goes? : Bool
+    @on && Motion.level.full? && Clock.now_ms - @since < LONG_MS
+  end
+
+  # The mark round the icon, share (0 to 1) of it showing.
+  pub def draw(c : Canvas, icon : Rect, colour : Color, share : Float32) : Nil
+    a = @level * share
+    return if a <= 0
+    @seen = true
+    go = goes?
+    turn if go
+    mid = GRID / 2_f32
+    x = icon.x + icon.w / 2_f32 - mid
+    y = icon.y + icon.h / 2_f32 - mid
+    still = @on ? !go : !Motion.level.full?
+    Pen.new(x, y, 1_f32).draw_ring(c, RING_R, 360_f32, RING_W, Theme.faded(colour, a * (still ? STILL : TRACK)))
+    Pen.new(x, y, 1_f32, @angle).draw_ring(c, RING_R, @sweep, RING_W, Theme.faded(colour, a)) unless still
+  end
+
+  def turn : Nil
+    return if @turning
+    w = @window
+    Turner.join(w, self) if w && w.animatable?
+  end
+
+  # One step of the arc; false once it is to go no further, or was not drawn since the last one: a draw starts it again.
+  pub def step(now : Float64) : Bool
+    seen = @seen
+    @seen = false
+    return false unless seen && goes?
+    @angle = ((now % TURN_MS) / TURN_MS * 360.0).to_f32
+    @turns += 1
+    true
+  end
+end
+
+# The timer of a window that turns its arcs, all together, there while one goes round.
+class Turner
+  @@all : Array(Turner) = [] of Turner
+  @marks : Array(LoadMark) = [] of LoadMark
+  @timer : Int32 = -1
+
+  def self.join(w : WinWindow, m : LoadMark) : Nil
+    @@all = @@all.reject { |t| t.window.closed? }
+    t = @@all.find { |x| x.window == w }
+    unless t
+      t = Turner.new(w)
+      @@all << t
+    end
+    t.take(m)
+  end
+
+  def self.leave(t : Turner) : Nil
+    @@all = @@all.reject { |x| x == t }
+  end
+
+  getter window : WinWindow
+
+  def initialize(@window : WinWindow)
+  end
+
+  def take(m : LoadMark) : Nil
+    m.turning = true
+    @marks << m
+    @timer = @window.every(STEP_MS) { step; nil } if @timer < 0
+  end
+
+  # The last step of an arc paints too: the ring stands still then.
+  def step : Nil
+    now = Clock.now_ms
+    on = @window.animatable?
+    @marks = @marks.select do |m|
+      m.turning = on && m.step(now)
+    end
+    @window.ui.request_paint
+    return unless @marks.empty?
+    @window.cancel_timer(@timer)
+    @timer = -1
+    Turner.leave(self)
+  end
+end

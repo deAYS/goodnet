@@ -1,0 +1,603 @@
+# The extension folder: each installed version in its own read-only folder, the verified package
+# kept beside it so a damaged folder can be made again, and the list (index.json). A package is
+# verified before anything is written. Unpacking goes to staging and the folder is renamed into
+# place; each later step has its own cleanup, so a failed install leaves no folder, package or
+# index change behind.
+#
+# Layout under the root: <id>\<version>\ (the unpacked files), packages\<id>-<version>.crx,
+# staging\ (only while a package is unpacked), index.json (with .bak, .bad, .new).
+
+module src/extensions/store
+
+import std/file::{File}
+import std/digest::{SHA256}
+import std/random::{Random}
+import std/time::{Time}
+import src/agent/program::{clean}
+import src/extensions/files::{ExtFiles}
+import src/extensions/ids::{id_of_key, valid_id?}
+import src/extensions/index::{ExtensionIndex, ExtRecord}
+import std/json::{Any}
+import src/extensions/manifest::{read_manifest, with_key, ManifestInfo, version_order, NAME_MAX, NAME_READ}
+import src/extensions/messages::{MESSAGES_MAX, locale_chain, localized, message_key}
+import src/extensions/unpack::{unpack_archive}
+import src/extensions/zip_reader::{read_entries, ArchiveEntry}
+import src/settings/file_swap::{FileSwap}
+import src/settings/owner_only::{owner_only_folder}
+import src/web/extension_shim::{verify_bytes, verify_package, refusal_text, CrxPackage, CrxRefusal}
+
+pub UNPACK_FAILED = "This package could not be unpacked."
+pub INSTALL_FAILED = "The extension could not be installed."
+pub MISSING_PACKAGE = "The package for this extension is missing."
+pub NOT_INSTALLED = "This extension is not installed."
+pub OLDER = "This update is older than the installed version."
+
+# A package unpacked into staging: its folder and its manifest, with the verified key in it.
+pub class Staged
+  getter path : String
+  getter info : ManifestInfo
+
+  def initialize(@path : String, @info : ManifestInfo)
+  end
+end
+
+pub class ExtensionStore
+  @root : String
+  @index : ExtensionIndex
+  # The Windows UI locale, as "en-US", that picks the _locales folder a manifest's names come from.
+  @ui : String
+  # A test's seam: "rename", "package" or "index" makes that step fail once it is reached.
+  property fault_at : String = ""
+
+  # The folder is made if it is not there and kept to the user alone (folders and packages made
+  # under it inherit that). The staging folder is swept, and so are the leftovers the list does not
+  # name, so nothing partial from a crash survives the start.
+  def initialize(@root : String, @ui : String = "")
+    # A folder that cannot be made is told by the install that needs it.
+    ExtFiles.make_folder(@root + "\\packages")
+    ExtFiles.make_folder(@root + "\\staging")
+    owner_only_folder(@root)
+    sweep_staging
+    @index = ExtensionIndex.new(@root + "\\index.json")
+    sweep_leftovers
+    name_from_locales
+  end
+
+  # Extensions installed before names were read from _locales kept the raw __MSG_ text: their names are read
+  # again from their installed manifests, and the list is saved once when any changed.
+  def name_from_locales : Nil
+    return nil if @index.locked?
+    changed = false
+    @index.records.each do |rec|
+      next if message_key(rec.name).nil?
+      info = version_manifest(rec.id, rec.version)
+      next if info.nil?
+      rec.name = info.as(ManifestInfo).name
+      changed = true
+    end
+    @index.write(@index.records.dup) if changed
+    nil
+  end
+
+  pub def root : String
+    @root
+  end
+
+  # What the index found wrong when it was read, one line each.
+  pub def lines : Array(String)
+    @index.lines
+  end
+
+  # Every installed extension, in install order.
+  pub def list : Array(ExtRecord)
+    @index.records.dup
+  end
+
+  pub def find(id : String) : ExtRecord?
+    records = @index.records
+    i = 0
+    while i < records.size
+      return records[i] if records[i].id == id
+      i += 1
+    end
+    nil
+  end
+
+  # The folder of the installed version of an extension, or nil when it is not installed.
+  pub def folder_of(id : String) : String?
+    rec = find(id)
+    return nil if rec.nil?
+    version_folder(id, rec.as(ExtRecord).version)
+  end
+
+  # Removes what is left in staging. Each folder there is from a package that never finished.
+  pub def sweep_staging : Nil
+    staging = @root + "\\staging"
+    ExtFiles.names(staging).each do |name|
+      ExtFiles.remove_tree(staging + "\\" + name)
+    end
+    nil
+  end
+
+  # Removes what a crash left under the root, judged by the list: a version folder or package the
+  # list does not name (its previous and pending versions are kept), a folder for an ID the list
+  # does not hold, and any .new file. Nothing outside the root is visited, and a link is removed as
+  # itself. When the list could not be read nothing is removed, since the list is what says what
+  # is leftover.
+  pub def sweep_leftovers : Nil
+    return nil if @index.locked?
+    keep = {} of String => Bool
+    ids = {} of String => Bool
+    records = @index.records
+    i = 0
+    while i < records.size
+      rec = records[i]
+      ids[rec.id] = true
+      versions = [rec.version]
+      prev = rec.previous_version
+      versions << prev.as(String) unless prev.nil?
+      pend = rec.pending
+      versions << pend.as(String) unless pend.nil?
+      versions.each do |v|
+        keep[rec.id + "\\" + v] = true
+        keep["packages\\" + rec.id + "-" + v + ".crx"] = true
+      end
+      i += 1
+    end
+    ExtFiles.names(@root).each do |name|
+      path = @root + "\\" + name
+      if name.ends_with?(".new")
+        ExtFiles.remove_file(path)
+      elsif valid_id?(name)
+        if ids[name]? && ExtFiles.folder?(path)
+          ExtFiles.names(path).each do |child|
+            ExtFiles.remove_tree(path + "\\" + child) unless keep[name + "\\" + child]?
+          end
+        else
+          ExtFiles.remove_tree(path)
+        end
+      end
+    end
+    ExtFiles.names(@root + "\\packages").each do |name|
+      path = @root + "\\packages\\" + name
+      ExtFiles.remove_file(path) if name.ends_with?(".new") || !keep["packages\\" + name]?
+    end
+    nil
+  end
+
+  # Installs a package given as bytes for the extension expected_id: it is verified, then installed
+  # from the bytes verified. The record, or the one line to show.
+  pub def install_bytes(package : String, expected_id : String) : ExtRecord | String
+    verdict = verify_bytes(package, expected_id)
+    return refusal_text(verdict.as(CrxRefusal)) if verdict.is_a?(CrxRefusal)
+    install_verified(verdict.as(CrxPackage))
+  end
+
+  # The same, for a package in a file. The file is read once, under the size cap, and the bytes
+  # verified are the bytes installed. A file that cannot be read is refused as one.
+  pub def install_path(path : String, expected_id : String) : ExtRecord | String
+    verdict = verify_package(path, expected_id)
+    return refusal_text(verdict.as(CrxRefusal)) if verdict.is_a?(CrxRefusal)
+    install_verified(verdict.as(CrxPackage))
+  end
+
+  # Installs a package that verify_bytes or verify_package made, the only way in. Its own bytes are
+  # unpacked and kept.
+  pub def install_verified(pkg : CrxPackage) : ExtRecord | String
+    # A list that could not be read says nothing about the folders, so nothing is replaced for it.
+    return INSTALL_FAILED if @index.locked?
+    staged = stage(pkg)
+    return staged.as(String) if staged.is_a?(String)
+    s = staged.as(Staged)
+    existing = find(pkg.id)
+    if existing
+      old = existing.as(ExtRecord)
+      return refuse_staged(s.path, "#{old.name} is already added.") if old.version == s.info.version
+      return refuse_staged(s.path, OLDER) if version_order(s.info.version, old.version) < 0
+    end
+    target = version_folder(pkg.id, s.info.version)
+    id_folder = @root + "\\" + pkg.id
+    ExtFiles.remove_tree(target) if ExtFiles.here?(target)
+    unless ExtFiles.make_folder(id_folder) && move_into_place(s.path, target)
+      drop_empty(id_folder)
+      return refuse_staged(s.path, INSTALL_FAILED)
+    end
+    ExtFiles.read_only_tree(target)
+    rec = ExtRecord.new(pkg.id, s.info.name, s.info.version)
+    rec.permissions = s.info.grants
+    rec.files_hash = files_hash(target)
+    rec.installed_at = Time.utc.to_unix_ms
+    previous : String? = nil
+    if existing
+      old = existing.as(ExtRecord)
+      rec.pinned = old.pinned
+      rec.pin_seq = old.pin_seq
+      rec.previous_version = old.version
+      previous = old.previous_version
+    end
+    package_file = package_path(pkg.id, s.info.version)
+    unless write_package(package_file, pkg.bytes)
+      ExtFiles.remove_tree(target)
+      drop_empty(id_folder)
+      return INSTALL_FAILED
+    end
+    unless save_replacing(pkg.id, rec)
+      ExtFiles.remove_file(package_file)
+      ExtFiles.remove_tree(target)
+      drop_empty(id_folder)
+      return INSTALL_FAILED
+    end
+    prune_version(pkg.id, previous.as(String)) unless previous.nil?
+    rec
+  end
+
+  # Removes an extension: its folders, its packages and its index entry. False when it was not
+  # there, or when a step did not hold.
+  pub def remove(id : String) : Bool
+    rec = find(id)
+    return false if rec.nil?
+    r = rec.as(ExtRecord)
+    versions = [r.version]
+    previous = r.previous_version
+    versions << previous.as(String) unless previous.nil?
+    gone = true
+    versions.each do |v|
+      gone = false unless ExtFiles.remove_tree(version_folder(id, v))
+      gone = false unless ExtFiles.remove_file(package_path(id, v))
+    end
+    return false unless save_replacing(id, nil)
+    ExtFiles.remove_tree(@root + "\\" + id) if gone
+    gone
+  end
+
+  pub def set_enabled(id : String, on : Bool) : Bool
+    rec = find(id)
+    return false if rec.nil?
+    copy = rec.as(ExtRecord).copy
+    copy.enabled = on
+    save_replacing(id, copy)
+  end
+
+  pub def set_pinned(id : String, on : Bool) : Bool
+    rec = find(id)
+    return false if rec.nil?
+    copy = rec.as(ExtRecord).copy
+    copy.pinned = on
+    copy.pin_seq = on ? next_pin_seq : 0_i64
+    save_replacing(id, copy)
+  end
+
+  # One more than the latest pin: a pin made now is last in the toolbar.
+  def next_pin_seq : Int64
+    top = 0_i64
+    @index.records.each { |r| top = r.pin_seq if r.pinned && r.pin_seq > top }
+    top + 1
+  end
+
+  # Writes a newer version of an installed extension, verified and unpacked, into its own folder. Without
+  # pending the new version becomes the current one and the old folder stays until finish_update. With
+  # pending it waits beside the current one until activate. The record, or the one line to show.
+  pub def write_update(pkg : CrxPackage, pending : Bool) : ExtRecord | String
+    return INSTALL_FAILED if @index.locked?
+    existing = find(pkg.id)
+    return NOT_INSTALLED if existing.nil?
+    old = existing.as(ExtRecord)
+    staged = stage(pkg)
+    return staged.as(String) if staged.is_a?(String)
+    s = staged.as(Staged)
+    newer = version_order(s.info.version, old.version)
+    return refuse_staged(s.path, OLDER) if newer < 0
+    return refuse_staged(s.path, "#{old.name} is already up to date.") if newer == 0
+    target = version_folder(pkg.id, s.info.version)
+    ExtFiles.remove_tree(target) if ExtFiles.here?(target)
+    return refuse_staged(s.path, INSTALL_FAILED) unless move_into_place(s.path, target)
+    ExtFiles.read_only_tree(target)
+    package_file = package_path(pkg.id, s.info.version)
+    unless write_package(package_file, pkg.bytes)
+      ExtFiles.remove_tree(target)
+      return INSTALL_FAILED
+    end
+    copy = old.copy
+    stale : String? = nil
+    waiting = old.pending
+    if pending
+      copy.pending = s.info.version
+    else
+      stale = old.previous_version
+      copy.previous_version = old.version
+      copy.version = s.info.version
+      copy.name = s.info.name
+      copy.permissions = s.info.grants
+      copy.files_hash = files_hash(target)
+      copy.installed_at = Time.utc.to_unix_ms
+      copy.pending = nil
+    end
+    unless save_replacing(pkg.id, copy)
+      ExtFiles.remove_file(package_file)
+      ExtFiles.remove_tree(target)
+      return INSTALL_FAILED
+    end
+    prune_version(pkg.id, stale.as(String)) unless stale.nil?
+    if w = waiting
+      prune_version(pkg.id, w.as(String)) if w != s.info.version
+    end
+    copy
+  end
+
+  # Makes the version that waits current, after the user's yes. The old version stays on disk until
+  # finish_update. The record, or nil when nothing waits or its folder cannot be read.
+  pub def activate(id : String) : ExtRecord?
+    found = find(id)
+    return nil if found.nil?
+    copy = found.as(ExtRecord).copy
+    waiting = copy.pending
+    return nil if waiting.nil? || !copy.previous_version.nil?
+    folder = version_folder(id, waiting.as(String))
+    return nil unless ExtFiles.here?(folder)
+    info = version_manifest(id, waiting.as(String))
+    return nil if info.nil?
+    copy.previous_version = copy.version
+    copy.version = waiting.as(String)
+    copy.name = info.as(ManifestInfo).name
+    copy.permissions = info.as(ManifestInfo).grants
+    copy.files_hash = files_hash(folder)
+    copy.pending = nil
+    return nil unless save_replacing(id, copy)
+    copy
+  end
+
+  # Removes the folder and package of the version the update replaced, once the new one has loaded.
+  pub def finish_update(id : String) : Bool
+    found = find(id)
+    return false if found.nil?
+    old = found.as(ExtRecord).previous_version
+    return true if old.nil?
+    copy = found.as(ExtRecord).copy
+    copy.previous_version = nil
+    return false unless save_replacing(id, copy)
+    prune_version(id, old.as(String))
+    true
+  end
+
+  # Puts back the record an update started from, and removes the folder and package of the version it
+  # gave. True when the list holds the old record again.
+  pub def restore(old : ExtRecord, new_version : String) : Bool
+    saved = old.copy
+    saved.pending = nil if saved.pending == new_version
+    return false unless save_replacing(old.id, saved)
+    unless new_version == old.version
+      ExtFiles.remove_tree(version_folder(old.id, new_version))
+      ExtFiles.remove_file(package_path(old.id, new_version))
+    end
+    true
+  end
+
+  # Turns down the version that waits: its folder and package go, and it is not offered again.
+  pub def decline(id : String) : Bool
+    found = find(id)
+    return false if found.nil?
+    waiting = found.as(ExtRecord).pending
+    return true if waiting.nil?
+    copy = found.as(ExtRecord).copy
+    copy.pending = nil
+    copy.declined = waiting.as(String)
+    return false unless save_replacing(id, copy)
+    prune_version(id, waiting.as(String))
+    true
+  end
+
+  # Notes a check at now and whether it worked; a failure counts toward the retry wait.
+  pub def record_check(id : String, now : Int64, ok : Bool) : Bool
+    found = find(id)
+    return false if found.nil?
+    copy = found.as(ExtRecord).copy
+    copy.last_check = now
+    copy.failures = ok ? 0_i64 : copy.failures + 1_i64
+    save_replacing(id, copy)
+  end
+
+  # The manifest of an installed version's folder, or nil when it cannot be read.
+  pub def version_manifest(id : String, version : String) : ManifestInfo?
+    folder = version_folder(id, version)
+    text = File.read?(folder + "\\manifest.json")
+    return nil unless text.is_a?(String)
+    info = read_manifest(text.as(String))
+    return nil if info.nil?
+    localize_manifest(id, folder, info.as(ManifestInfo))
+  end
+
+  # The manifest with its name, short_name and description read from the folder's _locales. A key that no
+  # locale holds, or a name the caps refuse, names the extension by its ID, never by the raw __MSG_ text.
+  pub def localize_manifest(id : String, folder : String, info : ManifestInfo) : ManifestInfo
+    localize_with(id, info, ->(loc : String) : String? { read_locale(folder, loc) })
+  end
+
+  # The same for a manifest whose locale files are not in a folder: reader gives a locale's messages.json text.
+  pub def localize_with(id : String, info : ManifestInfo, reader : Proc(String, String?)) : ManifestInfo
+    doc = info.document.dup
+    dl = doc["default_locale"]?
+    default_locale = dl.nil? ? nil : dl.as(Any).as_s?
+    locales = locale_chain(@ui, default_locale)
+    found = localized(info.name, locales, reader)
+    name = found.nil? ? id : clean(found.as(String), NAME_READ)
+    name = id if name.empty? || name.size > NAME_MAX
+    doc["name"] = Any.new(name)
+    ["short_name", "description"].each do |field|
+      value = doc[field]?
+      next if value.nil?
+      text = value.as(Any).as_s?
+      next if text.nil?
+      got = localized(text.as(String), locales, reader)
+      doc[field] = Any.new(got.nil? ? id : got.as(String))
+    end
+    ManifestInfo.new(name, info.version, info.permissions, info.hosts, doc)
+  end
+
+  # The text of a locale's messages.json in the folder, when the file is there and within MESSAGES_MAX.
+  def read_locale(folder : String, loc : String) : String?
+    path = folder + "\\_locales\\" + loc + "\\messages.json"
+    if info = File.info?(path)
+      return nil if info.size > MESSAGES_MAX
+      text = File.read?(path)
+      return text.as(String) if text.is_a?(String)
+    end
+    nil
+  end
+
+  # Makes the installed folder again from its package, for a folder that changed or went missing.
+  # The record, or the one line to show. The package is verified and unpacked before the folder is
+  # touched.
+  pub def reinstall(id : String) : ExtRecord | String
+    rec = find(id)
+    return NOT_INSTALLED if rec.nil?
+    r = rec.as(ExtRecord)
+    verdict = verify_package(package_path(id, r.version), id)
+    return MISSING_PACKAGE if verdict.is_a?(CrxRefusal) && verdict.as(CrxRefusal) == CrxRefusal::Unreadable
+    return refusal_text(verdict.as(CrxRefusal)) if verdict.is_a?(CrxRefusal)
+    staged = stage(verdict.as(CrxPackage))
+    return staged.as(String) if staged.is_a?(String)
+    s = staged.as(Staged)
+    return refuse_staged(s.path, MISSING_PACKAGE) unless s.info.version == r.version
+    target = version_folder(id, r.version)
+    ExtFiles.remove_tree(target)
+    return refuse_staged(s.path, INSTALL_FAILED) unless ExtFiles.make_folder(@root + "\\" + id) && move_into_place(s.path, target)
+    ExtFiles.read_only_tree(target)
+    copy = r.copy
+    copy.files_hash = files_hash(target)
+    return INSTALL_FAILED unless save_replacing(id, copy)
+    copy
+  end
+
+  # True when the installed folder holds the files the index recorded.
+  pub def intact?(id : String) : Bool
+    rec = find(id)
+    return false if rec.nil?
+    folder = version_folder(id, rec.as(ExtRecord).version)
+    return false unless ExtFiles.here?(folder)
+    files_hash(folder) == rec.as(ExtRecord).files_hash
+  end
+
+  # The names and sizes of every file under a folder, hashed to one value (hex).
+  pub def files_hash(folder : String) : String
+    lines = [] of String
+    tree_lines(folder, "", lines)
+    digest = SHA256.hash_bytes(lines.sorted.join("\n"))
+    hex_of(digest)
+  end
+
+  # Unpacks the bytes of a verified package into staging. The staged folder and its manifest, or the
+  # line to show; on a failure the staging folder is removed.
+  def stage(pkg : CrxPackage) : Staged | String
+    folder = @root + "\\staging\\" + pkg.id + "-" + Random.hex(8)
+    entries = read_entries(pkg.bytes, folder, pkg.archive_offset)
+    return UNPACK_FAILED if entries.nil?
+    return INSTALL_FAILED unless ExtFiles.make_folder(folder)
+    return refuse_staged(folder, UNPACK_FAILED) unless unpack_archive(pkg.bytes, entries.as(Array(ArchiveEntry)), folder)
+    manifest_file = folder + "\\manifest.json"
+    text = File.read?(manifest_file)
+    return refuse_staged(folder, UNPACK_FAILED) unless text.is_a?(String)
+    info = read_manifest(text.as(String))
+    return refuse_staged(folder, UNPACK_FAILED) if info.nil?
+    key_id = id_of_key(pkg.key)
+    return refuse_staged(folder, UNPACK_FAILED) if key_id.nil? || key_id.as(String) != pkg.id
+    spliced = with_key(text.as(String), pkg.key)
+    return refuse_staged(folder, UNPACK_FAILED) if spliced.nil?
+    return refuse_staged(folder, UNPACK_FAILED) unless File.write?(manifest_file, spliced.as(String)).nil?
+    Staged.new(folder, localize_manifest(pkg.id, folder, info.as(ManifestInfo)))
+  end
+
+  def refuse_staged(folder : String, line : String) : String
+    ExtFiles.remove_tree(folder)
+    line
+  end
+
+  # Removes a folder that holds nothing; a folder with anything in it is left alone.
+  def drop_empty(folder : String) : Nil
+    ExtFiles.remove_tree(folder) if ExtFiles.names(folder).size == 0
+    nil
+  end
+
+  def move_into_place(from : String, to : String) : Bool
+    return false if @fault_at == "rename"
+    ExtFiles.move(from, to)
+  end
+
+  # The package is written under its own name through a copy swapped in. False when it did not hold.
+  def write_package(path : String, bytes : String) : Bool
+    return false if @fault_at == "package"
+    fresh = path + ".new"
+    unless File.write?(fresh, bytes).nil?
+      FileSwap.discard(fresh)
+      return false
+    end
+    return true if FileSwap.move(fresh, path)
+    FileSwap.discard(fresh)
+    false
+  end
+
+  # Puts rec in the list in place of the record with the same ID (appended when there is none), or
+  # takes the ID out when rec is nil, and writes the list. True when the index holds it.
+  def save_replacing(id : String, rec : ExtRecord?) : Bool
+    return false if @fault_at == "index"
+    list = [] of ExtRecord
+    placed = false
+    @index.records.each do |old|
+      if old.id == id
+        list << rec.as(ExtRecord) unless rec.nil?
+        placed = true
+      else
+        list << old
+      end
+    end
+    list << rec.as(ExtRecord) if !placed && !rec.nil?
+    @index.write(list)
+  end
+
+  def prune_version(id : String, version : String) : Nil
+    ExtFiles.remove_tree(version_folder(id, version))
+    ExtFiles.remove_file(package_path(id, version))
+    nil
+  end
+
+  def version_folder(id : String, version : String) : String
+    @root + "\\" + id + "\\" + version
+  end
+
+  def package_path(id : String, version : String) : String
+    @root + "\\packages\\" + id + "-" + version + ".crx"
+  end
+end
+
+def tree_lines(folder : String, rel : String, acc : Array(String)) : Nil
+  ExtFiles.names(folder).each do |name|
+    path = folder + "\\" + name
+    sub = rel.empty? ? name : rel + "\\" + name
+    info = File.info?(path, false)
+    # A link is named, never followed: its target is not part of the folder.
+    if ExtFiles.link?(path)
+      acc << sub + "\tlink"
+    elsif info.nil?
+      acc << sub + "\tmissing"
+    elsif info.type.directory?
+      tree_lines(path, sub, acc)
+    else
+      acc << sub + "\t" + info.size.to_s
+    end
+  end
+  nil
+end
+
+pub def hex_of(bytes : Array(UInt8)) : String
+  letters = Array(UInt8).new(bytes.size * 2, 0_u8)
+  i = 0
+  while i < bytes.size
+    letters[2 * i] = hex_digit(bytes[i] >> 4)
+    letters[2 * i + 1] = hex_digit(bytes[i] & 15_u8)
+    i += 1
+  end
+  String.new(letters)
+end
+
+def hex_digit(n : UInt8) : UInt8
+  n < 10_u8 ? 48_u8 + n : 87_u8 + n
+end

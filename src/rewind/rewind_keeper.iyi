@@ -1,0 +1,635 @@
+# Keeps for Rewind which tabs are open when. It hears of changes and does nothing about them but arm one timer; when that
+# fires it compares the tabs there are with those it wrote last and hands the shim's worker (rewind_log) what is another now.
+# So a tab opened and closed at once is never written, and a page that changes its title every second costs a look now and then.
+#
+# What may be kept is decided here: the app gives only the tabs of normal windows that may be written down (Tab#recordable?),
+# an address goes through the filter of the session file, and a page removed from history while a tab shows it stays out until
+# history has it again. Nothing is kept while history is off.
+
+module src/rewind/rewind_keeper
+
+import src/app/native::{tick_ms, goodnet_log}
+import src/rewind/rewind_log::{RewindLog, RewindWeek, address_hash, awake_ms}
+import src/session/session_model::{clean_title}
+import src/session/url_filter::{session_page_url}
+import src/settings/file_swap::{FileSwap}
+import src/tabs/tab_events::{TabEvents, TabEvent, TabEventKind, TabField, WindowEvents, WindowEvent, WindowEventKind, WindowKind}
+import std/file::{File}
+import std/time::{Time}
+
+# How soon a change is written, and one of nothing but addresses and titles after the write before.
+pub DEBOUNCE_MS = 3000
+pub LIGHT_GAP_MS = 15_000
+# With nothing to write, this often a sign of life is: a crash or a power cut costs no more than this of the end of a stay.
+pub BEAT_MS = 300_000
+# After a write that failed the tabs are written anew no sooner than this.
+RETRY_MS = 30_000
+# The file is no larger than this; over it, the oldest go.
+pub FILE_MOST = 4_194_304_i64
+# How long is kept: today and the days before it.
+pub KEEP_DAYS = 7
+# The PC slept, or its clock was set, when its times differ by this much.
+NAP_LEAST_MS = 60_000_i64
+CLOCK_STEP_MS = 10_000_i64
+# A tab may change its page so often in a row, and once more for each of these; a page that changes its address without end is
+# written now and then.
+PAGES_IN_A_ROW = 30.0
+PAGE_BACK_MS = 60_000.0
+# A title that changes under the same address is written at once the first time, then after a wait that doubles.
+TITLE_WAIT_MS = 15_000_i64
+TITLE_WAIT_MOST = 3_600_000_i64
+# The places of two tabs in their window's order come no nearer than this before all of them are numbered anew.
+PLACE_LEAST = 0.000001
+# How long the end of the file is waited for as history is turned off.
+CLOSE_MS = 2000
+
+pub ON_FAILED = "goodnet: what Rewind keeps could not be written"
+
+# A tab as it is now, from the app: the address of its page before the filter.
+pub struct TabNow
+  getter id : Int32
+  getter window : Int32
+  getter pinned : Bool
+  getter url : String
+  getter title : String
+
+  def initialize(@id : Int32, @window : Int32, @pinned : Bool, @url : String, @title : String)
+  end
+end
+
+# A tab as it was written last.
+class Known
+  property window : Int32
+  property pinned : Bool
+  property place : Float64
+  # The address before the filter, and as it is kept.
+  property raw : String
+  property url : String
+  property title : String
+  # When it came to this page.
+  property since : Int64
+  property title_wait : Int64 = 0_i64
+  property titled_at : Int64 = 0_i64
+  property pages : Float64 = PAGES_IN_A_ROW
+  property paged_at : Int64
+  # Seen in the look that is going on.
+  property seen : Bool = true
+
+  def initialize(@window : Int32, @pinned : Bool, @place : Float64, @raw : String, @url : String, @title : String, @since : Int64)
+    @paged_at = @since
+  end
+end
+
+pub class RewindKeeper
+  getter log : RewindLog = RewindLog.new
+  @after : Proc(Int32, Proc(Nil), Nil)
+  # The tabs of the normal windows, each window's in the order of its strip.
+  property tabs : Proc(Array(TabNow)) = -> { [] of TabNow }
+  # The time of day, the time since the PC started, and the part of that it was awake; tests replace them.
+  property clock : Proc(Int64) = -> { Time.utc.to_unix_ms }
+  property ticks : Proc(Int64) = -> { tick_ms }
+  property awake : Proc(Int64) = -> { awake_ms }
+  property logger : Proc(String, Nil) = ->(text : String) { goodnet_log(text); nil }
+  # Told when something of what was kept is gone, and when keeping begins or ends: a page that shows it is to look again.
+  property on_cut : Proc(Nil) = -> { nil }
+  # The first moment that is kept, for a time of day (rewind_days).
+  property keep_from : Proc(Int64, Int64) = ->(now : Int64) { now - KEEP_DAYS.to_i64 * 86_400_000_i64 }
+  # The file; "" for none. Its folder is there and the user's alone once the keeper is started.
+  property path : String = ""
+  @on : Bool = false
+  # The file is open and a run was begun in it.
+  @ready : Bool = false
+  # Another program holds the file.
+  getter shut_out : Bool = false
+  @known : Hash(Int32, Known) = {} of Int32 => Known
+  # The hashes of the addresses that tabs show and that are not kept.
+  @silent : Hash(UInt64, Bool) = {} of UInt64 => Bool
+  @silent_new : Bool = false
+  @run : Int64 = 0_i64
+  @armed : Bool = false
+  @structural : Bool = false
+  @dirty : Bool = false
+  @wrote_at : Int64 = 0_i64
+  # The three times at the last look; nil before the first.
+  @times : Tuple(Int64, Int64, Int64)? = nil
+  @tidied : Int64 = 0_i64
+  @beating : Bool = false
+  @retry_at : Int64 = 0_i64
+  @said : Bool = false
+  @tab_listener : Int32 = 0
+  @window_listener : Int32 = 0
+  # What waits for the file to be opened.
+  @waiting : Array(Proc(Nil)) = [] of Proc(Nil)
+  # How often it looked at the tabs, for the tests.
+  getter looks : Int32 = 0
+
+  def initialize(@after : Proc(Int32, Proc(Nil), Nil))
+    @log.on_opened = ->(ok : Bool) { opened(ok); nil }
+    @log.on_lost = -> { lost; nil }
+  end
+
+  # Whether something is kept now.
+  pub def on? : Bool
+    @on
+  end
+
+  # The number of this run of goodnet, by which the week's runs are told from it; 0 before it was begun.
+  pub def run : Int64
+    @run
+  end
+
+  # Keeps from now on.
+  pub def start : Nil
+    return if @on || @path.empty?
+    @on = true
+    @shut_out = false
+    unless @log.start(@path, FILE_MOST)
+      @on = false
+      return
+    end
+    if @tab_listener == 0
+      @tab_listener = TabEvents.listen { |e| tab_event(e); nil }
+      @window_listener = WindowEvents.listen { |e| window_event(e); nil }
+    end
+  end
+
+  def opened(ok : Bool) : Nil
+    return unless @on
+    @shut_out = !ok
+    if ok
+      @log.marked.each { |h| @silent[h] = true }
+      @silent_new = !@silent.empty?
+      @tidied = 0_i64
+      tidy(@clock.call)
+      begin_run
+      beat
+    end
+    @on_cut.call
+    list = @waiting
+    @waiting = [] of Proc(Nil)
+    list.each { |f| f.call }
+  end
+
+  # History was turned off: what is kept goes, and nothing more is.
+  pub def turn_off : Nil
+    forget_all
+    return unless @on
+    @on = false
+    @ready = false
+    @log.wipe { |_ok| nil }
+    @log.close(CLOSE_MS)
+    unlisten
+    said_failed if File.info?(@path)
+    @on_cut.call
+  end
+
+  def forget_all : Nil
+    @known.clear
+    @silent.clear
+    @times = nil
+    @run = 0_i64
+  end
+
+  def unlisten : Nil
+    TabEvents.unlisten(@tab_listener) if @tab_listener != 0
+    WindowEvents.unlisten(@window_listener) if @window_listener != 0
+    @tab_listener = 0
+    @window_listener = 0
+  end
+
+  # goodnet ends: what is open now is written once more, and that it ends here.
+  pub def finish(wait_ms : Int32) : Nil
+    return unless @on
+    look(ends: true) if @ready
+    @on = false
+    @ready = false
+    @log.close(wait_ms)
+    unlisten
+    forget_all
+  end
+
+  def tab_event(e : TabEvent) : Nil
+    return if e.private || !@ready
+    case e.kind
+    when TabEventKind::Activated
+      nil
+    when TabEventKind::Updated
+      f = e.field
+      changed(true) if f == TabField::Url || f == TabField::Title
+      changed(false) if f == TabField::Pinned || f == TabField::Agent
+    else
+      changed(false)
+    end
+  end
+
+  def window_event(e : WindowEvent) : Nil
+    changed(false) if @ready && !e.window_kind.private? && !e.kind.activated?
+  end
+
+  # Something is another now: written soon. light: only an address or a title.
+  pub def changed(light : Bool) : Nil
+    @dirty = true
+    @structural = true unless light
+    arm(DEBOUNCE_MS) unless @armed
+  end
+
+  def arm(ms : Int32) : Nil
+    @armed = true
+    @after.call(ms, -> { fire; nil })
+  end
+
+  def fire : Nil
+    @armed = false
+    return if !@ready || !@dirty
+    unless @structural
+      wait = LIGHT_GAP_MS.to_i64 - (@ticks.call - @wrote_at)
+      if wait > 0_i64
+        # Looked at again soon, as a change of another kind may come meanwhile.
+        arm(wait < DEBOUNCE_MS.to_i64 ? wait.to_i32 : DEBOUNCE_MS)
+        return
+      end
+    end
+    look
+  end
+
+  def beat : Nil
+    return if @beating
+    @beating = true
+    @after.call(BEAT_MS, -> { @beating = false; beat_due; nil })
+  end
+
+  def beat_due : Nil
+    return unless @on
+    beat
+    return unless @ready
+    look(sign: true) if @ticks.call - @wrote_at >= (BEAT_MS // 2).to_i64
+    tidy(@clock.call)
+  end
+
+  # What is older than is kept goes: at the start, and as another day begins.
+  def tidy(now : Int64) : Nil
+    first = @keep_from.call(now)
+    return if first == @tidied
+    @tidied = first
+    @log.tidy(first)
+  end
+
+  # All tabs there are now, as those of a run that begins.
+  def begin_run : Nil
+    @known.clear
+    now = @clock.call
+    # A run keeps its number when it is begun anew after a failure.
+    @run = now if @run == 0_i64
+    @times = nil
+    @ready = true
+    look(anew: true)
+  end
+
+  def lost : Nil
+    return unless @on
+    said_failed
+    @ready = false
+    @retry_at = @ticks.call + RETRY_MS.to_i64
+    @after.call(RETRY_MS, -> { begin_run if @on && !@ready && !@shut_out; nil })
+  end
+
+  def said_failed : Nil
+    return if @said
+    @said = true
+    @logger.call(ON_FAILED)
+  end
+
+  # Compares the tabs there are with those written last and writes what is another now. anew: a run begins, with all of them.
+  # sign: something is written even when nothing changed. ends: goodnet ends here.
+  def look(anew : Bool = false, sign : Bool = false, ends : Bool = false) : Nil
+    @looks += 1
+    now, nap = mind_the_clock
+    @dirty = false
+    @structural = false
+    @log.begin_block(now, anew ? @run : 0_i64)
+    any = anew || sign || ends
+    if n = nap
+      @log.slept(n[0], n[1])
+      any = true
+    end
+    any = true if compare(now)
+    if @silent_new
+      @silent_new = false
+      @log.marks(@silent.keys)
+      any = true
+    end
+    @log.stop if ends
+    return unless any
+    @log.write
+    @wrote_at = @ticks.call
+  end
+
+  # The time of day; and the PC's sleep since the last look, if it slept. A clock that was set meanwhile takes this run with it.
+  def mind_the_clock : Tuple(Int64, Tuple(Int64, Int64)?)
+    now = @clock.call
+    tick = @ticks.call
+    up = @awake.call
+    was = @times
+    @times = {now, tick, up}
+    return {now, nil} if was.nil?
+    passed = tick - was[1]
+    step = now - was[0] - passed
+    if step.abs >= CLOCK_STEP_MS
+      @log.begin_block(was[0] + passed)
+      @log.clock(step)
+      @log.write
+      @known.each_value do |k|
+        k.since += step
+        k.titled_at += step
+        k.paged_at += step
+      end
+    end
+    slept = passed - (up - was[2])
+    # Where Windows does not tell, a look that comes far too late says so.
+    slept = passed - BEAT_MS.to_i64 if slept < NAP_LEAST_MS && passed > 3_i64 * BEAT_MS.to_i64
+    return {now, nil} if slept < NAP_LEAST_MS
+    {now, {now - slept, now}}
+  end
+
+  # Whether anything was another.
+  def compare(now : Int64) : Bool
+    any = false
+    list = @tabs.call
+    @known.each_value { |k| k.seen = false }
+    held = {} of UInt64 => Bool
+    kept = [] of Tuple(TabNow, String)
+    list.each do |t|
+      url = kept_address(t)
+      next if url.nil?
+      unless @silent.empty?
+        h = address_hash(url)
+        if @silent.has_key?(h)
+          held[h] = true
+          next
+        end
+      end
+      kept << {t, url}
+    end
+    # A page nobody shows any more needs no mark.
+    if held.size != @silent.size
+      @silent = held
+      @silent_new = true
+    end
+    places = places_of(kept)
+    kept.each_with_index do |e, i|
+      any = true if one(e[0], e[1], places[i], now)
+    end
+    gone = [] of Int32
+    @known.each { |id, k| gone << id unless k.seen }
+    gone.each do |id|
+      @known.delete(id)
+      @log.gone(id)
+      any = true
+    end
+    any
+  end
+
+  # The address of the tab as it is kept, nil when it is not.
+  def kept_address(t : TabNow) : String?
+    k = @known[t.id]?
+    return k.url if k && k.raw == t.url
+    session_page_url(t.url)
+  end
+
+  # Writes what is another about one tab. Its page is not when it changed too often of late: it is looked at again.
+  def one(t : TabNow, url : String, place : Float64, now : Int64) : Bool
+    k = @known[t.id]?
+    title = clean_title(t.title)
+    if k.nil?
+      @known[t.id] = Known.new(t.window, t.pinned, place, t.url, url, title, now)
+      @log.tab(t.id, t.window, t.pinned, place, url, title)
+      return true
+    end
+    k.seen = true
+    moved = k.window != t.window || k.pinned != t.pinned || k.place != place
+    if k.url != url && page_allowed?(k, now)
+      k.raw = t.url
+      k.url = url
+      k.title = title
+      k.since = now
+      k.title_wait = 0_i64
+      k.titled_at = now
+      settle(k, t, place)
+      @log.tab(t.id, t.window, t.pinned, place, url, title)
+      return true
+    end
+    if moved
+      settle(k, t, place)
+      @log.same(t.id, t.window, t.pinned, place)
+    end
+    if k.url == url
+      k.raw = t.url
+      if k.title != title && now - k.titled_at >= k.title_wait
+        k.title = title
+        k.titled_at = now
+        k.title_wait = k.title_wait == 0_i64 ? TITLE_WAIT_MS : (k.title_wait * 2_i64 > TITLE_WAIT_MOST ? TITLE_WAIT_MOST : k.title_wait * 2_i64)
+        @log.title(t.id, title)
+        return true
+      end
+    end
+    moved
+  end
+
+  def settle(k : Known, t : TabNow, place : Float64) : Nil
+    k.window = t.window
+    k.pinned = t.pinned
+    k.place = place
+  end
+
+  def page_allowed?(k : Known, now : Int64) : Bool
+    k.pages += (now - k.paged_at).to_f64 / PAGE_BACK_MS
+    k.pages = PAGES_IN_A_ROW if k.pages > PAGES_IN_A_ROW
+    k.paged_at = now
+    return false if k.pages < 1.0
+    k.pages -= 1.0
+    true
+  end
+
+  # A number for each tab by which its window's order can be told, the one it has as far as that goes: a tab put between two
+  # others gets one between theirs, so that only it is written.
+  def places_of(list : Array(Tuple(TabNow, String))) : Array(Float64)
+    at = [] of Float64
+    from = 0
+    while from < list.size
+      till = from
+      window = list[from][0].window
+      while till < list.size && list[till][0].window == window
+        till += 1
+      end
+      had = [] of Float64?
+      (from...till).each do |i|
+        k = @known[list[i][0].id]?
+        had << (k && k.window == window ? k.place : nil)
+      end
+      numbered(had).each { |v| at << v }
+      from = till
+    end
+    at
+  end
+
+  # How many pages that tabs show stay out, for the tests.
+  pub def silent_count : Int32
+    @silent.size
+  end
+
+  # Takes everything out that lies from from until till, and lets the pages tabs came to in it stay out until history has them
+  # again. done says whether the file is rid of it.
+  pub def clear(from : Int64, till : Int64, &done : Bool -> Nil) : Nil
+    unless @on
+      # Nothing is kept, but an earlier run may have.
+      done.call(@path.empty? || !File.info?(@path) || FileSwap.remove(@path))
+      return
+    end
+    when_open do
+      unless @ready
+        # A file another program holds cannot be cleared; one of a run that failed can.
+        now = @clock.call
+        @log.clear(from, till, now + 1_i64) { |ok| done.call(ok); @on_cut.call; nil }
+        next
+      end
+      look
+      now = @clock.call
+      ids = [] of Int32
+      @known.each { |id, k| ids << id if k.since >= from && k.since < till }
+      ids.each { |id| silence(id) }
+      @log.clear(from, till, now + 1_i64) { |ok| done.call(ok); @on_cut.call; nil }
+      # The marks go in at once: a crash now would forget them.
+      look
+    end
+  end
+
+  # All that was kept goes, and it begins anew with the tabs there are. done says whether the old file is gone.
+  pub def start_over(&done : Bool -> Nil) : Nil
+    return clear(0_i64, 0_i64) { |ok| done.call(ok); nil } unless @on
+    when_open do
+      @log.wipe { |ok| done.call(ok); @on_cut.call; nil }
+      # A new run in a new file.
+      @run = 0_i64
+      begin_run unless @shut_out
+    end
+  end
+
+  # Takes an address out for all days; a tab that shows it stays out until history has it again.
+  pub def forget(address : String) : Nil
+    return unless @on
+    url = session_page_url(address) || address
+    when_open do
+      if @tabs.call.any? { |t| session_page_url(t.url) == url }
+        @silent[address_hash(url)] = true
+        @silent_new = true
+      end
+      ids = [] of Int32
+      @known.each { |id, k| ids << id if k.url == url }
+      ids.each { |id| @known.delete(id) }
+      @log.forget(url) { |ok| said_failed unless ok; @on_cut.call; nil }
+      look if @ready && @silent_new
+    end
+  end
+
+  def silence(id : Int32) : Nil
+    k = @known.delete(id)
+    return if k.nil?
+    @silent[address_hash(k.url)] = true
+    @silent_new = true
+  end
+
+  # History has the page again: it may be kept.
+  pub def visited(address : String) : Nil
+    return if @silent.empty?
+    url = session_page_url(address)
+    return if url.nil?
+    return if @silent.delete(address_hash(url)).nil?
+    @silent_new = true
+    changed(false) if @ready
+  end
+
+  # All that is kept, as it is now; empty when nothing is. At once when the worker has it within wait_ms.
+  pub def week(wait_ms : Int32 = 0, &done : RewindWeek -> Nil) : Nil
+    unless @on && !@shut_out
+      done.call(RewindWeek.empty(@clock.call))
+      return
+    end
+    when_open do
+      look if @ready
+      @log.read(@clock.call + 1_i64, wait_ms) { |w| done.call(w); nil }
+    end
+  end
+
+  def when_open(&fn : -> Nil) : Nil
+    if @run == 0_i64 && !@shut_out
+      @waiting << fn
+    else
+      fn.call
+    end
+  end
+end
+
+# Places that go up, keeping as many of those there were as can be (the longest run of them that goes up already).
+pub def numbered(had : Array(Float64?)) : Array(Float64)
+  n = had.size
+  keep = longest_rise(had)
+  at = Array(Float64).new(n, 0.0)
+  last = nil.as(Float64?)
+  i = 0
+  while i < n
+    if keep[i]
+      v = had[i].as(Float64)
+      last = v
+      at[i] = v
+      i += 1
+      next
+    end
+    j = i
+    while j < n && !keep[j]
+      j += 1
+    end
+    room = j - i
+    nxt = j < n ? had[j].as(Float64) : nil
+    low = last
+    if low.nil?
+      low = nxt.nil? ? -1.0 : nxt - room.to_f64 - 1.0
+    end
+    step = nxt.nil? ? 1.0 : (nxt - low) / (room.to_f64 + 1.0)
+    if step < PLACE_LEAST
+      return Array(Float64).new(n) { |k| k.to_f64 }
+    end
+    room.times { |k| at[i + k] = low + step * (k.to_f64 + 1.0) }
+    last = at[j - 1]
+    i = j
+  end
+  at
+end
+
+def longest_rise(had : Array(Float64?)) : Array(Bool)
+  n = had.size
+  keep = Array(Bool).new(n, false)
+  # The end of the best run of each length, and what comes before each.
+  ends = [] of Int32
+  before = Array(Int32).new(n, -1)
+  had.each_with_index do |v, i|
+    next if v.nil?
+    low = 0
+    high = ends.size
+    while low < high
+      mid = (low + high) // 2
+      if had[ends[mid]].as(Float64) < v
+        low = mid + 1
+      else
+        high = mid
+      end
+    end
+    before[i] = ends[low - 1] if low > 0
+    low < ends.size ? (ends[low] = i) : (ends << i)
+  end
+  i = ends.empty? ? -1 : ends[ends.size - 1]
+  while i >= 0
+    keep[i] = true
+    i = before[i]
+  end
+  keep
+end

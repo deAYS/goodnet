@@ -1,0 +1,202 @@
+# What never gets into Rewind's file, and what goes out of it, with a real engine and pages served from a temporary folder as
+# https://gn.test/ (no network, no real input). Every time the bytes of the file are read, and that no copy lies beside it:
+# - a private window, a tab of an agent, the answer to a form, a sign-in code and the part after # are never in it;
+# - a page removed from history goes, also while its tab shows it, and is there again once it was visited again;
+# - the clear card and "Remove this hour" in history take their span out;
+# - with history off the file goes and none is made; "Clear" in Settings begins it anew;
+# - after a restart a tab that comes back at a page that was removed does not bring it in again.
+# Prints `rewind privacy ok` and exits 0, or the reason and 1.
+
+module tests/app/rewind_privacy_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/json::{Any}
+import src/agent/mcp::{Session, Grant}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/content/answer::{Answer}
+import src/content/history_page::{HistoryPage}
+import src/content/settings_page::{SettingsPage}
+import src/rewind/rewind_log::{RewindWeek}
+import src/store/clearing::{ClearChoice, Range}
+import src/tabs/tab::{Tab}
+import tests/support/private_rig::{Rig}
+import tests/support/record_rig::{HOST, Folders, make_app, arrived}
+import tests/support/rewind_rig::{bytes_of, holds?}
+
+def expect(ok : Bool, what : String) : Nil
+  Rig.expect(ok, what)
+end
+
+# What is open now is in the file; its bytes. No other file of it is there.
+def kept(app : GoodnetApp, bw : BrowserWindow) : Array(UInt8)
+  got = false
+  app.rewind.week { |_w| got = true; nil }
+  Rig.pump(bw, "the week", 10000) { got }
+  others = Dir.children(File.dirname(app.rewind_path)).select { |n| n.includes?("rewind") && n != "rewind.log" }
+  expect(others.empty?, "beside the file lies #{others}")
+  bytes_of(app.rewind_path)
+end
+
+def has(app : GoodnetApp, bw : BrowserWindow, words : Array(String), what : String) : Nil
+  b = kept(app, bw)
+  words.each { |w| expect(holds?(b, w), "#{what}: the file does not hold #{w}") }
+end
+
+def has_not(app : GoodnetApp, bw : BrowserWindow, words : Array(String), what : String) : Nil
+  b = kept(app, bw)
+  words.each { |w| expect(!holds?(b, w), "#{what}: the file holds #{w}") }
+end
+
+def go(bw : BrowserWindow, t : Tab, name : String) : Nil
+  bw.activate(t.id)
+  Rig.page_of(t).navigate(HOST + name)
+  arrived(bw, t, HOST + name, name)
+end
+
+def opened(bw : BrowserWindow, name : String) : Tab
+  t = bw.new_tab(HOST + name)
+  arrived(bw, t, HOST + name, name)
+  t
+end
+
+def begun(app : GoodnetApp, bw : BrowserWindow) : Nil
+  Rig.pump(bw, "Rewind to begin", 30000) { app.rewind.run != 0_i64 }
+end
+
+def end_app(app : GoodnetApp, bw : BrowserWindow) : Nil
+  bw.window.after(20000) { Rig.fail("the windows did not close"); nil }
+  app.quit
+  app.run
+end
+
+def main : Int32
+  Rig.name = "rewind privacy"
+  f = Folders.new("rewind-privacy")
+  ["normal", "second", "removed", "cleared", "early", "agentonly", "privateonly", "answered", "later", "whileoff", "signin"].each { |n| f.page(n + ".html", "<!doctype html><title>title-of-#{n}</title>#{n}") }
+  f.page("form.html", "<!doctype html><title>a form</title><form method=post action='answered.html'><input name=a value=1></form>")
+  app = make_app(f)
+  bw = app.open(HOST + "normal.html")
+  arrived(bw, bw.active_tab, HOST + "normal.html", "the first page")
+  begun(app, bw)
+
+  # An agent's tab, a private window, a form's answer, an address with a code.
+  conn = Session.new(7)
+  conn.client_name = "Helper"
+  conn.grant = Grant::Allowed
+  app.mcp.sessions[7] = conn
+  a = app.agent_session(conn).open_tab(HOST + "agentonly.html").as(Tab)
+  Rig.pump(bw, "the agent's page", 60000) { a.title == "title-of-agentonly" }
+  p = app.open_private(HOST + "privateonly.html").as(BrowserWindow)
+  Rig.pump(bw, "the private page", 60000) { p.active_tab.title == "title-of-privateonly" }
+  sign = bw.new_tab(HOST + "signin.html?code=sesame-9&x=1#frag-9")
+  Rig.pump(bw, "the page with a code") { sign.title == "title-of-signin" && !sign.loading }
+  form = opened(bw, "form.html")
+  has(app, bw, ["normal.html", "title-of-normal", "signin.html?x=1", "form.html"], "after the first pages")
+  Rig.page_of(form).run_script("document.forms[0].submit()") { |_r| nil }
+  Rig.pump(bw, "the form's answer") { form.posted && !form.loading }
+  has_not(app, bw, ["agentonly", "privateonly", "answered", "sesame-9", "frag-9", "Helper"], "with an agent, a private window and a form")
+  p.close_window
+  Rig.pump(bw, "the private window to close", 30000) { p.window.closed? }
+  app.mcp.stop
+  bw.close_tab(form.id, ask: false)
+  bw.close_tab(sign.id, ask: false)
+  puts "  what is never in it"
+
+  # Removed from history while its tab shows it, then visited again.
+  t = opened(bw, "removed.html")
+  has(app, bw, ["removed.html", "title-of-removed"], "a page")
+  app.recorder.flush
+  gone = false
+  app.store.remove(HOST + "removed.html") { |_ok| gone = true; nil }
+  Rig.pump(bw, "the removal") { gone }
+  has_not(app, bw, ["removed.html", "title-of-removed"], "removed from history, its tab still open")
+  second = opened(bw, "second.html")
+  has_not(app, bw, ["removed.html", "title-of-removed"], "with another tab opened beside it")
+  go(bw, t, "removed.html?again")
+  go(bw, t, "removed.html")
+  app.recorder.flush
+  has(app, bw, ["removed.html", "title-of-removed"], "visited again")
+  puts "  what history forgets"
+
+  # The clear card: a page that came in its span goes, one that was there before stays.
+  Rig.settle(bw, 1200)
+  from = app.rewind.clock.call
+  early = kept(app, bw)
+  expect(holds?(early, "second.html"), "the page before the span is not in the file")
+  c = opened(bw, "cleared.html")
+  has(app, bw, ["cleared.html"], "before the clear")
+  app.clear_clock = -> { from + 3_600_000_i64 }
+  done = app.clears_done
+  app.clear_data(bw, ClearChoice.new(Range::Hour, true, false, false, false, false))
+  Rig.pump(bw, "the clear", 40000) { app.clears_done > done }
+  expect(!app.clear_line.includes?("could not"), "the clear says #{app.clear_line}")
+  has_not(app, bw, ["cleared.html", "title-of-cleared"], "after the clear card")
+  has(app, bw, ["normal.html", "second.html"], "after the clear card")
+
+  # "Remove this hour" on the history page.
+  go(bw, c, "early.html")
+  has(app, bw, ["early.html"], "before the hour is removed")
+  now = app.rewind.clock.call // 1000_i64
+  asked = {} of String => Any
+  asked["from"] = Any.new(now - 3600_i64)
+  asked["until"] = Any.new(now + 60_i64)
+  answered = false
+  HistoryPage.remove_span(asked, false, ->(_a : Answer) { answered = true; nil })
+  Rig.pump(bw, "the removal of the hour") { answered }
+  has_not(app, bw, ["early.html", "normal.html", "second.html", "title-of"], "after the hour was removed")
+  go(bw, c, "later.html")
+  has(app, bw, ["later.html"], "a page after that")
+  puts "  what is cleared"
+
+  # History off, and on again.
+  app.choose_setting("keep_history", Any.new("off"))
+  expect(File.info?(app.rewind_path).nil?, "history off left the file")
+  go(bw, c, "whileoff.html")
+  app.rewind.changed(false)
+  Rig.settle(bw, 3400)
+  expect(File.info?(app.rewind_path).nil?, "with history off a file was made")
+  go(bw, c, "later.html")
+  app.choose_setting("keep_history", Any.new("90d"))
+  begun(app, bw)
+  has_not(app, bw, ["whileoff"], "after history was off")
+
+  # Clear in Settings.
+  bw.close_tab(second.id, ask: false)
+  has(app, bw, ["second.html"], "before Clear in Settings")
+  said = ""
+  SettingsPage.clear_rewind(true, ->(a : Answer) { said = a.ok ? "ok" : "refused"; nil })
+  expect(said == "refused", "a private window's settings cleared it")
+  SettingsPage.clear_rewind(false, ->(a : Answer) { said = a.ok ? "ok" : "refused again"; nil })
+  Rig.pump(bw, "Clear in Settings") { said != "refused" }
+  expect(said == "ok", "Clear in Settings was #{said}")
+  has_not(app, bw, ["second.html"], "after Clear in Settings")
+  has(app, bw, ["later.html"], "after Clear in Settings the tabs there are")
+  puts "  off, and Clear in Settings"
+
+  # A restart: the session file brings back a tab at a page that was removed.
+  gone = false
+  app.recorder.flush
+  app.store.remove(HOST + "later.html") { |_ok| gone = true; nil }
+  Rig.pump(bw, "the second removal") { gone }
+  has_not(app, bw, ["later.html"], "removed before the restart")
+  bw.activate(bw.tabs.tabs[0].id)
+  Rig.settle(bw, 200)
+  end_app(app, bw)
+  again = make_app(f, "2")
+  expect(again.bring_back(nil) > 0, "nothing came back")
+  bw = again.live.first
+  back = bw.tabs.tabs.map { |x| x.committed }
+  expect(back.includes?(HOST + "later.html"), "the tab did not come back: #{back}")
+  Rig.pump(bw, "the first page after the restart", 60000) { !bw.active_tab.loading && !bw.active_tab.page.nil? }
+  begun(again, bw)
+  has_not(again, bw, ["later.html", "title-of-later"], "after the restart")
+  has(again, bw, ["normal.html"], "after the restart")
+  end_app(again, bw)
+  Rig.clear(f.root, 5000)
+  puts "rewind privacy ok"
+  0
+end
+
+exit main

@@ -1,0 +1,1181 @@
+# The bookmarks in memory: folders, tags, aliases and the Recently deleted list. The file
+# (bookmark_codec.iyi) and the keeper that writes it (bookmark_keeper.iyi) are built on this.
+# Field names follow chrome.bookmarks: ids are decimal strings, times are milliseconds.
+# Everything that comes in from a file is checked here in `load`, so a file can never leave
+# the model in a shape the rest of goodnet does not expect, and add, update and restore refuse
+# what `load` would drop (an address that opens no page, a folder deeper than MAX_DEPTH, more
+# than MAX_NODES), so a saved bookmark always comes back.
+#
+# While the file is being read the model is `hold`ing: changes made meanwhile are applied as
+# usual and also written down, and `adopt` puts them again on what the file held.
+
+module src/store/bookmarks
+
+import std/indexable
+import std/time::{Time}
+import src/nav/url_parts::{display_url}
+import src/store/aliases::{AliasProblem, alias_problem, alias_shape?}
+import src/store/import_html::{ImportItem}
+
+pub MAX_TAGS = 20
+pub TAG_MAX = 30
+pub DELETED_DAYS = 30
+pub ROOT_ID = "1"
+pub ROOT_TITLE = "Bookmarks"
+# The id above the root that no node has.
+pub TOP_ID = "0"
+pub TITLE_MAX = 512
+pub URL_MAX = 8192
+# Limits a file is held to.
+pub MAX_NODES = 100_000
+pub MAX_DEPTH = 32
+pub MAX_DELETED = 2000
+pub RECENT_KEEP = 20
+RESTORED_KEEP = 20
+DAY_MS = 86_400_000_i64
+SCHEMES = ["http", "https", "file", "goodnet"]
+
+pub struct BookmarkNode
+  getter id : String
+  getter parent_id : String
+  getter index : Int32
+  getter title : String
+  # nil for a folder.
+  getter url : String?
+  getter date_added : Int64
+  getter date_last_used : Int64
+  getter tags : Array(String)
+  getter alias : String?
+
+  def initialize(@id : String, @parent_id : String, @index : Int32, @title : String, @url : String?, @date_added : Int64, @date_last_used : Int64, @tags : Array(String), @alias : String?)
+  end
+
+  pub def folder? : Bool
+    @url.nil?
+  end
+
+  def placed(parent : String, at : Int32) : BookmarkNode
+    BookmarkNode.new(@id, parent, at, @title, @url, @date_added, @date_last_used, @tags, @alias)
+  end
+
+  def edited(title : String, url : String?, tags : Array(String), alias_ : String?) : BookmarkNode
+    BookmarkNode.new(@id, @parent_id, @index, title, url, @date_added, @date_last_used, tags, alias_)
+  end
+
+  def without_alias : BookmarkNode
+    BookmarkNode.new(@id, @parent_id, @index, @title, @url, @date_added, @date_last_used, @tags, nil)
+  end
+end
+
+# A bookmark or folder in Recently deleted, with everything that was inside a folder, in
+# the order a walk down the folder finds it.
+pub struct Deleted
+  getter node : BookmarkNode
+  getter children : Array(BookmarkNode)
+  getter deleted_at : Int64
+  getter former_parent : String
+
+  def initialize(@node : BookmarkNode, @children : Array(BookmarkNode), @deleted_at : Int64, @former_parent : String)
+  end
+end
+
+# The text without control characters, cut to TITLE_MAX characters.
+pub def clean_text(s : String, max : Int32 = TITLE_MAX) : String
+  String.build do |b|
+    n = 0
+    s.each_char do |c|
+      next if c.ord < 32 || c.ord == 127
+      break if n >= max
+      b << c
+      n += 1
+    end
+  end
+end
+
+# Whether an address may be bookmarked: not too long, no control character, and a scheme
+# that opens a page (not javascript:, data: and the like).
+pub def bookmark_url?(url : String) : Bool
+  return false if url.empty? || url.bytesize > URL_MAX
+  i = 0
+  while i < url.bytesize
+    b = url.byte_at(i)
+    return false if b < 32_u8 || b == 127_u8
+    i += 1
+  end
+  colon = url.index(':')
+  return false if colon.nil? || colon + 1 >= url.bytesize
+  SCHEMES.includes?(url[0, colon].downcase)
+end
+
+# The tags as they are kept: lower case, no blanks or control characters, none longer than
+# TAG_MAX, no repeats, at most MAX_TAGS.
+pub def clean_tags(tags : Array(String)) : Array(String)
+  found = [] of String
+  tags.each do |raw|
+    t = raw.strip.downcase
+    next if t.empty? || t.size > TAG_MAX || found.includes?(t)
+    bad = false
+    t.each_char { |c| bad = true if c.ord <= 32 || c.ord == 127 || c == ',' }
+    next if bad
+    break if found.size >= MAX_TAGS
+    found << t
+  end
+  found
+end
+
+def decimal_id?(id : String) : Bool
+  return false if id.empty? || id.bytesize > 18
+  id.each_char { |c| return false unless c >= '0' && c <= '9' }
+  true
+end
+
+# The number a decimal id stands for; 0 for anything else.
+def id_number(id : String) : Int64
+  return 0_i64 unless decimal_id?(id)
+  n = 0_i64
+  id.each_char { |c| n = n * 10_i64 + (c.ord - 48).to_i64 }
+  n
+end
+
+# A bookmark with its title and address in lowercase, so a search on every key does not
+# lowercase them again.
+pub struct FoldedNode
+  getter node : BookmarkNode
+  getter url : String
+  getter title : String
+
+  def initialize(@node : BookmarkNode, @url : String, @title : String)
+  end
+end
+
+# What an import did: how many bookmarks it added, how many were already in the folder, how
+# many were not web addresses, how many found no room, and the folder it went into.
+pub struct ImportResult
+  getter added : Int32
+  getter skipped : Int32
+  getter folder : String
+  getter refused : Int32
+  getter left_out : Int32
+  getter folder_id : String
+  # How many addresses were longer than a bookmark may hold (not counted in `refused`).
+  getter too_long : Int32
+
+  def initialize(@added : Int32, @skipped : Int32, @folder : String, @refused : Int32, @left_out : Int32, @folder_id : String, @too_long : Int32 = 0)
+  end
+end
+
+# An import in progress: where it is in the items and what it has done so far.
+pub class ImportRun
+  getter items : Array(ImportItem)
+  getter name : String
+  getter made : Hash(String, String) = {} of String => String
+  property at : Int32 = 0
+  property added : Int32 = 0
+  property skipped : Int32 = 0
+  property refused : Int32 = 0
+  property too_long : Int32 = 0
+  property left : Int32 = 0
+  property home : String = ""
+
+  def initialize(@items : Array(ImportItem), @name : String)
+  end
+
+  pub def done? : Bool
+    @at >= @items.size
+  end
+end
+
+# Whether an address is an http or https one that can be bookmarked.
+pub def web_address?(url : String) : Bool
+  return false unless bookmark_url?(url)
+  head = url.bytesize > 8 ? url[0, 8].downcase : url.downcase
+  (head.starts_with?("http://") && url.bytesize > 7) || (head.starts_with?("https://") && url.bytesize > 8)
+end
+
+pub class Bookmarks
+  # Counts every change of a node, so what is worked out from the nodes can be kept until then.
+  @version : Int32 = 0
+  @folded : Array(FoldedNode) = [] of FoldedNode
+  @folded_version : Int32 = -1
+  @nodes : Hash(String, BookmarkNode) = {} of String => BookmarkNode
+  @kids : Hash(String, Array(String)) = {} of String => Array(String)
+  @deleted : Array(Deleted) = [] of Deleted
+  @by_alias : Hash(String, String) = {} of String => String
+  @by_url : Hash(String, Array(String)) = {} of String => Array(String)
+  @next_id : Int64 = 2_i64
+  @last_folder : String = ROOT_ID
+  @recent : Array(String) = [] of String
+  @listeners : Array(Tuple(Int32, Proc(Nil))) = [] of Tuple(Int32, Proc(Nil))
+  @next_listener : Int32 = 1
+  @undo_id : String? = nil
+  @undo_alias : String? = nil
+  # What each of the last restores took out of Recently deleted: the entry as it was and its
+  # place in the list, so undo_restore can put it back exactly.
+  @restored : Hash(String, Tuple(Deleted, Int32)) = {} of String => Tuple(Deleted, Int32)
+  # While the file is read: the changes made since, to be made again on what it held. Each
+  # takes the ids this run gave the new items to the ids the loaded model gave them.
+  @holding : Bool = false
+  @journal : Array(Proc(Hash(String, String), Nil)) = [] of Proc(Hash(String, String), Nil)
+  @muted : Bool = false
+  # Aliases a load dropped (a rule they no longer follow, or one taken before), in order.
+  @dropped_aliases : Array(String) = [] of String
+  # The time that stamps what is added; tests replace it.
+  property clock : Proc(Int64) = -> { Time.utc.to_unix_ms }
+
+  def initialize
+    @kids[ROOT_ID] = [] of String
+  end
+
+  # Calls fn once after every change; the id ends that (off_change).
+  pub def on_change(&fn : -> Nil) : Int32
+    id = @next_listener
+    @next_listener += 1
+    @listeners << {id, fn}
+    id
+  end
+
+  # Also from inside a call: the list being walked stays as it is.
+  pub def off_change(id : Int32) : Nil
+    @listeners = @listeners.reject { |l| l[0] == id }
+  end
+
+  # How many are told of a change, for the tests.
+  pub def listener_count : Int32
+    @listeners.size
+  end
+
+  def changed : Nil
+    return if @muted
+    @listeners.each { |l| l[1].call }
+  end
+
+  # Starts to write down the changes made until `adopt`, for a file that is being read.
+  pub def hold : Nil
+    @holding = true
+  end
+
+  pub def holding? : Bool
+    @holding
+  end
+
+  pub def dropped_aliases : Array(String)
+    @dropped_aliases
+  end
+
+  def raw_nodes : Hash(String, BookmarkNode)
+    @nodes
+  end
+
+  def raw_kids : Hash(String, Array(String))
+    @kids
+  end
+
+  def raw_deleted : Array(Deleted)
+    @deleted
+  end
+
+  def raw_by_alias : Hash(String, String)
+    @by_alias
+  end
+
+  def raw_by_url : Hash(String, Array(String))
+    @by_url
+  end
+
+  def raw_recent : Array(String)
+    @recent
+  end
+
+  # Takes in what another model holds (one a thread decoded from the file) and makes the
+  # changes written down since `hold` again on it; the listeners hear of them once. Nothing
+  # is copied: the other model is left empty of what it gave.
+  pub def adopt(other : Bookmarks) : Nil
+    @version += 1
+    @nodes = other.raw_nodes
+    @kids = other.raw_kids
+    @deleted = other.raw_deleted
+    @by_alias = other.raw_by_alias
+    @by_url = other.raw_by_url
+    @recent = other.raw_recent
+    @next_id = other.next_id
+    @last_folder = other.last_folder
+    @dropped_aliases = other.dropped_aliases
+    @undo_id = nil
+    @undo_alias = nil
+    @restored.clear
+    todo = @journal
+    @journal = [] of Proc(Hash(String, String), Nil)
+    @holding = false
+    ids = {} of String => String
+    @muted = true
+    todo.each { |f| f.call(ids) }
+    @muted = false
+    changed unless todo.empty?
+    nil
+  end
+
+  # The id a new item of this run has in the loaded model; the root is its own; nil when the
+  # item could not be made again.
+  def carried(id : String, ids : Hash(String, String)) : String?
+    id == ROOT_ID ? ROOT_ID : ids[id]?
+  end
+
+  def journal(f : Proc(Hash(String, String), Nil)) : Nil
+    @journal << f if @holding
+    nil
+  end
+
+  pub def count : Int32
+    @nodes.size
+  end
+
+  def root : BookmarkNode
+    BookmarkNode.new(ROOT_ID, TOP_ID, 0, ROOT_TITLE, nil, 0_i64, 0_i64, [] of String, nil)
+  end
+
+  pub def get(id : String) : BookmarkNode?
+    return root if id == ROOT_ID
+    @nodes[id]?
+  end
+
+  def folder?(id : String) : Bool
+    return true if id == ROOT_ID
+    n = @nodes[id]?
+    !n.nil? && n.folder?
+  end
+
+  pub def children(folder : String) : Array(BookmarkNode)
+    found = [] of BookmarkNode
+    if ids = @kids[folder]?
+      ids.each { |i| found << @nodes[i] if @nodes.has_key?(i) }
+    end
+    found
+  end
+
+  pub def by_url(url : String) : Array(BookmarkNode)
+    found = [] of BookmarkNode
+    if ids = @by_url[url]?
+      ids.each { |i| found << @nodes[i] }
+    end
+    found
+  end
+
+  pub def by_alias(a : String) : BookmarkNode?
+    if id = @by_alias[a]?
+      return @nodes[id]?
+    end
+    nil
+  end
+
+  pub def deleted : Array(Deleted)
+    @deleted
+  end
+
+  pub def last_folder : String
+    folder?(@last_folder) ? @last_folder : ROOT_ID
+  end
+
+  # The folders bookmarks were put into last, newest first.
+  pub def recent_folders(n : Int32 = 5) : Array(BookmarkNode)
+    found = [] of BookmarkNode
+    @recent.each do |id|
+      break if found.size >= n
+      if f = get(id)
+        found << f if f.folder?
+      end
+    end
+    found
+  end
+
+  pub def recent_ids : Array(String)
+    @recent
+  end
+
+  pub def next_id : Int64
+    @next_id
+  end
+
+  # Every tag in use, in order.
+  pub def used_tags : Array(String)
+    seen = {} of String => Bool
+    @nodes.each_value { |n| n.tags.each { |t| seen[t] = true } }
+    seen.keys.sorted
+  end
+
+  # Every node, folders before what they hold, in the order they are shown.
+  pub def all_nodes : Array(BookmarkNode)
+    found = [] of BookmarkNode
+    walk(ROOT_ID, found)
+    found
+  end
+
+  # Changes with every change of any node: a result kept for one value is stale for another.
+  pub def version : Int32
+    @version
+  end
+
+  # The bookmarks (not the folders), in the order of all_nodes, with their title and shown address
+  # made by fold. Kept until the next change of any node; fold is the same each time.
+  pub def folded_marks(fold : Proc(String, String)) : Array(FoldedNode)
+    return @folded if @folded_version == @version
+    found = [] of FoldedNode
+    all_nodes.each do |n|
+      u = n.url
+      next if u.nil?
+      found << FoldedNode.new(n, fold.call(display_url(u)), fold.call(n.title))
+    end
+    @folded = found
+    @folded_version = @version
+    found
+  end
+
+  def walk(folder : String, into : Array(BookmarkNode)) : Nil
+    children(folder).each do |n|
+      into << n
+      walk(n.id, into) if n.folder?
+    end
+    nil
+  end
+
+  def new_id : String
+    id = @next_id.to_s
+    @next_id += 1_i64
+    id
+  end
+
+  # Everything that is kept: items in the list and in Recently deleted.
+  def total : Int32
+    n = @nodes.size
+    @deleted.each { |d| n += 1 + d.children.size }
+    n
+  end
+
+  # How many folders lie above a folder, itself included (the root 0); more than MAX_DEPTH
+  # for one that is not there.
+  def depth_of(folder : String) : Int32
+    d = 0
+    cur = folder
+    while cur != ROOT_ID
+      n = @nodes[cur]?
+      return MAX_DEPTH + 10 if n.nil?
+      d += 1
+      return MAX_DEPTH + 10 if d > MAX_DEPTH + 2
+      cur = n.parent_id
+    end
+    d
+  end
+
+  # How many levels lie below an item (a bookmark 0).
+  def height_of(id : String, level : Int32 = 0) : Int32
+    return 0 if level > MAX_DEPTH + 2
+    best = 0
+    children(id).each do |c|
+      h = 1 + (c.folder? ? height_of(c.id, level + 1) : 0)
+      best = h if h > best
+    end
+    best
+  end
+
+  # A new bookmark at the end of the folder: the one given, else the one used last. nil, and
+  # nothing changed, when the address opens no page, the folder is as deep as it may be or
+  # there is no room.
+  pub def add(url : String, title : String, folder : String? = nil) : BookmarkNode?
+    return nil unless bookmark_url?(url)
+    return nil if total >= MAX_NODES
+    target = folder
+    target = last_folder if target.nil? || !folder?(target)
+    return nil if depth_of(target) + 1 > MAX_DEPTH
+    now = @clock.call
+    n = BookmarkNode.new(new_id, target, (@kids[target]? || [] of String).size, clean_text(title), url, now, 0_i64, [] of String, nil)
+    put(n)
+    used(target)
+    if @holding
+      pid = n.id
+      f = ->(ids : Hash(String, String)) do
+        where = folder
+        where = carried(where, ids) if where
+        r = add(url, title, where)
+        ids[pid] = r.id if r
+        nil
+      end
+      journal(f)
+    end
+    changed
+    n
+  end
+
+  # Whether a folder may be made in this one: it is not as deep as folders go.
+  pub def folder_fits?(parent : String) : Bool
+    depth_of(folder?(parent) ? parent : ROOT_ID) + 1 <= MAX_DEPTH
+  end
+
+  pub def add_folder(title : String, parent : String) : BookmarkNode?
+    return nil if total >= MAX_NODES || !folder_fits?(parent)
+    target = folder?(parent) ? parent : ROOT_ID
+    n = BookmarkNode.new(new_id, target, (@kids[target]? || [] of String).size, clean_text(title), nil, @clock.call, 0_i64, [] of String, nil)
+    put(n)
+    if @holding
+      pid = n.id
+      f = ->(ids : Hash(String, String)) do
+        where = carried(parent, ids) || ROOT_ID
+        r = add_folder(title, where)
+        ids[pid] = r.id if r
+        nil
+      end
+      journal(f)
+    end
+    changed
+    n
+  end
+
+  # Puts the items of another browser's file into a folder of the root named `folder_title`
+  # (made, or the one of that name that is there), with their own folders below it. Only
+  # http and https addresses are taken; one already at that address in the same folder is
+  # skipped, so a second import adds nothing. A keyword is kept as an alias when it follows
+  # the alias rules and is free. Nothing is added past MAX_NODES or MAX_DEPTH (a folder too
+  # deep gives its items to the one above). nil while the file is still being read.
+  pub def import(items : Array(ImportItem), folder_title : String) : ImportResult?
+    run = begin_import(items, folder_title)
+    return nil if run.nil?
+    import_step(run, items.size + 1)
+    finish_import(run)
+  end
+
+  # The same in parts: a run takes the items a few at a time (import_step), so the window
+  # keeps drawing between them. nil while the file is still being read.
+  pub def begin_import(items : Array(ImportItem), folder_title : String) : ImportRun?
+    return nil if @holding
+    ImportRun.new(items, clean_text(folder_title))
+  end
+
+  # Takes up to `limit` more items of the run in.
+  pub def import_step(run : ImportRun, limit : Int32) : Nil
+    return if run.done?
+    fixed = total - @nodes.size
+    owner = ->(a : String) { owner_title(a, "") }
+    stop = run.at + limit
+    stop = run.items.size if stop > run.items.size
+    while run.at < stop
+      it = run.items[run.at]
+      run.at += 1
+      # The folder the run fills was deleted meanwhile: the rest is left out.
+      if !run.home.empty? && @nodes[run.home]?.nil?
+        run.left += 1 + (run.items.size - run.at)
+        run.at = run.items.size
+        break
+      end
+      url = it.url
+      if url.nil? || !web_address?(url)
+        if !url.nil? && url.bytesize > URL_MAX
+          run.too_long += 1
+        else
+          run.refused += 1
+        end
+        next
+      end
+      if fixed + @nodes.size >= MAX_NODES
+        run.left += 1
+        next
+      end
+      if run.home.empty?
+        h = child_folder(ROOT_ID, run.name, fixed)
+        if h.nil?
+          run.left += 1
+          next
+        end
+        run.home = h
+      end
+      parent = run.home
+      it.path.each do |part|
+        key = parent + "/" + part
+        cached = run.made[key]?
+        if cached.nil? || @nodes[cached]?.nil?
+          parent = child_folder(parent, part, fixed) || parent
+          run.made[key] = parent
+        else
+          parent = cached
+        end
+      end
+      if fixed + @nodes.size >= MAX_NODES
+        run.left += 1
+        next
+      end
+      here = parent
+      if by_url(url).any? { |d| d.parent_id == here }
+        run.skipped += 1
+        next
+      end
+      nick : String? = nil
+      if a = it.alias
+        nick = a if alias_problem(a, owner).nil?
+      end
+      stamp = it.added_ms > 0_i64 ? it.added_ms : @clock.call
+      put(BookmarkNode.new(new_id, parent, (@kids[parent]? || [] of String).size, clean_text(it.title), url, stamp, 0_i64, clean_tags(it.tags), nick))
+      run.added += 1
+    end
+    nil
+  end
+
+  # Tells the listeners once, and what the run did.
+  pub def finish_import(run : ImportRun) : ImportResult
+    changed if run.added > 0 || !run.home.empty?
+    ImportResult.new(run.added, run.skipped, run.name, run.refused, run.left, run.home, run.too_long)
+  end
+
+  # The folder of that title in a folder, or a new one; nil when there is no room or it
+  # would lie deeper than MAX_DEPTH.
+  def child_folder(parent : String, title : String, fixed : Int32) : String?
+    wanted = clean_text(title)
+    wanted = "Untitled folder" if wanted.strip.empty?
+    if ids = @kids[parent]?
+      ids.each do |id|
+        n = @nodes[id]
+        return id if n.folder? && n.title == wanted
+      end
+    end
+    return nil if fixed + @nodes.size >= MAX_NODES || depth_of(parent) + 1 > MAX_DEPTH
+    n = BookmarkNode.new(new_id, parent, (@kids[parent]? || [] of String).size, wanted, nil, @clock.call, 0_i64, [] of String, nil)
+    put(n)
+    n.id
+  end
+
+  def put(n : BookmarkNode) : Nil
+    @version += 1
+    @nodes[n.id] = n
+    (@kids[n.parent_id] ||= [] of String) << n.id
+    @kids[n.id] ||= [] of String if n.folder?
+    index_node(n)
+    nil
+  end
+
+  def index_node(n : BookmarkNode) : Nil
+    if a = n.alias
+      @by_alias[a] = n.id
+    end
+    if u = n.url
+      (@by_url[u] ||= [] of String) << n.id
+    end
+    nil
+  end
+
+  def unindex_node(n : BookmarkNode) : Nil
+    if a = n.alias
+      @by_alias.delete(a) if @by_alias[a]? == n.id
+    end
+    if u = n.url
+      if list = @by_url[u]?
+        list.delete(n.id)
+        @by_url.delete(u) if list.empty?
+      end
+    end
+    nil
+  end
+
+  def used(folder : String) : Nil
+    @last_folder = folder
+    @recent.delete(folder)
+    @recent.unshift(folder)
+    while @recent.size > RECENT_KEEP
+      @recent.pop
+    end
+    nil
+  end
+
+  # Writes the positions of a folder's items into the items.
+  def reindex(folder : String) : Nil
+    ids = @kids[folder]?
+    return if ids.nil?
+    ids.each_with_index do |id, i|
+      n = @nodes[id]
+      @version += 1
+      @nodes[id] = n.placed(folder, i) if n.index != i
+    end
+    nil
+  end
+
+  # Whether the folder is the node or lies inside it.
+  def inside?(folder : String, id : String) : Bool
+    cur = folder
+    steps = 0
+    while cur != ROOT_ID
+      return true if cur == id
+      # Out of steps: the chain is longer than any the model allows, so it may loop; say it is
+      # inside, and nothing is moved into it.
+      return true if steps > MAX_DEPTH + 2
+      n = @nodes[cur]?
+      return false if n.nil?
+      cur = n.parent_id
+      steps += 1
+    end
+    false
+  end
+
+  # Whether moving `id` into `folder` would put a folder into itself or into what is in it. The
+  # page reports that as a problem before it saves anything.
+  pub def into_itself?(id : String, folder : String) : Bool
+    inside?(folder, id)
+  end
+
+  # Changes a bookmark (or renames a folder and moves it). A problem with the alias changes
+  # nothing and comes back; a tag that is too long or has a blank in it is left out. A move into
+  # itself changes nothing either (callers check into_itself? first to say so).
+  pub def update(id : String, title : String, url : String, folder : String, tags : Array(String), nick : String?) : AliasProblem?
+    n = @nodes[id]?
+    return nil if n.nil?
+    return nil if into_itself?(id, folder)
+    wanted = nick
+    wanted = nil if wanted && wanted.empty?
+    if wanted && wanted != n.alias
+      problem = alias_problem(wanted, ->(a : String) { owner_title(a, id) })
+      return problem[0] if problem
+    end
+    wanted = nil if n.folder?
+    if wanted != n.alias
+      @undo_id = id
+      @undo_alias = n.alias
+    end
+    unindex_node(n)
+    kept_url = n.folder? ? nil : (bookmark_url?(url) ? url : n.url)
+    m = n.edited(clean_text(title), kept_url, n.folder? ? [] of String : clean_tags(tags), wanted)
+    @version += 1
+    @nodes[id] = m
+    index_node(m)
+    if folder != n.parent_id && folder?(folder) && !inside?(folder, id) && depth_of(folder) + 1 + height_of(id) <= MAX_DEPTH
+      old = n.parent_id
+      @kids[old].delete(id)
+      reindex(old)
+      @kids[folder] << id
+      @version += 1
+      @nodes[id] = @nodes[id].placed(folder, @kids[folder].size - 1)
+    end
+    used(@nodes[id].parent_id) unless n.folder?
+    if @holding
+      f = ->(ids : Hash(String, String)) do
+        rid = carried(id, ids)
+        where = carried(folder, ids)
+        update(rid, title, url, where || ROOT_ID, tags, nick) if rid
+        nil
+      end
+      journal(f)
+    end
+    changed
+    nil
+  end
+
+  # Puts a bookmark, or a folder with all that is in it, into a folder: before the item `before`
+  # there, or at its end when `before` is "" or is not in that folder. A folder cannot go into
+  # itself or into what is in it, and nothing goes past MAX_DEPTH. False, and nothing changed,
+  # when it cannot be placed. Moving within one folder reorders.
+  pub def place(id : String, folder : String, before : String) : Bool
+    n = @nodes[id]?
+    return false if n.nil? || id == ROOT_ID || before == id
+    return false unless folder?(folder)
+    return false if inside?(folder, id)
+    return false if depth_of(folder) + 1 + height_of(id) > MAX_DEPTH
+    @kids[n.parent_id].delete(id)
+    reindex(n.parent_id)
+    kids = @kids[folder] ||= [] of String
+    at = kids.size
+    kids.each_with_index do |k, i|
+      if k == before
+        at = i
+        break
+      end
+    end
+    kids.insert(at, id)
+    @version += 1
+    @nodes[id] = n.placed(folder, at)
+    reindex(folder)
+    if @holding
+      f = ->(ids : Hash(String, String)) do
+        rid = carried(id, ids)
+        where = carried(folder, ids)
+        place(rid, where, carried(before, ids) || "") if rid && where
+        nil
+      end
+      journal(f)
+    end
+    changed
+    true
+  end
+
+  # Moves a bookmark or folder one place up (step -1) or down (step 1) among its siblings. False
+  # when it is already at that end.
+  pub def shift(id : String, step : Int32) : Bool
+    n = @nodes[id]?
+    return false if n.nil?
+    kids = @kids[n.parent_id]
+    to = n.index + step
+    return false if to < 0 || to >= kids.size
+    kids.delete_at(n.index)
+    kids.insert(to, id)
+    reindex(n.parent_id)
+    if @holding
+      f = ->(ids : Hash(String, String)) do
+        rid = carried(id, ids)
+        shift(rid, step) if rid
+        nil
+      end
+      journal(f)
+    end
+    changed
+    true
+  end
+
+  def owner_title(a : String, except : String) : String?
+    if id = @by_alias[a]?
+      return nil if id == except
+      if n = @nodes[id]?
+        return n.title
+      end
+    end
+    nil
+  end
+
+  # Puts back the alias the last update changed, once; false when there is none to put back
+  # or somebody else has it now.
+  pub def undo_alias : Bool
+    id = @undo_id
+    return false if id.nil?
+    n = @nodes[id]?
+    @undo_id = nil
+    return false if n.nil?
+    old = @undo_alias
+    @undo_alias = nil
+    if old && !owner_title(old, id).nil?
+      return false
+    end
+    unindex_node(n)
+    m = n.edited(n.title, n.url, n.tags, old)
+    @version += 1
+    @nodes[id] = m
+    index_node(m)
+    if @holding
+      f = ->(ids : Hash(String, String)) do
+        undo_alias
+        nil
+      end
+      journal(f)
+    end
+    changed
+    true
+  end
+
+  # Moves a bookmark, or a folder with all that is in it, to Recently deleted.
+  pub def remove(id : String, now : Int64) : Nil
+    n = @nodes[id]?
+    return if n.nil?
+    inner = [] of BookmarkNode
+    descendants(id, inner)
+    inner.each { |c| drop(c) }
+    drop(n)
+    @kids[n.parent_id].delete(id)
+    reindex(n.parent_id)
+    # The oldest go first, as the file would keep the oldest and lose what was just deleted.
+    @deleted.shift if @deleted.size >= MAX_DELETED
+    @deleted << Deleted.new(n, inner, now, n.parent_id)
+    @undo_id = nil if @undo_id == id
+    if @holding
+      f = ->(ids : Hash(String, String)) do
+        rid = carried(id, ids)
+        remove(rid, now) if rid
+        nil
+      end
+      journal(f)
+    end
+    changed
+    nil
+  end
+
+  def descendants(id : String, into : Array(BookmarkNode)) : Nil
+    children(id).each do |c|
+      into << c
+      descendants(c.id, into) if c.folder?
+    end
+    nil
+  end
+
+  def drop(n : BookmarkNode) : Nil
+    unindex_node(n)
+    @version += 1
+    @nodes.delete(n.id)
+    @kids.delete(n.id)
+    nil
+  end
+
+  # Takes a bookmark or folder out of Recently deleted and puts it back where it was; into
+  # Bookmarks when its folder is gone. nil when it is not in the list.
+  pub def restore(id : String) : BookmarkNode?
+    at = @deleted.index { |d| d.node.id == id }
+    return nil if at.nil?
+    d = @deleted[at]
+    @deleted.delete_at(at)
+    @restored.shift if @restored.size >= RESTORED_KEEP
+    @restored[id] = {d, at}
+    parent = folder?(d.former_parent) ? d.former_parent : ROOT_ID
+    parent = ROOT_ID if parent != ROOT_ID && depth_of(parent) + 1 + deleted_height(d) > MAX_DEPTH
+    siblings = (@kids[parent] ||= [] of String)
+    pos = d.node.index
+    pos = siblings.size if pos > siblings.size || pos < 0
+    n = d.node.placed(parent, pos)
+    n = n.without_alias if (a = n.alias) && !owner_title(a, n.id).nil?
+    @version += 1
+    @nodes[n.id] = n
+    siblings.insert(pos, n.id)
+    @kids[n.id] ||= [] of String if n.folder?
+    index_node(n)
+    reindex(parent)
+    d.children.each do |c|
+      m = c
+      m = c.without_alias if (a = c.alias) && !owner_title(a, c.id).nil?
+      @version += 1
+      @nodes[m.id] = m
+      @kids[m.id] ||= [] of String if m.folder?
+      (@kids[m.parent_id] ||= [] of String) << m.id
+      index_node(m)
+    end
+    reindex(n.id)
+    d.children.each { |c| reindex(c.id) if c.folder? }
+    if @holding
+      f = ->(ids : Hash(String, String)) do
+        rid = carried(id, ids)
+        restore(rid) if rid
+        nil
+      end
+      journal(f)
+    end
+    changed
+    @nodes[n.id]
+  end
+
+  # Takes back a restore: the item, and all that is in it, goes out of the tree and its entry
+  # of Recently deleted comes back as it was (when it was deleted, where it came from, its
+  # alias and its place in the list). False when `id` was not restored by this run or the
+  # restore was undone, or when the item is not in the tree now.
+  pub def undo_restore(id : String) : Bool
+    kept = @restored.delete(id)
+    return false if kept.nil?
+    n = @nodes[id]?
+    return false if n.nil? || @deleted.any? { |d| d.node.id == id }
+    at = kept[1]
+    inner = [] of BookmarkNode
+    descendants(id, inner)
+    inner.each { |c| drop(c) }
+    drop(n)
+    @kids[n.parent_id].delete(id)
+    reindex(n.parent_id)
+    # The entry is rebuilt from what is in the tree now, so bookmarks added, edited or moved
+    # inside the restored folder during the window are kept; when it was deleted and where it
+    # came from stay as they were. The alias the restore left out because another bookmark had it
+    # stays in the entry.
+    alias_now = n.alias
+    if alias_now.nil? && (lost = kept[0].node.alias) && !owner_title(lost, id).nil?
+      alias_now = lost
+    end
+    node = alias_now == n.alias ? n : n.edited(n.title, n.url, n.tags, alias_now)
+    entry = Deleted.new(node, inner, kept[0].deleted_at, kept[0].former_parent)
+    if @deleted.size >= MAX_DELETED
+      @deleted.shift
+      at -= 1
+    end
+    at = 0 if at < 0
+    at = @deleted.size if at > @deleted.size
+    @deleted.insert(at, entry)
+    @undo_id = nil if @undo_id == id
+    if @holding
+      f = ->(ids : Hash(String, String)) do
+        rid = carried(id, ids)
+        undo_restore(rid) if rid
+        nil
+      end
+      journal(f)
+    end
+    changed
+    true
+  end
+
+  # How many levels lie below the item of a deleted entry.
+  def deleted_height(d : Deleted) : Int32
+    level = {} of String => Int32
+    level[d.node.id] = 0
+    best = 0
+    d.children.each do |c|
+      l = (level[c.parent_id]? || 0) + 1
+      level[c.id] = l
+      best = l if l > best
+    end
+    best
+  end
+
+  # Forgets what has been in Recently deleted for more than DELETED_DAYS; how many went.
+  pub def purge(now : Int64) : Int32
+    limit = DELETED_DAYS.to_i64 * DAY_MS
+    before = @deleted.size
+    @deleted.delete_if { |d| now - d.deleted_at > limit }
+    gone = before - @deleted.size
+    if @holding
+      f = ->(ids : Hash(String, String)) do
+        purge(now)
+        nil
+      end
+      journal(f)
+    end
+    changed if gone > 0
+    gone
+  end
+
+  # Replaces everything with what a file held, keeping only what fits: addresses that open
+  # a page, aliases that follow the rules and are not repeated, folders no deeper than
+  # MAX_DEPTH (anything deeper or with a missing or looping folder above it goes to the root),
+  # positions made whole, and no more than MAX_NODES. Does not call the listeners.
+  pub def load(nodes : Array(BookmarkNode), deleted : Array(Deleted), next_id : Int64, last_folder : String, recent : Array(String)) : Nil
+    @version += 1
+    @nodes = {} of String => BookmarkNode
+    @kids = {} of String => Array(String)
+    @kids[ROOT_ID] = [] of String
+    @deleted = [] of Deleted
+    @by_alias = {} of String => String
+    @by_url = {} of String => Array(String)
+    @undo_id = nil
+    @undo_alias = nil
+    @restored.clear
+    @dropped_aliases = [] of String
+    seen = {} of String => Bool
+    seen[ROOT_ID] = true
+    seen[TOP_ID] = true
+    top = next_id > 2_i64 ? next_id : 2_i64
+    room = MAX_NODES
+
+    live = sound(nodes, seen, room)
+    room -= live.size
+    parents = parents_of(live, ROOT_ID)
+    order = {} of String => Int64
+    live.each_with_index { |n, i| order[n.id] = i.to_i64 }
+    sorted = live.sorted_by { |n| n.index.to_i64 * 200_000_i64 + order[n.id] }
+    sorted.each do |n|
+      m = n.placed(parents[n.id], 0)
+      if (a = m.alias) && !claim_alias?(a, m.id)
+        m = m.without_alias
+        @dropped_aliases << a
+      end
+      @version += 1
+      @nodes[m.id] = m
+      (@kids[m.parent_id] ||= [] of String) << m.id
+      @kids[m.id] ||= [] of String if m.folder?
+      index_node(m)
+    end
+    @kids.keys.each { |k| reindex(k) }
+
+    deleted.each do |d|
+      break if @deleted.size >= MAX_DELETED || room <= 0
+      list = [d.node]
+      d.children.each { |c| list << c }
+      kept = sound(list, seen, room)
+      next if kept.empty? || kept[0].id != d.node.id
+      room -= kept.size
+      head = kept[0]
+      rest = [] of BookmarkNode
+      kept.each_with_index { |n, i| rest << n if i > 0 }
+      inner = parents_of(rest, head.id)
+      fixed = [] of BookmarkNode
+      rest.each { |n| fixed << n.placed(inner[n.id], n.index) }
+      former = d.former_parent
+      @deleted << Deleted.new(head, fixed, d.deleted_at < 0_i64 ? 0_i64 : d.deleted_at, former)
+    end
+
+    seen.each_key { |k| top = id_number(k) + 1_i64 if id_number(k) >= top }
+    @next_id = top
+    @last_folder = folder?(last_folder) ? last_folder : ROOT_ID
+    @recent = [] of String
+    recent.each do |id|
+      next if !folder?(id) || @recent.includes?(id)
+      @recent << id
+      break if @recent.size >= RECENT_KEEP
+    end
+    nil
+  end
+
+  # The nodes of a list that are whole: a decimal id not seen before, an address that opens
+  # a page for a bookmark, a clean title, tags and alias. The ids are marked seen.
+  def sound(list : Array(BookmarkNode), seen : Hash(String, Bool), room : Int32) : Array(BookmarkNode)
+    found = [] of BookmarkNode
+    list.each do |n|
+      break if found.size >= room
+      next unless decimal_id?(n.id) && !seen.has_key?(n.id)
+      u = n.url
+      if u
+        next unless bookmark_url?(u)
+      end
+      seen[n.id] = true
+      a = n.alias
+      if a && !n.folder? && !alias_problem(a, ->(_x : String) : String? { nil }).nil?
+        @dropped_aliases << a
+        a = nil
+      end
+      a = nil if n.folder?
+      found << BookmarkNode.new(n.id, n.parent_id, n.index < 0 ? 0 : n.index, clean_text(n.title), u, n.date_added < 0_i64 ? 0_i64 : n.date_added,
+        n.date_last_used < 0_i64 ? 0_i64 : n.date_last_used, n.folder? ? [] of String : clean_tags(n.tags), a)
+    end
+    found
+  end
+
+  def claim_alias?(a : String, id : String) : Bool
+    return false unless alias_shape?(a)
+    @by_alias[a]?.nil?
+  end
+
+  # Where each node of the list goes: its own folder when the chain of folders above it
+  # reaches `top` within MAX_DEPTH, else directly under top.
+  def parents_of(list : Array(BookmarkNode), top : String) : Hash(String, String)
+    by = {} of String => BookmarkNode
+    list.each { |n| by[n.id] = n }
+    parent = {} of String => String
+    depth = {} of String => Int32
+    list.each do |n|
+      parent[n.id] = n.parent_id
+    end
+    list.each do |n|
+      next if depth.has_key?(n.id)
+      path = [] of String
+      cur = n.id
+      base = -1
+      loop do
+        path << cur
+        up = parent[cur]
+        if up == top
+          base = 0
+          break
+        end
+        above = by[up]?
+        if above.nil? || !above.folder?
+          base = -1
+          break
+        end
+        if depth.has_key?(up)
+          base = depth[up]
+          break
+        end
+        if path.includes?(up) || path.size > MAX_DEPTH + 1
+          base = -1
+          break
+        end
+        cur = up
+      end
+      # path runs from the node up to the highest one that was reached.
+      if base < 0
+        highest = path[path.size - 1]
+        parent[highest] = top
+        base = 0
+      end
+      path.reversed.each do |id|
+        if base + 1 > MAX_DEPTH
+          parent[id] = top
+          base = 0
+        end
+        base += 1
+        depth[id] = base
+      end
+    end
+    parent
+  end
+end

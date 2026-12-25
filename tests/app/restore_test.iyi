@@ -1,0 +1,374 @@
+# Coming back at start, with a real engine and pages served from a temporary folder as
+# https://gn.test/ (no network, no real input, no window brought forward):
+# - three windows of 50 tabs come back with new ids, the saved titles, the pinned tabs
+#   first, no opener and no share; only each window's shown tab has a page (one view per
+#   window) and it loads its saved address; showing an asleep tab loads it;
+# - each window's place is adapted (a gone monitor, another dpi, off screen) and a
+#   maximized place asks to be maximized;
+# - with "continue where left off" off only the pinned tabs come back, and with none the
+#   usual window opens; a start address opens as a new active tab of the first window;
+# - after a crash a note says how many tabs came back (singular for one), after a normal
+#   quit none; Undo closes the restored windows without a question, opens one new window
+#   with one tab and puts what they held on the closed list; Undo before 400 ms and another popup do nothing;
+#   a restored window the user closed is on the closed list once, not again after Undo, and
+#   a window left with a new tab that cannot move (a picture out) stays open as it is;
+# - the first write after a restore says the run is not over and holds every tab;
+# - a damaged main file with a good backup restores the backup; both damaged give the
+#   usual window, and a second start finds no main file and sets nothing aside again.
+# Prints `restore ok` and exits 0, or the reason and 1.
+
+module tests/app/restore_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import github.com/tuntii/kilim/kilim/win_window::{WinApp}
+import src/app/app::{GoodnetApp, CRASH_NOTE_ONE, crash_note}
+import src/app/browser_window::{BrowserWindow}
+import src/app/native::{tick_ms}
+import src/app/placement::{Monitor, Place}
+import src/frame/choice_card::{ChoiceCard}
+import src/frame/palette::{ThemeChoice}
+import src/frame/restore_note::{RestoreNote}
+import src/session/session_file::{SessionFile}
+import src/session/session_model::{SessionData, SavedWindow, SavedTab, SavedEntry, SavedClosed, encode, decode}
+import src/tabs/tab::{Tab, BUSY_PIP}
+import src/web/web_view::{WebView}
+import tests/support/private_rig::{Rig}
+import tests/support/session_rig::{temp_folder}
+
+HOST = "https://gn.test/"
+
+def expect(ok : Bool, what : String) : Nil
+  Rig.expect(ok, what)
+end
+
+def pump(what : String, ms : Int32 = 30000, &cond : -> Bool) : Nil
+  start = tick_ms
+  until cond.call
+    Rig.fail("still waiting for #{what} after #{ms // 1000} s") if tick_ms - start > ms
+    WinApp.step
+    sleep(10)
+  end
+end
+
+def settle(ms : Int32) : Nil
+  start = tick_ms
+  while tick_ms - start < ms
+    WinApp.step
+    sleep(10)
+  end
+end
+
+def address(w : Int32, t : Int32) : String
+  "#{HOST}p.html?w=#{w}&t=#{t}"
+end
+
+def saved(w : Int32, t : Int32, pinned : Bool = false) : SavedTab
+  url = address(w, t)
+  title = "W#{w} T#{t}"
+  SavedTab.new(url, title, pinned, [SavedEntry.new(url, title)], 0)
+end
+
+def window_of(w : Int32, count : Int32, active : Int32, pinned : Array(Int32) = [] of Int32, monitor : String? = "D1@96", place : Place? = Place.new(40, 40, 900, 600, false)) : SavedWindow
+  tabs = (0...count).map { |t| saved(w, t, pinned.includes?(t)) }
+  SavedWindow.new(place, monitor, tabs, active)
+end
+
+def data_of(windows : Array(SavedWindow), active : Int32 = 0, running : Bool = false) : SessionData
+  SessionData.new(windows, active, [] of SavedClosed, 0_i64, running)
+end
+
+# The windows the app has now that were not there before.
+def fresh(app : GoodnetApp, before : Array(Int32)) : Array(BrowserWindow)
+  app.live.reject { |w| before.includes?(w.id) }
+end
+
+def ids(app : GoodnetApp) : Array(Int32)
+  app.live.map { |w| w.id }
+end
+
+# Closes windows without a question and waits until they are gone.
+def close_all(list : Array(BrowserWindow)) : Nil
+  list.each { |w| w.close_empty }
+  pump("windows to close", 60000) { list.all? { |w| w.window.closed? } }
+end
+
+def write_file(path : String, d : SessionData) : Nil
+  SessionFile.new(path).write_sync(encode(d))
+end
+
+def titles(bw : BrowserWindow) : Array(String)
+  bw.tabs.tabs.map { |t| t.title }
+end
+
+def main : Int32
+  Rig.name = "restore"
+  HeldKeys.fake = [] of Int32
+  dir = temp_folder("restore")
+  pages = File.join(dir, "pages")
+  Dir.mkdir_p(pages)
+  File.write(File.join(pages, "p.html"), "<!doctype html><title>page</title>")
+  File.write(File.join(pages, "start.html"), "<!doctype html><title>start</title>")
+  WebView.map_host("gn.test", pages)
+  path = File.join(dir, "keep", "session.json")
+  app = GoodnetApp.new(File.join(dir, "data"), ThemeChoice::Light, -> { false }, agent_root: File.join(dir, "agents"), private_root: File.join(dir, "temp"), state_path: File.join(dir, "state.json"), session_path: path)
+  app.notice = ->(_text : String) { nil }
+  app.monitor_source = -> { [Monitor.new("D1", 96, 0, 0, 1920, 1040, true)] }
+  placed = [] of Place
+  app.place_applier = ->(_bw : BrowserWindow, p : Place) { placed << p; nil }
+  maxed = [] of Int32
+  app.maximizer = ->(bw : BrowserWindow) { maxed << bw.id; nil }
+  Dir.mkdir_p(File.dirname(path))
+
+  # Three windows of 50 tabs.
+  w0 = window_of(0, 50, 7, [10, 11], "D9@96", Place.new(3000, 100, 1000, 700, false))
+  w1 = window_of(1, 50, 20, [] of Int32, "D1@144", Place.new(100, 100, 1500, 1050, false))
+  w2 = window_of(2, 50, 33, [] of Int32, "D1@96", Place.new(-5000, 50, 900, 600, true))
+  before = ids(app)
+  count = app.restore_session(data_of([w0, w1, w2], 1), true)
+  expect(count == 150, "restore_session brought back #{count} tabs")
+  first = fresh(app, before)
+  expect(first.size == 3 && app.window_count == 3, "#{first.size} windows opened, the app holds #{app.window_count}")
+  expect(titles(first[0])[0] == "W1 T0" && titles(first[1])[0] == "W0 T10", "the active window was not first, or the pinned tabs were not first: #{titles(first[0])[0]}, #{titles(first[1])[0]}")
+  seen = [] of Int32
+  first.each_with_index do |bw, k|
+    expect(bw.tabs.tabs.size == 50, "window #{k} has #{bw.tabs.tabs.size} tabs")
+    awake = bw.tabs.tabs.reject { |t| t.asleep }
+    expect(awake.size == 1 && awake[0] == bw.active_tab, "window #{k}: #{awake.size} tabs not asleep")
+    bw.tabs.tabs.each do |t|
+      expect(t.opener_id.nil? && t.shared_with.nil? && !t.private?, "a restored tab has an opener or a share")
+      expect(!seen.includes?(t.id), "tab id #{t.id} appears twice")
+      seen << t.id
+    end
+  end
+  expect(first[1].tabs.tabs[0].pinned && first[1].tabs.tabs[1].pinned && !first[1].tabs.tabs[2].pinned, "pinned tabs are not first in window 0")
+  expect(first[0].active_tab.title == "W1 T20", "the shown tab of window 1 is #{first[0].active_tab.title}")
+  expect(first[1].active_tab.url == address(0, 7), "the saved active tab of window 0 is not shown: #{first[1].active_tab.url}")
+  expect(first[2].active_tab.url == address(2, 33), "the saved active tab of window 2 is not shown")
+  expect(titles(first[1])[2] == "W0 T0" && titles(first[1])[12] == "W0 T12", "a title was not kept: #{titles(first[1])[2]}")
+  puts "structure: 3 windows of 50 tabs, one awake each, new ids, pinned first"
+
+  # Places.
+  expect(placed.size == 3, "#{placed.size} places were applied")
+  p1 = placed[0]
+  expect(p1.w == 1000 && p1.h == 700, "a place from 144 dpi was not scaled: #{p1.w}x#{p1.h}")
+  p0 = placed[1]
+  expect(p0.x + p0.w <= 1920 && p0.x >= 0, "the place of a gone monitor stayed off screen: #{p0.x}")
+  p2 = placed[2]
+  expect(p2.x >= 0 && p2.maximized, "the off-screen place stayed off screen or lost maximized: #{p2.x}")
+  expect(maxed == [first[2].id], "the maximized window was not asked to maximize: #{maxed}")
+  puts "places adapted: dpi scaled, gone monitor, off screen, maximized"
+
+  # Views.
+  pump("the shown tabs to load", 60000) { first.all? { |bw| !bw.active_tab.page.nil? && !bw.active_tab.loading && bw.active_tab.last_nav_ok == true } }
+  settle(300)
+  first.each_with_index do |bw, k|
+    expect(bw.pages.view_count == 1, "window #{k} has #{bw.pages.view_count} views")
+  end
+  expect(first[1].active_tab.committed == address(0, 7), "the shown tab did not load its saved address: #{first[1].active_tab.committed}")
+  puts "views: one per window, the shown tab loaded its address"
+
+  # Showing an asleep tab loads it.
+  bw = first[1]
+  sleeper = bw.tabs.tabs[3]
+  expect(sleeper.asleep && sleeper.page.nil?, "the tab to show is not asleep")
+  want = sleeper.url
+  bw.activate(sleeper.id)
+  pump("the asleep tab to load", 60000) { !sleeper.asleep && !sleeper.loading && sleeper.committed == want }
+  expect(bw.pages.view_count == 2, "showing a tab made #{bw.pages.view_count} views")
+  puts "an asleep tab shown loads its address"
+
+  # The first write after a restore says the run is not over, and holds every tab.
+  pump("the first write", 15000) { app.session.writes >= 1 && !app.session.busy? }
+  text = File.read(path)
+  d = decode(text).data
+  expect(!d.nil?, "the file written after the restore does not read back")
+  if d
+    expect(d.running, "the first write says the run ended")
+    expect(d.windows.map { |w| w.tabs.size }.sum == 150, "the file holds #{d.windows.map { |w| w.tabs.size }.sum} tabs")
+  end
+  puts "the file after a restore says running, holds 150 tabs"
+
+  # Only the pinned tabs.
+  prev = ids(app)
+  app.continue_where_left = false
+  only = data_of([window_of(0, 4, 3, [1, 2]), window_of(1, 3, 0)], 0)
+  write_file(path, only)
+  n = app.bring_back(nil)
+  expect(n == 2, "with the choice off #{n} tabs came back")
+  second = fresh(app, prev)
+  expect(second.size == 1 && second[0].tabs.tabs.size == 2 && second[0].tabs.tabs.all? { |t| t.pinned }, "only the pinned tabs of one window should open")
+  # No pinned tab: the usual window.
+  prev = ids(app)
+  write_file(path, data_of([window_of(0, 3, 0)], 0))
+  n = app.bring_back(nil)
+  third = fresh(app, prev)
+  expect(n == 0 && third.size == 1 && third[0].tabs.tabs.size == 1 && third[0].active_tab.url.empty?, "with no pinned tab the usual window did not open")
+  app.continue_where_left = true
+  puts "continue where left off: off keeps only pinned tabs, none gives the usual window"
+
+  # A start address.
+  prev = ids(app)
+  write_file(path, data_of([window_of(0, 3, 1), window_of(1, 2, 0)], 0))
+  n = app.bring_back(HOST + "start.html")
+  expect(n == 5, "#{n} tabs came back")
+  started = fresh(app, prev)
+  expect(started.size == 2, "#{started.size} windows came back")
+  expect(started[0].tabs.tabs.size == 4 && started[0].active_tab.url == HOST + "start.html", "the start address is not the new active tab of the first window")
+  expect(started[1].tabs.tabs.size == 2, "the start address went to the second window")
+  puts "a start address opens as the active tab of the first window"
+
+  close_all(first + second + third)
+
+  # The note after a crash.
+  prev = ids(app)
+  write_file(path, data_of([window_of(0, 3, 0), window_of(1, 3, 2)], 0, true))
+  n = app.bring_back(nil)
+  expect(n == 6, "#{n} tabs came back after the crash")
+  crashed = fresh(app, prev)
+  pump("the note", 15000) { !RestoreNote.shown.nil? }
+  note = RestoreNote.shown
+  expect(!note.nil? && note.text == crash_note(6) && note.text == "Restored 6 tabs", "the note says something else")
+  if note
+    # A click before 400 ms does nothing.
+    note.button.choose
+    expect(!note.answered? && crashed.all? { |w| !w.closing? }, "Undo worked inside the click guard")
+    settle(450)
+    # Another popup takes its place: nothing is undone.
+    ChoiceCard.open(crashed[0], "Other", ["text"], ["OK"], 0, ->(_i : Int32) { nil })
+    expect(RestoreNote.shown.nil?, "the note stayed under another popup")
+    expect(crashed.all? { |w| !w.closing? } && app.closed.empty?, "another popup undid the restore")
+    if c = ChoiceCard.shown
+      c.finish(0)
+    end
+  end
+  pump("the popup to go") { RestoreNote.shown.nil? && ChoiceCard.shown.nil? }
+  close_all(crashed)
+
+  # Singular, once; none after a normal quit.
+  prev = ids(app)
+  write_file(path, data_of([window_of(0, 1, 0)], 0, true))
+  app.bring_back(nil)
+  one = fresh(app, prev)
+  pump("the singular note", 15000) { !RestoreNote.shown.nil? }
+  said = ""
+  if n1 = RestoreNote.shown
+    said = n1.text
+  end
+  expect(said == CRASH_NOTE_ONE, "the note for one tab says #{said}")
+  close_all(one)
+  expect(RestoreNote.shown.nil?, "the note stayed after its window closed")
+  prev = ids(app)
+  write_file(path, data_of([window_of(0, 4, 0)], 0, false))
+  app.bring_back(nil)
+  clean = fresh(app, prev)
+  settle(500)
+  expect(RestoreNote.shown.nil?, "a normal quit showed the note")
+  close_all(clean)
+
+  # Undo.
+  prev = ids(app)
+  write_file(path, data_of([window_of(0, 3, 0), window_of(1, 3, 0), window_of(2, 2, 0)], 0, true))
+  app.bring_back(nil)
+  doomed = fresh(app, prev)
+  pump("the note for Undo", 15000) { !RestoreNote.shown.nil? }
+  settle(450)
+  if note = RestoreNote.shown
+    note.button.choose
+  end
+  pump("the restored windows to close", 60000) { doomed.all? { |w| w.window.closed? } }
+  after = fresh(app, prev)
+  expect(after.size == 1 && after[0].tabs.tabs.size == 1, "after Undo there are #{after.size} new windows")
+  kept = [] of Int32
+  app.closed.entries.each do |e|
+    if w = e.window
+      kept << w.tabs.size
+    end
+  end
+  expect(kept == [3, 3, 2], "the closed windows were not kept: #{kept}")
+  puts "note: counts, click guard, other popup, singular, none after a clean quit, Undo"
+
+  # Undo keeps the tabs that were not part of the restore: the start address and a tab
+  # opened since move to the new window; the restored ones close.
+  prev = ids(app)
+  write_file(path, data_of([window_of(0, 2, 0), window_of(1, 2, 0)], 0, true))
+  app.bring_back(HOST + "start.html")
+  doomed = fresh(app, prev)
+  mine = doomed[1].new_tab(HOST + "p.html?mine=1", true)
+  pump("the note for Undo with new tabs", 15000) { !RestoreNote.shown.nil? }
+  settle(450)
+  if note = RestoreNote.shown
+    note.button.choose
+  end
+  pump("the restored windows to close after Undo", 60000) { doomed.all? { |w| w.window.closed? } }
+  after = fresh(app, prev)
+  urls = after.size == 1 ? after[0].tabs.tabs.map { |t| t.url } : [] of String
+  expect(after.size == 1 && urls.size == 2 && urls.includes?(HOST + "start.html") && urls.includes?(mine.url), "after Undo with new tabs: #{after.size} windows, tabs #{urls}")
+  expect(app.closed.entries.size >= 5, "the restored windows were not put on the closed list: #{app.closed.entries.size}")
+  close_all(after)
+  puts "Undo moves the tabs that were not restored"
+
+  # A restored window the user closed went on the closed list then, and Undo does not put it
+  # there again; a window with a new tab that cannot move stays open, off the closed list.
+  prev = ids(app)
+  write_file(path, data_of([window_of(0, 2, 0), window_of(1, 3, 0), window_of(2, 4, 0)], 0, true))
+  app.bring_back(nil)
+  doomed = fresh(app, prev)
+  expect(doomed.size == 3, "#{doomed.size} windows came back")
+  stamps = app.closed.entries.map { |e| e.stamp }
+  doomed[1].close_window
+  pump("the restored window the user closed", 60000) { doomed[1].window.closed? }
+  held = doomed[2].new_tab(HOST + "p.html?held=1", true)
+  pump("the new tab's page") { !held.page.nil? && held.title == "page" && !held.loading }
+  if p = held.page
+    p.test_busy(BUSY_PIP)
+  end
+  expect(held.pip?, "the new tab has no picture out")
+  app.undo_restore
+  pump("the restored window to close after Undo", 60000) { doomed[0].window.closed? }
+  settle(300)
+  added = app.closed.entries.reject { |e| stamps.includes?(e.stamp) }.map { |e| (w = e.window) ? w.tabs.size : -1 }
+  expect(added.sorted == [2, 3], "the closed list gained #{added}")
+  expect(!doomed[2].closing? && !doomed[2].window.closed? && doomed[2].tabs.size == 5 && doomed[2].tabs.find(held.id) == held, "the window with a tab that cannot move was closed or changed")
+  expect(fresh(app, prev).size == 1, "Undo opened a window next to the one that stays: #{fresh(app, prev).size} windows")
+  if p = held.page
+    p.test_busy(0)
+  end
+  close_all([doomed[2]])
+  puts "Undo: a window closed before is listed once, a window with a tab that cannot move stays"
+
+  # A damaged main file with a good backup.
+  prev = ids(app)
+  good = data_of([window_of(5, 3, 1)], 0)
+  write_file(path, good)
+  write_file(path, good)
+  File.write(path, "damaged")
+  n = app.bring_back(nil)
+  expect(n == 3, "the backup brought back #{n} tabs")
+  from_backup = fresh(app, prev)
+  expect(from_backup.size == 1 && titles(from_backup[0]) == ["W5 T0", "W5 T1", "W5 T2"], "the backup's tabs did not come back")
+  expect(File.read(path + ".bad") == "damaged" && File.info?(path).nil?, "the damaged file was not set aside")
+
+  # Both damaged: the usual window; a second start sets nothing aside again.
+  prev = ids(app)
+  File.write(path, "damaged one")
+  File.write(path + ".bak", "damaged two")
+  n = app.bring_back(nil)
+  expect(n == 0, "damaged files brought back #{n} tabs")
+  expect(File.read(path + ".bad") == "damaged one" && File.info?(path).nil?, "the first damaged file was not set aside")
+  n = app.bring_back(nil)
+  expect(n == 0 && File.read(path + ".bad") == "damaged one", "the second start set a file aside again")
+  expect(fresh(app, prev).size == 2, "the starts did not each open a window")
+  puts "damaged files: backup used, both damaged give the usual window, no second rename"
+
+  app.live.each { |w| w.close_empty }
+  pump("every window to close", 60000) { app.live.empty? }
+  app.run
+  HeldKeys.fake = nil
+  Rig.remove(dir)
+  puts "restore ok"
+  0
+end
+
+exit main

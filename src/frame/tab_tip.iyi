@@ -1,0 +1,395 @@
+# The tooltip of a tab: its title, the host of its address, the agent's note if there is
+# one, and what its page costs in memory. It opens under a tab, or beside an icon of the
+# collapsed sidebar, after TIP_DELAY_MS of the pointer or the keyboard focus on it and closes when either leaves, the strip scrolls or
+# a drag starts, another popup opens or the window is deactivated. The memory is asked for
+# when the tip opens and again every TIP_POLL_MS while it stays, and never otherwise: no
+# timer runs when no tip is up. An unloaded tab says it is unloaded and a stopped or starting
+# one says so, with no number. The tip is a kept popup, which never takes the focus or the
+# mouse; the popup gives it its edge and its opening motion (a fade and a short rise at
+# Full, a fade at Reduced, none at Off). Escape closes it like any popup. It closes at once
+# when its tab closes or moves to another window; when its lines change in number (a shared
+# line comes or goes) it opens again to fit them. Kilim has no hook
+# for a widget's accessible name, so the memory line is not added to the tab's own
+# description.
+
+module src/frame/tab_tip
+
+import github.com/tuntii/kilim/kilim/geom::{Rect, Size}
+import github.com/tuntii/kilim/kilim/canvas::{Canvas}
+import github.com/tuntii/kilim/kilim/widget::{Widget}
+import github.com/tuntii/kilim/kilim/popup::{Popup}
+import github.com/tuntii/kilim/kilim/win_window::{WinWindow}
+import src/app/browser_window::{BrowserWindow}
+import src/app/guests::{Guests, GUEST_TIP_MS}
+import src/frame/text_fit::{fit_text}
+import src/frame/palette::{Palette}
+import src/nav/url_parts::{host_of}
+import src/tabs/tab::{Tab, NEW_TAB_TITLE}
+import src/tabs/tab_pages::{tab_title}
+import src/web/memory::{TabMemory, tab_memory, format_bytes, shared_text}
+import src/web/web_view::{WebEnv}
+
+pub TIP_DELAY_MS = 600
+pub TIP_POLL_MS = 2000
+TIP_PAD_X = 10_f32
+TIP_PAD_Y = 8_f32
+TIP_GAP = 4_f32
+TIP_MIN_W = 120_f32
+TIP_MAX_W = 320_f32
+# The widest memory line there can be, to keep the tip wide enough as the number changes.
+WIDEST_MEMORY = "Memory: 1023 MB"
+MEMORY_NONE = "Memory: not available"
+pub UNLOADED_LINE = "Unloaded, uses no memory"
+
+# The lines of a tip on the popup's own fill.
+class TipBody < Widget
+  def initialize(@tip : TabTip, @rows : Int32, @palette : -> Palette)
+    @width = TIP_MIN_W
+  end
+
+  def row_h(c : Canvas) : Float32
+    c.line_height + 4_f32
+  end
+
+  # Fixes the width from what the lines are now.
+  def fit(c : Canvas) : Nil
+    w = c.measure(WIDEST_MEMORY).w
+    @tip.lines.each { |s| w = c.measure(s).w if c.measure(s).w > w }
+    w += 2 * TIP_PAD_X
+    w = TIP_MIN_W if w < TIP_MIN_W
+    w = TIP_MAX_W if w > TIP_MAX_W
+    @width = w
+  end
+
+  pub def preferred(c : Canvas) : Size
+    Size.new(@width, @rows * row_h(c) + 2 * TIP_PAD_Y)
+  end
+
+  pub def draw(c : Canvas) : Nil
+    p = @palette.call
+    b = bounds
+    c.fill_rect(b, p.menu)
+    y = b.y + TIP_PAD_Y
+    @tip.lines.first(@rows).each_with_index do |s, i|
+      c.text(b.x + TIP_PAD_X, y, fit_text(c, s, b.w - 2 * TIP_PAD_X), i == 0 ? p.text : p.muted)
+      y += row_h(c)
+    end
+  end
+end
+
+pub class TabTip
+  # The tip opened last that is still up, for tests.
+  @@shown : TabTip? = nil
+  # The timers armed for tips (the delay before one opens and the wait to ask again) that
+  # have neither run nor been cancelled.
+  @@armed = 0
+  @@measure : Proc(BrowserWindow, Tab, Proc(Hash(Int32, TabMemory), Nil), Nil)? = nil
+  @@after : Proc(WinWindow, Int32, Proc(Nil), Int32)? = nil
+  @@cancel : Proc(WinWindow, Int32, Nil)? = nil
+  # All the app's windows, for counting the tabs that share a process across them.
+  @@windows : Proc(Array(BrowserWindow))? = nil
+
+  getter tab : Tab
+  getter popup : Popup?
+  # How many times the memory was asked for.
+  getter polls : Int32 = 0
+  @window : BrowserWindow
+  @anchor : Rect
+  @body : TipBody? = nil
+  @memory : String = ""
+  @shared : String = ""
+  @rows : Int32 = 0
+  @timer : Int32 = -1
+  @closed : Bool = false
+  @waiting : Bool = false
+  @asked : Int32 = 0
+
+  pub def self.shown : TabTip?
+    @@shown
+  end
+
+  pub def self.armed : Int32
+    @@armed
+  end
+
+  # What asks for the memory of a tab; tests replace it. nil asks the engine.
+  pub def self.measure=(f : Proc(BrowserWindow, Tab, Proc(Hash(Int32, TabMemory), Nil), Nil)?) : Nil
+    @@measure = f
+  end
+
+  # What sets and cancels the timers, in place of the window's own; tests give a clock of
+  # their own, since the window's timers run on the system's. nil restores them.
+  pub def self.timers(after : Proc(WinWindow, Int32, Proc(Nil), Int32)?, cancel : Proc(WinWindow, Int32, Nil)?) : Nil
+    @@after = after
+    @@cancel = cancel
+  end
+
+  pub def self.arm(w : WinWindow, ms : Int32, &fn : -> Nil) : Int32
+    @@armed += 1
+    run = -> {
+      @@armed -= 1
+      fn.call
+      nil
+    }
+    if f = @@after
+      return f.call(w, ms, run)
+    end
+    w.after(ms) { run.call; nil }
+  end
+
+  pub def self.disarm(w : WinWindow, id : Int32) : Nil
+    return if id < 0
+    if f = @@cancel
+      f.call(w, id)
+    else
+      w.cancel_timer(id)
+    end
+    @@armed -= 1
+  end
+
+  # Opens the tip for the tab under the tab's place (window units), or level with it at the page's edge (beside); any
+  # tip up closes.
+  pub def self.open(window : BrowserWindow, tab : Tab, anchor : Rect, beside : Bool = false) : TabTip
+    if old = @@shown
+      old.close
+    end
+    tip = TabTip.new(window, tab, anchor, beside)
+    @@shown = tip
+    tip.start
+    tip
+  end
+
+  # Shows the tip of the tab the strip says the pointer or the focus is on, after the
+  # delay, and closes it with them.
+  pub def self.attach(window : BrowserWindow, windows : Proc(Array(BrowserWindow))? = nil) : Nil
+    @@windows = windows if windows
+    hover = TipHover.new(window)
+    window.title_bar.tabs.on_hover_tab { |id, _place| hover.moved(id); nil }
+    if side = window.sidebar
+      side.on_hover_tab { |id| hover.moved(id); nil }
+    end
+    window.on_deactivated { hover.stop; nil }
+  end
+
+  # Where a tip w wide that would start at x goes so that it stays between left and right.
+  pub def self.fit_x(x : Float32, w : Float32, left : Float32, right : Float32) : Float32
+    x = right - TIP_GAP - w if x + w > right - TIP_GAP
+    x = left if x < left
+    x
+  end
+
+  # Asks for the memory of the tab's page, as the tip shows it (the tab menu does too).
+  pub def self.ask(window : BrowserWindow, tab : Tab, done : Proc(Hash(Int32, TabMemory), Nil)) : Nil
+    if f = @@measure
+      f.call(window, tab, done)
+      return
+    end
+    env = env_of(window, tab)
+    if env.nil?
+      done.call({} of Int32 => TabMemory)
+      return
+    end
+    wins = [window]
+    if f = @@windows
+      all = f.call
+      wins = all.includes?(window) ? all : all + [window]
+    end
+    tab_memory(env, same_env_tabs(wins, env)) { |m| done.call(m); nil }
+  end
+
+  # The environment a tab's page runs in: an agent's tab has its own, anything else the
+  # window's (a private window's tabs all use its own).
+  pub def self.env_of(window : BrowserWindow, tab : Tab) : WebEnv?
+    return window.pages.env if window.private?
+    tab.agent_tab? ? tab.env : window.pages.env
+  end
+
+  # The tabs of all the windows whose pages run in env.
+  pub def self.same_env_tabs(windows : Array(BrowserWindow), env : WebEnv) : Array(Tab)
+    out = [] of Tab
+    windows.each do |w|
+      w.tabs.tabs.each { |t| out << t if env_of(w, t) == env }
+    end
+    out
+  end
+
+  def initialize(@window : BrowserWindow, @tab : Tab, @anchor : Rect, @beside : Bool = false)
+    @popup = nil
+  end
+
+  # The lines as shown: the title (else "New tab"), the host of the committed address, the
+  # agent's note, then the memory and, if other tabs share its process, that.
+  pub def lines : Array(String)
+    out = [] of String
+    title = tab_title(@tab)
+    out << (title.empty? ? NEW_TAB_TITLE : title)
+    # The page beside it, in one place of the strip with it.
+    if m = @tab.mate
+      other = tab_title(m)
+      out << "with #{other.empty? ? NEW_TAB_TITLE : other}"
+    end
+    host = host_of(@tab.committed)
+    out << host unless host.empty?
+    [@tab.captures_note, @tab.agent_note].each { |note| out << note unless note.empty? }
+    if s = state
+      out << s
+    else
+      out << @memory unless @memory.empty?
+      out << @shared unless @shared.empty?
+    end
+    out
+  end
+
+  # What a tab with no number says; nil for a tab whose page is measured.
+  def state : String?
+    return UNLOADED_LINE if @tab.asleep
+    return "Stopped working" if @tab.crashed
+    return "Starting" if @tab.page.nil?
+    nil
+  end
+
+  def start : Nil
+    poll
+  end
+
+  # Every TIP_POLL_MS while the tip is up: it goes if its tab is gone from the window; a tab
+  # with a page is asked for its memory; any other has its word shown again, so that a tab
+  # that wakes or stops is told.
+  def poll : Nil
+    return if @closed
+    if @window.tabs.find(@tab.id).nil?
+      close
+      return
+    end
+    @timer = TabTip.arm(@window.window, TIP_POLL_MS) { @timer = -1; poll; nil }
+    unless state.nil?
+      refresh
+      return
+    end
+    return if @waiting
+    @waiting = true
+    @polls += 1
+    @asked += 1
+    mine = @asked
+    TabTip.ask(@window, @tab, ->(m : Hash(Int32, TabMemory)) { answered(mine, m); nil })
+  end
+
+  def answered(which : Int32, found : Hash(Int32, TabMemory)) : Nil
+    return if @closed || which != @asked
+    @waiting = false
+    if m = found[@tab.id]?
+      other = (mate = @tab.mate) ? found[mate.id]? : nil
+      @memory = "Memory: #{format_bytes(m.bytes + (other && other.pid != m.pid ? other.bytes : 0_u64))}"
+      @shared = shared_text(m.shared_with)
+    else
+      @memory = MEMORY_NONE
+      @shared = ""
+    end
+    refresh
+  end
+
+  # Shows the lines as they are now: opens the tip, or opens it again when their number
+  # changed, since its height and width are fixed when it opens.
+  def refresh : Nil
+    return if @closed
+    if b = @body
+      if lines.size == @rows
+        b.invalidate
+      else
+        reshow
+      end
+    else
+      show
+    end
+  end
+
+  def reshow : Nil
+    if p = @popup
+      @popup = nil
+      @body = nil
+      p.close("the tooltip's lines changed") if p.open?
+    end
+    show
+  end
+
+  def show : Nil
+    return if @closed || @popup
+    @rows = lines.size
+    body = TipBody.new(self, @rows, -> { @window.title_bar.palette })
+    c = @window.window.canvas
+    body.fit(c)
+    w = body.preferred(c).w + 2
+    area = @window.page_area
+    x = TabTip.fit_x(@anchor.x, w, area.x, area.x + area.w)
+    under = @beside ? 0_f32 : @anchor.h + TIP_GAP
+    p = Popup.open(@window.window, body, Rect.new(x, @anchor.y, 1_f32, under), keep: true, theme: @window.popup_theme, follows: false)
+    @body = body
+    @popup = p
+    @window.tip_popup = p
+    p.on_closed { finish if @popup == p; nil }
+  end
+
+  # Closes the tip; no timer of it runs afterwards.
+  pub def close : Nil
+    if p = @popup
+      p.close("the tooltip ended") if p.open?
+    end
+    finish
+  end
+
+  def finish : Nil
+    return if @closed
+    @closed = true
+    TabTip.disarm(@window.window, @timer)
+    @timer = -1
+    @@shown = nil if @@shown == self
+  end
+end
+
+# The wait between the pointer coming on a tab and its tip.
+class TipHover
+  @timer : Int32 = -1
+  @tip : TabTip? = nil
+
+  def initialize(@window : BrowserWindow)
+  end
+
+  def moved(id : Int32?) : Nil
+    stop
+    return unless id
+    # Only a stay that is meant tells guests what a tab is.
+    @timer = TabTip.arm(@window.window, Guests.on? ? GUEST_TIP_MS : TIP_DELAY_MS) { @timer = -1; fire(id); nil }
+  end
+
+  def stop : Nil
+    TabTip.disarm(@window.window, @timer)
+    @timer = -1
+    if t = @tip
+      @tip = nil
+      t.close
+    end
+  end
+
+  def fire(id : Int32) : Nil
+    tab = @window.tabs.find(id)
+    return unless tab
+    return unless Popup.current(@window.window).nil?
+    # A stay on the speaker brings the card of its volume (src/frame/volume_card).
+    s = @window.speaker(id)
+    return if s && s.hovered && s.volumed
+    place = tab_place(id)
+    return unless place
+    # The next icon stands under an icon of the sidebar: a tip there would seem to be that one's.
+    @tip = TabTip.open(@window, tab, place, @window.layout.vertical?)
+  end
+
+  # The place the tip is anchored to: the tab's icon in the collapsed sidebar, else its strip tab.
+  def tab_place(id : Int32) : Rect?
+    if @window.layout.vertical?
+      if side = @window.sidebar
+        return side.row_rect(id)
+      end
+    end
+    @window.title_bar.tabs.final_rect(id)
+  end
+end

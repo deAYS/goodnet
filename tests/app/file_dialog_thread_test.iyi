@@ -1,0 +1,132 @@
+# The thread that shows the file dialogs, with a job that shows nothing in the place of a dialog. It stays after
+# its job, with the shell's DLL that a thread's CoUninitialize takes out of memory still there; the next job runs
+# on it again; a job that comes while it is busy gets a second thread, and both are used again after. While it
+# waits it answers a message sent to a window of its own. A process whose dialog thread waits, or is still busy,
+# ends at once (this program started again with a word). Prints `file dialog thread ok` and exits 0, or the
+# reason and 1.
+
+@[Unsafe("reads threads, modules and windows through the Win32 API")]
+module tests/app/file_dialog_thread_test
+
+import std/process::{Process, Redirect, ProcessError}
+import github.com/tuntii/kilim/kilim/win32::{wide, from_wide}
+import src/app/file_picker::{FilePicker}
+
+@[Link("user32")]
+lib LibDialogThread
+  fun GetWindowThreadProcessId(hwnd : Void*, process : UInt32*) : UInt32
+  fun SendMessageTimeoutW(hwnd : Void*, msg : UInt32, wp : UInt64, lp : Int64, flags : UInt32, ms : UInt32, answer : UInt64*) : Int64
+end
+
+@[Link("ole32")]
+lib LibDialogOle
+  fun CoInitializeEx(reserved : Void*, flags : UInt32) : Int32
+end
+
+@[Link("kernel32")]
+lib LibDialogModule
+  fun GetModuleFileNameW(instance : Void*, out : UInt16*, size : UInt32) : UInt32
+end
+
+WM_NULL = 0_u32
+SMTO_ABORTIFHUNG = 2_u32
+
+def fail(why : String) : NoReturn
+  puts "file dialog thread FAIL: #{why}"
+  exit 1
+end
+
+def wait(what : String, &cond : -> Bool) : Nil
+  start = LibWin.GetTickCount64
+  until cond.call
+    fail("#{what} took more than 20 s") if LibWin.GetTickCount64 - start > 20000_u64
+    sleep(2)
+  end
+end
+
+# A job started, whose window is there.
+def begin_job(what : String) : FilePicker
+  job = FilePicker.trial
+  fail("#{what} got no thread") unless job
+  wait("#{what}'s window") { job.trial_window != 0_u64 || job.done? }
+  fail("#{what} made no window") if job.trial_window == 0_u64
+  job
+end
+
+def end_job(job : FilePicker) : Nil
+  job.let_go
+  wait("the end of a job") { job.done? }
+end
+
+def thread_of(job : FilePicker) : UInt32
+  LibDialogThread.GetWindowThreadProcessId(Pointer(Void).new(job.trial_window), Pointer(UInt32).new(0_u64))
+end
+
+def explorer_frame? : Bool
+  LibWin.GetModuleHandleW(wide("ExplorerFrame.dll").to_unsafe).address != 0_u64
+end
+
+# This program again, as the child of a word: how long it lived, in ms.
+def child_ms(word : String) : Int64
+  path = Pointer(UInt16).malloc(1024_u64)
+  LibDialogModule.GetModuleFileNameW(Pointer(Void).new(0_u64), path, 1024_u32)
+  start = LibWin.GetTickCount64
+  child = Process.spawn(from_wide(path), [word], input: Redirect::Null, output: Redirect::Null, error: Redirect::Null)
+  fail("the child did not start: #{child.message}") if child.is_a?(ProcessError)
+  wait("the end of a process with a dialog thread (#{word})") { child.ended? }
+  s = child.wait
+  fail("the wait was cancelled") if s.is_a?(Cancelled)
+  fail("the child (#{word}) ended with #{s.exit_code}") unless s.exit_code == 7
+  (LibWin.GetTickCount64 - start).unsafe_to_i64
+end
+
+def main : Int32
+  # goodnet's own thread is a COM apartment too.
+  LibDialogOle.CoInitializeEx(Pointer(Void).new(0_u64), 2_u32)
+  if Program.args.size > 0
+    job = begin_job("the child's job")
+    end_job(job) if Program.args[0] == "idle"
+    return 7
+  end
+
+  fail("the shell's DLL is there before any dialog, so this test shows nothing") if explorer_frame?
+  first = begin_job("the first job")
+  fail("the job did not load the shell's DLL") unless explorer_frame?
+  thread = thread_of(first)
+  end_job(first)
+  sleep(300)
+  fail("the shell's DLL left with the dialog") unless explorer_frame?
+  fail("the thread ended with its dialog") unless thread_of(first) == thread
+  puts "after a dialog: the thread and the shell's DLL are there"
+
+  answer = 1_u64
+  got = LibDialogThread.SendMessageTimeoutW(Pointer(Void).new(first.trial_window), WM_NULL, 0_u64, 0_i64, SMTO_ABORTIFHUNG, 5000_u32, pointerof(answer))
+  fail("the waiting thread does not answer its messages") if got == 0_i64
+  puts "waiting: a message sent to its window is answered"
+
+  5.times do
+    again = begin_job("the next job")
+    fail("the next dialog got another thread") unless thread_of(again) == thread
+    end_job(again)
+  end
+  one = begin_job("a job")
+  two = begin_job("a job beside it")
+  other = thread_of(two)
+  fail("two dialogs at once share a thread") if thread_of(one) == other
+  end_job(two)
+  end_job(one)
+  seen = [] of UInt32
+  one = begin_job("a job")
+  two = begin_job("a job beside it")
+  seen << thread_of(one) << thread_of(two)
+  end_job(one)
+  end_job(two)
+  fail("two more dialogs ran on #{seen}, not on #{thread} and #{other}") unless seen.includes?(thread) && seen.includes?(other)
+  puts "used again: five times alone, and two threads for two at once"
+
+  ["idle", "busy"].each { |word| puts "a process with its dialog thread #{word} ended after #{child_ms(word)} ms" }
+  puts "file dialog thread ok"
+  0
+end
+
+exit main

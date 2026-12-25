@@ -1,0 +1,908 @@
+# The downloads list: one row per file, kept by goodnet and not by the tab that started the
+# download. The shim reports every download of a page (a handle and a packed row); this model
+# turns them into rows, writes the rows of normal downloads to the history log on each change
+# of state (never for progress, and at once for a download that ended), keeps private and agent
+# rows in memory only, and reads the log back at the next start: a download that was going on
+# when goodnet ended is then Failed, since the engine does not keep it.
+
+module src/downloads/download_list
+
+import std/file::{File}
+import std/time::{Time}
+import src/downloads/risky::{risky?, insecure_source?}
+import src/nav/url_parts::{host_of}
+import src/store/history_store::{HistoryStore, StoredDownload}
+import src/store/store_native::{peek_u16, peek_i64, peek_text}
+
+# The names chrome.downloads uses.
+pub enum DlState
+  InProgress = 0
+  Paused = 1
+  Interrupted = 2
+  Complete = 3
+  Cancelled = 4
+  Failed = 5
+end
+
+# Control calls of a running download: what the shim's wv_download_control takes.
+pub ACTION_PAUSE = 0
+pub ACTION_RESUME = 1
+pub ACTION_CANCEL = 2
+
+# The largest size a server is believed (1024 TB): one that says more says nothing.
+pub SIZE_MOST = 1_i64 << 50
+
+def believed(total : Int64) : Int64
+  total < 0 || total > SIZE_MOST ? 0_i64 : total
+end
+
+# How much of an address and of a path a stored row keeps (a row is at most 4096 bytes). A row
+# whose address is longer keeps none: it cannot be tried again.
+URL_KEEP = 800
+REFERRER_KEEP = 400
+PATH_KEEP = 520
+MIME_KEEP = 100
+# The longest name the quit question shows for one file.
+NAME_SHOWN = 48
+# The most files the quit question names.
+NAMES_SHOWN = 3
+
+FLAG_PRIVATE = 1
+FLAG_AGENT = 2
+FLAG_MARK_FAILED = 4
+FLAG_REVIEW = 8
+FLAG_HELD = 16
+FLAG_STALLED = 32
+FLAG_NO_VIEW = 64
+FLAG_LOST = 128
+# The shim's second flags.
+MORE_KEPT = 1
+MORE_BESIDE = 2
+# Why the engine stopped, of its reasons those about the file itself (COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_*).
+WHY_DENIED = 2
+WHY_NO_SPACE = 3
+WHY_TOO_LARGE = 5
+WHY_MALICIOUS = 6
+WHY_FILE_LAST = 11
+# In a stored row only: the row was taken off the list.
+STORED_REMOVED = 1
+STORED_MARK_FAILED = 2
+# It was not done when goodnet ended.
+STORED_CUT = 4
+STORED_KEPT = 8
+
+# The speed of a download is that of its last few seconds: its bytes are noted this often, and the note before the last
+# is what it is measured from.
+SPEED_NOTE_MS = 2000_i64
+# Before this long there is no speed to tell.
+SPEED_LEAST_MS = 1000_i64
+# How long a download that is tried again has to begin.
+RETRY_BEGINS_MS = 15_000_i64
+# A row that failed or was cancelled this long ago is not in the popup any more; the downloads page keeps it.
+pub ENDED_SHOWN_MS = 86_400_000_i64
+
+# Which rows a clear takes off the list, of those that do not go on.
+pub enum ClearWhat
+  All
+  Finished
+  # The cancelled ones too.
+  Failed
+end
+
+def state_of(n : Int32) : DlState
+  case n
+  when 0 then DlState::InProgress
+  when 1 then DlState::Paused
+  when 2 then DlState::Interrupted
+  when 3 then DlState::Complete
+  when 4 then DlState::Cancelled
+  else        DlState::Failed
+  end
+end
+
+# What the shim says about one download (wvshim.h).
+pub class ShimRow
+  getter start_ms : Int64
+  getter end_ms : Int64
+  getter total : Int64
+  getter received : Int64
+  getter state : DlState
+  getter flags : Int32
+  getter url : String
+  getter referrer : String
+  getter path : String
+  getter mime : String
+  # The number of the view the download started in (its opener's for a popup); 0 when unknown.
+  getter view : Int64
+  # Why the engine stopped (WHY_*), and the second flags (MORE_*).
+  getter why : Int32
+  getter more : Int32
+
+  def initialize(@start_ms : Int64, @end_ms : Int64, @total : Int64, @received : Int64, @state : DlState, @flags : Int32,
+                 @url : String, @referrer : String, @path : String, @mime : String, @view : Int64 = 0_i64, @why : Int32 = 0, @more : Int32 = 0)
+  end
+
+  # The packed row of an event; nil when it is too short to be one.
+  pub def self.decode(b : Array(UInt8)) : ShimRow?
+    return nil if b.size < 34 + 8
+    start = peek_i64(b, 0)
+    finish = peek_i64(b, 8)
+    total = peek_i64(b, 16)
+    got = peek_i64(b, 24)
+    state = state_of(b[32].to_i32)
+    flags = b[33].to_i32
+    at = 34
+    texts = [] of String
+    4.times do
+      return nil if at + 2 > b.size
+      n = peek_u16(b, at)
+      at += 2
+      return nil if at + n * 2 > b.size
+      texts << peek_text(b, at, n)
+      at += n * 2
+    end
+    view = at + 8 <= b.size ? peek_i64(b, at) : 0_i64
+    why = at + 10 <= b.size ? b[at + 8].to_i32 : 0
+    more = at + 10 <= b.size ? b[at + 9].to_i32 : 0
+    ShimRow.new(start, finish, total, got, state, flags, texts[0], texts[1], texts[2], texts[3], view, why, more)
+  end
+end
+
+pub class Download
+  getter id : Int32
+  # The shim's number for it while it is followed; 0 for a row read from the log.
+  getter handle : Int32
+  getter url : String
+  getter referrer : String
+  getter path : String
+  getter mime : String
+  getter start_time : Int64
+  getter end_time : Int64
+  getter total_bytes : Int64
+  getter bytes_received : Int64
+  getter state : DlState
+  # The file may be handed on: it has its mark, and its own name.
+  getter marked : Bool
+  # The file is whole, and Windows refused it its own name: the path is that of its part.
+  getter kept : Bool = false
+  # The file the user chose to replace was in use, so this one is beside it under a name of its own.
+  getter beside : Bool = false
+  # Why the engine stopped (WHY_*); 0 when it did not.
+  getter why : Int32 = 0
+  getter held : Bool
+  # Held at its full size by the engine's own security check, which waits for an answer.
+  getter waiting : Bool
+  getter private_row : Bool
+  getter agent_row : Bool
+  # Why it failed, when the shim cancelled it: FLAG_STALLED, FLAG_NO_VIEW or FLAG_LOST; 0 for any other end.
+  getter failure_flags : Int32 = 0
+  # It failed as goodnet ended before it was done.
+  getter cut : Bool = false
+  # The view the download started in (see ShimRow); 0 for a row read from the log.
+  getter view : Int64 = 0_i64
+  # Where its speed is measured from: when it began or last went on, and the bytes it had then.
+  getter pace_ms : Int64 = 0_i64
+  getter pace_bytes : Int64 = 0_i64
+  # The last two notes of its bytes, for its speed: when, and how many.
+  @noted : Tuple(Int64, Int64) = {0_i64, 0_i64}
+  @noted_before : Tuple(Int64, Int64) = {0_i64, 0_i64}
+  # The user asked for its file to be opened as soon as it is there.
+  property open_when_done : Bool = false
+  # Where its file is in the Recycle Bin, once goodnet moved it there in this run; "" for any other.
+  getter bin_path : String = ""
+  @@clock : Proc(Int64) = -> { Time.utc.to_unix_ms }
+
+  # Now, in milliseconds since 1970; tests replace it.
+  pub def self.clock=(f : Proc(Int64)) : Nil
+    @@clock = f
+  end
+
+  pub def self.now : Int64
+    @@clock.call
+  end
+
+  def initialize(@id : Int32, @handle : Int32, @url : String, @referrer : String, @path : String, @mime : String, @start_time : Int64,
+                 @end_time : Int64, @total_bytes : Int64, @bytes_received : Int64, @state : DlState, @marked : Bool, @held : Bool,
+                 @waiting : Bool, @private_row : Bool, @agent_row : Bool)
+    @total_bytes = believed(@total_bytes)
+  end
+
+  pub def apply(r : ShimRow) : Nil
+    if @pace_ms == 0
+      @pace_ms = r.start_ms
+    elsif r.state == DlState::InProgress && (@state != DlState::InProgress || r.received < @bytes_received)
+      # It goes on after a pause, or began again: the time before says nothing of the speed now.
+      @pace_ms = @@clock.call
+      @pace_bytes = r.received
+    end
+    note_speed(r)
+    @url = r.url
+    @referrer = r.referrer
+    @path = r.path
+    @mime = r.mime
+    @start_time = r.start_ms
+    @end_time = r.end_ms
+    @total_bytes = believed(r.total)
+    @bytes_received = r.received
+    @state = r.state
+    @view = r.view
+    @why = r.why
+    @kept = (r.more & MORE_KEPT) != 0
+    @beside = (r.more & MORE_BESIDE) != 0
+    @marked = (r.flags & FLAG_MARK_FAILED) == 0 && !@kept
+    @held = (r.flags & FLAG_HELD) != 0
+    @waiting = (r.flags & FLAG_REVIEW) != 0
+    @failure_flags = r.flags & (FLAG_STALLED | FLAG_NO_VIEW | FLAG_LOST)
+    nil
+  end
+
+  def note_speed(r : ShimRow) : Nil
+    now = @@clock.call
+    if @noted[0] == 0 || r.state != @state || r.received < @noted[1]
+      @noted = {now, r.received}
+      @noted_before = @noted
+    elsif now - @noted[0] >= SPEED_NOTE_MS
+      @noted_before = @noted
+      @noted = {now, r.received}
+    end
+  end
+
+  # Its bytes in a second over the last few seconds, falling to 0 while none come; -1 when it is not going, or too new.
+  pub def speed(now : Int64) : Int64
+    spent = now - @noted_before[0]
+    return -1_i64 if !going? || @waiting || @noted_before[0] == 0 || spent < SPEED_LEAST_MS
+    ((@bytes_received - @noted_before[1]).to_f64 * 1000.0 / spent.to_f64).to_i64
+  end
+
+  # Whether goodnet may open its file by itself once it is there: not one that would have to ask first.
+  pub def can_open_when_done? : Bool
+    running? && !@waiting && !warn_on_open?
+  end
+
+  # It ended with no file.
+  pub def fruitless? : Bool
+    @state == DlState::Failed || @state == DlState::Cancelled
+  end
+
+  # The same file, asked for again: from the same address, or from one that differs in its query alone (a key that is
+  # made anew each time) with the same name and size, or made by a page of the same site under the same name.
+  pub def same_file?(d : Download) : Bool
+    return false if d.private? != private? || d.agent? != agent? || @url.empty?
+    return true if d.url == @url
+    return false if filename != d.filename || source_host != d.source_host
+    return !d.web_url? unless web_url?
+    @total_bytes > 0 && @total_bytes == d.total_bytes && plain_address == d.plain_address
+  end
+
+  # Its address with no query or fragment.
+  pub def plain_address : String
+    cut = @url.index('?') || @url.index('#')
+    cut ? @url[0, cut] : @url
+  end
+
+  # A plain reason for a download the shim cancelled, the folder did not take or the end of goodnet cut off; "" for any other.
+  pub def failure : String
+    if @why > 0 && @why <= WHY_FILE_LAST
+      # Short, as the popup has one line for them.
+      return "The folder takes no files." if @why == WHY_DENIED
+      return "The disk is full." if @why == WHY_NO_SPACE
+      return "Too large for this disk." if @why == WHY_TOO_LARGE
+      return "It was found harmful." if @why == WHY_MALICIOUS
+      return "It could not be written."
+    end
+    return "It stopped at 100% and never finished, so goodnet cancelled it." if (@failure_flags & FLAG_STALLED) != 0
+    return "It needed a security check, and no window was open to show it." if (@failure_flags & FLAG_NO_VIEW) != 0
+    return "The connection was lost." if (@failure_flags & FLAG_LOST) != 0
+    return "goodnet was closed." if @cut
+    ""
+  end
+
+  # goodnet ended before it was done.
+  pub def cut_off : Nil
+    @state = DlState::Failed
+    @handle = 0
+    @waiting = false
+    @cut = true
+    nil
+  end
+
+  # All of its file was there when goodnet ended; it is at path now.
+  pub def came_whole(path : String) : Nil
+    @state = DlState::Complete
+    @handle = 0
+    @waiting = false
+    @path = path
+    @bytes_received = File.size(path)
+    @total_bytes = @bytes_received
+    nil
+  end
+
+  pub def kept=(v : Bool) : Nil
+    @kept = v
+    @marked = false if v
+  end
+
+  pub def end_handle : Nil
+    @handle = 0
+    nil
+  end
+
+  pub def final_url : String
+    @url
+  end
+
+  # The file's name: the last part of its path.
+  pub def filename : String
+    i = @path.bytesize - 1
+    while i >= 0
+      c = @path[i]
+      return @path[i + 1, @path.bytesize - i - 1] if c == '\\' || c == '/'
+      i -= 1
+    end
+    @path
+  end
+
+  pub def private? : Bool
+    @private_row
+  end
+
+  pub def agent? : Bool
+    @agent_row
+  end
+
+  # Going on: in progress, paused, or interrupted but able to go on.
+  pub def running? : Bool
+    @state == DlState::InProgress || @state == DlState::Paused || @state == DlState::Interrupted
+  end
+
+  # On its way now: not paused, and not broken off.
+  pub def going? : Bool
+    @state == DlState::InProgress
+  end
+
+  # Whether the file is still where it was put: a file that was moved or deleted reads false.
+  # Only a finished download has one.
+  pub def exists : Bool
+    return false unless @state == DlState::Complete && !@path.empty?
+    File.exists?(@path)
+  end
+
+  # goodnet moved its file to the Recycle Bin and can take it back.
+  pub def in_bin? : Bool
+    !@bin_path.empty? && !exists
+  end
+
+  pub def bin_path=(path : String) : Nil
+    @bin_path = path
+    nil
+  end
+
+  # The host the file came from; the page's when the address has none (a blob or data address).
+  pub def source_host : String
+    h = host_of(@url)
+    h = host_of(@referrer) if h.empty?
+    h
+  end
+
+  # The file is of a type that can run programs.
+  pub def risky_type? : Bool
+    risky?(filename)
+  end
+
+  pub def insecure? : Bool
+    insecure_source?(@url, @referrer)
+  end
+
+  # A file of an agent's, or of a risky type: Open warns first (Show in folder and Run anyway).
+  pub def warn_on_open? : Bool
+    @agent_row || risky_type?
+  end
+
+  # The row may be tried again: a download that did not finish, with a web address (http or
+  # https) that came back. A data: or blob: address belongs to the page that made it and cannot
+  # be fetched again; the row says so (retry_note).
+  pub def retryable? : Bool
+    return false if @private_row || @agent_row || @url.empty?
+    return false unless web_url?
+    @state == DlState::Failed || @state == DlState::Cancelled || @state == DlState::Interrupted || (@state == DlState::Complete && !exists)
+  end
+
+  pub def web_url? : Bool
+    u = @url.downcase
+    u.starts_with?("http://") || u.starts_with?("https://")
+  end
+
+  # The page it came from can be opened again: not an agent's, which had the page in a tab of its own.
+  pub def has_page? : Bool
+    p = @referrer.downcase
+    !@agent_row && (p.starts_with?("http://") || p.starts_with?("https://"))
+  end
+
+  # What a row that did not finish says in place of Retry when it cannot be tried again; "" when
+  # it can, or when there is nothing to say.
+  pub def retry_note : String
+    return "" if @private_row || @agent_row || @url.empty? || web_url?
+    return "" unless @state == DlState::Failed || @state == DlState::Cancelled || @state == DlState::Interrupted
+    "This file came from the page itself, so it cannot be downloaded again."
+  end
+end
+
+def put_i64(acc : Array(UInt8), v : Int64) : Nil
+  8.times { |i| acc << ((v >> (8 * i)) & 0xFF_i64).to_u8 }
+end
+
+# UTF-16 units, as the stored row and the shim keep text.
+def units_of(s : String) : Array(UInt16)
+  units = [] of UInt16
+  s.each_char do |c|
+    o = c.ord
+    if o >= 0x10000
+      o -= 0x10000
+      units << (0xD800 + (o >> 10)).to_u16
+      units << (0xDC00 + (o & 0x3FF)).to_u16
+    else
+      units << o.to_u16
+    end
+  end
+  units
+end
+
+def put_text(acc : Array(UInt8), s : String, keep : Int32) : Nil
+  units = units_of(s)
+  units = [] of UInt16 if units.size > keep
+  acc << (units.size & 0xFF).to_u8
+  acc << ((units.size >> 8) & 0xFF).to_u8
+  units.each do |u|
+    acc << (u & 0xFF).to_u8
+    acc << ((u >> 8) & 0xFF).to_u8
+  end
+end
+
+# What the log keeps of a download after the time it began (HistoryStore#download adds that): the
+# state, the flags, the end, the sizes, and the address, page, path and type.
+pub def encode_row(d : Download, removed : Bool = false) : Array(UInt8)
+  acc = [] of UInt8
+  acc << d.state.value.to_u8
+  flags = 0
+  flags |= STORED_REMOVED if removed
+  flags |= STORED_MARK_FAILED unless d.marked
+  flags |= STORED_CUT if d.cut
+  flags |= STORED_KEPT if d.kept
+  acc << flags.to_u8
+  put_i64(acc, d.end_time)
+  put_i64(acc, d.total_bytes)
+  put_i64(acc, d.bytes_received)
+  # A row taken off the list keeps no address, page or path: only that it is gone.
+  put_text(acc, removed ? "" : d.url, URL_KEEP)
+  put_text(acc, removed ? "" : d.referrer, REFERRER_KEEP)
+  put_text(acc, removed ? "" : d.path, PATH_KEEP)
+  put_text(acc, removed ? "" : d.mime, MIME_KEEP)
+  acc
+end
+
+# A row read from the log; nil when it is damaged. removed says the row was taken off the list.
+pub def decode_row(s : StoredDownload) : Tuple(Download, Bool)?
+  b = s.row
+  return nil if b.size < 8 + 26 + 8
+  began = peek_i64(b, 0)
+  state = state_of(b[8].to_i32)
+  flags = b[9].to_i32
+  finish = peek_i64(b, 10)
+  total = peek_i64(b, 18)
+  got = peek_i64(b, 26)
+  at = 34
+  texts = [] of String
+  4.times do
+    return nil if at + 2 > b.size
+    n = peek_u16(b, at)
+    at += 2
+    return nil if at + n * 2 > b.size
+    texts << peek_text(b, at, n)
+    at += n * 2
+  end
+  d = Download.new(s.id, 0, texts[0], texts[1], texts[2], texts[3], began, finish, total, got, state, (flags & STORED_MARK_FAILED) == 0, false, false, false, false)
+  d.cut_off if state == DlState::Failed && (flags & STORED_CUT) != 0
+  d.kept = (flags & STORED_KEPT) != 0
+  {d, (flags & STORED_REMOVED) != 0}
+end
+
+# "2 downloads are still running: photos.zip, setup.exe" naming up to three.
+pub def running_line(names : Array(String), how : String = "still running") : String
+  n = names.size
+  shown = names.first(NAMES_SHOWN).map { |x| clip(x) }
+  head = n == 1 ? "1 download is #{how}" : "#{n} downloads are #{how}"
+  tail = shown.join(", ")
+  tail += " and #{n - NAMES_SHOWN} more" if n > NAMES_SHOWN
+  "#{head}: #{tail}"
+end
+
+# The line with the question after it.
+pub def running_text(names : Array(String)) : String
+  "#{running_line(names)}. Quit anyway?"
+end
+
+# What the question before the end says of the downloads: those on their way, those that are paused or broken off, and those
+# that failed since it came up.
+pub def quit_text(open_ones : Array(Download), failed : Array(Download)) : String
+  said = [] of String
+  if d = failed.first?
+    said << (failed.size == 1 ? "#{clip(d.filename)} failed. #{d.failure}".strip : "#{failed.size} downloads failed.")
+  end
+  going = open_ones.select { |x| x.going? }
+  said << running_line(going.map { |x| x.filename }) + "." unless going.empty?
+  still = open_ones.reject { |x| x.going? }
+  said << running_line(still.map { |x| x.filename }, "paused") + "." unless still.empty?
+  said << "Quit anyway?"
+  said.join(" ")
+end
+
+pub def clip(name : String) : String
+  return name if name.size <= NAME_SHOWN
+  name[0, NAME_SHOWN - 3] + "..."
+end
+
+pub class DownloadList
+  @rows : Array(Download) = [] of Download
+  @by_handle : Hash(Int32, Download) = {} of Int32 => Download
+  @next_id : Int32 = 1
+  @store : HistoryStore? = nil
+  # Ids are known: the log was read (or there is none).
+  @ready : Bool = true
+  # What the shim said before the log was read, in order.
+  @early : Array(Tuple(Int32, ShimRow)) = [] of Tuple(Int32, ShimRow)
+  @listeners : Array(Tuple(Int32, Proc(Download, Nil))) = [] of Tuple(Int32, Proc(Download, Nil))
+  @next_listener : Int32 = 1
+  @private_open : Bool = true
+  @list_listeners : Array(Tuple(Int32, Proc(Nil))) = [] of Tuple(Int32, Proc(Nil))
+  # The rows whose Retry waits for its download, and when it was pressed.
+  @again : Array(Tuple(Int32, Int64)) = [] of Tuple(Int32, Int64)
+  # Stand-ins for the log, so a test can count the writes: the download, whether the row must
+  # be on the disk now, and whether it was taken off the list.
+  property writer : Proc(Download, Bool, Bool, Nil)? = nil
+  # Pause, resume and cancel (handle, ACTION_*) and starting an address again; the app gives the
+  # shim's.
+  property control : Proc(Int32, Int32, Bool)? = nil
+  # The address and the page it came from.
+  property retrier : Proc(String, String, Bool)? = nil
+  # What an unfinished file of an earlier run left goes (its path, when it began); its path when it was whole after all.
+  property settler : Proc(String, Int64, String?)? = nil
+
+  # waiting_for_store: the rows of the log are not known yet, so what the shim says waits for
+  # attach or without_store (a row's number must not be one the log already has).
+  def initialize(waiting_for_store : Bool = false)
+    @ready = !waiting_for_store
+  end
+
+  # Reads the log: its rows come first, and what the shim said meanwhile is applied after them.
+  pub def attach(store : HistoryStore) : Nil
+    @store = store
+    @ready = false
+    store.read_downloads do |stored|
+      load(stored)
+      nil
+    end
+    nil
+  end
+
+  # There is no log this run.
+  pub def without_store : Nil
+    load([] of StoredDownload)
+  end
+
+  # A row of the Web Store's own button, which an older goodnet took for a download: it never brought a file, and cannot.
+  def store_button?(d : Download) : Bool
+    host_of(d.url) == "permanently-removed.invalid" && d.url.includes?("/service/update2/crx?")
+  end
+
+  def load(stored : Array(StoredDownload)) : Nil
+    mine = [] of Download
+    stored.each do |s|
+      @next_id = s.id + 1 if s.id >= @next_id
+      next unless pair = decode_row(s)
+      d, removed = pair
+      next if removed || store_button?(d)
+      mine << d
+    end
+    mine.sort_in_place_by { |d| d.start_time }
+    mine = drop_repeats(mine)
+    mine.each do |d|
+      @rows << d
+      # A download the engine cannot take up again: it did not finish, and now it never will.
+      if d.running?
+        s = @settler
+        whole = s ? s.call(d.path, d.start_time) : nil
+        whole ? d.came_whole(whole) : d.cut_off
+        write(d, true, false)
+      end
+    end
+    @ready = true
+    early = @early
+    @early = [] of Tuple(Int32, ShimRow)
+    early.each { |e| apply(e[0], e[1]) }
+    list_changed
+    nil
+  end
+
+  # The rows of the log, oldest first, less those with no file that a later row is of the same file as.
+  def drop_repeats(mine : Array(Download)) : Array(Download)
+    later = {} of String => Bool
+    kept = [] of Download
+    i = mine.size - 1
+    while i >= 0
+      d = mine[i]
+      i -= 1
+      if d.fruitless? && !d.url.empty? && later.has_key?(d.url)
+        write(d, false, true)
+        next
+      end
+      later[d.url] = true
+      kept << d
+    end
+    kept.reversed
+  end
+
+  # A new row d: the row whose Retry brought it goes, and those of the same file that ended with none, so that a file
+  # that fails again and again is one row.
+  def take_place(d : Download) : Bool
+    now = Download.now
+    @again = @again.select { |a| now - a[1] < RETRY_BEGINS_MS }
+    asked = @again.find { |a| brought_by?(d, a[0]) }
+    @again.delete(asked) if asked
+    retried = asked ? asked[0] : 0
+    gone = @rows.select { |o| o != d && ((o.id == retried && !o.running?) || (o.fruitless? && d.same_file?(o))) }
+    gone.each do |o|
+      @rows.delete(o)
+      write(o, false, true)
+    end
+    !gone.empty?
+  end
+
+  # Whether the new row d is what Retry on the row id brought: the hidden view that tries an address again has no number.
+  def brought_by?(d : Download, id : Int32) : Bool
+    return false if d.view != 0 || d.private? || d.agent?
+    o = find(id)
+    !o.nil? && (o.url == d.url || o.source_host == d.source_host)
+  end
+
+  # The shim's event: a handle and its packed row.
+  pub def receive(handle : Int32, bytes : Array(UInt8)) : Nil
+    if r = ShimRow.decode(bytes)
+      apply(handle, r)
+    end
+    nil
+  end
+
+  # A download, new or known by its handle, as the shim now says it is.
+  pub def apply(handle : Int32, r : ShimRow) : Nil
+    unless @ready
+      @early << {handle, r}
+      return
+    end
+    known = @by_handle[handle]?
+    fresh = known.nil?
+    replaced = false
+    before = DlState::InProgress
+    if known
+      before = known.state
+      known.apply(r)
+      d = known
+    else
+      d = Download.new(@next_id, handle, r.url, r.referrer, r.path, r.mime, r.start_ms, r.end_ms, r.total, r.received, r.state,
+        (r.flags & FLAG_MARK_FAILED) == 0, (r.flags & FLAG_HELD) != 0, (r.flags & FLAG_REVIEW) != 0, (r.flags & FLAG_PRIVATE) != 0, (r.flags & FLAG_AGENT) != 0)
+      d.apply(r)
+      @next_id += 1
+      @rows << d
+      @by_handle[handle] = d
+      replaced = take_place(d)
+    end
+    ended = !d.running?
+    if ended
+      @by_handle.delete(handle)
+      d.end_handle
+    end
+    # The log hears of a new row and of each change of state, never of progress; a row that
+    # ended is on the disk before the next thing happens.
+    write(d, ended, false) if fresh || before != d.state
+    if ended && d.private? && !@private_open
+      @rows.delete(d)
+    end
+    @listeners.each { |l| l[1].call(d) }
+    list_changed if replaced
+    nil
+  end
+
+  def write(d : Download, flush : Bool, removed : Bool) : Nil
+    return if d.private? || d.agent?
+    if w = @writer
+      w.call(d, flush, removed)
+    elsif s = @store
+      s.download(d.id, d.start_time, encode_row(d, removed), flush)
+    end
+    nil
+  end
+
+  # Told of every row that changes (a new one, a new state, progress), the row itself.
+  pub def on_change(&fn : Download -> Nil) : Int32
+    id = @next_listener
+    @next_listener += 1
+    @listeners << {id, fn}
+    id
+  end
+
+  # Told when rows come or go other than by an event of the shim: the log was read, a row was
+  # taken off the list or put back, a range was forgotten.
+  pub def on_list_change(&fn : -> Nil) : Int32
+    id = @next_listener
+    @next_listener += 1
+    @list_listeners << {id, fn}
+    id
+  end
+
+  # Ends on_change or on_list_change by its id; also from inside a call: the list being walked stays as
+  # it is.
+  pub def off_change(id : Int32) : Nil
+    @listeners = @listeners.reject { |l| l[0] == id }
+    @list_listeners = @list_listeners.reject { |l| l[0] == id }
+  end
+
+  # How many are told of a change, for the tests.
+  pub def listener_count : Int32
+    @listeners.size + @list_listeners.size
+  end
+
+  def list_changed : Nil
+    @list_listeners.each { |l| l[1].call }
+  end
+
+  # All the rows, oldest first.
+  pub def rows : Array(Download)
+    @rows.dup
+  end
+
+  # The newest n rows, newest first.
+  pub def last(n : Int32) : Array(Download)
+    @rows.reversed.first(n)
+  end
+
+  # What a window shows, newest first: a private window only its own rows (the private ones),
+  # any other window the rows of normal downloads.
+  pub def shown_in(private_window : Bool) : Array(Download)
+    newest_first.select { |d| !d.agent? && d.private? == private_window }
+  end
+
+  # The agents' rows of the session, newest first; only a normal window lists them.
+  pub def agent_rows : Array(Download)
+    newest_first.select { |d| d.agent? }
+  end
+
+  # By the time each began, the last first; of two that began together the one that came last.
+  def newest_first : Array(Download)
+    @rows.reversed.sorted_by { |d| -d.start_time }
+  end
+
+  pub def find(id : Int32) : Download?
+    @rows.find { |d| d.id == id }
+  end
+
+  pub def running : Array(Download)
+    @rows.select { |d| d.running? }
+  end
+
+  # The files going on that goodnet's quit would stop: a private window's too, an agent's never.
+  pub def running_files : Array(Download)
+    @rows.select { |d| d.running? && !d.agent? }
+  end
+
+  pub def pause(id : Int32) : Bool
+    act(id, ACTION_PAUSE)
+  end
+
+  pub def resume(id : Int32) : Bool
+    act(id, ACTION_RESUME)
+  end
+
+  pub def cancel(id : Int32) : Bool
+    act(id, ACTION_CANCEL)
+  end
+
+  # goodnet ends now: what is not done is cancelled, so the engine leaves no half file under the file's own name. The
+  # log still has these rows as going on, and the next start says what became of them.
+  pub def stop_all : Nil
+    running.each { |d| cancel(d.id) }
+  end
+
+  def act(id : Int32, action : Int32) : Bool
+    d = find(id)
+    return false if d.nil? || !d.running? || d.handle == 0
+    c = @control
+    c ? c.call(d.handle, action) : false
+  end
+
+  # Starts the row's address again as a new download, whose row takes this one's place once it is there. False when it
+  # cannot.
+  pub def retry(id : Int32) : Bool
+    d = find(id)
+    return false if d.nil? || !d.retryable?
+    r = @retrier
+    return false unless r && r.call(d.url, d.referrer)
+    @again << {id, Download.now}
+    true
+  end
+
+  # The file of a row went to the Recycle Bin (its place there), or came back or went for good ("").
+  pub def file_moved(id : Int32, bin_path : String) : Nil
+    return unless d = find(id)
+    d.bin_path = bin_path
+    list_changed
+  end
+
+  # Takes a row off the list (the file stays on the disk); one that goes on cannot be.
+  pub def remove(id : Int32) : Bool
+    d = find(id)
+    return false if d.nil? || d.running?
+    @rows.delete(d)
+    write(d, false, true)
+    list_changed
+    true
+  end
+
+  # The finished rows of normal downloads that began from from_ms to to_ms leave the list (the
+  # files stay, and the log is rewritten by the clear itself, so nothing is written here). Rows
+  # that go on, private and agent rows stay. Returns how many left.
+  pub def forget_from(from_ms : Int64, to_ms : Int64) : Int32
+    gone = @rows.select { |d| !d.running? && !d.private? && !d.agent? && d.start_time >= from_ms && d.start_time <= to_ms }
+    gone.each { |d| @rows.delete(d) }
+    list_changed
+    gone.size
+  end
+
+  # Takes the rows that do not go on off the list of one window and returns them, for Undo: a
+  # private window clears its own (private) rows only; a normal window clears the normal rows
+  # and, when the agents' group is shown there, the agents' too.
+  pub def clear_list(private_window : Bool, with_agents : Bool = false, what : ClearWhat = ClearWhat::All) : Array(Download)
+    gone = @rows.select do |d|
+      !d.running? && (d.agent? ? (with_agents && !private_window) : d.private? == private_window) &&
+        (what == ClearWhat::All || (what == ClearWhat::Failed) == d.fruitless?)
+    end
+    gone.each do |d|
+      @rows.delete(d)
+      write(d, false, true)
+    end
+    list_changed
+    gone
+  end
+
+  # Puts rows that clear_list returned back.
+  pub def restore(back : Array(Download)) : Nil
+    back.each do |d|
+      next if @rows.includes?(d)
+      next if d.private? && !@private_open
+      @rows << d
+      write(d, false, false)
+    end
+    @rows.sort_in_place_by { |d| d.start_time }
+    list_changed
+    nil
+  end
+
+  # The agents' rows end with the session.
+  pub def drop_agent : Nil
+    @rows = @rows.reject { |d| d.agent? && !d.running? }
+    list_changed
+    nil
+  end
+
+  # Whether a private window is open: when none is, private rows are gone (the ones going on
+  # when it ends).
+  pub def private_open=(open : Bool) : Bool
+    @private_open = open
+    @rows = @rows.reject { |d| d.private? && !d.running? } unless open
+    list_changed unless open
+    open
+  end
+
+  # Rows that were there before the first event: the rows the log gave.
+  pub def size : Int32
+    @rows.size
+  end
+end

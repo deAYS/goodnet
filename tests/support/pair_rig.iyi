@@ -1,0 +1,204 @@
+# What the tests of two pages in one tab share: a window with local pages in one colour each, which count how often they were
+# laid out anew and tell what is typed in them; what a row of the window looks like now, as Windows shows it, in runs of one
+# colour; and a press on a page as a real one comes, to the engine's window of that page alone.
+
+@[Unsafe("captures the test's own window and posts input messages to it")]
+module tests/support/pair_rig
+
+import std/json::{Any}
+import github.com/tuntii/kilim/kilim/win32::*
+import github.com/tuntii/kilim/kilim/geom::{Rect}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/tabs/tab::{Tab}
+import tests/support/private_rig::{Rig}
+import tests/support/real_press::{RealPress}
+import tests/support/record_rig::{HOST, Folders, make_app, arrived}
+
+pub RED = 0xc00000_u32
+pub BLUE = 0x0000ff_u32
+pub GREEN = 0x00a000_u32
+pub COLOURS = {"red" => RED, "blue" => BLUE, "green" => GREEN}
+
+@[Link("user32")]
+lib LibPairTest
+  fun PrintWindow(hwnd : Void*, dc : Void*, flags : UInt32) : Int32
+  fun GetWindow(hwnd : Void*, cmd : UInt32) : Void*
+  fun GetClassNameW(hwnd : Void*, name : UInt16*, size : Int32) : Int32
+  fun MapWindowPoints(from : Void*, to : Void*, points : Int32*, count : UInt32) : Int32
+end
+
+# A page in one colour with a field to type into; n counts its sizes, k the letters typed, born tells whether it is the same document still.
+pub def colour_page(name : String, rgb : UInt32, more : String = "") : String
+  hex = (0x1000000 + rgb.to_i32).to_s(16)[1, 6]
+  "<!doctype html><title>#{name}</title><style>html{background:##{hex}}body{margin:0;height:3000px;overflow:hidden}textarea{position:fixed;left:20px;top:20px;width:120px;height:40px;background:##{hex};color:##{hex};border:0;outline:0;caret-color:transparent;resize:none}</style><textarea id=t></textarea>#{more}<script>window.n=0;window.k=0;window.born=Math.random();addEventListener('resize',()=>n++);addEventListener('input',()=>k++)</script>"
+end
+
+# A window with a tab for each colour, all loaded, the first one shown. layout and motion as their settings.
+pub def pair_app(f : Folders, layout : String = "vertical", motion : String = "off") : GoodnetApp
+  app = make_app(f)
+  app.choose_setting("motion", Any.new(motion))
+  app.choose_setting("layout", Any.new(layout))
+  app
+end
+
+pub def pair_window(f : Folders, app : GoodnetApp, w : Float32 = 1200_f32, h : Float32 = 700_f32) : BrowserWindow
+  COLOURS.each { |name, rgb| f.page("#{name}.html", colour_page(name, rgb)) }
+  bw = app.open(HOST + "red.html")
+  Rig.pump(bw, "the first page") { bw.tabs.tabs[0].title == "red" && !bw.tabs.tabs[0].loading }
+  bw.show(false, false)
+  size_to(bw, w, h)
+  ["blue", "green"].each do |name|
+    t = bw.new_tab(HOST + "#{name}.html", false)
+    bw.activate(t.id)
+    Rig.pump(bw, name) { t.title == name && !t.loading }
+  end
+  bw.activate(bw.tabs.tabs[0].id)
+  Rig.settle(bw, 400)
+  bw
+end
+
+# The window's own size, in its units.
+pub def size_to(bw : BrowserWindow, w : Float32, h : Float32) : Nil
+  d = bw.window.density
+  LibWin.SetWindowPos(bw.window.handle, null, 0, 0, (w * d).round.to_i, (h * d).round.to_i, 0x0016_u32)
+  Rig.settle(bw, 60)
+end
+
+pub def named(bw : BrowserWindow, name : String) : Tab
+  bw.tabs.tabs.find { |t| t.title == name } || Rig.fail("no tab #{name}")
+end
+
+pub def js(bw : BrowserWindow, t : Tab, code : String) : String
+  Rig.ask(bw, t, code, code)
+end
+
+pub def sizes(bw : BrowserWindow, t : Tab) : Int32
+  js(bw, t, "window.n").to_i
+end
+
+pub def wide(bw : BrowserWindow, t : Tab) : Int32
+  js(bw, t, "Math.round(innerWidth*devicePixelRatio)").to_i
+end
+
+# Nothing moves any more.
+pub def rests(bw : BrowserWindow, what : String) : Nil
+  Rig.settle(bw, 30)
+  Rig.pump(bw, "#{what}: the end of the move") { !moving?(bw) && !bw.window.animating? }
+  Rig.settle(bw, 80)
+end
+
+pub def moving?(bw : BrowserWindow) : Bool
+  return true if bw.pages.mover.moving?
+  s = bw.pages.second
+  s ? s.mover.moving? : false
+end
+
+# Rows of the window as Windows shows it now: the runs of one of the three colours, or "." for anything else, with where
+# each begins and ends in pixels.
+pub def look(bw : BrowserWindow, ys : Array(Int32)) : Array(Array(Tuple(String, Int32, Int32)))
+  r = LibWin::RectI.new
+  LibWin.GetClientRect(bw.window.handle, pointerof(r))
+  w = r.right
+  h = r.bottom
+  screen = LibWin.GetDC(null)
+  mem = LibWin.CreateCompatibleDC(screen)
+  LibWin.ReleaseDC(null, screen)
+  bmi = LibWin::BitmapInfoHeader.new
+  bmi.size = 40_u32
+  bmi.width = w
+  bmi.height = -h
+  bmi.planes = 1_u16
+  bmi.bit_count = 32_u16
+  bits = null
+  dib = LibWin.CreateDIBSection(mem, pointerof(bmi), 0_u32, pointerof(bits), null, 0_u32)
+  old = LibWin.SelectObject(mem, dib)
+  LibPairTest.PrintWindow(bw.window.handle, mem, 3_u32)
+  px = bits.as(UInt32*)
+  out = ys.map do |y|
+    runs = [] of Tuple(String, Int32, Int32)
+    name = ""
+    from = 0
+    w.times do |x|
+      n = name_of(px[y * w + x])
+      next if n == name
+      runs << {name, from, x} unless name.empty?
+      name = n
+      from = x
+    end
+    runs << {name, from, w}
+    runs
+  end
+  LibWin.SelectObject(mem, old)
+  LibWin.DeleteObject(dib)
+  LibWin.DeleteDC(mem)
+  out
+end
+
+def name_of(px : UInt32) : String
+  COLOURS.each do |name, rgb|
+    return name if [0, 8, 16].all? { |k| (((px >> k) & 255_u32).to_i32 - ((rgb >> k) & 255_u32).to_i32).abs <= 2 }
+  end
+  "."
+end
+
+# The runs of the pages in a row: "red 8-590 blue 604-1186".
+pub def pages_in(runs : Array(Tuple(String, Int32, Int32))) : String
+  runs.reject { |r| r[0] == "." }.map { |r| "#{r[0]} #{r[1]}-#{r[2]}" }.join(" ")
+end
+
+# The place of the tab's page in the window, in pixels.
+pub def place_of(bw : BrowserWindow, t : Tab) : Tuple(Int32, Int32, Int32, Int32)
+  bw.pages.pane_of(t).rect || Rig.fail("#{t.title} has no place")
+end
+
+# The engine's window that has the page of the tab in view.
+pub def page_window(bw : BrowserWindow, t : Tab, name : String = "Chrome_RenderWidgetHostHWND") : Void*
+  h = bw.pages.pane_of(t).handle
+  h ? find(h.ptr, name) : null
+end
+
+pub def find(parent : Void*, name : String) : Void*
+  h = LibPairTest.GetWindow(parent, 5_u32)
+  while h.address != 0_u64
+    if LibWin.IsWindowVisible(h) != 0
+      buf = Array(UInt16).new(64, 0_u16)
+      return h if from_wide(buf.to_unsafe, LibPairTest.GetClassNameW(h, buf.to_unsafe, 64)) == name
+      found = find(h, name)
+      return found if found.address != 0_u64
+    end
+    h = LibPairTest.GetWindow(h, 2_u32)
+  end
+  null
+end
+
+# A left click at x, y (pixels) of the tab's page. The window hears of the press as Windows tells it.
+pub def click_page(bw : BrowserWindow, t : Tab, x : Int32, y : Int32, told : Bool = true) : Nil
+  h = page_window(bw, t)
+  Rig.fail("#{t.title} has no window to click on") if h.address == 0_u64
+  at = place_of(bw, t)
+  LibWin.SendMessageW(bw.window.handle, 0x0210_u32, 0x0201_u64, RealPress.point(at[0] + x, at[1] + y)) if told
+  LibWin.PostMessageW(h, 0x0200_u32, 0_u64, RealPress.point(x, y))
+  Rig.settle(bw, 40)
+  LibWin.PostMessageW(h, 0x0201_u32, 1_u64, RealPress.point(x, y))
+  Rig.settle(bw, 60)
+  LibWin.PostMessageW(h, 0x0202_u32, 0_u64, RealPress.point(x, y))
+  Rig.settle(bw, 60)
+end
+
+# Whether the keyboard is with that tab's page.
+pub def keys_in?(bw : BrowserWindow, t : Tab) : Bool
+  h = page_window(bw, t, "Chrome_WidgetWin_1")
+  h.address != 0_u64 && LibWin.GetFocus.address == h.address
+end
+
+# A mouse message at a point of the frame (its units), as Windows sends it.
+pub def mouse(bw : BrowserWindow, msg : UInt32, x : Float32, y : Float32, held : UInt64 = 0_u64) : Nil
+  d = bw.window.density
+  LibWin.SendMessageW(bw.window.handle, msg, held, RealPress.point((x * d).to_i32, (y * d).to_i32))
+end
+
+# A new size at once, with nothing waited for.
+pub def size_now(bw : BrowserWindow, w : Int32, h : Int32) : Nil
+  LibWin.SetWindowPos(bw.window.handle, null, 0, 0, w, h, 0x0016_u32)
+end

@@ -1,0 +1,599 @@
+# goodnet's window in the Dark palette, then switched to Light. The first captured
+# frame, before any page exists, has the dark frame colour in the title row, the dark
+# frame colour in the toolbar and the surface colour where the page goes, and a dark system frame; a page
+# sees the dark colour scheme and shows the bar colour as its background; after the
+# switch the next frame has the light title row and toolbar, and the page follows
+# with the light background and colour scheme. Without a start URL the tab is a
+# "New tab".
+# Last, with the system choice, synthetic WM_SETTINGCHANGE messages sent to the window
+# make the app re-read an injected system preference only when they name
+# ImmersiveColorSet.
+# Before that, with GOODNET_MEASURE=1, the time of a full repaint of the frame at 1920 x
+# 1080 is printed. After it, on a fake clock with Full motion, a theme change in one window cross-fades over
+# 120 ms (old, between and new colours at 0, 60 and 120 ms, the page and the system
+# frame changed at the start, no colour kept stale), a change mid-fade goes on from
+# where the colours are, and the change is instant under Off and Reduced, in a Remote
+# Desktop session and with two windows; a window closed mid-fade ends it.
+# Prints `theme ok` and exits 0, or the reason and 1.
+
+@[Unsafe("reads the test window's pixels through GDI and its DWM attributes")]
+module tests/app/theme_test
+
+import src/frame/ui_size::{UiSize}
+import std/dir::{Dir}
+import std/env::{ENV}
+import std/file::{File}
+import std/process::{Process}
+import std/random::{Random}
+import github.com/tuntii/kilim/kilim/canvas::{Color}
+import github.com/tuntii/kilim/kilim/win32::*
+import github.com/tuntii/kilim/kilim/clock::{Clock}
+import github.com/tuntii/kilim/kilim/theme::{Theme}
+import github.com/tuntii/kilim/kilim/animation::{Motion, MotionLevel}
+import github.com/tuntii/kilim/kilim/win_window::{WinApp}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/app/native::{high_contrast?}
+import src/frame/layout::{LayoutMode}
+import src/frame/palette::{ThemeChoice}
+import src/frame/themes::{ThemeFamily, AccentChoice, palette_for}
+import src/frame/tab_strip::{TabStyle}
+
+SCHEME_URL = "data:text/html,<style>body{background:rgb(0,255,0)}@media%20(prefers-color-scheme:dark){body{background:rgb(0,0,255)}}</style>"
+# A page that paints no background of its own (unlike about:blank, which Chromium
+# paints #121212 when the scheme is dark).
+PLAIN_URL = "data:text/html,<title>plain</title>"
+SCHEME_LIGHT = 0x00FF00_u32
+SCHEME_DARK  = 0x0000FF_u32
+
+@[Link("user32")]
+lib LibCapture
+  fun PrintWindow(hwnd : Void*, dc : Void*, flags : UInt32) : Int32
+end
+
+@[Link("user32")]
+lib LibOther
+  fun GetActiveWindow : Void*
+  fun GetFocus : Void*
+end
+
+WM_ACTIVATE_T  = 0x0006_u32
+WM_KILLFOCUS_T = 0x0008_u32
+
+@[Link("user32")]
+lib LibMeasure
+  fun GetWindowRect(hwnd : Void*, r : LibWin::RectI*) : Int32
+end
+
+@[Link("dwmapi")]
+lib LibCompose
+  fun DwmFlush : Int32
+  fun DwmGetWindowAttribute(hwnd : Void*, attr : UInt32, value : Void*, size : UInt32) : Int32
+end
+
+DWMWA_USE_IMMERSIVE_DARK_MODE = 20_u32
+WM_SETTINGCHANGE_T = 0x001A_u32
+
+# The system's dark preference and whether this is a Remote Desktop session, as the
+# app sees them, set by the test.
+class Preference
+  property dark : Bool = false
+  property remote : Bool = false
+  property contrast : Bool = false
+end
+
+def fail(why : String) : NoReturn
+  puts "theme FAIL: #{why}"
+  exit 1
+end
+
+def hex(p : UInt32) : String
+  "#" + p.to_s(16).rjust(6, '0')
+end
+
+def rgb(c : Color) : UInt32
+  (c.r.to_u32 << 16) | (c.g.to_u32 << 8) | c.b.to_u32
+end
+
+# Pixels of the client area as DWM composes it, child windows included
+# (PW_CLIENTONLY | PW_RENDERFULLCONTENT), as 0xRRGGBB.
+class Shot
+  getter w : Int32
+  getter h : Int32
+
+  # top: the title row's height in pixels.
+  def initialize(@w : Int32, @h : Int32, @top : Int32, @pixels : Array(UInt32))
+  end
+
+  def at(x : Int32, y : Int32) : UInt32
+    @pixels[y * @w + x]
+  end
+
+  # A point of the title row left of the tab.
+  def title_row : UInt32
+    at(3, 3)
+  end
+
+  # A point inside the toolbar's padding, left of the back button.
+  def toolbar : UInt32
+    at(3, @top + 3)
+  end
+
+  # The middle of the page's area.
+  def page : UInt32
+    at(@w // 2, @h // 2 + @h // 10)
+  end
+
+  # A point of the page's area near its bottom left corner, clear of the new tab's globe, box and tiles.
+  def page_corner : UInt32
+    at(40, @h - 40)
+  end
+end
+
+def capture(hwnd : Void*) : Shot
+  r = LibWin::RectI.new
+  LibWin.GetClientRect(hwnd, pointerof(r))
+  w = r.right - r.left
+  h = r.bottom - r.top
+  fail("the client area is empty") if w <= 0 || h <= 0
+  screen = LibWin.GetDC(null)
+  mem = LibWin.CreateCompatibleDC(screen)
+  LibWin.ReleaseDC(null, screen)
+  bmi = LibWin::BitmapInfoHeader.new
+  bmi.size = 40_u32
+  bmi.width = w
+  bmi.height = -h
+  bmi.planes = 1_u16
+  bmi.bit_count = 32_u16
+  bits = null
+  dib = LibWin.CreateDIBSection(mem, pointerof(bmi), 0_u32, pointerof(bits), null, 0_u32)
+  fail("CreateDIBSection") if dib.address == 0
+  old = LibWin.SelectObject(mem, dib)
+  LibCompose.DwmFlush
+  fail("PrintWindow") if LibCapture.PrintWindow(hwnd, mem, 3_u32) == 0
+  src = bits.as(UInt32*)
+  pixels = Array(UInt32).new(w * h) { |i| src[i] & 0xFFFFFF_u32 }
+  LibWin.SelectObject(mem, old)
+  LibWin.DeleteObject(dib)
+  LibWin.DeleteDC(mem)
+  Shot.new(w, h, (UiSize.title_h() * LibWin.GetDpiForWindow(hwnd) / 96).round.to_i, pixels)
+end
+
+def dark_title_bar?(hwnd : Void*) : Bool
+  v = 0
+  hr = LibCompose.DwmGetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, pointerof(v).as(Void*), 4_u32)
+  fail("DwmGetWindowAttribute failed (#{hr})") unless hr == 0
+  v != 0
+end
+
+class ThemeTest
+  @dark_bar : UInt32
+  @light_bar : UInt32
+  @dark_frame : UInt32
+  @light_frame : UInt32
+  # The page pixel last seen while waiting for one.
+  @seen : UInt32?
+
+  def initialize(@app : GoodnetApp, @bw : BrowserWindow, @pref : Preference)
+    @waiting = "the first frame"
+    @seen = nil
+    @dark_bar = rgb(palette_for(ThemeFamily::Graphite, true, AccentChoice::Goodnet).surface)
+    @light_bar = rgb(palette_for(ThemeFamily::Graphite, false, AccentChoice::Goodnet).surface)
+    @dark_frame = rgb(palette_for(ThemeFamily::Graphite, true, AccentChoice::Goodnet).frame)
+    @light_frame = rgb(palette_for(ThemeFamily::Graphite, false, AccentChoice::Goodnet).frame)
+  end
+
+  def waiting : String
+    seen = @seen
+    seen ? "#{@waiting} (page area #{hex(seen)})" : @waiting
+  end
+
+  def hwnd : Void*
+    @bw.window.handle
+  end
+
+  # Polls every 50 ms until cond holds; the overall limit reports what was awaited.
+  def wait(what : String, cond : -> Bool, &next_step : -> Nil) : Nil
+    @seen = nil if what != @waiting
+    @waiting = what
+    if cond.call
+      next_step.call
+    else
+      @bw.window.after(50) { wait(what, cond, &next_step); nil }
+    end
+  end
+
+  def page_shows(colour : UInt32) : -> Bool
+    -> do
+      p = capture(hwnd).page
+      @seen = p
+      p == colour
+    end
+  end
+
+  def corner_shows(colour : UInt32) : -> Bool
+    -> do
+      p = capture(hwnd).page_corner
+      @seen = p
+      p == colour
+    end
+  end
+
+  def navigate(url : String) : Nil
+    page = @bw.page
+    fail("no page to navigate") unless page
+    page.navigate(url)
+  end
+
+  def first_frame : Nil
+    fail("the window is not shown") unless @bw.window.visible?
+    fail("a page existed at the first frame") unless @bw.page.nil?
+    s = capture(hwnd)
+    fail("title row #{hex(s.title_row)} in the first frame, want #{hex(@dark_frame)}") unless s.title_row == @dark_frame
+    fail("toolbar #{hex(s.toolbar)} in the first frame, want #{hex(@dark_frame)}") unless s.toolbar == @dark_frame
+    fail("page area #{hex(s.page)} in the first frame, want #{hex(@dark_bar)}") unless s.page == @dark_bar
+    fail("the title bar is not dark") unless dark_title_bar?(hwnd)
+    puts "first frame: dark title row, toolbar and page area #{hex(s.page)}, dark system frame"
+    wait("the page", -> { !@bw.page.nil? }) { blank_start }
+  end
+
+  # No start URL: nothing is navigated, the page area shows the bar colour, and the
+  # empty address box has focus.
+  def blank_start : Nil
+    # Long enough for a placed view to have painted anything of its own.
+    @waiting = "the unnavigated view to settle"
+    @bw.window.after(1500) { blank_checked; nil }
+  end
+
+  def blank_checked : Nil
+    wait("the bar colour in the page area of the unnavigated view", corner_shows(@dark_bar)) do
+      fail("address #{@bw.address_text.inspect}, expected an empty box") unless @bw.address_text.empty?
+      fail("the new tab's search box has no focus") unless @bw.new_tab_page.search.focused
+      fail("a navigation ended: #{@bw.last_nav_ok.inspect}") unless @bw.last_nav_ok.nil?
+      fail("the tab is titled #{@bw.title_bar.tabs.tab.label.inspect}, want \"New tab\"") unless @bw.title_bar.tabs.tab.label == "New tab"
+      puts "no start URL: bar colour in the page area, the new tab's search box focused, no navigation, a New tab"
+      deactivate
+      nil
+    end
+  end
+
+  # The system takes keyboard focus and activation away, as when the user switches
+  # to another app: the empty box lets go and goodnet does not take focus back.
+  def deactivate : Nil
+    LibWin.SendMessageW(hwnd, WM_ACTIVATE_T, 0_u64, 0_i64)
+    LibWin.SendMessageW(hwnd, WM_KILLFOCUS_T, 0_u64, 0_i64)
+    fail("the address box kept focus after the focus loss") if @bw.address_box.focused
+    @waiting = "goodnet to stay passive after a focus loss"
+    @bw.window.after(600) { passive; nil }
+  end
+
+  def passive : Nil
+    fail("the address box took focus back after a focus loss") if @bw.address_box.focused
+    fail("goodnet took Win32 focus while it was not the active window") if LibOther.GetFocus.address == hwnd.address && LibOther.GetActiveWindow.address != hwnd.address
+    puts "focus loss: the empty box lets go and goodnet does not take focus back"
+    navigate(SCHEME_URL)
+    wait("the dark colour scheme on the page", page_shows(SCHEME_DARK)) { dark_plain }
+  end
+
+  def dark_plain : Nil
+    puts "page sees the dark colour scheme"
+    navigate(PLAIN_URL)
+    wait("the dark page background", page_shows(@dark_bar)) { switch_to_light }
+  end
+
+  def switch_to_light : Nil
+    puts "plain page shows the dark bar colour"
+    @app.theme = ThemeChoice::Light
+    @bw.window.after(1) { light_frame; nil }
+  end
+
+  def light_frame : Nil
+    s = capture(hwnd)
+    fail("title row #{hex(s.title_row)} in the frame after the switch, want #{hex(@light_frame)}") unless s.title_row == @light_frame
+    fail("toolbar #{hex(s.toolbar)} in the frame after the switch, want #{hex(@light_frame)}") unless s.toolbar == @light_frame
+    fail("the title bar is still dark") if dark_title_bar?(hwnd)
+    puts "next frame: light title row and toolbar, light system frame"
+    wait("the light page background", page_shows(@light_bar)) do
+      puts "plain page shows the light bar colour"
+      navigate(SCHEME_URL)
+      wait("the light colour scheme on the page", page_shows(SCHEME_LIGHT)) do
+        puts "page sees the light colour scheme"
+        follow_system
+        LibWin.PostMessageW(hwnd, WM_CLOSE, 0_u64, 0_i64)
+        nil
+      end
+      nil
+    end
+  end
+
+  def setting_change(what : String?) : Nil
+    if what
+      w = wide(what)
+      LibWin.SendMessageW(hwnd, WM_SETTINGCHANGE_T, 0_u64, w.to_unsafe.address.unsafe_to_i64)
+    else
+      LibWin.SendMessageW(hwnd, WM_SETTINGCHANGE_T, 0_u64, 0_i64)
+    end
+  end
+
+  def expect_dark(want : Bool, what : String) : Nil
+    fail("#{what}: palette dark is #{@app.palette.dark}, want #{want}") unless @app.palette.dark == want
+    fail("#{what}: title bar dark is #{dark_title_bar?(hwnd)}, want #{want}") unless dark_title_bar?(hwnd) == want
+  end
+
+  def follow_system : Nil
+    @pref.dark = false
+    @app.theme = ThemeChoice::System
+    expect_dark(false, "system choice with a light preference")
+    @pref.dark = true
+    setting_change(nil)
+    expect_dark(false, "WM_SETTINGCHANGE with a null lParam")
+    setting_change("Policy")
+    expect_dark(false, "WM_SETTINGCHANGE naming another setting")
+    setting_change("ImmersiveColorSet")
+    expect_dark(true, "WM_SETTINGCHANGE naming ImmersiveColorSet, preference dark")
+    @pref.dark = false
+    setting_change("ImmersiveColorSet")
+    expect_dark(false, "WM_SETTINGCHANGE naming ImmersiveColorSet, preference light")
+    puts "WM_SETTINGCHANGE: only ImmersiveColorSet re-reads the system preference"
+  end
+end
+
+# How long goodnet takes to draw and present its whole frame (not the page, a window
+# of its own) at 1920 x 1080 units: a theme change repaints everything, every frame of
+# a cross-fade. Prints the median, the fastest and the slowest of REPAINTS frames.
+REPAINTS = 41
+
+def measure_repaint : Nil
+  Clock.fake = nil
+  bw = BrowserWindow.new(nil)
+  bw.dress(palette_for(ThemeFamily::Graphite, true, AccentChoice::Goodnet), palette_for(ThemeFamily::Graphite, true, AccentChoice::Goodnet).page_background, 2)
+  bw.show
+  hwnd = bw.window.handle
+  d = bw.window.density
+  wr = LibWin::RectI.new
+  cr = LibWin::RectI.new
+  LibMeasure.GetWindowRect(hwnd, pointerof(wr))
+  LibWin.GetClientRect(hwnd, pointerof(cr))
+  extra_w = (wr.right - wr.left) - (cr.right - cr.left)
+  extra_h = (wr.bottom - wr.top) - (cr.bottom - cr.top)
+  LibWin.SetWindowPos(hwnd, null, 0, 0, (1920 * d).round.to_i + extra_w, (1080 * d).round.to_i + extra_h,
+    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)
+  bw.window.step
+  s = bw.window.ui.surface
+  fail("the measured window is #{s.w} x #{s.h} units") unless s.w > 0 && s.h > 0
+  puts "note: the measured window is #{s.w.round.to_i} x #{s.h.round.to_i} units, not 1920 x 1080" unless s.w.round.to_i == 1920 && s.h.round.to_i == 1080
+  times = [] of Float64
+  dark = true
+  (REPAINTS + 1).times do |i|
+    dark = !dark
+    Theme.current = palette_for(ThemeFamily::Graphite, dark, AccentChoice::Goodnet).theme
+    fail("a new theme does not ask for a frame") unless bw.window.ui.needs_frame?
+    t0 = Clock.now_ms
+    bw.window.step
+    t = Clock.now_ms - t0
+    fail("the repaint was not presented") if bw.window.ui.needs_frame?
+    # The first one also makes the swap chain's buffers.
+    times << t if i > 0
+  end
+  bw.window.close
+  bw.window.step
+  times.sort_in_place
+  median = times[times.size // 2]
+  fail("the repaint took #{median} ms") unless median > 0
+  puts "full repaint at #{s.w.round.to_i} x #{s.h.round.to_i} units (density #{d}): median #{median.round(2)} ms, min #{times[0].round(2)}, max #{times[times.size - 1].round(2)}, #{times.size} frames"
+end
+
+# A display of 100 Hz: frames land on 60 and 120 ms.
+PERIOD = 10.0
+
+def same?(a : Color, b : Color) : Bool
+  a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a
+end
+
+# Whether x lies strictly between a and b, or equals both.
+def inside?(x : UInt8, a : UInt8, b : UInt8) : Bool
+  return x == a if a == b
+  lo = a < b ? a : b
+  hi = a < b ? b : a
+  x > lo && x < hi
+end
+
+# Whether every channel of c lies between a's and b's.
+def between?(a : Color, b : Color, c : Color) : Bool
+  inside?(c.r, a.r, b.r) && inside?(c.g, a.g, b.g) && inside?(c.b, a.b, b.b)
+end
+
+# Whether the app's palette, the theme the widgets draw with and the colours the
+# toolbar keeps are all the dark (or light) palette's.
+def settled?(app : GoodnetApp, bw : BrowserWindow, dark : Bool) : Bool
+  want = palette_for(ThemeFamily::Graphite, dark, AccentChoice::Goodnet)
+  p = app.palette
+  p.dark == dark && same?(p.frame, want.frame) && same?(p.surface, want.surface) && same?(p.line, want.line) &&
+    same?(p.text, want.text) && same?(p.muted, want.muted) && same?(p.hover, want.hover) &&
+    same?(p.menu, want.menu) && same?(p.menu_selection, want.menu_selection) &&
+    Theme.current == p.theme && same?(Theme.current.bg, want.theme.bg) && same?(Theme.current.fg, want.theme.fg) &&
+    same?(Theme.current.popup_bg, want.theme.popup_bg) && same?(Theme.current.scrim, want.theme.scrim) &&
+    same?(bw.address_box.fill, want.field) && same?(bw.address_box.fill_focused, want.field_focused) &&
+    same?(p.surface_highlight, want.surface_highlight) && same?(p.page_edge, want.page_edge) && same?(bw.toolbar.zoom_pill.fill, want.hover)
+end
+
+# Steps the loop a frame at a time from start until ms after it.
+def run_to(bw : BrowserWindow, start : Float64, ms : Float64) : Nil
+  t = Clock.now_ms
+  while t < start + ms - 0.001
+    t += PERIOD
+    Clock.fake = t
+    bw.window.step
+  end
+end
+
+# A theme change with one window and Full motion cross-fades the frame over 120 ms;
+# otherwise it is instant.
+def cross_fade(app : GoodnetApp, pref : Preference) : Nil
+  before = Motion.level
+  Motion.level = MotionLevel::Full
+  Clock.fake_period = PERIOD
+  start = 100000.0
+  Clock.fake = start
+  app.theme = ThemeChoice::Light
+  bw = app.open
+  bw.window.step
+  fail("the fade window cannot animate") unless bw.window.animatable?
+  fail("the fade starts away from light") unless settled?(app, bw, false)
+  light = palette_for(ThemeFamily::Graphite, false, AccentChoice::Goodnet)
+  dark = palette_for(ThemeFamily::Graphite, true, AccentChoice::Goodnet)
+
+  # Light to dark: old, halfway, new; the page and the system frame change at the start.
+  app.theme = ThemeChoice::Dark
+  fail("no fade started") unless app.fading?
+  fail("0 ms: the bar is #{app.palette.surface.inspect}, want the light one") unless same?(app.palette.surface, light.surface)
+  fail("0 ms: the address box fill is not the light field colour") unless same?(bw.address_box.fill, light.field)
+  fail("0 ms: the page background is #{hex(bw.background)}, want the dark one") unless bw.background == dark.page_background
+  fail("0 ms: the page's colour scheme is #{bw.scheme}, want dark") unless bw.scheme == 2
+  fail("0 ms: the system frame is not dark") unless dark_title_bar?(bw.window.handle)
+  run_to(bw, start, 60.0)
+  fail("60 ms: the fade ended") unless app.fading?
+  fail("60 ms: the bar is #{app.palette.surface.inspect}, not between the two") unless between?(light.surface, dark.surface, app.palette.surface)
+  fail("60 ms: kilim's background is not the palette's bar") unless same?(Theme.current.bg, app.palette.surface)
+  fail("60 ms: the address box fill does not follow") unless same?(bw.address_box.fill, app.palette.field) && between?(light.field, dark.field, app.palette.field)
+  run_to(bw, start, 120.0)
+  fail("120 ms: the fade goes on") if app.fading?
+  fail("120 ms: the colours are not the dark palette's") unless settled?(app, bw, true)
+  puts "cross-fade: light at 0 ms, between at 60 ms, dark at 120 ms; page and system frame dark at the start"
+
+  # Back to light, and to dark again halfway: from where the colours are, ending dark.
+  start += 1000.0
+  Clock.fake = start
+  app.theme = ThemeChoice::Light
+  run_to(bw, start, 60.0)
+  mid = app.palette.surface
+  fail("halfway back: the bar is not between") unless between?(dark.surface, light.surface, mid)
+  app.theme = ThemeChoice::Dark
+  fail("the second change jumped (bar #{app.palette.surface.inspect}, was #{mid.inspect})") unless same?(app.palette.surface, mid)
+  fail("the second change does not fade") unless app.fading?
+  run_to(bw, start + 60.0, 120.0)
+  fail("after a change mid-fade the colours are not the dark palette's") unless settled?(app, bw, true)
+  puts "a change mid-fade goes on from where the colours were and ends dark"
+
+  # Compact: the address box keeps the field colour.
+  bw.layout = LayoutMode::Compact
+  run_to(bw, Clock.now_ms, 250.0)
+  start = Clock.now_ms + 1000.0
+  Clock.fake = start
+  app.theme = ThemeChoice::Light
+  run_to(bw, start, 120.0)
+  fail("compact: the stored colours are not the light palette's") unless settled?(app, bw, false) && bw.toolbar.inline
+  bw.layout = LayoutMode::Standard
+  run_to(bw, Clock.now_ms, 250.0)
+  puts "compact: the address box ends in the light field colour"
+
+  # Instant: Off, Reduced, a Remote Desktop session.
+  [MotionLevel::Off, MotionLevel::Reduced].each do |level|
+    Motion.level = level
+    app.theme = app.palette.dark ? ThemeChoice::Light : ThemeChoice::Dark
+    fail("#{level}: the change fades") if app.fading? || bw.window.animating?
+    fail("#{level}: the colours did not change at once") unless settled?(app, bw, app.palette.dark)
+  end
+  Motion.level = MotionLevel::Full
+  pref.remote = true
+  app.theme = app.palette.dark ? ThemeChoice::Light : ThemeChoice::Dark
+  fail("remote: the change fades") if app.fading?
+  fail("remote: the colours did not change at once") unless settled?(app, bw, app.palette.dark)
+  pref.remote = false
+  puts "off, reduced and remote: instant"
+
+  # High Contrast: into it and out of it, instant.
+  pref.contrast = true
+  app.theme = app.palette.dark ? ThemeChoice::Light : ThemeChoice::Dark
+  fail("into High Contrast: the change fades") if app.fading? || bw.window.animating?
+  fail("into High Contrast: the app does not know") unless app.high_contrast
+  fail("in High Contrast the toolbar takes the colours of sites") unless bw.tone.nil?
+  pref.contrast = false
+  app.theme = app.palette.dark ? ThemeChoice::Light : ThemeChoice::Dark
+  fail("out of High Contrast: the change fades") if app.fading? || bw.window.animating?
+  fail("out of High Contrast: the colours did not change at once") unless !app.high_contrast && settled?(app, bw, app.palette.dark)
+  fail("out of High Contrast the toolbar does not take the colours of sites again") if bw.tone.nil?
+  puts "into and out of High Contrast: instant"
+
+  # Two windows: instant.
+  other = app.open
+  other.window.step
+  app.theme = app.palette.dark ? ThemeChoice::Light : ThemeChoice::Dark
+  fail("two windows: the change fades") if app.fading?
+  fail("two windows: the colours did not change at once") unless settled?(app, bw, app.palette.dark) && settled?(app, other, app.palette.dark)
+  other.window.close
+  bw.window.step
+  fail("the second window is still counted") unless app.window_count == 1
+  puts "two windows: instant"
+
+  # A new window ends the fade: both windows end on the target palette.
+  start = Clock.now_ms + 1000.0
+  Clock.fake = start
+  goal = !app.palette.dark
+  app.theme = goal ? ThemeChoice::Dark : ThemeChoice::Light
+  run_to(bw, start, 60.0)
+  fail("open: no fade to end") unless app.fading?
+  other = app.open
+  other.window.step
+  fail("open: the fade goes on") if app.fading?
+  fail("open: the colours are not the target's") unless settled?(app, bw, goal) && settled?(app, other, goal)
+  other.window.close
+  bw.window.step
+  fail("open: the second window is still counted") unless app.window_count == 1
+  puts "opening a window mid-fade ends the fade at its target"
+
+  # The window closes halfway: the colours end where they were going.
+  start = Clock.now_ms + 1000.0
+  Clock.fake = start
+  goal = !app.palette.dark
+  app.theme = goal ? ThemeChoice::Dark : ThemeChoice::Light
+  run_to(bw, start, 60.0)
+  fail("close: no fade to interrupt") unless app.fading?
+  bw.window.close
+  bw.window.step
+  Clock.fake = start + 200.0
+  WinApp.step
+  fail("close: the fade goes on") if app.fading?
+  fail("close: the colours are not the target's") unless settled?(app, bw, goal)
+  puts "closing the window mid-fade ends the fade at its target"
+
+  Motion.level = before
+  Clock.fake = nil
+  Clock.fake_period = nil
+end
+
+def main : Int32
+  if high_contrast?
+    puts "theme skipped: High Contrast is on"
+    return 0
+  end
+  if ENV["GOODNET_MEASURE"]? == "1"
+    measure_repaint
+  else
+    puts "repaint measure skipped: GOODNET_MEASURE is not 1"
+  end
+  dir = File.join(Dir.tempdir, "goodnet-test-#{Random.rand(1_000_000_000)}")
+  pref = Preference.new
+  pref.dark = true
+  app = GoodnetApp.new(dir, ThemeChoice::Dark, -> { pref.dark }, -> { pref.remote }, -> { pref.contrast })
+  # This test checks the Float look: the toolbar and the page card of Float.
+  app.set_tab_style(TabStyle::Float)
+  bw = app.open
+  t = ThemeTest.new(app, bw, pref)
+  bw.window.after(30000) { fail("still waiting for #{t.waiting} after 30 s"); nil }
+  bw.window.after(1) { t.first_frame; nil }
+  app.run
+  # The environment is gone: the windows opened from here have no page.
+  cross_fade(app, pref)
+  tries = 0
+  while Dir.exists?(dir) && tries < 40
+    Process.run("cmd.exe", ["/c", "rd", "/s", "/q", dir])
+    sleep(250) if Dir.exists?(dir)
+    tries += 1
+  end
+  puts "temp folder left behind: #{dir}" if Dir.exists?(dir)
+  puts "theme ok"
+  0
+end
+
+exit main

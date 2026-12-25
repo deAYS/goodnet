@@ -1,0 +1,496 @@
+# The settings page in a real view (goodnet://settings): the page loads and draws one row per setting
+# from settings.get; a change made by the page's own script reaches settings.json; a next-start change
+# says so; a setting that changes nothing on a sidebar's tabs says so while the sidebar is chosen; the page
+# shows one section at a time, named by the address (a click replaces the entry, and the address picks
+# the section it opens at); the search shows matches from every section; the Download folder row shows its
+# path, asks for the dialog and goes back to Downloads, and says why a folder was refused; a private
+# window's data rows are read-only with the line saying why. The first paint of the
+# rows is printed and asserted under 1500 ms. Runs in a kilim window that is never shown, with the
+# engine's data in a temp folder and no network. Prints `settings view ok` and exits 0, or the reason
+# and 1.
+
+module tests/content/settings_view_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/json::{Any}
+import github.com/tuntii/kilim
+import src/app/native::{tick_ms}
+import src/web/shim::{hwnd_of}
+import src/web/web_view::{WebEnv, WebView}
+import src/app/settings_values::{SettingValues}
+import src/frame/themes::{ThemeFamily}
+import src/content/settings_page::{SettingsPage, FolderPorts}
+import src/settings/schema::{setting_entries, NOT_ROWS}
+import src/settings/settings_file::{SettingsFile}
+import tests/support/content_seams::{allow_internal}
+import tests/support/store_rig::{wait}
+import tests/support/session_rig::{temp_folder, remove_folder}
+
+PAINT_CEILING_MS = 1500_i64
+# The names of the sections the page shows, in order, as a JSON text.
+SHOWN = "[...document.querySelectorAll('.group:not([hidden])')].map((g) => g.dataset.section).join(',')"
+
+def fail(why : String) : NoReturn
+  puts "settings view FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def make_env(dir : String, private_mode : Bool) : WebEnv
+  got = [] of WebEnv
+  failed = [] of String
+  WebEnv.create(dir, extensions: false, private_mode: private_mode) do |env, err|
+    if env
+      got << env
+    else
+      failed << (err || "no environment")
+    end
+    nil
+  end
+  expect(wait(60000) { !got.empty? || !failed.empty? }, "no environment in #{dir}")
+  expect(failed.empty?, "environment in #{dir}: #{failed}")
+  got[0]
+end
+
+# The titles the view showed, and how many navigations ended.
+class Record
+  getter titles : Array(String) = [] of String
+  getter dones : Int32 = 0
+
+  def watch(v : WebView) : Nil
+    v.on_title { |t| @titles << t; nil }
+    v.on_nav_done { |ok, u, id, status| @dones += 1; nil }
+  end
+end
+
+def new_view(win : Kilim::Window::Window, env : WebEnv, rec : Record) : WebView
+  views = [] of WebView
+  WebView.create(env, hwnd_of(win)) do |v|
+    views << v if v
+    nil
+  end
+  expect(wait(20000) { !views.empty? }, "no view")
+  rec.watch(views[0])
+  views[0]
+end
+
+# The result of a script in the page, as the engine gives it (JSON text).
+def run(v : WebView, js : String) : String
+  got = [] of String
+  v.run_script(js) { |r| got << r; nil }
+  expect(wait(10000) { !got.empty? }, "the script did not finish: #{js}")
+  got[0]
+end
+
+# The script that clicks the list button of a section, and answers sent.
+def click_js(name : String) : String
+  "(() => { [...document.querySelectorAll('.ni')].find((b) => b.textContent === '#{name}').click(); return 'sent'; })()"
+end
+
+# Goes to url in v, allowed as the host allows it, and waits until that navigation has ended.
+def go(v : WebView, rec : Record, url : String) : Nil
+  allow_internal(v, url)
+  before = rec.dones
+  expect(v.navigate(url), "#{url} did not start")
+  expect(wait(20000) { rec.dones > before }, "#{url} did not end")
+end
+
+# Opens the settings page at url in v and waits until its rows are drawn; returns the time that took.
+def open_page(v : WebView, rec : Record, url : String = "goodnet://settings") : Int64
+  started = tick_ms
+  allow_internal(v, url)
+  expect(v.navigate(url), "the settings page did not start")
+  expect(wait(20000) { rec.titles.includes?("Settings") }, "the settings page did not show: #{rec.titles}")
+  rows = "#{setting_entries.reject { |s| s.later || NOT_ROWS.includes?(s.key) }.size}"
+  # The rows of settings.get; the Privacy row of js/blocker.js is an .srow too, without a key.
+  expect(wait(20000) { run(v, "document.querySelectorAll('.srow[data-key]').length") == rows }, "the rows were not drawn")
+  tick_ms - started
+end
+
+# Scripts in the page for the layout checks: the colour tiles, the section links, and the New tab background row
+# (in the Start section), whose text block (.sbody) and choice are compared. Each answers true, false or a number.
+TILES_WIDE = "[...document.querySelectorAll('[data-key=\"appearance.theme\"] .look')].every((b) => b.getBoundingClientRect().width >= 88)"
+TILE_ROWS = "new Set([...document.querySelectorAll('[data-key=\"appearance.theme\"] .look')].map((b) => Math.round(b.getBoundingClientRect().top))).size"
+NAV_ABOVE = "(() => { const n = document.getElementById('sections').getBoundingClientRect(); const m = document.querySelector('.smain').getBoundingClientRect(); return n.bottom <= m.top; })()"
+NAV_BESIDE = "(() => { const n = document.getElementById('sections').getBoundingClientRect(); const m = document.querySelector('.smain').getBoundingClientRect(); return n.right <= m.left && n.width <= 220; })()"
+NAV_NO_BAR = "(() => { const n = document.getElementById('sections'); return n.offsetHeight === n.clientHeight; })()"
+NAV_FADE_END = "(() => { const n = document.getElementById('sections'); return n.scrollWidth > n.clientWidth && n.classList.contains('fade-end') && !n.classList.contains('fade-start'); })()"
+NAV_WHEEL = "(() => { const n = document.getElementById('sections'); const before = n.scrollLeft; n.dispatchEvent(new WheelEvent('wheel', { deltaY: 120, bubbles: true, cancelable: true })); return n.scrollLeft > before && n.classList.contains('fade-start'); })()"
+TEXT_WIDER = "(() => { const row = document.querySelector('[data-key=\"new_tab.background\"]'); const t = row.querySelector('.sbody').getBoundingClientRect(); const s = row.querySelector('.choice').getBoundingClientRect(); const r = row.getBoundingClientRect(); const beside = s.top < t.bottom; return s.right <= r.right && (beside ? t.right <= s.left : s.left === t.left); })()"
+
+# The Appearance section's tiles and links, then the New tab background row in the Start section, in a page css px
+# wide: the view is placed at that width (its bounds are physical pixels, and the page is 100% zoom).
+def layout_checks(title : String, css : Int32, env : WebEnv, wide : Bool) : Nil
+  win = Kilim.window(title, 300, 200, Kilim.column)
+  rec = Record.new
+  v = new_view(win, env, rec)
+  v.place(0, 0, css, 720)
+  open_page(v, rec, "goodnet://settings/appearance")
+  expect(run(v, "Math.abs(innerWidth - #{css}) <= 15") == "true", "the page is not about #{css} px wide: #{run(v, "innerWidth")}")
+  expect(run(v, TILES_WIDE) == "true", "a colour tile is narrower than 88 px")
+  if wide
+    expect(run(v, TILE_ROWS) == "1", "the colour tiles did not stay on one row")
+    expect(run(v, NAV_BESIDE) == "true", "the section links are not beside the content")
+  else
+    expect(run(v, TILE_ROWS) == "2", "the colour tiles did not wrap onto two rows")
+    expect(run(v, NAV_ABOVE) == "true", "the section links are not above the content")
+    expect(run(v, NAV_NO_BAR) == "true", "the section links show a scrollbar")
+    expect(run(v, NAV_FADE_END) == "true", "the section links do not overflow with a fade at their end")
+    expect(run(v, NAV_WHEEL) == "true", "a wheel over the section links does not scroll them sideways")
+  end
+  go(v, rec, "goodnet://settings/start")
+  expect(wait(20000) { run(v, "document.querySelector('[data-key=\"new_tab.background\"] .choice').dataset.value") == "\"globe\"" }, "the Start row was not drawn")
+  expect(run(v, TEXT_WIDER) == "true", "the New tab background text and its choice do not share the row")
+  v.close
+  win.close
+end
+
+def narrow_layout(env : WebEnv) : Nil
+  layout_checks("settings_view_460", 460, env, false)
+  puts "at 460 px the colour tiles are 88 px or more and wrap, the links are above the content, and a row holds its text and its choice"
+end
+
+def wide_layout(env : WebEnv) : Nil
+  layout_checks("settings_view_1100", 1100, env, true)
+  puts "at 1100 px the colour tiles are one row, the links are beside the content, and a row holds its text and its choice"
+end
+
+# The Download folder row's texts and buttons in the page.
+FOLDER_ROW = "document.querySelector('[data-key=downloads_folder]')"
+FOLDER_PATH = "#{FOLDER_ROW}.querySelector('.spath').textContent"
+FOLDER_NOTE = "#{FOLDER_ROW}.querySelector('.snote').textContent"
+FOLDER_BUTTONS = "[...#{FOLDER_ROW}.querySelectorAll('button')].filter((b) => !b.hidden).map((b) => b.textContent).join()"
+
+def folder_press(v : WebView, label : String) : Nil
+  expect(run(v, "(() => { const b = [...#{FOLDER_ROW}.querySelectorAll('button')].find((x) => x.textContent === '#{label}'); b.focus(); b.click(); return 'sent'; })()") == "\"sent\"", "#{label} could not be pressed")
+end
+
+def js_text(s : String) : String
+  Any.new(s).to_json
+end
+
+# The Download folder row, with the app's dialog replaced: its answers are kept and given by the test.
+def folder_row(v : WebView, rec : Record, settings : SettingsFile, dir : String) : Nil
+  usual = "C:\\Users\\Somebody\\Downloads"
+  answers = [] of Proc(String?, Nil)
+  problem = [""]
+  state = [""]
+  look = ->do
+    chosen = settings.value_of("downloads_folder").as_s
+    h = {} of String => Any
+    h["path"] = Any.new(chosen.empty? ? usual : chosen)
+    h["state"] = Any.new(state[0])
+    Any.new(h)
+  end
+  SettingsPage.attach_folder(FolderPorts.new(look, ->(answer : Proc(String?, Nil)) { answers << answer; true }, ->(path : String) { problem[0] }))
+  # The bridge takes 50 messages a second.
+  wait(1500) { false }
+  v.place(0, 0, 460, 720)
+  go(v, rec, "goodnet://settings/downloads")
+  expect(wait(20000) { run(v, SHOWN) == "\"Downloads\"" }, "the Downloads section did not show")
+
+  # The usual folder: its real path, one button, nothing to type in.
+  expect(run(v, FOLDER_PATH) == js_text(usual) && run(v, "#{FOLDER_ROW}.querySelector('.spath').title") == js_text(usual), "the usual folder shows as #{run(v, FOLDER_PATH)}")
+  expect(run(v, FOLDER_BUTTONS) == "\"Choose folder\"", "the buttons are #{run(v, FOLDER_BUTTONS)}")
+  expect(run(v, "#{FOLDER_ROW}.querySelectorAll('input, select, textarea').length") == "0", "the row has a field to type in")
+  expect(run(v, FOLDER_NOTE) == "\"\"", "the row says #{run(v, FOLDER_NOTE)}")
+
+  # A folder chosen: one dialog for two presses, the focus stays on the button, and the row shows the new path.
+  chosen = File.join(dir, "a folder with a long name that has no room in a narrow window", "Files")
+  Dir.mkdir_p(chosen)
+  folder_press(v, "Choose folder")
+  expect(wait(10000) { answers.size == 1 }, "the button did not ask for the dialog")
+  folder_press(v, "Choose folder")
+  wait(400) { false }
+  expect(answers.size == 1, "a second press asked again while the dialog is open")
+  answers[0].call(chosen)
+  expect(wait(10000) { run(v, FOLDER_PATH) == js_text(chosen) }, "the folder chosen does not show: #{run(v, FOLDER_PATH)}, #{run(v, FOLDER_NOTE)}")
+  expect(wait(5000) { settings.value_of("downloads_folder").as_s == chosen }, "the folder chosen was not saved")
+  expect(run(v, FOLDER_BUTTONS) == "\"Use Downloads,Choose folder\"", "with another folder the buttons are #{run(v, FOLDER_BUTTONS)}")
+  expect(run(v, "document.activeElement.textContent") == "\"Choose folder\"", "the focus left the button: #{run(v, "document.activeElement.outerHTML")}")
+  expect(run(v, "#{FOLDER_ROW}.querySelector('.spath').title") == js_text(chosen), "the tooltip is not the whole path")
+  # The long path is on one line and cut before its last folder, inside the row.
+  cut = "(() => { const h = #{FOLDER_ROW}.querySelector('.phead'); const t = #{FOLDER_ROW}.querySelector('.ptail'); const r = #{FOLDER_ROW}.getBoundingClientRect(); return [h.scrollWidth > h.clientWidth, t.scrollWidth <= t.clientWidth + 1, t.textContent, h.getBoundingClientRect().top === t.getBoundingClientRect().top, t.getBoundingClientRect().right <= r.right].join(); })()"
+  expect(run(v, cut) == js_text("true,true,\\Files,true,true"), "the long path is drawn as #{run(v, cut)}")
+  puts "the Download folder row shows the folder's path, and Choose folder asks for the dialog and shows and saves its answer"
+
+  # A cancel and refusals: the folder stays, and a refusal says why until the next answer.
+  asked = answers.size
+  folder_press(v, "Choose folder")
+  expect(wait(10000) { answers.size == asked + 1 }, "the button did not ask again")
+  problem[0] = "locked"
+  answers.last.call(dir)
+  expect(wait(10000) { run(v, FOLDER_NOTE) == "\"goodnet may not save files in that folder. Nothing was changed.\"" }, "a refused folder says #{run(v, FOLDER_NOTE)}")
+  expect(run(v, FOLDER_PATH) == js_text(chosen) && settings.value_of("downloads_folder").as_s == chosen, "a refused folder was taken")
+  folder_press(v, "Choose folder")
+  expect(wait(10000) { answers.size == asked + 2 }, "the button did not ask after a refusal")
+  answers.last.call(nil)
+  expect(wait(10000) { run(v, FOLDER_NOTE) == "\"\"" }, "after a cancel the row still says #{run(v, FOLDER_NOTE)}")
+  expect(run(v, FOLDER_PATH) == js_text(chosen), "a cancel changed the folder")
+  puts "a refused folder says why, and a cancel changes nothing"
+
+  # A folder that is not there now, told when the page reads the settings again (the window gets the focus).
+  [["gone", "This folder is not there now. The next download makes it again."],
+   ["away", "This folder is not there now, so downloads do not finish. Connect its drive or choose another folder."], ["", ""]].each do |step|
+    state[0] = step[0]
+    expect(run(v, "(() => { window.dispatchEvent(new Event('focus')); return 'sent'; })()") == "\"sent\"", "the focus could not be sent")
+    expect(wait(10000) { run(v, FOLDER_NOTE) == js_text(step[1]) }, "a folder that is #{step[0]} says #{run(v, FOLDER_NOTE)}")
+  end
+  puts "a folder that is not there says so, and what a download does then"
+
+  # Use Downloads: the usual folder again; the button goes, and the focus with it to the one that stays.
+  folder_press(v, "Use Downloads")
+  expect(wait(10000) { run(v, FOLDER_PATH) == js_text(usual) }, "Use Downloads shows #{run(v, FOLDER_PATH)}, #{run(v, FOLDER_NOTE)}")
+  expect(settings.value_of("downloads_folder").as_s == "", "Use Downloads was not saved")
+  expect(run(v, FOLDER_BUTTONS) == "\"Choose folder\"", "with the usual folder the buttons are #{run(v, FOLDER_BUTTONS)}")
+  expect(run(v, "document.activeElement.textContent") == "\"Choose folder\"", "the focus is lost with the button")
+  SettingsPage.attach_folder(nil)
+  puts "Use Downloads goes back to the usual folder, and is there only with another one"
+end
+
+def main : Int32
+  win = Kilim.window("settings_view_test", 300, 200, Kilim.column)
+  dir = temp_folder("settings-view")
+  path = File.join(dir, "settings.json")
+  File.write(path, "{\"keep_history\":\"1y\"}")
+  settings = SettingsFile.new(path)
+  # As the app does, a background that is set ends the daily change.
+  apply = ->(key : String) do
+    if key == "new_tab.background"
+      changes = {} of String => Any
+      changes["new_tab.daily"] = Any.new(false)
+      settings.save_values(changes)
+    end
+    nil
+  end
+  SettingsPage.attach(settings, apply, nil, -> { SettingValues.appearance(false, true, ThemeFamily::Graphite, SettingValues.custom_colour(settings.value_of("appearance.accent_custom"))) })
+
+  # The page loads, draws every row from settings.get, and takes its own CSS.
+  env = make_env(File.join(dir, "normal"), false)
+  rec = Record.new
+  v = new_view(win, env, rec)
+  ms = open_page(v, rec)
+  puts "settings page first paint: #{ms} ms (budget 150 ms, asserted #{PAINT_CEILING_MS} ms)"
+  expect(ms < PAINT_CEILING_MS, "the settings page took #{ms} ms to draw")
+  expect(run(v, "getComputedStyle(document.querySelector('.srow')).display") == "\"flex\"", "the page's style sheet did not load")
+  expect(run(v, "document.querySelector('[data-key=ui_size] .val').textContent") == "\"15 px\"", "the interface size row shows the wrong value")
+  expect(run(v, "document.querySelector('[data-key=keep_history] .choice').dataset.value") == "\"1y\"", "the saved choice is not on its row")
+  expect(run(v, "document.querySelector('.group-note').textContent") == "\"Your history, bookmarks and saved passwords stay on this PC. History and bookmarks are not encrypted: anyone who can use your Windows account can read them. Microsoft Defender SmartScreen, a part of the page engine, checks the addresses you open and the files you download with Microsoft.\"", "the Privacy line is not the one given")
+  puts "the rows are filled from settings.get"
+
+  # The settings a later plan adds are not on the page at all, and so not in its search; an available row still has
+  # its control.
+  ["home_page", "default_zoom", "startup_pages", "site_permissions", "spell_check_language", "agents_access"].each do |key|
+    expect(run(v, "document.querySelectorAll('[data-key=#{key}]').length") == "0", "the row #{key} is on the page")
+  end
+  expect(run(v, "document.querySelectorAll('[data-key=continue_where_left_off] .switch').length") == "1", "an available row lost its control")
+  puts "the rows a later plan adds are not on the page"
+
+  # A change made by the page's own script reaches settings.json.
+  expect(run(v, "(() => { document.querySelector('[data-key=theme] [data-value=dark]').click(); return 'sent'; })()") == "\"sent\"", "the change could not be made")
+  expect(wait(10000) { SettingsFile.new(path).value_of("theme").as_s? == "dark" }, "the change did not reach settings.json")
+  puts "a change through the page reaches settings.json"
+
+  # A choice with many options opens a list: it holds each option, the chosen one marked, and a press on one closes it
+  # and saves. The keys move in it and a letter goes to the option it starts.
+  list = "document.querySelector('[data-key=\"tabs.close_button\"] .pop')"
+  expect(run(v, "(() => { document.querySelector('[data-key=\"tabs.close_button\"] .menu').click(); return #{list}.matches(':popover-open'); })()") == "true", "the list did not open")
+  expect(wait(5000) { run(v, "document.activeElement.textContent") == "\"Same as the style\"" }, "the list did not focus the chosen option: #{run(v, "document.activeElement.textContent")}")
+  expect(run(v, "[...#{list}.querySelectorAll('.opt')].map((b) => b.dataset.value + ' ' + b.getAttribute('aria-selected')).join()") == "\"style true,always false,hover false,active false\"", "the list does not hold the options")
+  expect(run(v, "(() => { document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'o', bubbles: true })); return document.activeElement.textContent; })()") == "\"On hover\"", "a letter did not go to its option")
+  expect(run(v, "(() => { document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true })); return document.activeElement.textContent; })()") == "\"Always\"", "the arrow key did not move in the list")
+  expect(run(v, "(() => { document.activeElement.click(); return #{list}.matches(':popover-open'); })()") == "false", "a press on an option left the list open")
+  expect(wait(10000) { SettingsFile.new(path).value_of("tabs.close_button").as_s? == "always" }, "the option did not reach settings.json")
+  expect(wait(5000) { run(v, "document.querySelector('[data-key=\"tabs.close_button\"] .menu').textContent") == "\"Always\"" }, "the button does not show the option chosen")
+  puts "a longer choice opens a list: keys move in it, a press saves and closes it"
+
+  # A background chosen while the wallpaper changes every day ends that, and the switch of the daily change shows it.
+  daily = "document.querySelector('[data-key=\"new_tab.daily\"] .switch')"
+  background = "document.querySelector('[data-key=\"new_tab.background\"]')"
+  expect(run(v, "(() => { #{daily}.click(); return 'sent'; })()") == "\"sent\"", "the daily change could not be clicked")
+  expect(wait(10000) { run(v, "#{daily}.getAttribute('aria-checked')") == "\"true\"" }, "the daily change is not on")
+  ["fjord", "globe"].each do |name|
+    expect(run(v, "(() => { #{background}.querySelector('.menu').click(); #{background}.querySelector('.opt[data-value=#{name}]').click(); return 'sent'; })()") == "\"sent\"", "#{name} could not be chosen")
+    expect(wait(10000) { run(v, "#{background}.querySelector('.choice').dataset.value") == "\"#{name}\"" }, "#{name} is not the background shown")
+    expect(wait(10000) { run(v, "#{daily}.getAttribute('aria-checked')") == "\"false\"" }, "the daily change still shows as on with #{name}")
+  end
+  puts "a background chosen by hand turns the switch of the daily change off"
+
+  # With the tabs in a sidebar, the rows that change nothing on them say so, and only those; the line comes and goes with the
+  # layout. Their controls stay usable. The corners count in the sidebar, so their Pill line shows only without it.
+  idle = "[...document.querySelectorAll('.srow[data-key]')].filter((r) => r.querySelector('.snote').textContent === 'Has no effect on tabs in a sidebar.').map((r) => r.dataset.key).join()"
+  corners = "document.querySelector('[data-key=\"tabs.roundness\"] .snote').textContent"
+  expect(run(v, idle) == "\"\"", "a row speaks of the sidebar without it: #{run(v, idle)}")
+  expect(run(v, "(() => { document.querySelector('[data-key=layout] [data-value=vertical]').click(); return 'sent'; })()") == "\"sent\"", "the sidebar could not be chosen")
+  expect(wait(10000) { run(v, idle) == "\"tab_style,tabs.width\"" }, "the rows that say they do nothing in the sidebar are #{run(v, idle)}")
+  expect(run(v, "getComputedStyle(document.querySelector('[data-key=tab_style] .snote')).display") == "\"block\"", "the sidebar line is not shown")
+  expect(run(v, "(() => { document.querySelector('[data-key=tab_style] [data-value=pill]').click(); return 'sent'; })()") == "\"sent\"", "the tab style could not be clicked")
+  expect(wait(10000) { run(v, "document.querySelector('[data-key=tab_style] .choice').dataset.value") == "\"pill\"" }, "the tab style cannot be changed with the sidebar")
+  expect(wait(10000) { SettingsFile.new(path).value_of("tab_style").as_s? == "pill" }, "the tab style chosen with the sidebar did not reach settings.json")
+  expect(run(v, idle) == "\"tab_style,tabs.width\"", "a change of tab style changed the sidebar lines: #{run(v, idle)}")
+  expect(run(v, corners) == "\"\"", "the corners row says it does nothing in the sidebar: #{run(v, corners)}")
+  expect(run(v, "(() => { document.querySelector('[data-key=layout] [data-value=standard]').click(); return 'sent'; })()") == "\"sent\"", "the layout above could not be chosen")
+  expect(wait(10000) { run(v, idle) == "\"\"" }, "the sidebar line stayed without the sidebar: #{run(v, idle)}")
+  expect(run(v, corners) == "\"No effect in the Pill style.\"", "the corners row does not say Pill leaves it out: #{run(v, corners)}")
+  puts "the settings that change nothing on the tabs of a sidebar say so while it is chosen"
+
+  # A next-start row says so, before and after a change.
+  expect(run(v, "document.querySelector('[data-key=continue_where_left_off] .snote').textContent") == "\"Applies at next start\"", "the next-start note is missing")
+  expect(run(v, "(() => { document.querySelector('[data-key=continue_where_left_off] .switch').click(); return 'sent'; })()") == "\"sent\"", "the switch could not be clicked")
+  expect(wait(10000) { run(v, "document.querySelector('[data-key=continue_where_left_off] .snote').textContent") == "\"Restart goodnet to apply\"" }, "the restart note did not show")
+  expect(wait(10000) { SettingsFile.new(path).value_of("continue_where_left_off").as_bool? == false }, "the next-start change did not reach settings.json")
+  puts "a next-start change says to restart"
+
+  # The window material says in plain words what each choice does. It applies at once, so its row says nothing more,
+  # before or after a change.
+  material = "document.querySelector('[data-key=\"appearance.material\"] .snote').textContent"
+  expect(run(v, "document.querySelector('[data-key=\"appearance.material\"] .sd').textContent").includes?("Solid: one colour. Mica: a soft tint of your wallpaper. Acrylic: blurs what is behind the window."), "the material row does not say what each choice does")
+  expect(run(v, material) == "\"\"", "the material row says #{run(v, material)}")
+  expect(run(v, "(() => { document.querySelector('[data-key=\"appearance.material\"] [data-value=acrylic]').click(); return 'sent'; })()") == "\"sent\"", "Acrylic could not be clicked")
+  expect(wait(10000) { SettingsFile.new(path).value_of("appearance.material").as_s? == "acrylic" }, "the material did not reach settings.json")
+  expect(wait(10000) { run(v, "document.querySelector('[data-key=\"appearance.material\"] .choice').dataset.value") == "\"acrylic\"" }, "the row does not show Acrylic")
+  expect(run(v, material) == "\"\"", "after a change the material row says #{run(v, material)}")
+  puts "the window material says what each choice does and nothing of new windows"
+
+  # The colour theme is six tiles and the accent eleven swatches, each painted from the colours it was given. The arrow
+  # keys move the focus along them; a click on a tile chooses it, and the choice reaches settings.json.
+  expect(run(v, "document.querySelectorAll('[data-key=\"appearance.theme\"] .look').length") == "6", "the colour themes are not six tiles")
+  expect(run(v, "document.querySelectorAll('[data-key=\"appearance.accent\"] .dot').length") == "11", "the accents are not eleven swatches")
+  expect(run(v, "document.querySelector('[data-key=\"appearance.theme\"] .lpane').style.background !== ''") == "true", "a tile is not painted")
+  expect(run(v, "(() => { const t = [...document.querySelectorAll('[data-key=\"appearance.theme\"] .look')]; t[0].focus(); t[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true })); return document.activeElement === t[1] ? 'moved' : 'stayed'; })()") == "\"moved\"", "the arrow key did not move the focus")
+  expect(run(v, "(() => { [...document.querySelectorAll('[data-key=\"appearance.theme\"] .look')].find((b) => b.textContent === 'Mocha').click(); return 'sent'; })()") == "\"sent\"", "Mocha could not be clicked")
+  expect(wait(10000) { SettingsFile.new(path).value_of("appearance.theme").as_s? == "mocha" }, "the colour theme choice did not reach settings.json")
+  expect(run(v, "document.querySelector('[data-key=\"appearance.theme\"] .look[aria-checked=\"true\"]').textContent") == "\"Mocha\"", "the chosen tile is not marked")
+  expect(run(v, "document.querySelectorAll('[data-key=\"appearance.accent\"] .dot[aria-checked=\"true\"]').length") == "1", "no accent is marked")
+  expect(run(v, "(() => { const f = document.getElementById('q'); f.value = 'ros\\u00e9'; f.dispatchEvent(new Event('input')); const shown = document.querySelector('[data-key=\"appearance.theme\"]').hidden === false; f.value = ''; f.dispatchEvent(new Event('input')); return String(shown); })()") == "\"true\"", "the family name Rosé did not find the colour theme")
+  puts "the colour theme is six tiles and the accent is eleven swatches, and a tile choice is written"
+
+  # The Custom swatch opens the picker, a hex entry that is not a colour says so and is not sent, a three-digit one is
+  # taken, and an arrow key sends the colour once the keys stop.
+  expect(run(v, "(() => { [...document.querySelectorAll('[data-key=\"appearance.accent\"] .dot')].find((b) => b.getAttribute('aria-label') === 'Custom').click(); return 'sent'; })()") == "\"sent\"", "the Custom swatch could not be clicked")
+  expect(wait(10000) { SettingsFile.new(path).value_of("appearance.accent").as_s? == "custom" }, "the custom accent did not reach settings.json")
+  expect(run(v, "document.querySelector('.cpick').hidden") == "false", "the picker did not open under the swatches")
+  expect(run(v, "document.querySelector('.csq').getAttribute('role') + document.querySelector('.chue').getAttribute('role')") == "\"sliderslider\"", "the picker is not two sliders")
+  expect(run(v, "(() => { const f = document.querySelector('.chex'); f.value = 'zz'; f.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); return document.querySelector('.cerr').textContent; })()") == "\"Enter a colour such as #5b8def.\"", "a hex entry that is not a colour did not say so")
+  expect(SettingsFile.new(path).value_of("appearance.accent_custom").as_s? == "#5b8def", "a hex entry that is not a colour was sent")
+  expect(run(v, "(() => { const f = document.querySelector('.chex'); f.value = 'abc'; f.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); return 'sent'; })()") == "\"sent\"", "the three-digit colour could not be entered")
+  expect(wait(10000) { SettingsFile.new(path).value_of("appearance.accent_custom").as_s? == "#aabbcc" }, "the three-digit colour did not reach settings.json")
+  expect(run(v, "(() => { const s = document.querySelector('.csq'); s.focus(); s.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true })); s.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true })); return document.querySelector('.chex').value !== '#aabbcc' ? 'moved' : 'stayed'; })()") == "\"moved\"", "the arrow keys did not move the colour")
+  expect(wait(10000) { SettingsFile.new(path).value_of("appearance.accent_custom").as_s? != "#aabbcc" }, "the arrow keys did not send the colour")
+  # Black has no hue: once it is saved and read back, the hue slider stays where it was.
+  hue = run(v, "document.querySelector('.chue').getAttribute('aria-valuenow')")
+  expect(hue != "\"0\"", "the colour before black has no hue to keep")
+  expect(run(v, "(() => { const s = document.querySelector('.csq'); for (let i = 0; i < 12; i++) s.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', shiftKey: true, bubbles: true })); return 'sent'; })()") == "\"sent\"", "the keys could not be pressed")
+  expect(wait(10000) { SettingsFile.new(path).value_of("appearance.accent_custom").as_s? == "#000000" }, "black did not reach settings.json")
+  expect(wait(10000) { run(v, "document.querySelector('.cnote').hidden") == "false" }, "black does not say it was adjusted")
+  expect(run(v, "document.querySelector('.chue').getAttribute('aria-valuenow')") == hue, "saving black lost the hue")
+  puts "the Custom swatch opens the picker; a bad hex entry says so and is not sent, and the arrow keys send the colour"
+
+  # One section at a time: Appearance at the bare address, and a click on the list shows only its section,
+  # puts its name in the address and adds no history entry.
+  expect(run(v, SHOWN) == "\"Appearance\"", "the section shown first was not Appearance")
+  expect(run(v, "location.pathname") == "\"/appearance\"", "the address does not name Appearance")
+  before = run(v, "history.length")
+  expect(run(v, click_js("Privacy")) == "\"sent\"", "Privacy could not be clicked")
+  expect(run(v, SHOWN) == "\"Privacy\"", "a click on Privacy did not show only Privacy")
+  expect(run(v, "document.querySelector('.ni.on').textContent") == "\"Privacy\"", "the list does not choose Privacy")
+  expect(run(v, "location.pathname") == "\"/privacy\"", "the address does not name Privacy")
+  expect(run(v, "history.length") == before, "a click on a section added a history entry")
+  expect(run(v, click_js("Search")) == "\"sent\"", "Search could not be clicked")
+  expect(run(v, SHOWN) == "\"Search\"", "a click on Search did not show only Search")
+  expect(run(v, "history.length") == before, "a second section click added a history entry")
+  puts "a click shows one section, names it in the address and adds no history entry"
+
+  # The address picks the section it opens at. A name the page does not know, capitals, more parts, and
+  # a double slash show Appearance and put that in the address; one trailing slash is allowed.
+  opens = [["goodnet://settings/privacy", "/privacy", "Privacy"], ["goodnet://settings/privacy/", "/privacy", "Privacy"],
+           ["goodnet://settings/NOPE", "/appearance", "Appearance"], ["goodnet://settings/Privacy", "/appearance", "Appearance"],
+           ["goodnet://settings/privacy/x", "/appearance", "Appearance"], ["goodnet://settings/", "/appearance", "Appearance"],
+           ["goodnet://settings/sign-in-popups", "/privacy", "Privacy"]]
+  # The bridge takes 50 messages a second: the saves of the picker above and these loads would pass it, so the
+  # loads wait a second first.
+  wait(1500) { false }
+  opens.each do |step|
+    go(v, rec, step[0])
+    expect(wait(20000) { run(v, "location.pathname") == "\"#{step[1]}\"" && run(v, SHOWN) == "\"#{step[2]}\"" }, "#{step[0]} did not show #{step[2]}")
+  end
+  puts "the address picks the section it opens at"
+
+  # The search finds the matches from every section, shows no section as chosen, and clearing it
+  # returns to the section in the address.
+  expect(run(v, "(() => { const f = document.getElementById('q'); f.value = 'history'; f.dispatchEvent(new Event('input')); return 'typed'; })()") == "\"typed\"", "the search was not typed")
+  expect(run(v, "document.querySelector('[data-section=Privacy]').hidden") == "false", "the search did not show Privacy's match")
+  expect(run(v, "document.querySelector('[data-section=Import]').hidden") == "false", "the search did not show Import's match")
+  expect(run(v, "document.querySelector('[data-section=Appearance]').hidden") == "true", "the search showed a section with no match")
+  expect(run(v, "document.querySelectorAll('.ni.on').length") == "0", "the search left a section chosen")
+  expect(run(v, "(() => { document.getElementById('clear').click(); return 'sent'; })()") == "\"sent\"", "Clear search could not be clicked")
+  expect(run(v, SHOWN) == "\"Privacy\"", "clearing the search did not return to the section in the address")
+  expect(run(v, "document.querySelector('.ni.on').textContent") == "\"Privacy\"", "clearing the search did not choose the section in the address")
+  puts "the search shows matches from every section, and clearing it returns to the address's section"
+
+  # The reset row draws its button, which asks first. Cancel changes nothing; Reset puts the theme back to its default
+  # and the page reads it again.
+  expect(run(v, "document.querySelector('[data-key=reset_settings] .ctl > button').textContent") == "\"Reset settings…\"", "the reset row has no button")
+  expect(run(v, "document.querySelector('[data-key=reset_settings] .reset-ask').hidden") == "true", "the reset question shows before the button is pressed")
+  expect(run(v, click_js("About")) == "\"sent\"", "About could not be clicked")
+  expect(run(v, "(() => { document.querySelector('[data-key=reset_settings] .ctl > button').click(); return 'sent'; })()") == "\"sent\"", "the reset button could not be clicked")
+  expect(run(v, "document.querySelector('[data-key=reset_settings] .reset-ask span').textContent") == "\"Put every setting back to its default? Your tabs, history and bookmarks stay.\"", "the reset question is not the one given")
+  expect(run(v, "getComputedStyle(document.querySelector('[data-key=reset_settings] .reset-ask span')).fontSize === getComputedStyle(document.querySelector('[data-key=reset_settings] .sd')).fontSize") == "true", "the reset question is not the size of the row's description")
+  expect(run(v, "document.activeElement.textContent") == "\"Cancel\"", "focus did not move to Cancel when the question opened")
+  expect(run(v, "(() => { document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); return 'sent'; })()") == "\"sent\"", "Escape could not be sent")
+  expect(run(v, "document.querySelector('[data-key=reset_settings] .reset-ask').hidden") == "true", "Escape did not cancel the question")
+  expect(run(v, "document.activeElement.textContent") == "\"Reset settings…\"", "Escape did not return focus to the reset button")
+  expect(run(v, "(() => { document.querySelector('[data-key=reset_settings] .ctl > button').click(); return 'sent'; })()") == "\"sent\"", "the reset button could not be clicked after Escape")
+  theme_before = SettingsFile.new(path).value_of("theme").as_s? || ""
+  expect(run(v, "(() => { [...document.querySelectorAll('[data-key=reset_settings] .reset-ask button')].find((b) => b.textContent === 'Cancel').click(); return 'sent'; })()") == "\"sent\"", "Cancel could not be clicked")
+  expect(run(v, "document.querySelector('[data-key=reset_settings] .reset-ask').hidden") == "true", "Cancel did not close the question")
+  expect((SettingsFile.new(path).value_of("theme").as_s? || "") == theme_before, "Cancel changed the theme")
+  expect(run(v, "(() => { document.querySelector('[data-key=reset_settings] .ctl > button').click(); return 'sent'; })()") == "\"sent\"", "the reset button could not be clicked again")
+  # The bridge allows 50 messages a second, and the page's own messages before this point use that up: Reset waits
+  # for the second to pass, or its message is refused before it has an id.
+  wait(2000) { false }
+  expect(run(v, "(() => { [...document.querySelectorAll('[data-key=reset_settings] .reset-ask button')].find((b) => b.textContent === 'Reset').click(); return 'sent'; })()") == "\"sent\"", "Reset could not be clicked")
+  expect(wait(10000) { SettingsFile.new(path).value_of("theme").as_s? == "system" }, "the reset did not reach settings.json: #{run(v, "document.querySelector('[data-key=reset_settings] .reset-ask').hidden")} #{File.read(path)}")
+  expect(wait(10000) { run(v, "document.querySelector('[data-key=theme] .choice').dataset.value") == "\"system\"" }, "the theme row did not read the default again")
+  expect(run(v, "document.querySelector('[data-key=keep_history] .choice').dataset.value") == "\"1y\"", "the history row does not show the kept choice after a reset")
+  puts "reset asks first; Cancel changes nothing, and Reset puts the settings back to their defaults"
+  folder_row(v, rec, settings, dir)
+  v.close
+
+  # A private window reads every row and changes no data setting: its data rows are disabled, with
+  # the line saying why, and the other rows stay usable.
+  # Windows' transparency effects are off here, which the material row says.
+  SettingsPage.attach(settings, apply, nil, -> { SettingValues.appearance(false, transparency: false) })
+  penv = make_env(File.join(dir, "private"), true)
+  prec = Record.new
+  pv = new_view(win, penv, prec)
+  open_page(pv, prec)
+  expect(run(pv, "document.getElementById('ro').hidden") == "false", "the private window has no line saying why")
+  expect(run(pv, "document.getElementById('ro').textContent") == "\"Private windows do not change this.\"", "the private line is not the one given")
+  expect(run(pv, "document.querySelector('[data-key=keep_history] .choice button').disabled") == "true", "a private window's history row can be changed")
+  expect(run(pv, "document.querySelector('[data-key=ask_where_to_save] .switch').disabled") == "true", "a private window's download row can be changed")
+  expect(run(pv, "[...document.querySelectorAll('[data-key=downloads_folder] button')].map((b) => b.disabled).join()") == "\"true,true\"", "a private window's download folder can be changed")
+  expect(run(pv, "document.querySelector('[data-key=theme] .choice button').disabled") == "false", "a private window's theme row is read-only")
+  puts "a private window's data rows are read-only"
+  expect(run(pv, material) == "\"Windows has transparency effects switched off, so Mica and Acrylic look like Solid.\"", "the material row does not say that transparency effects are off: #{run(pv, material)}")
+  puts "the window material says when Windows' transparency effects are off"
+  pv.close
+
+  # The layout at two widths, each in a window of that width (the page is laid out in it). At 460 px the colour
+  # tiles are at least 88 px wide and wrap onto two rows, the section links are above the content, and the New tab
+  # background row's text is wider than its select. At 1100 px the tiles are on one row and the links beside the
+  # content, and the row's text is still wider than its select.
+  narrow_layout(env)
+  wide_layout(env)
+
+  SettingsPage.attach(nil, nil)
+  remove_folder(dir)
+  puts "settings view ok"
+  0
+end
+
+exit main

@@ -1,0 +1,294 @@
+# What a private tab is kept out of (a real private engine, pages served as https://gn.test/).
+# - Every tab of a private window is private, has the profile "private" and is not
+#   recordable, whichever way it was made (the window's first tab, a new tab, a new tab to
+#   the right, a duplicate, a tab a page opened, a popup window's tab); a normal tab is
+#   recordable and not private. A tab that sleeps stays private on waking.
+# - Closing a private tab leaves nothing to reopen: no count, Ctrl+Shift+T does nothing, the
+#   tab menu has no "Reopen closed tab" row; the same close of a normal tab does.
+# - An agent never sees a private tab (not even one marked as shared), cannot share one, is
+#   not offered the row; its first tab opens in a normal window although a private window was
+#   active last; with only private windows it opens nothing. A forwarded address never lands
+#   in a private window.
+# - "Always allow on this site" chosen in a private window lets the site open windows in private windows
+#   alone, never in a normal one, and is forgotten with the last private window; a normal window's
+#   choice does not count in a private one.
+# - Nothing is written to the log (standard error, redirected to a file) during a private
+#   session with a failed page and a page that stopped answering.
+# Prints `private exclusions ok` and exits 0, or the reason and 1.
+
+@[Unsafe("redirects the test's own standard error to a file")]
+module tests/app/private_exclusions_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/random::{Random}
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import github.com/tuntii/kilim/kilim/win32::{wide}
+import src/agent/agent_session::{AgentSession}
+import src/agent/environment::{AgentEnvironment}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/app/launch::{Forward}
+import src/app/native::{goodnet_log}
+import src/app/popup_window::{PopupWindow}
+import src/app/shortcuts::{Command}
+import src/frame/palette::{ThemeChoice}
+import src/frame/tab_menu::{TabMenu}
+import src/tabs/new_window_router::{NewWindowRouter, PopupPermissions, Route}
+import src/tabs/tab::{BlockReason, Tab}
+import src/tabs/tab_events::{WindowEvents, WindowEvent, WindowEventKind}
+import src/web/web_view::{NewWindowRequest, WebEnv}
+import tests/support/private_rig::{Rig, B_URL}
+
+@[Link("kernel32")]
+lib LibErr
+  fun CreateFileW(name : UInt16*, access : Int32, share : Int32, security : Void*, disposition : Int32, flags : Int32, template : Void*) : Void*
+  fun GetStdHandle(which : Int32) : Void*
+  fun SetStdHandle(which : UInt32, handle : Void*) : Int32
+  fun CloseHandle(handle : Void*) : Int32
+end
+
+def expect(ok : Bool, what : String) : Nil
+  Rig.expect(ok, what)
+end
+
+def fail_now(why : String) : NoReturn
+  Rig.fail(why)
+end
+
+def window(w : BrowserWindow?) : BrowserWindow
+  fail_now("no private window") if w.nil?
+  w.as(BrowserWindow)
+end
+
+def waiting(pump : BrowserWindow, w : BrowserWindow) : Tab
+  Rig.pump(pump, "the private window's page") { !w.active_tab.page.nil? && w.active_tab.title == "b" && !w.active_tab.loading }
+  w.active_tab
+end
+
+def labels(bw : BrowserWindow, t : Tab) : Array(String)
+  TabMenu.new(bw, t).rows.map { |r| r.label }
+end
+
+def made_private(t : Tab, what : String) : Nil
+  expect(t.private? && t.profile == "private" && !t.recordable?, "#{what}: private #{t.private?}, profile #{t.profile}, recordable #{t.recordable?}")
+end
+
+# --- every path makes a private tab ---
+
+def paths(nw : BrowserWindow, p : BrowserWindow, t0 : Tab) : Nil
+  made_private(t0, "the first tab")
+  expect(Rig.page_of(t0).private?, "the first page is not private")
+  nt = p.new_tab
+  made_private(nt, "a new tab")
+  p.new_tab_right(t0)
+  rt = p.active_tab
+  made_private(rt, "a new tab to the right")
+  p.activate(t0.id)
+  n = p.tabs.size
+  p.duplicate_tab(t0)
+  expect(p.tabs.size == n + 1, "the duplicate made no tab")
+  made_private(p.active_tab, "a duplicate")
+  n = p.tabs.size
+  Rig.ask(nw, t0, "window.open('b.html'); 1", "window.open")
+  Rig.pump(nw, "the tab the page opened", 20000) { p.tabs.size == n + 1 }
+  made_private(p.active_tab, "a page's tab")
+  Rig.ask(nw, t0, "window.open('b.html', '', 'width=400,height=300'); 1", "the popup")
+  Rig.pump(nw, "the popup window", 20000) { p.popups.size == 1 }
+  pw = p.popups[0].as(PopupWindow)
+  made_private(pw.tab, "a popup window's tab")
+  # A normal window's tabs are not private.
+  ntab = nw.active_tab
+  expect(!ntab.private? && ntab.profile == "default" && ntab.recordable?, "a normal tab is private or not recordable")
+  extra = nw.new_tab
+  expect(!extra.private? && extra.recordable?, "a normal new tab is private")
+  nw.close_tab(extra.id)
+  puts "every tab of a private window is private, whichever way it was made; a normal tab is recordable"
+end
+
+# --- sleep ---
+
+def sleeping(nw : BrowserWindow, p : BrowserWindow) : Nil
+  a = p.tabs.tabs.find { |t| !t.page.nil? && t != p.active_tab && p.unloadable?(t) }
+  unless a
+    puts "sleep: no tab of the private window could sleep, skipped"
+    return
+  end
+  p.unload_tab(a)
+  Rig.pump(nw, "the tab to sleep", 20000) { a.asleep }
+  p.activate(a.id)
+  Rig.pump(nw, "the tab to wake", 20000) { !a.page.nil? }
+  expect(a.private? && Rig.page_of(a).private?, "a woken tab is not private")
+  puts "a private tab that sleeps is private when it wakes"
+end
+
+# --- nothing to reopen ---
+
+def closing(nw : BrowserWindow, p : BrowserWindow) : Nil
+  nt = p.new_tab(B_URL)
+  Rig.loaded(nw, nt, "b")
+  expect(p.duplicable?(nt), "the tab to close has no address")
+  other = p.tabs.tabs.find { |t| t != nt }
+  fail_now("no second tab") unless other
+  p.activate(other.id)
+  n = p.tabs.size
+  p.close_tab(nt.id)
+  Rig.settle(nw, 100)
+  Rig.settle(nw, 300)
+  expect(p.closed_count == 0 && !p.reopenable?, "a closed private tab can be reopened: #{p.closed_count}")
+  p.command(Command::ReopenTab)
+  expect(p.tabs.size == n - 1, "Ctrl+Shift+T made a tab in a private window")
+  expect(!labels(p, p.active_tab).includes?("Reopen closed tab"), "the tab menu offers to reopen a closed private tab")
+  # The same for a normal tab.
+  x = nw.new_tab(B_URL)
+  Rig.loaded(nw, x, "b")
+  nw.close_tab(x.id)
+  Rig.pump(nw, "the closed tab to be recorded", 5000) { nw.closed_count == 1 }
+  expect(labels(nw, nw.active_tab).includes?("Reopen closed tab"), "a closed normal tab cannot be reopened")
+  nw.reopen_tab
+  puts "a closed private tab leaves nothing to reopen; a normal one does"
+end
+
+# --- the agent ---
+
+def agents(app : GoodnetApp, nw : BrowserWindow, p : BrowserWindow, troot : String) : Nil
+  pt = p.active_tab
+  env = AgentEnvironment.new(troot)
+  env.maker = ->(dir : String, done : Proc(WebEnv?, String?, Nil)) { done.call(WebEnv.new(nil), nil); nil }
+  a = AgentSession.new("Helper", -> { app.normal_windows }, env)
+  expect(a.tabs.empty?, "the agent sees tabs")
+  # A private tab marked as shared is still not the agent's to see.
+  pt.shared_with = a.tag
+  expect(!pt.agent_visible?(a.id) && a.tabs.empty? && a.find_tab(pt.id).nil?, "the agent sees a private tab")
+  pt.shared_with = nil
+  expect(!a.share(pt) && !pt.shared_with?(a.id), "a private tab was shared")
+  p.agent_namer = -> { "Helper".as(String?) }
+  nw.agent_namer = -> { "Helper".as(String?) }
+  expect(!p.shareable?(pt) && !labels(p, pt).includes?("Share with Helper"), "the menu offers to share a private tab")
+  nt = nw.active_tab
+  expect(nw.shareable?(nt) && labels(nw, nt).includes?("Share with Helper"), "the menu does not offer to share a normal tab")
+  # A private window was active last: the agent's first tab still opens in the normal one.
+  WindowEvents.emit(WindowEvent.new(WindowEventKind::Activated, p.id, p.kind))
+  expect(app.last_active == p, "the private window is not the last active")
+  before = p.tabs.size
+  t = a.open_tab(B_URL)
+  fail_now("the agent opened no tab") unless t
+  expect(nw.has_tab?(t) && !p.has_tab?(t) && p.tabs.size == before && !t.private?, "the agent's tab is not in the normal window")
+  a.abandon
+  # Only private windows are left: it opens nothing.
+  b = AgentSession.new("Other", -> { app.normal_windows }, AgentEnvironment.new(troot))
+  nw.window.close
+  Rig.pump(p, "the normal window to close", 30000) { nw.window.closed? }
+  expect(app.normal_windows.empty?, "a normal window is left")
+  before = p.tabs.size
+  expect(b.open_tab(B_URL).nil? && p.tabs.size == before, "the agent opened a tab with only private windows")
+  b.abandon
+  puts "an agent never sees, shares or opens in a private tab or window"
+end
+
+# --- a forwarded address ---
+
+def forwarding(app : GoodnetApp, nw : BrowserWindow, p : BrowserWindow) : Nil
+  fronted = [] of Int32
+  app.fronter = ->(w : BrowserWindow, _front : Bool) { fronted << w.id; nil }
+  app.restorer = ->(_w : BrowserWindow) { nil }
+  WindowEvents.emit(WindowEvent.new(WindowEventKind::Activated, p.id, p.kind))
+  pn = p.tabs.size
+  nn = nw.tabs.size
+  app.forwarded(Forward.new("https://gn.test/forwarded", false))
+  expect(p.tabs.size == pn && nw.tabs.size == nn + 1, "the forwarded address went to the private window")
+  nw.close_tab(nw.active_tab.id)
+  puts "a forwarded address never lands in a private window"
+end
+
+# --- the log ---
+
+def log_is_quiet(app : GoodnetApp, nw : BrowserWindow, dir : String) : Nil
+  path = File.join(dir, "stderr.log")
+  File.write(path, "")
+  saved = LibErr.GetStdHandle(-12)
+  h = LibErr.CreateFileW(wide(path).to_unsafe, 0x4, 0x3, Pointer(Void).new(0_u64), 4, 0x80, Pointer(Void).new(0_u64))
+  fail_now("the log file cannot be opened") if h.address == 0 || h.address == 0xFFFFFFFFFFFFFFFF_u64
+  LibErr.SetStdHandle(0xFFFFFFF4_u32, h)
+  goodnet_log("goodnet: control line")
+  control = File.size(path)
+  expect(control > 0, "standard error cannot be redirected here, so the check below would prove nothing")
+  goodnet_log("goodnet: a private line", true)
+  p = window(app.open_private(B_URL))
+  t = waiting(nw, p)
+  page = Rig.page_of(t)
+  page.test_failure(2)
+  Rig.settle(nw, 100)
+  page.test_failure(1)
+  Rig.pump(nw, "the page to be crashed", 5000) { t.crashed }
+  p.pages.reload_crashed(t)
+  Rig.pump(nw, "the page again", 20000) { !t.crashed && !Rig.page_of(t).loading? }
+  p.new_tab(B_URL)
+  Rig.settle(nw, 300)
+  p.close_window
+  Rig.pump(nw, "the private window to close", 30000) { p.window.closed? }
+  size = File.size(path)
+  LibErr.SetStdHandle(0xFFFFFFF4_u32, saved)
+  LibErr.CloseHandle(h)
+  expect(size == control, "a private session wrote #{size - control} bytes to the log: #{File.read(path)}")
+  puts "a private session writes nothing to the log"
+end
+
+# Where a window goes that the tab's page asks for without a click.
+def unclicked(t : Tab) : Route
+  NewWindowRouter.new.route(NewWindowRequest.new(B_URL, false, false, nil, nil, 0, 0, false), t, 5000_i64)
+end
+
+def popups_allowed(app : GoodnetApp, nw : BrowserWindow, troot : String) : Nil
+  site = "https://gn.test"
+  p = window(app.open_private(B_URL))
+  t = waiting(nw, p)
+  n = nw.active_tab
+  PopupPermissions.allow(site)
+  expect(unclicked(t) == Route::Blocked, "a site allowed in a normal window opens windows in a private one")
+  PopupPermissions.clear
+  t.add_blocked(B_URL, BlockReason::NoClick, site)
+  p.allow_blocked(t, true, site)
+  t.opened_at.clear
+  expect(unclicked(t) != Route::Blocked, "Always allow did nothing in the private window")
+  expect(unclicked(n) == Route::Blocked, "a site allowed in a private window opens windows in a normal one")
+  p.close_window
+  Rig.pump(nw, "the private window to close", 30000) { p.window.closed? }
+  Rig.pump(nw, "the private engine to end", 30000) { app.private_env.nil? }
+  t.opened_at.clear
+  expect(unclicked(t) == Route::Blocked, "the choice outlived the last private window")
+  puts "a site allowed to open windows in a private window is allowed there alone, until the last one closes"
+end
+
+def main : Int32
+  Rig.name = "private exclusions"
+  HeldKeys.fake = [] of Int32
+  dir = Rig.pages_folder
+  troot = File.join(dir, "temp")
+  Dir.mkdir_p(troot)
+  app = GoodnetApp.new(File.join(dir, "data"), ThemeChoice::Light, -> { false }, agent_root: troot, private_root: troot)
+  app.notice = ->(_text : String) { nil }
+  nw = app.open(B_URL)
+  Rig.loaded(nw, nw.active_tab, "b")
+  Rig.settle(nw, 300)
+
+  log_is_quiet(app, nw, dir)
+  popups_allowed(app, nw, troot)
+  p = window(app.open_private(B_URL))
+  t0 = waiting(nw, p)
+  paths(nw, p, t0)
+  sleeping(nw, p)
+  closing(nw, p)
+  forwarding(app, nw, p)
+  agents(app, nw, p, troot)
+
+  p.close_window
+  Rig.pump(p, "the private window to close", 30000) { p.window.closed? }
+  Rig.settle(p, 300)
+  HeldKeys.fake = nil
+  Rig.remove(dir)
+  puts "private exclusions ok"
+  0
+end
+
+exit main

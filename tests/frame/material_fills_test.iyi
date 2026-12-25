@@ -1,0 +1,609 @@
+# The frame's fills over a window material, in browser windows without a page engine (804 x 600, off
+# the screen). On a canvas that keeps, for each unit of the window, the tone it has and how many
+# see-through fills lie on it:
+# - in every tab style and layout, with pinned tabs, at rest, with a strip that scrolls, while the
+#   layout slides, while a tab opens and while the opening's parts drop in, no unit is covered twice;
+# - the title row, the sidebar and the gap round the page's card have the row's tone, the active tab
+#   and the toolbar joined to it the one raised tone (Soft), or the tab alone; the page is solid, and
+#   the address box's field where it has one;
+# - nothing ends in a bar of the frame colour: no ramp and no solid frame colour is drawn;
+# - veiled, the window has the row's tone alone; half way in, the parts are half drawn, not covered;
+# - under the pointer, the parts of the frame take a share of the text's colour, which shows on either
+#   tone;
+# - half way through a theme's cross-fade the raised tone is half way too.
+# Drawn by Direct2D at 100, 125, 150 and 175 %, with the alpha the window presents: the tab and the
+# toolbar are one colour from the tab's top to the toolbar with no line between them, the row is as
+# see-through as its fill says, a second frame over the first changes nothing (the ground is cleared,
+# so fills do not add up), and the page is opaque.
+# A Solid window draws no see-through fill of its own and none that replaces what is under it.
+# Prints `material fills ok` and exits 0, or the reason and 1.
+
+module tests/frame/material_fills_test
+
+import github.com/tuntii/kilim/kilim/canvas::{Canvas, Color, Shape, SEG_MOVE, SEG_LINE, SEG_CUBIC, SEG_QUAD}
+import github.com/tuntii/kilim/kilim/geom::{Rect}
+import github.com/tuntii/kilim/kilim/testing::{RecordCanvas}
+import github.com/tuntii/kilim/kilim/clock::{Clock}
+import github.com/tuntii/kilim/kilim/event::*
+import github.com/tuntii/kilim/kilim/widget::{Widget}
+import github.com/tuntii/kilim/kilim/win_window::{WinWindow, HitArea}
+import github.com/tuntii/kilim/kilim/animation::{Motion, MotionLevel}
+import src/app/browser_window::{BrowserWindow}
+import src/frame/layout::{LayoutMode}
+import src/frame/app_button::{AppButton}
+import src/frame/material::{Material, frame_fill, raised_fill, hover_fill}
+import src/frame/sidebar_parts::{SidebarToggle}
+import src/frame/vertical_tabs::{VerticalTabs}
+import src/frame/palette::{Palette}
+import src/frame/tab_strip::{TabStyle, pill_active}
+import src/frame/themes::{ThemeFamily, AccentChoice, palette_for}
+import src/frame/ui_size::{UiSize}
+import src/tabs/tab_events::{WindowKind}
+
+W = 804
+H = 600
+STYLES = [TabStyle::Soft, TabStyle::Float, TabStyle::Pill, TabStyle::Quiet]
+LAYOUTS = [LayoutMode::Standard, LayoutMode::Compact, LayoutMode::Vertical]
+PERIOD = 10.0
+LONG = "A title that is far wider than any tab in this window can ever be, so that its end fades out"
+
+def fail(why : String) : NoReturn
+  puts "material fills FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def rgb_of(c : Color) : UInt32
+  (c.r.to_u32 << 16) | (c.g.to_u32 << 8) | c.b.to_u32
+end
+
+def name(c : Color) : String
+  "#{c.r},#{c.g},#{c.b} at #{c.a}"
+end
+
+# The window in units: the last tone of each, and the see-through fills over it since the last opaque or
+# replacing one. What is drawn in the ink (icons and the fills under the pointer) and the soft shadows (black) are
+# marks on a tone, not a tone.
+class Cover < RecordCanvas
+  getter layers : Array(Int32) = Array(Int32).new(W * H, 0)
+  getter tones : Array(Color) = Array(Color).new(W * H, Color.new(0_u8, 0_u8, 0_u8, 0_u8))
+  getter ramps : Int32 = 0
+  getter replaced : Int32 = 0
+  getter bars : Array(Rect) = [] of Rect
+  getter fills : Array(Tuple(Rect, Color)) = [] of Tuple(Rect, Color)
+  getter marks : Array(Tuple(Rect, Color)) = [] of Tuple(Rect, Color)
+
+  def initialize(@p : Palette)
+  end
+
+  def mark?(c : Color) : Bool
+    v = rgb_of(c)
+    v == 0_u32 || v == rgb_of(@p.text) || v == rgb_of(@p.muted) || v == rgb_of(@p.line) || v == rgb_of(@p.surface_highlight)
+  end
+
+  def put(b : Rect, c : Color, replaces : Bool, &inside : Float32, Float32 -> Bool) : Nil
+    return if c.a == 0_u8 && !replaces
+    if !replaces && c.a < 255_u8 && mark?(c)
+      @marks << {b, c}
+      return
+    end
+    @replaced += 1 if replaces && c.a < 255_u8
+    @fills << {b, c}
+    @bars << b if c.a == 255_u8 && rgb_of(c) == rgb_of(@p.frame) && b.w > 6 && b.h > 6
+    area = b.intersect(Rect.new(0_f32, 0_f32, W.to_f32, H.to_f32))
+    area = area.intersect(@clips.last) unless @clips.empty?
+    y = area.y.floor.to_i32
+    while y < area.y + area.h
+      x = area.x.floor.to_i32
+      while x < area.x + area.w
+        cx = x.to_f32 + 0.5_f32
+        cy = y.to_f32 + 0.5_f32
+        if x < W && y < H && area.contains?(cx, cy) && inside.call(cx, cy)
+          i = y * W + x
+          @layers[i] = c.a == 255_u8 || c.a == 0_u8 ? 0 : (replaces ? 1 : @layers[i] + 1)
+          @tones[i] = c
+        end
+        x += 1
+      end
+      y += 1
+    end
+  end
+
+  def round?(b : Rect, radius : Float32, x : Float32, y : Float32) : Bool
+    dx = x < b.x + radius ? b.x + radius - x : (x > b.x + b.w - radius ? x - b.x - b.w + radius : 0_f32)
+    dy = y < b.y + radius ? b.y + radius - y : (y > b.y + b.h - radius ? y - b.y - b.h + radius : 0_f32)
+    dx * dx + dy * dy <= radius * radius
+  end
+
+  pub def fill_rect(r : Rect, c : Color) : Nil
+    super
+    put(r, c, false) { |x, y| true }
+  end
+
+  pub def fill_round_rect(r : Rect, radius : Float32, c : Color) : Nil
+    super
+    put(r, c, false) { |x, y| round?(r, radius, x, y) }
+  end
+
+  pub def fill_shape(s : Shape, c : Color) : Nil
+    super
+    line = outline(s)
+    put(s.bounds, c, false) { |x, y| within?(line, x, y) }
+  end
+
+  pub def replace_rect(r : Rect, c : Color) : Nil
+    return fill_rect(r, c) if c.a == 255_u8
+    put(r, c, true) { |x, y| true }
+  end
+
+  pub def replace_round_rect(r : Rect, radius : Float32, c : Color) : Nil
+    return fill_round_rect(r, radius, c) if c.a == 255_u8
+    put(r, c, true) { |x, y| round?(r, radius, x, y) }
+  end
+
+  pub def replace_shape(s : Shape, c : Color) : Nil
+    return fill_shape(s, c) if c.a == 255_u8
+    line = outline(s)
+    put(s.bounds, c, true) { |x, y| within?(line, x, y) }
+  end
+
+  pub def fill_gradient_rect(r : Rect, from : Color, to : Color) : Nil
+    super
+    @ramps += 1
+  end
+
+  # The path as points, x then y, its curves in 8 steps.
+  def outline(s : Shape) : Array(Float32)
+    path = [] of Float32
+    i = 0
+    s.ops.each do |op|
+      if op == SEG_MOVE || op == SEG_LINE
+        path << s.pts[i]
+        path << s.pts[i + 1]
+        i += 2
+      elsif op == SEG_CUBIC
+        x0 = path[path.size - 2]
+        y0 = path[path.size - 1]
+        8.times do |k|
+          t = (k + 1).to_f32 / 8_f32
+          u = 1_f32 - t
+          path << u * u * u * x0 + 3_f32 * u * u * t * s.pts[i] + 3_f32 * u * t * t * s.pts[i + 2] + t * t * t * s.pts[i + 4]
+          path << u * u * u * y0 + 3_f32 * u * u * t * s.pts[i + 1] + 3_f32 * u * t * t * s.pts[i + 3] + t * t * t * s.pts[i + 5]
+        end
+        i += 6
+      elsif op == SEG_QUAD
+        path << s.pts[i + 2]
+        path << s.pts[i + 3]
+        i += 4
+      end
+    end
+    path
+  end
+
+  def within?(p : Array(Float32), x : Float32, y : Float32) : Bool
+    inside = false
+    n = p.size // 2
+    j = n - 1
+    n.times do |i|
+      yi = p[2 * i + 1]
+      yj = p[2 * j + 1]
+      if (yi > y) != (yj > y)
+        at = p[2 * i] + (y - yi) / (yj - yi) * (p[2 * j] - p[2 * i])
+        inside = !inside if x < at
+      end
+      j = i
+    end
+    inside
+  end
+
+  def layer(x : Float32, y : Float32) : Int32
+    @layers[y.floor.to_i32 * W + x.floor.to_i32]
+  end
+
+  def tone(x : Float32, y : Float32) : Color
+    @tones[y.floor.to_i32 * W + x.floor.to_i32]
+  end
+
+  # The first unit covered by more than one see-through fill, or nil.
+  def twice : Tuple(Int32, Int32, Int32)?
+    i = 0
+    while i < @layers.size
+      return {i % W, i // W, @layers[i]} if @layers[i] > 1
+      i += 1
+    end
+    nil
+  end
+end
+
+class Fake
+  @@now = 1000.0
+
+  def self.start : Nil
+    Clock.fake = @@now
+    Clock.fake_period = PERIOD
+  end
+
+  def self.step(bw : BrowserWindow, ms : Float64) : Nil
+    t = 0.0
+    while t < ms - 0.001
+      t += PERIOD
+      @@now += PERIOD
+      Clock.fake = @@now
+      bw.window.step
+    end
+  end
+end
+
+def open_window(m : Material, p : Palette) : BrowserWindow
+  Motion.level = MotionLevel::Off
+  bw = BrowserWindow.new(nil, WindowKind::Normal, m)
+  bw.title_bar.palette = p
+  bw.toolbar.palette = p
+  bw.frame.palette = p
+  bw.host.palette = p
+  bw.backdrop(true)
+  bw.show(false)
+  bw.window.inject Resize.new(W.to_f32, H.to_f32)
+  bw.window.step
+  second = bw.new_tab(nil, false)
+  2.times { bw.new_tab(nil, false) }
+  bw.toggle_pin(second)
+  bw.address_box.focused = false
+  settle(bw)
+  bw
+end
+
+def settle(bw : BrowserWindow) : Nil
+  Motion.level = MotionLevel::Off
+  3.times { bw.window.step }
+end
+
+def paint(bw : BrowserWindow) : Cover
+  c = Cover.new(bw.title_bar.palette)
+  c.push_clip(Rect.new(0_f32, 0_f32, W.to_f32, H.to_f32))
+  bw.frame.draw(c)
+  c.pop_clip
+  c
+end
+
+def active_rect(bw : BrowserWindow) : Rect
+  if bw.layout.vertical?
+    side = bw.frame.sidebar
+    r = side ? side.row_rect(bw.active_tab.id) : nil
+  else
+    r = bw.title_bar.tabs.final_rect(bw.active_tab.id)
+  end
+  fail("the active tab has no place") unless r
+  r
+end
+
+# What holds in every drawing over a material.
+def seamless(c : Cover, what : String) : Nil
+  if at = c.twice
+    fail("#{what}: #{at[2]} see-through fills lie over each other at #{at[0]},#{at[1]}")
+  end
+  expect(c.ramps == 0, "#{what}: #{c.ramps} ramps to a colour are drawn")
+  expect(c.bars.empty?, "#{what}: the solid frame colour is drawn: #{c.bars.map { |r| "#{r.x},#{r.y} #{r.w}x#{r.h}" }}")
+end
+
+def at_rest(bw : BrowserWindow, m : Material, what : String) : Nil
+  p = bw.title_bar.palette
+  c = paint(bw)
+  seamless(c, what)
+  row = frame_fill(p, m)
+  raised = raised_fill(p, m)
+  tr = bw.title_bar.bounds
+  # Left of the goodnet button, and just left of the window controls or of what stands there.
+  expect(c.tone(tr.x + 2, tr.y + tr.h / 2) == row, "#{what}: the title row's tone is #{name(c.tone(tr.x + 2, tr.y + tr.h / 2))}, want #{name(row)}")
+  tab = active_rect(bw)
+  # Inside the tab, clear of its corner, its icon and its title.
+  got = c.tone(tab.x + 10, tab.y + tab.h - 6)
+  want = bw.layout.vertical? ? raised : (bw.tab_style.quiet? ? row : (bw.tab_style.pill? ? pill_active(p, m) : raised))
+  expect(got == want, "#{what}: the active tab's tone is #{name(got)}, want #{name(want)}")
+  t = bw.toolbar.bounds
+  joined = bw.tab_style.soft? && bw.layout.standard?
+  [{t.x + 2, t.y + 1}, {t.x + t.w - 3, t.y + t.h - 2}, {t.x + t.w / 2, t.y + 1}].each do |at|
+    got = c.tone(at[0], at[1])
+    expect(got == (joined ? raised : row), "#{what}: the toolbar's tone at #{at[0]},#{at[1]} is #{name(got)}")
+  end
+  page = bw.host.bounds
+  expect(c.tone(page.x + page.w / 2, page.y + page.h - 3).a == 255_u8 && c.layer(page.x + page.w / 2, page.y + 1) == 0, "#{what}: the page is see-through")
+  unless joined
+    gap = c.tone(page.x + page.w + 4, page.y + page.h / 2)
+    expect(gap == row, "#{what}: the gap round the page is #{name(gap)}")
+  end
+  if bw.layout.vertical?
+    side = c.tone(3_f32, tr.y + tr.h + 200)
+    expect(side == row, "#{what}: the sidebar is #{name(side)}")
+  end
+  a = bw.address_box.bounds
+  field = c.tone(a.x + a.w - 4, a.y + a.h / 2)
+  expect(bw.tab_style.soft? ? field == (joined ? raised : row) : field == p.field, "#{what}: the address box is #{name(field)}")
+end
+
+def check_places(m : Material, dark : Bool) : Nil
+  p = palette_for(ThemeFamily::Mocha, dark, AccentChoice::Goodnet)
+  bw = open_window(m, p)
+  LAYOUTS.each do |l|
+    STYLES.each do |s|
+      Motion.level = MotionLevel::Off
+      bw.layout = l
+      bw.tab_style = s
+      settle(bw)
+      # Titles wider than their tabs, which fade at their ends.
+      bw.title_bar.tabs.tabs.each { |t| t.title = LONG }
+      if side = bw.frame.sidebar
+        side.tabs.each { |t| t.title = LONG }
+      end
+      at_rest(bw, m, "#{m} #{dark ? "dark" : "light"} #{l} #{s}")
+    end
+  end
+  bw.window.close
+  puts "#{m} #{dark ? "dark" : "light"}: every style and layout has its two tones, one fill deep"
+end
+
+# A strip that scrolls: the tabs thin out at its ends.
+def check_ends(m : Material) : Nil
+  p = palette_for(ThemeFamily::Graphite, true, AccentChoice::Goodnet)
+  bw = open_window(m, p)
+  24.times { |i| bw.new_tab(nil, i == 11) }
+  STYLES.each do |s|
+    bw.tab_style = s
+    settle(bw)
+    tabs = bw.title_bar.tabs
+    ends = tabs.fades
+    expect(ends[0] || ends[1], "#{s}: the strip of 28 tabs does not scroll")
+    c = paint(bw)
+    seamless(c, "#{s}, a strip that scrolls")
+    if s.pill?
+      # At rest each Pill tab has a fill, so the end shows it thinning out toward the row.
+      vp = tabs.viewport
+      y = vp.y + vp.h / 2 + 10
+      x = ends[1] ? vp.x + vp.w : vp.x
+      dir = ends[1] ? -1_f32 : 1_f32
+      near = c.tone(x + dir * 1.5_f32, y)
+      row = frame_fill(p, m)
+      off = (near.a.to_i32 - row.a.to_i32).abs
+      expect(off <= 4, "the strip's end is #{name(near)}, want nearly the row's #{name(row)}")
+    end
+  end
+  bw.window.close
+  puts "a strip's ends thin out into the row"
+end
+
+# In motion: the layout's slide, a tab that opens, and the tile on its way.
+def check_motion(m : Material) : Nil
+  p = palette_for(ThemeFamily::Graphite, false, AccentChoice::Goodnet)
+  bw = open_window(m, p)
+  STYLES.each do |s|
+    bw.tab_style = s
+    [LayoutMode::Compact, LayoutMode::Vertical, LayoutMode::Standard].each do |l|
+      settle(bw)
+      Motion.level = MotionLevel::Full
+      bw.layout = l
+      4.times do |i|
+        Fake.step(bw, 40.0)
+        expect(bw.frame.sliding?, "#{s}: the slide to #{l} is over after #{40 * (i + 1)} ms")
+        seamless(paint(bw), "#{s}, #{40 * (i + 1)} ms into the slide to #{l}")
+      end
+      settle(bw)
+      Motion.level = MotionLevel::Reduced
+      bw.layout = l == LayoutMode::Vertical ? LayoutMode::Standard : LayoutMode::Vertical
+      Fake.step(bw, 60.0)
+      share = bw.frame.side_p
+      expect(share > 0 && share < 1, "#{s}: the sidebar does not fade")
+      seamless(paint(bw), "#{s}, a sidebar half faded")
+      settle(bw)
+      bw.layout = l
+      settle(bw)
+    end
+    Motion.level = MotionLevel::Full
+    t = bw.new_tab(nil)
+    5.times do |i|
+      Fake.step(bw, 30.0)
+      seamless(paint(bw), "#{s}, #{30 * (i + 1)} ms after a tab opened")
+    end
+    settle(bw)
+    bw.close_tab(t.id)
+    settle(bw)
+  end
+  bw.window.close
+  puts "nothing adds up while the layout slides, the sidebar fades or a tab opens"
+end
+
+# The opening: veiled, then the parts dropping in, half shown.
+def check_opening(m : Material) : Nil
+  p = palette_for(ThemeFamily::Graphite, true, AccentChoice::Goodnet)
+  bw = open_window(m, p)
+  bw.tab_style = TabStyle::Soft
+  settle(bw)
+  row = frame_fill(p, m)
+  raised = raised_fill(p, m)
+  bw.frame.veiled = true
+  c = paint(bw)
+  seamless(c, "veiled")
+  [{2_f32, 2_f32}, {W / 2_f32, H / 2_f32}, {W / 2_f32, 60_f32}].each do |at|
+    expect(c.tone(at[0], at[1]) == row, "veiled: #{at[0]},#{at[1]} is #{name(c.tone(at[0], at[1]))}")
+  end
+  bw.frame.veiled = false
+  bw.frame.reveal(0_f32, 0_f32, 0_f32, 0_f32)
+  settle(bw)
+  c = paint(bw)
+  seamless(c, "before the drop")
+  t = bw.toolbar.bounds
+  expect(c.tone(t.x + 2, t.y + 1) == row, "before the drop the toolbar is #{name(c.tone(t.x + 2, t.y + 1))}, want the row's tone")
+  bw.frame.reveal(0_f32, 0.5_f32, 0_f32, 0.5_f32)
+  settle(bw)
+  c = paint(bw)
+  seamless(c, "half way in")
+  half = c.tone(t.x + 2, t.y + 1)
+  expect(half.a > row.a && half.a < raised.a, "half way in the toolbar is #{name(half)}, want between #{name(row)} and #{name(raised)}")
+  tab = active_rect(bw)
+  expect(c.tone(tab.x + 10, tab.y + tab.h - 6) == half, "half way in the tab is not the toolbar's tone")
+  bw.frame.reveal(0_f32, 1_f32, 0_f32, 1_f32)
+  settle(bw)
+  at_rest(bw, m, "after the drop")
+  bw.window.close
+  puts "the veil, and the parts dropping in, keep to the two tones"
+end
+
+def toggle_of(side : VerticalTabs) : Widget
+  w = side.children.find { |x| x.is_a?(SidebarToggle) }
+  fail("the sidebar has no collapse button") unless w
+  w
+end
+
+# The fills under the pointer, in every part that lies on the frame.
+def check_pointer(m : Material) : Nil
+  p = palette_for(ThemeFamily::Graphite, true, AccentChoice::Goodnet)
+  bw = open_window(m, p)
+  bw.tab_style = TabStyle::Float
+  want = hover_fill(p, m)
+  parts = [bw.toolbar.reload, bw.toolbar.more, bw.title_bar.app_button, bw.title_bar.tabs.new_tab, bw.title_bar.tabs.tabs[2]] of Widget
+  if side = bw.frame.sidebar
+    parts << toggle_of(side)
+    parts << side.new_tab
+  end
+  parts.each_with_index do |w, i|
+    bw.layout = i > 4 ? LayoutMode::Vertical : LayoutMode::Standard
+    w.hovered = true
+    settle(bw)
+    b = w.is_a?(AppButton) ? w.face : w.bounds
+    expect(paint(bw).marks.any? { |x| x[1] == want && x[0].overlaps?(b) }, "part #{i} is not lit under the pointer")
+    w.hovered = false
+    settle(bw)
+  end
+  bw.title_bar.caption_button(HitArea::Minimize, false)
+  b = bw.title_bar.control(HitArea::Minimize)
+  expect(paint(bw).marks.any? { |x| x[1] == want && x[0].overlaps?(b) }, "a window control is not lit under the pointer")
+  bw.window.close
+  puts "the parts of the frame are lit under the pointer in the text's colour"
+end
+
+# A theme's cross-fade changes the palette in place: the raised tone goes with the rest.
+def check_fade(m : Material) : Nil
+  from = palette_for(ThemeFamily::Graphite, true, AccentChoice::Goodnet)
+  to = palette_for(ThemeFamily::Sand, true, AccentChoice::Goodnet)
+  now = palette_for(ThemeFamily::Graphite, true, AccentChoice::Goodnet)
+  a = raised_fill(from, m)
+  z = raised_fill(to, m)
+  now.blend(from, to, 0.5_f32)
+  half = raised_fill(now, m)
+  expect(half.a == a.a && (half.b.to_i32 * 2 - a.b.to_i32 - z.b.to_i32).abs <= 1, "half way the raised tone is #{name(half)}, between #{name(a)} and #{name(z)}")
+  now.blend(from, to, 1_f32)
+  expect(raised_fill(now, m) == z, "after the fade the raised tone is #{name(raised_fill(now, m))}, want #{name(z)}")
+  puts "the raised tone cross-fades with the theme"
+end
+
+# c as the window holds it: premultiplied.
+def premultiplied(c : Color) : Array(Int32)
+  a = c.a.to_f32 / 255_f32
+  [c.a.to_i32, (c.r.to_f32 * a).round.to_i32, (c.g.to_f32 * a).round.to_i32, (c.b.to_f32 * a).round.to_i32]
+end
+
+def channels(v : UInt32) : Array(Int32)
+  [((v >> 24) & 255_u32).to_i32, ((v >> 16) & 255_u32).to_i32, ((v >> 8) & 255_u32).to_i32, (v & 255_u32).to_i32]
+end
+
+def off(a : Array(Int32), b : Array(Int32)) : Int32
+  worst = 0
+  4.times { |i| worst = (a[i] - b[i]).abs if (a[i] - b[i]).abs > worst }
+  worst
+end
+
+def check_pixels(m : Material) : Nil
+  p = palette_for(ThemeFamily::Graphite, true, AccentChoice::Goodnet)
+  bw = open_window(m, p)
+  bw.tab_style = TabStyle::Soft
+  settle(bw)
+  row = premultiplied(frame_fill(p, m))
+  raised = premultiplied(raised_fill(p, m))
+  canvas = bw.window.canvas
+  was = canvas.density
+  # 14 px text gives a row of 39 units, which ends inside a pixel at 125 and 175 %.
+  [{1_f32, 15}, {1.25_f32, 15}, {1.5_f32, 15}, {1.25_f32, 14}, {1.75_f32, 14}].each do |size|
+    d = size[0]
+    UiSize.px = size[1]
+    canvas.set_density(d)
+    pw = (W.to_f32 * d).to_i32
+    ph = (H.to_f32 * d).to_i32
+    ui = bw.window.ui
+    ui.drop_caches
+    ui.resize(W.to_f32, H.to_f32)
+    once = canvas.capture_alpha(pw, ph) { ui.repaint_all; ui.frame; nil }
+    again = canvas.capture_alpha(pw, ph) do
+      ui.repaint_all
+      ui.frame
+      ui.repaint_all
+      ui.frame
+      nil
+    end
+    same = true
+    once.each_with_index { |v, i| same = false if off(channels(v), channels(again[i])) > 1 }
+    expect(same, "#{d}: a second frame over the first changed the window")
+    tab = active_rect(bw)
+    t = bw.toolbar.bounds
+    # Down the tab, right of its corner and left of its icon, and on into the toolbar above its buttons.
+    x = ((tab.x + 10) * d).floor.to_i32
+    y = ((tab.y + 10) * d).ceil.to_i32
+    last = ((t.y + 4) * d).floor.to_i32
+    while y < last
+      got = channels(once[y * pw + x])
+      expect(off(got, raised) <= 1, "#{d}: the tab and the toolbar are not one colour at #{x},#{y}: #{got}, want #{raised}")
+      y += 1
+    end
+    got = channels(once[(3_f32 * d).to_i32 * pw + (2_f32 * d).to_i32])
+    expect(off(got, row) <= 1, "#{d}: the row is #{got}, want #{row}")
+    got = channels(once[(H.to_f32 * 0.8_f32 * d).to_i32 * pw + pw // 2])
+    expect(got[0] == 255, "#{d}: the page is #{got}, want it opaque")
+  end
+  canvas.set_density(was)
+  UiSize.px = 15
+  bw.window.close
+  puts "Direct2D draws the tab and the toolbar as one colour at 100, 125, 150 and 175 %"
+end
+
+def check_solid : Nil
+  p = palette_for(ThemeFamily::Graphite, true, AccentChoice::Goodnet)
+  bw = open_window(Material::Solid, p)
+  LAYOUTS.each do |l|
+    STYLES.each do |s|
+      bw.layout = l
+      bw.tab_style = s
+      settle(bw)
+      c = paint(bw)
+      expect(c.replaced == 0, "Solid #{l} #{s}: #{c.replaced} fills replace what is under them")
+      expect(c.twice.nil? && c.tone(2_f32, 2_f32) == p.frame, "Solid #{l} #{s}: a see-through tone is drawn")
+      tab = active_rect(bw)
+      got = c.tone(tab.x + 10, tab.y + tab.h - 6)
+      want = l.vertical? ? p.menu_selection : (s.quiet? ? p.frame : (s.pill? ? pill_active(p) : p.surface))
+      expect(got == want, "Solid #{l} #{s}: the active tab is #{name(got)}, want #{name(want)}")
+    end
+  end
+  got = channels(bw.window.canvas.capture_alpha(W, H) { bw.window.ui.repaint_all; bw.window.ui.frame; nil }[2 * W + 2])
+  expect(got == premultiplied(p.frame), "a Solid window's row is #{got}")
+  bw.window.close
+  puts "a Solid window draws the palette's own colours, none of them see-through"
+end
+
+def main : Int32
+  Fake.start
+  check_solid
+  check_places(Material::Acrylic, true)
+  check_places(Material::Acrylic, false)
+  check_places(Material::Mica, true)
+  check_places(Material::Mica, false)
+  check_ends(Material::Acrylic)
+  check_motion(Material::Acrylic)
+  check_opening(Material::Acrylic)
+  check_pointer(Material::Acrylic)
+  check_fade(Material::Acrylic)
+  check_pixels(Material::Acrylic)
+  puts "material fills ok"
+  0
+end
+
+exit main

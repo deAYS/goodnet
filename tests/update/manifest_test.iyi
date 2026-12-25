@@ -1,0 +1,138 @@
+# The update rules without a network (src/update): a manifest signed by the test key verifies; one changed byte of the
+# manifest, its signature or the installer fails; a wrong size fails; a downgrade or the same version is refused; an
+# unknown key_id is refused; the placeholder is refused in a release; a newer floor is refused; and the release's JSON
+# reads only a published release with a version tag. Prints `manifest ok` and exits 0, or the reason and 1.
+
+module tests/update/manifest_test
+
+import std/base64::{Base64}
+import std/digest::{SHA256}
+import src/update/bytes::{bytes_of, hex_of}
+import src/update/keys::{TrustedKey, trusted_keys, placeholder_in_use?}
+import src/update/manifest::{Manifest, read_manifest, read_signature}
+import src/update/policy::{check_due?, installer_args, DAY_MS}
+import src/update/release::{Release, read_release}
+import src/update/verify::{Refusal, check_manifest, installer_refusal, refusal_line}
+import src/update/version::{strict_version?, newer?, at_least?}
+import src/web/update_shim::{ed25519_ok?}
+import tests/support/store_rig::{expect}
+import tests/support/update_seams::{test_seed, test_keys, sign, PLACEHOLDER_KEY_ID}
+
+PAYLOAD = "goodnet installer bytes for the update rules test"
+
+def payload_hash(text : String) : String
+  hex_of(SHA256.hash_bytes(text))
+end
+
+def manifest_text(version : String, sha : String, size : Int64, floor : String, key : Int64) : String
+  "{\"version\":\"#{version}\",\"file\":\"goodnet-setup-#{version}.exe\",\"size\":#{size},\"sha256\":\"#{sha}\",\"min_from\":\"#{floor}\",\"key_id\":#{key}}"
+end
+
+# The signature file's text for these manifest bytes, signed by the test key.
+def signature_of(text : String) : String
+  Base64.encode(String.new(sign(test_seed, bytes_of(text))))
+end
+
+def verifier : Proc(Array(UInt8), Array(UInt8), Array(UInt8), Bool)
+  ->(key : Array(UInt8), sig : Array(UInt8), msg : Array(UInt8)) { ed25519_ok?(key, sig, msg) }
+end
+
+def check(text : String, sig : String, current : String, allow : Bool) : Manifest | Refusal
+  check_manifest(text, sig, test_keys, current, allow, verifier)
+end
+
+def refusal_of(verdict : Manifest | Refusal) : Refusal
+  expect(verdict.is_a?(Refusal), "a manifest that should be refused was accepted")
+  verdict.as(Refusal)
+end
+
+def release_json(draft : String, prerelease : String) : String
+  "{\"tag_name\":\"v0.1.1\",\"draft\":#{draft},\"prerelease\":#{prerelease},\"assets\":[{\"name\":\"manifest.json\",\"browser_download_url\":\"https://github.com/a/b/releases/download/v0.1.1/manifest.json\"}]}"
+end
+
+def flip_char(text : String, at : Int32) : String
+  bytes = bytes_of(text)
+  bytes[at] = bytes[at] ^ 1_u8
+  String.new(bytes)
+end
+
+def main : Int32
+  sha = payload_hash(PAYLOAD)
+  size = PAYLOAD.bytesize.to_i64
+  text = manifest_text("0.1.1", sha, size, "0.1.0", PLACEHOLDER_KEY_ID)
+  sig = signature_of(text)
+
+  # A manifest signed by the test key verifies, and reads back.
+  verdict = check(text, sig, "0.1.0", true)
+  expect(verdict.is_a?(Manifest), "a manifest signed by the test key does not verify")
+  m = verdict.as(Manifest)
+  expect(m.version == "0.1.1" && m.file == "goodnet-setup-0.1.1.exe" && m.size == size && m.sha256 == sha, "the manifest's fields are wrong")
+
+  # One changed byte of the manifest (the first digit of the hash), of the signature, or of the installer fails.
+  # The first digit of the version, at byte 12 of {"version":"0.1.1",...}: 0 becomes 1, still a manifest.
+  expect(refusal_of(check(flip_char(text, 12), sig, "0.1.0", true)) == Refusal::BadSignature, "a changed manifest verifies")
+  sig_bytes = read_signature(sig).as(Array(UInt8))
+  bad_sig = Base64.encode(String.new(flip_at(sig_bytes, 9)))
+  expect(refusal_of(check(text, bad_sig, "0.1.0", true)) == Refusal::BadSignature, "a changed signature verifies")
+  bad_payload = flip_char(PAYLOAD, 3)
+  expect(installer_refusal(m, size, payload_hash(bad_payload)) == Refusal::WrongHash, "a changed installer is not refused")
+  expect(installer_refusal(m, size, sha).nil?, "the right installer is refused")
+
+  # A wrong size is refused, even with the right hash.
+  expect(installer_refusal(m, size + 1_i64, sha) == Refusal::WrongSize, "a wrong size is not refused")
+
+  # A downgrade or the same version is refused, and a newer one is not.
+  expect(refusal_of(check(text, sig, "0.1.1", true)) == Refusal::Downgrade, "the same version is not refused")
+  old = manifest_text("0.0.9", sha, size, "0.0.1", PLACEHOLDER_KEY_ID)
+  expect(refusal_of(check(old, signature_of(old), "0.1.0", true)) == Refusal::Downgrade, "an older version is not refused")
+  expect(newer?("0.1.1", "0.1.0") && !newer?("0.1.0", "0.1.0") && !newer?("0.1.0", "0.1.1"), "the version order is wrong")
+
+  # A key goodnet does not trust is refused, and so is the placeholder in a release.
+  unknown = manifest_text("0.1.1", sha, size, "0.1.0", 2_i64)
+  expect(refusal_of(check(unknown, signature_of(unknown), "0.1.0", true)) == Refusal::UnknownKey, "an unknown key_id is not refused")
+  expect(refusal_of(check(text, sig, "0.1.0", false)) == Refusal::Placeholder, "the placeholder is not refused in a release")
+
+  # goodnet's own list has no placeholder, and the test key cannot sign for the key it trusts.
+  expect(!placeholder_in_use?(trusted_keys), "goodnet trusts the placeholder")
+  trusted_keys.each do |k|
+    forged = manifest_text("0.1.1", sha, size, "0.1.0", k.id)
+    expect(check_manifest(forged, signature_of(forged), trusted_keys, "0.1.0", true, verifier).is_a?(Refusal), "a manifest the test key signed is accepted for key #{k.id}")
+  end
+  expect(check_manifest(text, sig, trusted_keys, "0.1.0", true, verifier).is_a?(Refusal), "goodnet's own keys accept the test key's manifest")
+
+  # A release that needs a newer floor is refused.
+  floored = manifest_text("0.2.0", sha, size, "0.2.0", PLACEHOLDER_KEY_ID)
+  expect(refusal_of(check(floored, signature_of(floored), "0.1.0", true)) == Refusal::NeedsNewer, "a newer floor is not refused")
+  expect(at_least?("0.2.0", "0.2.0") && !at_least?("0.1.9", "0.2.0"), "the floor order is wrong")
+
+  # Text that is not a manifest, with a bad version or file name, is unreadable.
+  expect(read_manifest("not json").nil?, "text that is not JSON reads as a manifest")
+  expect(read_manifest(manifest_text("0.1", sha, size, "0.1.0", 1_i64)).nil?, "a two-part version reads")
+  bad_name = "{\"version\":\"0.1.1\",\"file\":\"../x.exe\",\"size\":5,\"sha256\":\"#{sha}\",\"min_from\":\"0.1.0\",\"key_id\":1}"
+  expect(read_manifest(bad_name).nil?, "a file name with a path reads")
+  expect(refusal_of(check("{}", sig, "0.1.0", true)) == Refusal::Unreadable, "an empty manifest is not unreadable")
+  expect(strict_version?("0.1.0") && !strict_version?("0.01.0") && !strict_version?("1.2"), "the version shape is wrong")
+
+  # The release's JSON: a published release with a v-tag, and its assets by name; drafts and prereleases read as nil.
+  rel = read_release(release_json("false", "false"))
+  expect(!rel.nil?, "a published release does not read")
+  expect(rel.as(Release).version == "0.1.1" && !rel.as(Release).url_of("manifest.json").nil?, "the release's version or assets are wrong")
+  expect(read_release(release_json("true", "false")).nil?, "a draft reads as a release")
+  expect(read_release(release_json("false", "true")).nil?, "a prerelease reads as a release")
+
+  # Checks are due a day after the last one, and at once when there is none; the installer is silent and per user.
+  expect(check_due?(0_i64, 5_i64) && !check_due?(1000_i64, 1000_i64 + DAY_MS - 1_i64) && check_due?(1000_i64, 1000_i64 + DAY_MS), "the check schedule is wrong")
+  expect(installer_args(false) == "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER", "the installer arguments are wrong")
+  expect(installer_args(true).ends_with?(" /RELAUNCH=1"), "the relaunch flag is missing")
+  expect(refusal_line(Refusal::BadSignature).size > 0, "a refusal has no line")
+  puts "manifest ok"
+  0
+end
+
+def flip_at(bytes : Array(UInt8), at : Int32) : Array(UInt8)
+  out = bytes.dup
+  out[at] = out[at] ^ 1_u8
+  out
+end
+
+exit main

@@ -1,0 +1,160 @@
+# Every prefix and every suffix, cut on a character boundary, of typed addresses goes through the
+# address display (display_url, shown_address, fit_address), the typed-input classifier, the
+# suggestion list of a suggester over a tab and a bookmark, and the popup's drawing of those rows.
+# Nothing panics and every result is a valid UTF-8 string. Prints `address prefix ok` and exits 0,
+# or the reason and 1.
+
+module tests/nav/address_prefix_test
+
+import github.com/tuntii/kilim/kilim/geom::{Rect}
+import github.com/tuntii/kilim/kilim/testing::{RecordCanvas}
+import src/frame/suggest_popup::{SuggestPopup}
+import src/frame/text_fit::{shown_address, fit_address}
+import src/frame/themes::{ThemeFamily, AccentChoice, palette_for}
+import src/nav/url_parts::{display_url}
+import src/search/engines::{ENGINES}
+import src/session/url_filter::{session_page_url}
+import src/suggest/address_rules::{classify}
+import src/suggest/ranker::{Row}
+import tests/support/session_rig::{remove_folder}
+import tests/support/suggest_rig::{World}
+
+INPUTS = [
+  "goodnet://downloads", "goodnet://settings/appearance", "goodnet://history/",
+  "https://en.wikipedia.org/wiki/Istanbul?x=1#a", "http://a.b", "about:blank", "about:config",
+  "edge://settings", "chrome://flags", "file:///C:/a%20b.txt", "ftp://x", "javascript:alert(1)",
+  "data:text/html,hi", "localhost:8080/x", "xn--bcher-kva.example", "ünicode.example/ğ",
+  "日本.jp/パス", "  spaced  ", "a", "/", ":", "//", "?q", "#", "%", "%%", "\u200b",
+]
+
+def fail(why : String) : NoReturn
+  puts "FAIL: #{why}"
+  exit 1
+end
+
+# The byte offsets where a character starts, and the end: every cut that keeps a whole character.
+def boundaries(text : String) : Array(Int32)
+  out = [0]
+  at = 0
+  text.each_char do |ch|
+    at += ch.to_s.bytesize
+    out << at
+  end
+  out
+end
+
+# Whether the bytes are well-formed UTF-8: no overlong forms, no surrogates, nothing above U+10FFFF.
+def valid_utf8?(s : String) : Bool
+  n = s.bytesize
+  i = 0
+  while i < n
+    b = s.byte_at(i).to_i32
+    if b < 0x80
+      i += 1
+      next
+    end
+    need = 0
+    lo = 0x80
+    hi = 0xBF
+    if b >= 0xC2 && b <= 0xDF
+      need = 1
+    elsif b >= 0xE0 && b <= 0xEF
+      need = 2
+      lo = 0xA0 if b == 0xE0
+      hi = 0x9F if b == 0xED
+    elsif b >= 0xF0 && b <= 0xF4
+      need = 3
+      lo = 0x90 if b == 0xF0
+      hi = 0x8F if b == 0xF4
+    else
+      return false
+    end
+    return false if i + need >= n
+    k = 1
+    while k <= need
+      c = s.byte_at(i + k).to_i32
+      if k == 1
+        return false if c < lo || c > hi
+      else
+        return false if c < 0x80 || c > 0xBF
+      end
+      k += 1
+    end
+    i += need + 1
+  end
+  true
+end
+
+def text_ok(s : String, what : String) : Nil
+  fail("#{what} is not valid UTF-8") unless valid_utf8?(s)
+end
+
+def display_ok(s : String) : Nil
+  text_ok(display_url(s), "display_url of #{s.inspect}")
+  text_ok(shown_address(s), "shown_address of #{s.inspect}")
+  text_ok(session_page_url(s) || "", "session_page_url of #{s.inspect}")
+end
+
+def decision_ok(s : String) : Nil
+  d = classify(s, ->(host : String) { host.size > 3 }, ENGINES[0])
+  text_ok(d.text, "classify text of #{s.inspect}")
+  if url = d.url
+    text_ok(url, "classify url of #{s.inspect}")
+  end
+end
+
+def main : Int32
+  w = World.new("address-prefix", false)
+  w.tab("goodnet://history/", "History")
+  w.tab("goodnet://settings/appearance", "Appearance")
+  w.tab("https://en.wikipedia.org/wiki/Istanbul?x=1#a", "Istanbul")
+  w.bookmark("Istanbul", "https://en.wikipedia.org/wiki/Istanbul")
+  w.bookmark("Bücher", "https://xn--bcher-kva.example/")
+  suggester = w.suggester
+
+  palette = palette_for(ThemeFamily::Graphite, true, AccentChoice::Goodnet)
+  view = SuggestPopup.new(300_f32, -> { palette }, false, nil)
+  canvas = RecordCanvas.new
+
+  # 8 px a letter, so 15 letters fit. A host too wide keeps its end, which says whose site it is; what comes
+  # after the host, a question mark's words too, never takes its place.
+  {"https://secure.bank.example.login.evil.example/x" => "…evil.example", "https://bank.example.long.evil.example" => "…evil.example",
+   "https://evil.example?bank.example.login.page" => "evil.example?…", "https://evil.example#bank.example.login" => "evil.example#…"}.each do |url, start|
+    got = fit_address(canvas, url, 124_f32)
+    fail("#{url} is shown as #{got}") unless got.starts_with?(start) && canvas.measure(got).w <= 124_f32
+  end
+
+  variants = [] of String
+  INPUTS.each do |text|
+    bounds = boundaries(text)
+    bounds.each do |at|
+      variants << text[0, at]
+      variants << text[at, text.bytesize - at]
+    end
+  end
+
+  variants.each do |s|
+    display_ok(s)
+    decision_ok(s)
+    fit_address(canvas, s, 0_f32)
+    fit_address(canvas, s, 90_f32)
+
+    rows = suggester.update(s)
+    rows.each do |r|
+      text_ok(r.title, "row title for #{s.inspect}")
+      text_ok(r.url, "row url for #{s.inspect}")
+    end
+    view.typed = s
+    view.rows = rows
+    view.draw(canvas)
+    view.shown_count.times do |i|
+      view.paint_row(canvas, palette, rows[i], Rect.new(0_f32, 36_f32 * i, 300_f32, 36_f32), i == 0)
+    end
+  end
+
+  remove_folder(w.dir)
+  puts "address prefix ok"
+  0
+end
+
+exit main

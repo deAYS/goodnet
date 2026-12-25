@@ -1,0 +1,222 @@
+# Takes the places normal tabs went to and writes them to the history log. A tab's page is
+# held for HOLD_MS first, so a page that sends the browser on at once (a client redirect) is
+# not recorded, and is written only when its navigation ended well. It never sees a private
+# or an agent's tab: only a Visit is taken, only Tab#visit_for_history makes one, and the tab
+# is asked again when a visit is written, so one whose tab turned agent-owned meanwhile is
+# dropped.
+
+module src/store/recorder
+
+import src/settings/settings_file::{KeepHistory}
+import src/store/history_store::{HistoryStore, Transition, VisitSource}
+import src/tabs/tab::{Visit, HISTORY_TITLE_CAP, same_but_slash?}
+
+# How long a visit is held before it is written.
+pub HOLD_MS = 2000
+# The longest a visit waits for the end of its navigation.
+pub DONE_WAIT_MS = 30_000
+
+# A visit waiting to be written.
+class Pending
+  getter visit : Visit
+  # The id of the navigation that committed the page; 0 for a change within the document.
+  getter nav : Int32
+  property title : String
+  property serial : Int32
+  # 0 the navigation has not ended, 1 it ended well, 2 it ended badly.
+  property ended : Int32 = 0
+  property held : Bool = false
+  getter same_document : Bool
+
+  def initialize(@visit : Visit, @nav : Int32, @serial : Int32, @same_document : Bool)
+    @title = @visit.title
+  end
+end
+
+pub class Recorder
+  # after(ms, fn) runs fn once, ms from now; clock is the time in ms since 1970.
+  @store : HistoryStore
+  @after : Proc(Int32, Proc(Nil), Nil)
+  @clock : Proc(Int64)
+  @pending : Hash(Int32, Array(Pending)) = {} of Int32 => Array(Pending)
+  # The address of the visit a tab's later navigation replaced inside its hold: the next
+  # visit of the tab came from it.
+  @dropped : Hash(Int32, String) = {} of Int32 => String
+  # The address and title last written for a tab, for a title that comes later.
+  @written : Hash(Int32, Tuple(String, String)) = {} of Int32 => Tuple(String, String)
+  # The address last taken for a tab.
+  @last : Hash(Int32, String) = {} of Int32 => String
+  @serial : Int32 = 0
+  # From the settings file.
+  property keep : KeepHistory = KeepHistory::Days90
+
+  def initialize(@store : HistoryStore, @after : Proc(Int32, Proc(Nil), Nil), @clock : Proc(Int64))
+  end
+
+  pub def now : Int64
+    @clock.call
+  end
+
+  # A page committed (or its address changed within the document): written when the hold is
+  # over and its navigation ended well. nav is the id of the navigation that committed it; a
+  # change within the document has none (0) and waits for no end.
+  pub def take(v : Visit, nav : Int32, same_document : Bool = false) : Nil
+    return if @keep.off?
+    return unless v.tab.recordable?
+    tab = v.tab_id
+    if same_document
+      return if @last[tab]? == v.url
+      # Only the last of a burst of changes is a visit.
+      if list = @pending[tab]?
+        @pending[tab] = list.reject { |p| p.same_document }
+      end
+    end
+    visit = v
+    if visit.from.nil? && (gone = @dropped.delete(tab)) && !same_but_slash?(gone, visit.url)
+      visit = visit.with_from(gone)
+    end
+    @last[tab] = visit.url
+    @written.delete(tab)
+    @serial += 1
+    p = Pending.new(visit, nav, @serial, same_document)
+    p.ended = 1 if same_document
+    (@pending[tab] ||= [] of Pending) << p
+    serial = @serial
+    @after.call(HOLD_MS, -> { hold_over(tab, serial); nil })
+    @after.call(DONE_WAIT_MS, -> { give_up(tab, serial); nil })
+    nil
+  end
+
+  # The tab's navigation of this id ended: the visit it committed has its end, if it still waits
+  # for one. The end of any other navigation (its visit is written or dropped, or it committed
+  # none) says nothing about the visits held.
+  pub def ended(tab_id : Int32, nav : Int32, ok : Bool, status : Int32) : Nil
+    list = @pending[tab_id]?
+    return if list.nil?
+    p = list.find { |x| x.ended == 0 && x.nav == nav }
+    return if p.nil?
+    if !ok || status >= 400
+      list.delete(p)
+      @written.delete(tab_id)
+      return
+    end
+    p.ended = 1
+    write(p) if p.held
+    nil
+  end
+
+  # A new navigation of the tab started. A user's moves the visits held so far on: those
+  # whose navigation ended are written now, the others stay and are written when theirs ends
+  # (or when their wait runs out), so a click just after a commit loses neither page. One the
+  # page made itself (a client redirect) drops the visits it replaced, and the next visit
+  # came from the last of them.
+  pub def replaced(tab_id : Int32, user : Bool) : Nil
+    @dropped.delete(tab_id) if user
+    list = @pending[tab_id]?
+    return if list.nil? || list.empty?
+    if user
+      list.dup.each { |p| write(p) if p.ended == 1 }
+    else
+      @dropped[tab_id] = list.last.visit.url
+      list.clear
+      @written.delete(tab_id)
+    end
+    nil
+  end
+
+  # The tab's new page is none the log is told of: a title that comes is not for the last
+  # visit.
+  pub def moved_on(tab_id : Int32) : Nil
+    @written.delete(tab_id)
+    @last.delete(tab_id)
+    @dropped.delete(tab_id)
+    nil
+  end
+
+  # The tab's page crashed: what it held is not a visit.
+  pub def lost(tab_id : Int32) : Nil
+    @written.delete(tab_id)
+    @pending.delete(tab_id)
+    @dropped.delete(tab_id)
+    nil
+  end
+
+  # The tab closed: the visits that ended well are written now.
+  pub def closed(tab_id : Int32) : Nil
+    if list = @pending.delete(tab_id)
+      list.each { |p| write(p) if p.ended == 1 }
+    end
+    @dropped.delete(tab_id)
+    @written.delete(tab_id)
+    @last.delete(tab_id)
+    nil
+  end
+
+  # What the tab shows turned out to be the source of the page at url, which is no visit of it.
+  pub def not_a_visit(tab_id : Int32, url : String) : Nil
+    if (list = @pending[tab_id]?) && (p = list.last?) && p.visit.url == url
+      list.delete(p)
+    end
+    @written.delete(tab_id)
+    nil
+  end
+
+  # The page of the tab got a title: the visit's if it is still held, else the log's.
+  pub def retitled(tab_id : Int32, text : String) : Nil
+    title = text.size > HISTORY_TITLE_CAP ? text[0, HISTORY_TITLE_CAP] : text
+    if (list = @pending[tab_id]?) && (p = list.last?)
+      p.title = title
+      return
+    end
+    if w = @written[tab_id]?
+      return if w[1] == title
+      @written[tab_id] = {w[0], title}
+      @store.retitle(w[0], title)
+    end
+    nil
+  end
+
+  # The end of the run: what ended well is written, the rest is dropped.
+  pub def flush : Nil
+    @pending.each_value do |list|
+      list.each { |p| write(p) if p.ended == 1 }
+    end
+    @pending.clear
+    nil
+  end
+
+  def hold_over(tab_id : Int32, serial : Int32) : Nil
+    p = find(tab_id, serial)
+    return if p.nil?
+    p.held = true
+    write(p) if p.ended == 1
+    nil
+  end
+
+  def give_up(tab_id : Int32, serial : Int32) : Nil
+    p = find(tab_id, serial)
+    return if p.nil?
+    write(p)
+    nil
+  end
+
+  def find(tab_id : Int32, serial : Int32) : Pending?
+    list = @pending[tab_id]?
+    list ? list.find { |p| p.serial == serial } : nil
+  end
+
+  def write(p : Pending) : Nil
+    tab = p.visit.tab_id
+    if list = @pending[tab]?
+      list.delete(p)
+    end
+    v = p.visit
+    # The tab may have become an agent's since the visit was taken.
+    return unless v.tab.recordable?
+    # The source of a page is no visit of it; one shown again has the title it had, which is told only when it changes.
+    return if v.tab.source? && v.tab.committed == v.url
+    @store.visit(v.url, p.title, v.at_ms, v.how, VisitSource::Browsed, v.from)
+    @written[tab] = {v.url, p.title}
+    nil
+  end
+end

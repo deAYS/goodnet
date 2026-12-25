@@ -1,0 +1,123 @@
+# A typed address that is a download (a server's attachment, on 127.0.0.1 with no other network)
+# in a new tab that had nothing committed: the download is saved, and the tab is a new tab again,
+# its address box empty and focused, with no about:blank in the box. A tab that had a page keeps
+# that page and its address after the same download, also one reached through a redirect, and the
+# page's own dialogs show again after it. A frame's download from the very address that is on its way
+# ends that navigation for good: its page does not come later. A restored tab whose own address is a
+# download's becomes a new tab, which the session file does not keep; one that was stopped before
+# its page came keeps its address.
+# Prints `new_tab_download ok` and exits 0, or the reason and 1.
+
+module tests/app/new_tab_download_test
+
+import std/file::{File}
+import std/dir::{Dir}
+import src/app/browser_window::{BrowserWindow}
+import src/session/session_model::{SavedTab, SavedEntry}
+import src/session/snapshot::{saved_tab}
+import tests/support/download_server::{DownloadServer, pct}
+import tests/support/private_rig::{Rig}
+import tests/support/record_rig::{HOST, Folders, make_app}
+
+def expect(ok : Bool, what : String) : Nil
+  Rig.expect(ok, what)
+end
+
+def attachment(name : String, size : Int32 = 3000) : String
+  "/size/#{size}?h=" + pct("attachment; filename=\"#{name}\"")
+end
+
+def main : Int32
+  Rig.name = "new_tab_download"
+  f = Folders.new("newtabdl")
+  dl = File.join(f.root, "downloads")
+  Dir.mkdir_p(dl)
+  f.page("start.html", "<!doctype html><title>start</title>")
+  app = make_app(f, "", dl)
+  bw = app.open(HOST + "start.html")
+  Rig.pump(bw, "the first page") { !bw.active_tab.page.nil? && !bw.active_tab.loading && bw.page_title == "start" }
+  srv = DownloadServer.new
+  group do |g|
+    srv.start(g)
+
+    # A new tab: a typed download leaves it on the new tab page.
+    bw.new_tab
+    nt = bw.active_tab
+    expect(nt.new_page, "the new tab is not a new tab page")
+    bw.submit(srv.url(attachment("new.bin")))
+    Rig.pump(bw, "the download of new.bin") { app.downloads.rows.size >= 1 && !app.downloads.rows[0].running? }
+    Rig.pump(bw, "the new tab page after the download") { nt.new_page && !nt.loading }
+    Rig.settle(bw, 300)
+    expect(File.exists?(File.join(dl, "new.bin")), "new.bin was not saved")
+    expect(nt.new_page && nt.committed.empty?, "the tab is not a new tab again (committed #{nt.committed.inspect})")
+    expect(bw.address_text.empty? && bw.address_box.focused, "the box shows #{bw.address_text.inspect} after the download")
+    expect(bw.address_text != "about:blank" && nt.url != "about:blank", "about:blank shows after the download")
+    puts "a typed download in a new tab: the new tab page again, the box empty and focused"
+
+    # A tab with a page: the page stays, with its address, after a typed download.
+    bw.submit(HOST + "start.html")
+    Rig.pump(bw, "the start page in the tab") { nt.committed == HOST + "start.html" && !nt.loading && bw.page_title == "start" }
+    bw.submit(srv.url(attachment("keep.bin")))
+    Rig.pump(bw, "the download of keep.bin") { app.downloads.rows.size >= 2 && !app.downloads.rows[1].running? }
+    Rig.settle(bw, 300)
+    expect(File.exists?(File.join(dl, "keep.bin")), "keep.bin was not saved")
+    expect(!nt.new_page && nt.committed == HOST + "start.html" && bw.address_text == HOST + "start.html", "the tab with a page left it: #{bw.address_text.inspect}")
+    bw.submit(srv.url("/to?u=" + pct(attachment("moved.bin"))))
+    Rig.pump(bw, "the download of moved.bin") { app.downloads.rows.size >= 3 && !app.downloads.rows[2].running? }
+    Rig.pump(bw, "the end of the redirected navigation") { !nt.loading && nt.typed_url.nil? }
+    Rig.settle(bw, 300)
+    expect(nt.committed == HOST + "start.html" && bw.address_text == HOST + "start.html", "a redirected download left #{bw.address_text.inspect}")
+    Rig.page_of(nt).run_script("setTimeout(() => alert('after'), 0)") { |_r| nil }
+    Rig.pump(bw, "the page's dialog after the downloads", 5000) { nt.dialogs.size == 1 }
+    nt.dialogs[0].answer(true)
+    puts "a typed download in a tab with a page: the page stays, and its dialogs show"
+
+    # A frame downloads from the address the tab is on its way to.
+    bw.submit(srv.url("/html?b=" + pct("<!doctype html><title>base</title>")))
+    Rig.pump(bw, "the page with a frame") { nt.title == "base" && !nt.loading }
+    base = nt.committed
+    once = srv.url("/once?ms=4000")
+    files = app.downloads.rows.size
+    Rig.ask(bw, nt, "setTimeout(() => { var i = document.createElement('iframe'); i.src = '#{once}'; document.body.append(i) }, 1000)", "the page's timer")
+    bw.submit(once)
+    Rig.pump(bw, "the slow address to be asked for") { nt.loading && srv.hits.includes?("/once") }
+    Rig.pump(bw, "the frame's download") { app.downloads.rows.size > files && !app.downloads.rows[files].running? }
+    Rig.pump(bw, "the end of the navigation") { !nt.loading }
+    Rig.settle(bw, 4500)
+    expect(nt.title == "base" && nt.committed == base && bw.address_text == base, "the stopped navigation came all the same: #{nt.title.inspect} at #{bw.address_text.inspect}")
+    expect(File.exists?(File.join(dl, "once.bin")), "the frame's file was not saved")
+    puts "a frame's download from the address on its way ends the navigation, whose page does not come"
+
+    # A tab from the session file whose address is a download's: it is a new tab again, and the
+    # file does not keep the address, which would download again at every start.
+    again = srv.url(attachment("again.bin"))
+    rt = bw.restore_tab(SavedTab.new(again, "again", false, [SavedEntry.new(again, "again")], 0))
+    expect(!saved_tab(rt).nil?, "the restored tab is not saved before it is shown")
+    bw.activate(rt.id)
+    Rig.pump(bw, "the download of again.bin") { app.downloads.rows.size >= 5 && !app.downloads.rows[4].running? }
+    Rig.pump(bw, "the new tab page in the restored tab") { rt.new_page && !rt.loading }
+    Rig.settle(bw, 300)
+    expect(rt.committed.empty? && rt.url.empty? && rt.title.empty? && saved_tab(rt).nil?, "the restored tab kept #{rt.committed.inspect}, #{rt.url.inspect}, #{rt.title.inspect}")
+    puts "a restored tab whose address is a download: a new tab, not saved"
+
+    # A restored tab whose page does not come (here a stop) keeps its address, also in the file.
+    late = srv.url("/late?ms=2000")
+    st = bw.restore_tab(SavedTab.new(late, "late", false, [SavedEntry.new(late, "late")], 0))
+    bw.activate(st.id)
+    Rig.pump(bw, "the restored tab to load") { st.loading && st.typed_id != 0 }
+    bw.stop_page
+    Rig.pump(bw, "the stopped navigation to end") { st.typed_url.nil? }
+    Rig.settle(bw, 300)
+    expect(!st.new_page && st.restarted && st.committed == late && !saved_tab(st).nil?, "the stopped tab has #{st.committed.inspect}, a new tab: #{st.new_page}")
+    puts "a restored tab that was stopped: it keeps its address"
+    srv.stop
+  end
+
+  app.quit
+  Rig.pump(bw, "the window to close") { bw.window.closed? }
+  Rig.remove(f.root)
+  puts "new_tab_download ok"
+  0
+end
+
+exit main

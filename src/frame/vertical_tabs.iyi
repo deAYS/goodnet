@@ -1,0 +1,1832 @@
+# The tabs of the Vertical layout: a column on the left of the page, under the title row. Its
+# width is the tabs.sidebar_width setting, held between SIDEBAR_MIN_W and SIDEBAR_MAX_W, and at
+# most half of a narrow window. A
+# button at its top, and Ctrl+S, collapse it to COLLAPSED_W, where every tab is an icon in one column
+# (the pinned ones first, a line, the others, then a New tab icon), and open it again. Below the button the pinned tabs are square
+# cells in a grid at the top, as many across as the width holds; a line under them when there are
+# any; the other tabs as rows; a New tab row last, which stays at the foot of the column when they do
+# not all fit: they scroll above it, and fade where they go on. The cells and rows are the strip's own tab
+# widgets in the Float look, so they show what the strip shows and take its clicks, and the tab
+# list is the one the strip shows. The column scrolls with the wheel and keeps the active tab in
+# view when it changes. Only the tabs that are not pinned scroll: the pinned ones and their line stay at the top, and the
+# others go under the line. In a column where the pinned ones would leave them less than half of it all of them scroll
+# together, so that there is one scroll that reaches every tab.
+# With the keyboard focus a ring stands on one tab: the arrows move it, Enter
+# switches to its tab, and the menu key opens that tab's menu.
+#
+# A row or a cell dragged up or down moves in the column: the others glide out of its way, a
+# drop in the grid pins it and a drop in the rows unpins it, and a drag past the tear distance
+# hands the tab to the app. A tab coming from another window stands where the drop puts it, with
+# room kept for it.
+
+module src/frame/vertical_tabs
+
+import github.com/tuntii/kilim/kilim/geom::{Rect, Size}
+import github.com/tuntii/kilim/kilim/canvas::{Canvas, Color}
+import github.com/tuntii/kilim/kilim/theme::{Theme}
+import github.com/tuntii/kilim/kilim/widget::{Widget, Context}
+import github.com/tuntii/kilim/kilim/event::*
+import github.com/tuntii/kilim/kilim/win_window::{WinWindow}
+import github.com/tuntii/kilim/kilim/animation::{Tween, Ease, Motion}
+import src/frame/palette::{Palette, lerp}
+import src/frame/faint_canvas::{FaintCanvas}
+import src/frame/material::{Material}
+import src/frame/tab_shape::{TabShape}
+import src/frame/themes::{contrast}
+import src/frame/tab_strip::{HadTabs, Colours, StripTab, TabSound, TabStyle, VolumeAsk, show_tab, TEAR_DISTANCE}
+import src/frame/tab_drag::{slot_at, far_from?, NO_END}
+import src/frame/sidebar_parts::{SidebarToggle, SidebarEdge, TOGGLE_SIZE, EDGE_IN, EDGE_OUT}
+import src/frame/strip_layout::{GROW_MS, SHRINK_MS, WHEEL_MS}
+import src/tabs/tab::{Tab}
+import src/tabs/tab_list::{TabList}
+
+pub SIDEBAR_W = 240_f32
+pub SIDEBAR_MIN_W = 160_f32
+pub SIDEBAR_MAX_W = 400_f32
+# The width of the collapsed column: its icons are PIN_CELL wide in it.
+pub COLLAPSED_W = 48_f32
+# The collapse or expand width tween, in milliseconds (Full motion).
+COLLAPSE_MS = 220_f32
+# How long the titles take to fade out as the column collapses, and in as it opens.
+TITLE_MS = 90_f32
+# The least contrast the new tab placeholder square keeps against every row fill.
+pub PLACEHOLDER_CONTRAST = 1.3_f32
+
+# The neutral square a tab with no icon draws in the sidebar: the strip's colour where it reads on
+# every row fill, else the muted text colour, else the text colour. The active row's fill can be
+# the line colour, which would hide the square.
+pub def placeholder_colour(p : Palette) : Color
+  return p.line if reads_on_rows?(p.line, p)
+  return p.muted if reads_on_rows?(p.muted, p)
+  p.text
+end
+
+def reads_on_rows?(c : Color, p : Palette) : Bool
+  contrast(c, p.frame) >= PLACEHOLDER_CONTRAST && contrast(c, p.hover) >= PLACEHOLDER_CONTRAST && contrast(c, p.active_row) >= PLACEHOLDER_CONTRAST
+end
+
+# The space the column leaves at its sides, above the first item and below the last.
+EDGE = 8_f32
+# The header at the top: the collapse button, with EDGE above and below it. The items start under it.
+TOP = 2 * EDGE + TOGGLE_SIZE
+# A pinned cell is PIN_CELL square, and the cells are PIN_STEP apart.
+PIN_CELL = 40_f32
+PIN_STEP = 44_f32
+# A normal row is ROW_H tall at the normal density; rows are ROW_GAP apart.
+ROW_H = 34_f32
+ROW_GAP = 2_f32
+# The line under the pinned cells is DIVIDER_GAP from the cells and from the rows below it.
+DIVIDER_GAP = 6_f32
+# Where the tabs go on under the header or the New tab row they fade over this much; a tab scrolled into view is clear of it.
+SOFT_END = 18_f32
+# A wheel notch scrolls the column this far.
+WHEEL_STEP = 48_f32
+# A tab dragged this near the header or the column's foot scrolls the column, up to this much every 16 ms at the very end.
+DRAG_ZONE = 40_f32
+DRAG_SPEED = 14_f32
+# A row that moves to a new place glides there in this many milliseconds (Full motion).
+SLIDE_MS = 140_f32
+# The New tab row: its plus sign's centre in from the row's left, its arm, and where its label starts.
+PLUS_X = 22_f32
+PLUS_ARM = 5_f32
+NEW_TAB_TEXT_X = 40_f32
+NEW_TAB_LABEL = "New tab"
+
+# The width a setting asks for, held to the range the sidebar takes.
+pub def sidebar_width(w : Float32) : Float32
+  return SIDEBAR_MIN_W if w < SIDEBAR_MIN_W
+  return SIDEBAR_MAX_W if w > SIDEBAR_MAX_W
+  w
+end
+
+# The height of a normal row at the shape's density.
+pub def row_height(shape : TabShape) : Float32
+  ROW_H + shape.height_change
+end
+
+# The pinned cells across a column w wide: as many as the width holds, one at least.
+pub def pin_columns(w : Float32) : Int32
+  n = ((w - 2 * EDGE) / PIN_STEP).floor.to_i32
+  n < 1 ? 1 : n
+end
+
+# The slot of a pinned cell whose centre is at (cx, cy) in the column's units: the cell nearest to
+# it in a grid of cols across, among n other cells.
+pub def cell_slot(cx : Float32, cy : Float32, cols : Int32, n : Int32) : Int32
+  col = ((cx - EDGE - PIN_CELL / 2) / PIN_STEP + 0.5_f32).floor.to_i32
+  row = ((cy - TOP - PIN_CELL / 2) / PIN_STEP + 0.5_f32).floor.to_i32
+  col = 0 if col < 0
+  col = cols - 1 if col > cols - 1
+  row = 0 if row < 0
+  i = row * cols + col
+  i = n if i > n
+  i = 0 if i < 0
+  i
+end
+
+def lerp_rect(r : Rect, to : Rect, t : Float32) : Rect
+  Rect.new(lerp(r.x, to.x, t), lerp(r.y, to.y, t), lerp(r.w, to.w, t), lerp(r.h, to.h, t))
+end
+
+def same_rect?(a : Rect, b : Rect) : Bool
+  a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h
+end
+
+# The share of a row's height under which its title would be cut.
+ROW_SHOWS = 0.55_f32
+
+# The row that opens a new tab, last in the column.
+pub class NewTabRow < Widget
+  def initialize(@colours : Colours)
+    @on_click = nil
+    @on_press = nil
+    @on_pointer = nil
+  end
+
+  pub def on_click(&fn : -> Nil) : Nil
+    @on_click = fn
+  end
+
+  pub def on_press(&fn : -> Nil) : Nil
+    @on_press = fn
+  end
+
+  # Told when the pointer comes onto or leaves the row.
+  pub def on_pointer(&fn : -> Nil) : Nil
+    @on_pointer = fn
+  end
+
+  pub def hovered=(on : Bool) : Nil
+    super
+    if f = @on_pointer
+      f.call
+    end
+  end
+
+  pub def preferred(c : Canvas) : Size
+    Size.new(0_f32, 0_f32)
+  end
+
+  # Collapsed, the plus sign alone in its cell; otherwise the row with its label.
+  pub def draw(c : Canvas) : Nil
+    p = @colours.palette
+    b = Rect.new(bounds.x, bounds.y + @off, bounds.w, bounds.h)
+    ink = hovered || pressed ? p.text : p.muted
+    if icon
+      if hovered
+        c.fill_round_rect(b, @colours.corner(b.h), @colours.hover)
+      end
+      cx = (b.x + b.w / 2).round
+      cy = (b.y + b.h / 2).round
+      c.line(cx - PLUS_ARM, cy, cx + PLUS_ARM, cy, ink)
+      c.line(cx, cy - PLUS_ARM, cx, cy + PLUS_ARM, ink)
+      draw_label(c, b, cx - PLUS_X, ink) if @colours.title_share > 0
+      return
+    end
+    if hovered
+      c.fill_round_rect(b, @colours.corner(b.h), @colours.hover)
+    end
+    cx = (b.x + PLUS_X).round
+    cy = (b.y + b.h / 2).round
+    c.line(cx - PLUS_ARM, cy, cx + PLUS_ARM, cy, ink)
+    c.line(cx, cy - PLUS_ARM, cx, cy + PLUS_ARM, ink)
+    draw_label(c, b, b.x, ink)
+  end
+
+  def draw_label(c : Canvas, b : Rect, x : Float32, ink : Color) : Nil
+    c.text(x + NEW_TAB_TEXT_X, b.y + ((b.h - c.line_height) / 2).round, NEW_TAB_LABEL, Theme.faded(ink, @colours.title_share), false)
+  end
+
+  # Whether the row is drawn as an icon: set by the column while it is collapsed.
+  property icon : Bool = false
+  # How far under its place it is drawn, while the rows above it move.
+  property off : Float32 = 0_f32
+
+  pub def handle(e : Event, ui : Context) : Bool
+    case e
+    when MouseDown
+      return false unless e.button.left?
+      self.pressed = true
+      if f = @on_press
+        f.call
+      end
+      invalidate
+      true
+    when MouseUp
+      return false unless pressed
+      self.pressed = false
+      invalidate
+      if bounds.contains?(e.x, e.y)
+        if f = @on_click
+          f.call
+        end
+      end
+      true
+    else
+      false
+    end
+  end
+
+  @on_click : (-> Nil)?
+  @on_press : (-> Nil)?
+  @on_pointer : (-> Nil)?
+end
+
+pub class VerticalTabs < Widget
+  getter width : Float32 = SIDEBAR_W
+  getter palette : Palette
+  # The tabs' widgets in the list's order; the pinned ones are drawn as cells, the rest as rows.
+  getter tabs : Array(StripTab) = [] of StripTab
+  # How far the column is scrolled, in units from its top: where it is going. The places are drawn
+  # shifted by shown_scroll, which eases to it.
+  getter scroll : Float32 = 0_f32
+  getter shown_scroll : Float32 = 0_f32
+  # Whether the column is on screen now: one that is not takes its changes at once.
+  @visible : Bool = true
+  @scroller : Tween? = nil
+  # The rows that are closing: they shrink out where they were, and are drawn until they are gone.
+  @leaving : Array(StripTab) = [] of StripTab
+  getter new_tab : NewTabRow
+  getter edge : SidebarEdge
+  getter line_y : Float32? = nil
+  @colours : Colours
+  @window : WinWindow? = nil
+  @on_press : (-> Nil)? = nil
+  @on_activate : (Int32 -> Nil)? = nil
+  # A tab was chosen by the keyboard: its page gets the focus.
+  property on_choose : Proc(Int32, Nil)? = nil
+  # The tab the focus ring is on while the column has the keyboard focus.
+  getter focused_tab : StripTab? = nil
+  @on_close_tab : (Int32 -> Nil)? = nil
+  @on_mute : (Int32 -> Nil)? = nil
+  @on_tab_menu : (Int32, Rect, Bool -> Nil)? = nil
+  @on_new_tab : (-> Nil)? = nil
+  @on_pin : (Int32, Bool -> Nil)? = nil
+  @on_reorder : (Int32, Int32 -> Nil)? = nil
+  @on_tear : (Int32, Float32, Float32 -> Nil)? = nil
+  # A drag began (true) or ended, dropped or cancelled (false).
+  @on_drag : (Bool -> Nil)? = nil
+  @on_collapse : (Bool -> Nil)? = nil
+  # The column collapses or opens, whoever says so.
+  property on_turn : Proc(Nil)? = nil
+  # The column's button or key turned it, and the page beside it is to move with it.
+  property on_move : Proc(Nil)? = nil
+  @on_resize : (Float32 -> Nil)? = nil
+  @on_hover_tab : (Int32? -> Nil)? = nil
+  # The collapsed icon last told to on_hover_tab, nil when none.
+  @hover_id : Int32? = nil
+  # The places of the cells and rows from the column's top (before the scroll), with their tabs,
+  # the line under the cells (nil without pinned tabs), the New tab row's place (which does not scroll) and
+  # where the tabs end.
+  @places : Array(Tuple(StripTab, Rect)) = [] of Tuple(StripTab, Rect)
+  @new_rect : Rect = Rect.new(0_f32, 0_f32, 0_f32, 0_f32)
+  @content_h : Float32 = 0_f32
+  # Where the tabs end on screen when they do not all fit: the top of the New tab row at the column's foot; and
+  # where that row was drawn last.
+  @foot : Float32 = 0_f32
+  @new_y : Float32 = 0_f32
+  # The top of the rows, from the column's top, in the current layout.
+  @rows_y : Float32 = TOP
+  # Whether the pinned tabs stay while the others scroll; where what scrolls begins on screen, from the column's top; and
+  # where it is drawn to begin, with the line at its edge, which glides there as the tabs do.
+  getter pins_stay : Bool = false
+  @roll : Float32 = TOP
+  @roll_shown : Float32 = TOP
+  @roll_goal : Float32 = TOP
+  @roll_tween : Tween? = nil
+  # The tabs that come from the pinned ones or from the mouse: they are drawn over the line until they are in their place.
+  # Those of the next layout, and those on their way.
+  @crossing : Array(Int32) = [] of Int32
+  @over : Array(Int32) = [] of Int32
+  # The active tab changed: the next layout scrolls it into view.
+  @reveal : Bool = false
+  # The drag: the tab, whether its zone is the grid, its place in that zone, the pointer (from the
+  # column's corner on screen), the grab (the share of the tab's width and height the press was at, so the
+  # point stays at the same share as the tab changes shape), and the line between the grid and the
+  # rows.
+  @drag : StripTab? = nil
+  @drag_pinned : Bool = false
+  @drag_to : Int32 = 0
+  @drag_px : Float32 = 0_f32
+  @drag_y : Float32 = 0_f32
+  @drag_fx : Float32 = 0.5_f32
+  @drag_fy : Float32 = 0.5_f32
+  @split : Float32 = 0_f32
+  # Runs while a dragged tab is at an end of a column that scrolls.
+  @edge_timer : Int32 = -1
+  # The room kept for a tab that is dragged in from another window: its index in the list, and
+  # whether it is pinned.
+  @gap : Int32? = nil
+  @gap_pinned : Bool = false
+  # Where each tab's place was laid out last, and the glide that moves it there.
+  @goals : Hash(Int32, Rect) = {} of Int32 => Rect
+  @glides : Hash(Int32, Tween) = {} of Int32 => Tween
+  # The collapse: whether the column is collapsed, the width it has now (the page starts after it), and
+  # the tween that changes that width.
+  @collapsed : Bool = false
+  @push_w : Float32 = SIDEBAR_W
+  @most : Float32 = SIDEBAR_MAX_W
+  @width_tween : Tween? = nil
+  @title_tween : Tween? = nil
+  # The palette's colours that were drawn with last.
+  @followed : Tuple(Color, Color, Color, Color, Color)? = nil
+  # The header's collapse button and the resize strip on the right edge.
+  getter toggle : SidebarToggle
+  @edge : SidebarEdge
+  @resizing : Bool = false
+  @resize_x : Float32 = 0_f32
+  @resize_w : Float32 = SIDEBAR_W
+  # The places are laid out at once, with no glide, when the column moves.
+  @relocate : Bool = false
+  # The tab that stays at its height in the next layout, which rows and icons share, and that height.
+  @keep : StripTab? = nil
+  @keep_y : Float32 = 0_f32
+  # Where the column was laid out last: its rows go with it when it moves.
+  @laid_at : Tuple(Float32, Float32) = {0_f32, 0_f32}
+
+  def initialize(palette : Palette)
+    @palette = palette
+    @colours = Colours.new(palette)
+    @colours.style = TabStyle::Float
+    @toggle = SidebarToggle.new(palette)
+    @edge = SidebarEdge.new
+    @new_tab = NewTabRow.new(@colours)
+    @new_tab.parent = self
+    @new_tab.on_press { tell_press; nil }
+    @new_tab.on_click do
+      if f = @on_new_tab
+        f.call
+      end
+      nil
+    end
+    @toggle.parent = self
+    @toggle.on_click { toggle_collapsed; nil }
+    @toggle.on_press = -> do
+      if f = @on_fold_press
+        f.call
+      end
+      nil
+    end
+    @edge.parent = self
+    @edge.on_drag { |phase, x| resize_drag(phase, x); nil }
+  end
+
+  # The width of the column when it is open: the setting, held to its range.
+  pub def width=(w : Float32) : Nil
+    @width = sidebar_width(w)
+    @push_w = @width if !@collapsed && @width_tween.nil?
+    invalidate
+  end
+
+  pub def palette=(p : Palette) : Nil
+    @palette = p
+    @colours.palette = p
+    @toggle.palette = p
+    invalidate
+  end
+
+  # A theme that fades changes the palette's colours in place, so what is made of them is made again as they change.
+  def follow_palette(p : Palette) : Nil
+    now = {p.active_row, p.frame, p.hover, p.line, p.muted}
+    return if now == @followed
+    @followed = now
+    @colours.active_fill = p.active_row
+    @colours.placeholder = placeholder_colour(p)
+  end
+
+  # The window material behind the column.
+  pub def material=(m : Material) : Nil
+    @colours.material = m
+    @toggle.material = m
+    invalidate
+  end
+
+  # The tab shape: the corners and the row height.
+  pub def shape=(s : TabShape) : Nil
+    @colours.shape = s
+    @colours.radius = s.radius
+    invalidate
+  end
+
+  pub def shape : TabShape
+    @colours.shape
+  end
+
+  # The window the rows' hover fades, the glides and the hover timers run on.
+  pub def window=(w : WinWindow?) : Nil
+    @window = w
+    @tabs.each { |t| t.window = w }
+  end
+
+  # A tab was pressed, a tab was clicked (with its id), a tab's speaker was clicked, a tab's menu
+  # was asked for (with its id and the place it opens at), a close button or middle click (with
+  # the id), and the New tab row was clicked.
+  pub def on_press(&fn : -> Nil) : Nil
+    @on_press = fn
+  end
+
+  pub def on_activate(&fn : Int32 -> Nil) : Nil
+    @on_activate = fn
+  end
+
+  pub def on_close_tab(&fn : Int32 -> Nil) : Nil
+    @on_close_tab = fn
+  end
+
+  pub def on_mute_tab(&fn : Int32 -> Nil) : Nil
+    @on_mute = fn
+  end
+
+  pub def on_tab_menu(&fn : Int32, Rect, Bool -> Nil) : Nil
+    @on_tab_menu = fn
+  end
+
+  pub def on_new_tab(&fn : -> Nil) : Nil
+    @on_new_tab = fn
+  end
+
+  # A dragged tab was dropped in the grid (true) or in the rows (false), with its id: the app pins
+  # or unpins it.
+  pub def on_pin(&fn : Int32, Bool -> Nil) : Nil
+    @on_pin = fn
+  end
+
+  # A dragged tab was dropped at the index of the list, with its id.
+  pub def on_reorder(&fn : Int32, Int32 -> Nil) : Nil
+    @on_reorder = fn
+  end
+
+  # A drag began (true) or ended, dropped or cancelled (false).
+  pub def on_drag(&fn : Bool -> Nil) : Nil
+    @on_drag = fn
+  end
+
+  # A drag went past the tear distance from the column: the tab, and where the pointer is, in the
+  # window's units.
+  pub def on_tear(&fn : Int32, Float32, Float32 -> Nil) : Nil
+    @on_tear = fn
+  end
+
+  # The collapse button was pressed: the column's new state (collapsed or not).
+  pub def on_collapse(&fn : Bool -> Nil) : Nil
+    @on_collapse = fn
+  end
+
+  # Called as its edge is pressed.
+  property on_grab : Proc(Nil)? = nil
+
+  # A resize ended at this width.
+  pub def on_resize(&fn : Float32 -> Nil) : Nil
+    @on_resize = fn
+  end
+
+  # The pointer came onto a collapsed tab's icon (with its id) or off the icons (nil): the tab's tip.
+  pub def on_hover_tab(&fn : Int32? -> Nil) : Nil
+    @on_hover_tab = fn
+  end
+
+  # Shows the list's tabs in its order, each with its title and state. A tab keeps its widget while
+  # it stays in the list; a removed one goes at once. An empty list (a window closing) leaves the
+  # column as it is.
+  pub def sync(list : TabList) : Nil
+    return if list.size == 0
+    kept = [] of StripTab
+    had = HadTabs.new(@tabs)
+    list.places.each do |t|
+      st = had.next(t.id)
+      unless st
+        st = StripTab.new(@colours, false)
+        st.id = t.id
+        st.window = @window
+        wire(st)
+      end
+      show(st, t)
+      on = list.active == t
+      if on && !st.active
+        @reveal = true
+        drop_hover
+      end
+      st.active = on
+      st.icon_only = @collapsed
+      kept << st
+    end
+    @tabs.each do |t|
+      leave(t) unless had.taken?(t)
+    end
+    # With more tabs under it the one in use would stand in the faded end.
+    @reveal = true if kept.size > @tabs.size && active_seen?
+    @tabs = kept
+    if (f = @focused_tab) && !kept.includes?(f)
+      @focused_tab = @tabs.find { |t| t.active }
+    end
+    if d = @drag
+      end_drag(false) unless kept.includes?(d)
+    end
+    invalidate
+  end
+
+  # Guests came or went.
+  pub def follow_guests : Nil
+    @tabs.each { |t| t.follow_guests }
+    @leaving.each { |t| t.follow_guests }
+  end
+
+  # The tab's title and state, as they are now.
+  pub def update(t : Tab) : Nil
+    if st = @tabs.find { |x| x.of?(t.id) }
+      # Pinning a tab moves others too: the one in use stays in view when it was.
+      @reveal = true if st.pinned != t.pinned && active_seen?
+      show(st, (p = t.pair) ? p.front : t)
+      invalidate
+    end
+  end
+
+  def show(st : StripTab, t : Tab) : Nil
+    was = st.id
+    @crossing << st.id if st.pinned && !t.pinned
+    show_tab(st, t)
+    renamed(was, st.id) unless was == st.id
+  end
+
+  # The widget stands for the other half of its pair now; where it is and where it goes is kept by its id.
+  def renamed(was : Int32, now : Int32) : Nil
+    if r = @goals.delete(was)
+      @goals[now] = r
+    end
+    if g = @glides.delete(was)
+      @glides[now] = g
+    end
+    @crossing = @crossing.map { |id| id == was ? now : id }
+    @over = @over.map { |id| id == was ? now : id }
+  end
+
+  def wire(st : StripTab) : Nil
+    st.parent = self
+    st.on_press { tell_press; nil }
+    st.on_pointer { row_pointer(st); nil }
+    st.on_click do
+      if f = @on_activate
+        f.call(st.id)
+      end
+      nil
+    end
+    st.close_button.on_click { close_tab(st); nil }
+    st.sound_button.on_click do
+      if f = @on_mute
+        f.call(st.id)
+      end
+      nil
+    end
+    st.sound_button.on_turn { |n| tell_volume(st.id, VolumeAsk::Turned, n); nil }
+    st.sound_button.on_card { tell_volume(st.id, VolumeAsk::Pressed, 0); nil }
+    st.on_middle_click { close_tab(st); nil }
+    st.on_drag { |phase, x, y| drag_event(st, phase, x, y); nil }
+    st.on_context { |x, y| tab_menu(st, Rect.new(x, y, 1_f32, 1_f32)); nil }
+  end
+
+  # As the strip's (src/frame/tab_strip): what was done to a tab's speaker for its volume, the speaker under the pointer, and a
+  # tab's speaker.
+  pub def on_volume(&fn : Int32, VolumeAsk, Int32 -> Nil) : Nil
+    @on_volume = fn
+  end
+
+  pub def on_speaker(&fn : Int32? -> Nil) : Nil
+    @on_speaker = fn
+  end
+
+  @on_volume : (Int32, VolumeAsk, Int32 -> Nil)? = nil
+  @on_speaker : (Int32? -> Nil)? = nil
+  @speaker_id : Int32? = nil
+
+  def tell_volume(id : Int32, ask : VolumeAsk, notches : Int32) : Nil
+    if f = @on_volume
+      f.call(id, ask, notches)
+    end
+  end
+
+  def report_speaker : Nil
+    t = @drag.nil? ? @tabs.find { |x| x.sound_button.hovered } : nil
+    id = t ? t.id : nil
+    return if id == @speaker_id
+    @speaker_id = id
+    if f = @on_speaker
+      f.call(id)
+    end
+  end
+
+  pub def speaker(id : Int32) : TabSound?
+    t = @tabs.find { |x| x.of?(id) }
+    t ? t.sound_button : nil
+  end
+
+  def tell_press : Nil
+    drop_hover
+    if f = @on_press
+      f.call
+    end
+  end
+
+  def close_tab(st : StripTab) : Nil
+    if f = @on_close_tab
+      f.call(st.id)
+    end
+  end
+
+  def tab_menu(st : StripTab, anchor : Rect, by_key : Bool = false) : Nil
+    if f = @on_tab_menu
+      f.call(st.id, anchor, by_key)
+    end
+  end
+
+  # A tab's pointer changed: its icon's tip follows the pointer while the column is collapsed.
+  def row_pointer(st : StripTab) : Nil
+    invalidate
+    report_hover
+    report_speaker
+  end
+
+  # Tells on_hover_tab the collapsed icon the pointer is on, or nil when there is none; a drag or a
+  # press ends it (drop_hover), as the strip's tip ends.
+  def report_hover : Nil
+    id = nil
+    if @collapsed && @drag.nil?
+      t = @tabs.find { |x| x.hovered }
+      t = @focused_tab if t.nil? && focused
+      id = t.id if t
+    end
+    return if id == @hover_id
+    @hover_id = id
+    if f = @on_hover_tab
+      f.call(id)
+    end
+  end
+
+  # Ends what on_hover_tab was told, whatever is under the pointer.
+  def drop_hover : Nil
+    return if @hover_id.nil?
+    @hover_id = nil
+    if f = @on_hover_tab
+      f.call(nil)
+    end
+  end
+
+  # Told when the mouse goes down on the button in the header, which folds the column when it comes up.
+  property on_fold_press : Proc(Nil)? = nil
+
+  pub def collapsed? : Bool
+    @collapsed
+  end
+
+  # The width the column has now: the page starts after it.
+  pub def push_width : Float32
+    @push_w > @most ? @most : @push_w
+  end
+
+  # The most the column takes of the window as it is now; the width that is set stays what it is.
+  pub def most=(w : Float32) : Nil
+    @most = w < COLLAPSED_W ? COLLAPSED_W : w
+  end
+
+  # Icons and rows are not as tall: the tab in use, or the first one on screen when it is scrolled away, stays where it
+  # is as the column turns from one to the other. A column at its top stays there, as far as the tab in use is in view.
+  def keep_in_place : Nil
+    @keep = nil
+    seen = @places.select { |pair| stays?(pair[1]) || (pair[1].y - @shown_scroll >= @roll - 1 && pair[1].y + pair[1].h - @shown_scroll <= @foot + 1) }
+    active = seen.find { |x| x[0].active }
+    @reveal = true if active
+    return if @scroll <= 0
+    pair = active && !stays?(active[1]) ? active : seen.find { |x| !stays?(x[1]) }
+    return unless pair
+    @keep = pair[0]
+    @keep_y = pair[1].y - @shown_scroll
+  end
+
+  # Scrolls to where the kept tab is at its height again.
+  def scroll_to_kept : Nil
+    k = @keep
+    @keep = nil
+    return unless k
+    pl = place_of(k)
+    return unless pl
+    if s = @scroller
+      s.cancel
+      @scroller = nil
+    end
+    @scroll = stays?(pl) ? 0_f32 : clamp_scroll(pl.y - (@keep_y < @roll ? @roll : @keep_y))
+    reveal_active if @reveal && @drag.nil?
+    @shown_scroll = @scroll
+  end
+
+  # The width of the open column.
+  pub def open_width : Float32
+    @width > @most ? @most : @width
+  end
+
+  # The width the column comes to rest at.
+  pub def rest_width : Float32
+    @collapsed ? COLLAPSED_W : open_width
+  end
+
+  # Collapses the column to its icons, or opens it to its width. Full motion tweens the width. What the mouse holds
+  # is let go: a dragged tab goes back, and the edge stays where it was dragged to.
+  pub def collapsed=(on : Bool) : Nil
+    turn(on)
+  end
+
+  # The same, at_once for a window that only follows what was done in another.
+  pub def turn(on : Bool, at_once : Bool = false) : Nil
+    return if on == @collapsed
+    end_drag(false)
+    resize_drag(2, 0_f32)
+    keep_in_place
+    @collapsed = on
+    if f = @on_turn
+      f.call
+    end
+    if (f = @on_move) && !at_once
+      f.call
+    end
+    @relocate = true if at_once
+    turn_titles(on, at_once)
+    if t = @width_tween
+      t.cancel
+      @width_tween = nil
+    end
+    if (w = @window) && Motion.level.full? && !at_once
+      from = @push_w
+      # The width may be set anew on the way.
+      tw = Tween.run(w, 0_f32, 1_f32, COLLAPSE_MS, Ease::Soft, true) do |v|
+        @push_w = lerp(from, rest_width, v)
+        invalidate
+        nil
+      end
+      tw.on_done do
+        @push_w = rest_width
+        @width_tween = nil
+        invalidate
+        nil
+      end
+      @width_tween = tw
+    else
+      @push_w = rest_width
+    end
+    invalidate
+    report_hover
+  end
+
+  # The page that goes with the column sets off now: so does the column, whatever that held up.
+  pub def restart : Nil
+    [@width_tween, @title_tween].each { |t| t.restart if t }
+  end
+
+  # The titles fade out ahead of the page that covers them, or in as it uncovers them.
+  def turn_titles(away : Bool, at_once : Bool) : Nil
+    if t = @title_tween
+      t.cancel
+      @title_tween = nil
+    end
+    to = away ? 0_f32 : 1_f32
+    w = @window
+    if w.nil? || at_once || !Motion.level.full?
+      @colours.title_share = to
+      return
+    end
+    t = Tween.run(w, @colours.title_share, to, TITLE_MS, Ease::Out, false) do |v|
+      @colours.title_share = v
+      invalidate
+      nil
+    end
+    t.on_done { @title_tween = nil; nil }
+    @title_tween = t
+  end
+
+  # Whether the mouse holds the edge.
+  pub def resizing? : Bool
+    @resizing
+  end
+
+  # Whether the mouse holds a tab or the edge.
+  pub def held? : Bool
+    dragging? || @resizing
+  end
+
+  # What the button in the header does. Nothing while the mouse holds a tab or the edge.
+  pub def toggle_collapsed : Nil
+    return if held?
+    self.collapsed = !@collapsed
+    if f = @on_collapse
+      f.call(@collapsed)
+    end
+  end
+
+  pub def hovered=(on : Bool) : Nil
+    super
+    report_hover
+  end
+
+  # Where the tab's icon stands, for its tip (the column collapsed or open).
+  pub def row_rect(id : Int32) : Rect?
+    if st = @tabs.find { |x| x.of?(id) }
+      if pl = place_of(st)
+        return at(pl)
+      end
+    end
+    nil
+  end
+
+  # The tabs of a run (the grid or the rows) in the order they show: the dragged tab at its drop
+  # place within its zone, and the room kept for a tab coming in as nil.
+  def run_of(pinned : Bool) : Array(StripTab?)
+    d = @drag
+    out = [] of StripTab?
+    @tabs.each { |x| out << x if x.pinned == pinned && x != d }
+    if d && @drag_pinned == pinned
+      i = @drag_to
+      i = out.size if i > out.size
+      i = 0 if i < 0
+      out.insert(i, d)
+    end
+    if (g = @gap) && @gap_pinned == pinned
+      i = pinned ? g : g - @tabs.count { |x| x.pinned }
+      i = out.size if i > out.size
+      i = 0 if i < 0
+      out.insert(i, nil)
+    end
+    out
+  end
+
+  # The tabs of a run other than the dragged one, in the list's order.
+  def others_of(pinned : Bool) : Array(StripTab)
+    d = @drag
+    @tabs.select { |x| x.pinned == pinned && x != d }
+  end
+
+  # The places of the pinned cells and the rows, the line and the New tab row, in the column's own
+  # units from its top: nothing here needs a canvas. Collapsed, every item is an icon in one column.
+  def geometry : Nil
+    b = bounds
+    w = b.w
+    icon = @collapsed
+    # The grid is the one of the width the column is opening to.
+    cols = icon ? 1 : pin_columns(@width_tween ? rest_width : w)
+    x0 = icon ? b.x + (COLLAPSED_W - PIN_CELL) / 2 : b.x + EDGE
+    pins = run_of(true)
+    rows = run_of(false)
+    @places = [] of Tuple(StripTab, Rect)
+    y = TOP
+    i = 0
+    while i < pins.size
+      col = i % cols
+      row = i // cols
+      if st = pins[i]
+        @places << {st, Rect.new(x0 + col.to_f32 * PIN_STEP, y + row.to_f32 * PIN_STEP, PIN_CELL, PIN_CELL)}
+      end
+      i += 1
+    end
+    if pins.size > 0
+      grid = (pins.size + cols - 1) // cols
+      bottom = y + grid.to_f32 * PIN_STEP - (PIN_STEP - PIN_CELL)
+      @line_y = bottom + DIVIDER_GAP
+      y = bottom + 2 * DIVIDER_GAP + 1
+    else
+      @line_y = nil
+    end
+    @rows_y = y
+    rh = row_height(@colours.shape)
+    i = 0
+    while i < rows.size
+      if icon
+        if st = rows[i]
+          @places << {st, Rect.new(x0, y, PIN_CELL, PIN_CELL)}
+        end
+        y += PIN_STEP
+      else
+        if st = rows[i]
+          @places << {st, Rect.new(b.x + EDGE, y, w - 2 * EDGE, rh)}
+        end
+        y += rh + ROW_GAP
+      end
+      i += 1
+    end
+    h = icon ? PIN_CELL : rh
+    @content_h = y
+    @foot = b.h - EDGE - h
+    @foot = TOP if @foot < TOP
+    at = y < @foot ? y : @foot
+    @new_rect = icon ? Rect.new(x0, at, h, h) : Rect.new(b.x + EDGE, at, w - 2 * EDGE, h)
+    @new_tab.icon = icon
+    # The tab in use, clear of the faded ends, has room beside pinned tabs that stay. A tab on its way in or out does not
+    # change this under the pointer.
+    left = @foot - @rows_y
+    @pins_stay = pins.size > 0 && left >= (@foot - TOP) / 2 && left >= h + 2 * SOFT_END unless @drag || @gap
+    @roll = @pins_stay && pins.size > 0 ? @rows_y - DIVIDER_GAP : TOP
+  end
+
+  # Whether the place is one of the pinned tabs that do not scroll.
+  def stays?(r : Rect) : Bool
+    @pins_stay && r.y < @rows_y
+  end
+
+  # Where the line is drawn now, or the header's end where there is none.
+  def line_drawn : Float32
+    return @roll_shown - 1 if apart?
+    line = @line_y
+    y = line ? line - @shown_scroll : 0_f32
+    y < TOP - 1 ? TOP - 1 : y
+  end
+
+  # Whether the pinned tabs are drawn over what scrolls: they stay, or are on their way to where they scroll too.
+  def apart? : Bool
+    @pins_stay || @roll_shown > TOP
+  end
+
+  # What scrolls begins at another height now: its edge glides there with the line, from where that was. Where the pinned
+  # tabs scroll from now on the line goes to its place among them, and then nothing is apart any longer.
+  def glide_roll(line : Float32) : Nil
+    return if @roll == @roll_goal && !@relocate
+    @roll_goal = @roll
+    if t = @roll_tween
+      t.cancel
+      @roll_tween = nil
+    end
+    w = @window
+    if w.nil? || @relocate || !@visible
+      @roll_shown = @roll
+      return
+    end
+    to = @pins_stay ? @roll : (@line_y || 0_f32) + 1 - @scroll
+    to = TOP if to < TOP
+    # As the column folds or opens the line goes as the tabs and the page do.
+    folds = !@width_tween.nil?
+    t = Tween.run(w, line + 1, to, folds ? COLLAPSE_MS : SLIDE_MS, folds ? Ease::Soft : Ease::Out, true) do |v|
+      @roll_shown = v
+      invalidate
+      nil
+    end
+    @roll_tween = t
+    t.on_done { @roll_shown = @roll; @roll_tween = nil; nil }
+  end
+
+  # The largest scroll: how far the tabs go on past the New tab row at the column's foot.
+  pub def max_scroll : Float32
+    m = @content_h - @foot
+    m < 0 ? 0_f32 : m
+  end
+
+  # Where the tabs end on screen, from the column's top: at the New tab row, or at the column's foot when they all fit.
+  pub def list_end : Float32
+    max_scroll > 0 ? @foot : bounds.h
+  end
+
+  def clamp_scroll(s : Float32) : Float32
+    return 0_f32 if s < 0
+    m = max_scroll
+    s > m ? m : s
+  end
+
+  # A place in the column's units, as it is drawn now.
+  def at(r : Rect) : Rect
+    Rect.new(r.x, bounds.y + r.y - (stays?(r) ? 0_f32 : @shown_scroll), r.w, r.h)
+  end
+
+  # What shows of a tab's place, or of a part of the tab, for what asks the screen: nothing of a tab that is scrolled away.
+  pub def shown_part(st : StripTab, r : Rect = st.bounds) : Rect
+    pl = place_of(st)
+    return r if pl.nil? || st == @drag
+    top = bounds.y + (stays?(pl) ? TOP : @roll)
+    foot = bounds.y + list_end
+    y = r.y.clamp(top, foot)
+    Rect.new(r.x, y, r.w, (r.y + r.h).clamp(top, foot) - y)
+  end
+
+  # A press on a tab by something that does not point at it.
+  pub def press(st : StripTab) : Nil
+    tell_press
+    if f = @on_activate
+      f.call(st.id)
+    end
+  end
+
+  # The scroll the wheel and a reveal go to, and the one drawn on the way there (eased at Full).
+  def ease_scroll : Nil
+    if s = @scroller
+      s.cancel
+      @scroller = nil
+    end
+    w = @window
+    if w.nil? || !@visible || !Motion.level.full?
+      @shown_scroll = @scroll
+      return
+    end
+    from = @shown_scroll
+    # A column that gets shorter on the way sets the end anew.
+    @scroller = Tween.run(w, 0_f32, 1_f32, WHEEL_MS, Ease::Out, true) do |v|
+      @shown_scroll = lerp(from, @scroll, v)
+      drag_update
+      invalidate
+      nil
+    end
+  end
+
+  # The place of a tab in the column's units, as the last layout gave it.
+  def place_of(st : StripTab) : Rect?
+    @places.each do |pair|
+      return pair[1] if pair[0] == st
+    end
+    nil
+  end
+
+  # Whether the active tab is all on screen, as the column was laid out last.
+  def active_seen? : Bool
+    t = @tabs.find { |x| x.active }
+    r = t ? place_of(t) : nil
+    return false unless r
+    stays?(r) || (r.y - @scroll >= @roll && r.y + r.h - @scroll <= list_end)
+  end
+
+  # Scrolls the active tab's place into the column, when it is not all there.
+  def reveal_active : Nil
+    @reveal = false
+    if t = @tabs.find { |x| x.active }
+      reveal_tab(t)
+    end
+  end
+
+  def reveal_tab(t : StripTab) : Nil
+    r = place_of(t)
+    return if r.nil? || stays?(r)
+    if r.y - @roll - SOFT_END < @scroll
+      @scroll = r.y - @roll - SOFT_END
+    elsif r.y + r.h + SOFT_END > @scroll + @foot
+      @scroll = r.y + r.h + SOFT_END - @foot
+    end
+  end
+
+  # A tab's place moves: it glides from where it is drawn to the new place over SLIDE_MS under
+  # Full motion, and is there at once otherwise. A new row grows in (Full) or fades in (Reduced)
+  # once the column has rows; the first ones are simply there.
+  def glide(st : StripTab, goal : Rect, c : Canvas) : Nil
+    st.place(goal, c)
+    had = @goals.has_key?(st.id)
+    prev = had ? @goals[st.id] : goal
+    @goals[st.id] = goal
+    if @relocate
+      cancel_glide(st.id)
+      st.shown = nil
+      st.alpha = 1_f32
+      return
+    end
+    # Under a column that changes its width a row only gets wider or narrower: it follows at once, and so does the end of
+    # a glide that runs.
+    prev = Rect.new(prev.x, prev.y, goal.w, prev.h) unless st.pinned || @collapsed
+    return if had && same_rect?(prev, goal) && (@glides.has_key?(st.id) || st.shown.nil?)
+    cancel_glide(st.id)
+    w = @window
+    moving = @visible && (Motion.level.full? || Motion.level.reduced?)
+    if w.nil? || !moving || (!had && @goals.size <= 1)
+      st.shown = nil
+      st.alpha = 1_f32
+      return
+    end
+    if !had
+      grow(st, goal, w)
+    elsif Motion.level.full?
+      from = st.shown || prev
+      # As the column folds or opens they go as the page does.
+      folds = !@width_tween.nil?
+      t = Tween.run(w, 0_f32, 1_f32, folds ? COLLAPSE_MS : SLIDE_MS, folds ? Ease::Soft : Ease::Out, true) do |v|
+        st.shown = lerp_rect(from, @goals[st.id]? || goal, v)
+        invalidate
+        nil
+      end
+      t.on_done { st.shown = nil; nil }
+      @glides[st.id] = t
+    else
+      st.shown = nil
+    end
+  end
+
+  # A new row opens at the height of nothing under its place, or invisible under Reduced.
+  def grow(st : StripTab, goal : Rect, w : WinWindow) : Nil
+    if Motion.level.full?
+      from = Rect.new(goal.x, goal.y, goal.w, 0_f32)
+      st.shown = from
+      t = Tween.run(w, 0_f32, 1_f32, GROW_MS, Ease::Out, true) do |v|
+        st.shown = lerp_rect(from, goal, v)
+        invalidate
+        nil
+      end
+      t.on_done { st.shown = nil; nil }
+      @glides[st.id] = t
+    else
+      st.alpha = 0_f32
+      t = Tween.run(w, 0_f32, 1_f32, GROW_MS, Ease::Out, false) do |v|
+        st.alpha = v
+        invalidate
+        nil
+      end
+      t.on_done { st.alpha = 1_f32; nil }
+      @glides[st.id] = t
+    end
+  end
+
+  # A row that closed leaves the list: it shrinks out where it was (Full) or fades out (Reduced),
+  # drawn until it is gone; at Off it is gone at once.
+  def leave(st : StripTab) : Nil
+    @goals.delete(st.id)
+    cancel_glide(st.id)
+    w = @window
+    return unless w && @visible && (Motion.level.full? || Motion.level.reduced?)
+    from = st.shown || st.bounds
+    st.shown = from
+    @leaving << st
+    t = Motion.level.full? ? shrink(st, from, w) : fade_out(st, w)
+    t.on_done do
+      @leaving = @leaving.reject { |x| x == st }
+      st.shown = nil
+      st.alpha = 1_f32
+      invalidate
+      nil
+    end
+    @glides[st.id] = t
+  end
+
+  def shrink(st : StripTab, from : Rect, w : WinWindow) : Tween
+    to = Rect.new(from.x, from.y, from.w, 0_f32)
+    Tween.run(w, 0_f32, 1_f32, SHRINK_MS, Ease::Out, true) do |v|
+      st.shown = lerp_rect(from, to, v)
+      invalidate
+      nil
+    end
+  end
+
+  def fade_out(st : StripTab, w : WinWindow) : Tween
+    Tween.run(w, 0_f32, 1_f32, SHRINK_MS, Ease::Out, false) do |v|
+      st.alpha = 1_f32 - v
+      invalidate
+      nil
+    end
+  end
+
+  def cancel_glide(id : Int32) : Nil
+    return unless @glides.has_key?(id)
+    @glides[id].cancel
+    @glides.delete(id)
+  end
+
+  pub def layout(r : Rect, c : Canvas) : Nil
+    super
+    @relocate = true if @laid_at != {r.x, r.y}
+    @laid_at = {r.x, r.y}
+    seen = active_seen?
+    line = line_drawn
+    geometry
+    # A lower column, or pinned tabs that scroll from now on, may take the tab in use out of view.
+    @reveal = true if seen && @drag.nil? && !active_seen?
+    scroll_to_kept
+    if @reveal && @drag.nil?
+      old = @scroll
+      reveal_active
+      ease_scroll if old != @scroll
+    end
+    @scroll = clamp_scroll(@scroll)
+    @shown_scroll = clamp_scroll(@shown_scroll)
+    @over = @over.select { |id| @tabs.any? { |t| t.id == id && !t.shown.nil? } } + @crossing
+    @crossing = [] of Int32
+    @places.each do |pair|
+      st = pair[0]
+      st.icon_only = @collapsed
+      if st == @drag
+        dragged(st, c)
+      else
+        glide(st, at(pair[1]), c)
+      end
+    end
+    glide_roll(line)
+    @new_tab.place(Rect.new(@new_rect.x, bounds.y + @new_rect.y, @new_rect.w, @new_rect.h), c)
+    place_header(c)
+    @relocate = false
+  end
+
+  # The collapse button at the top, and the resize strip on the right edge while the column is open.
+  def place_header(c : Canvas) : Nil
+    b = bounds
+    x = @collapsed ? b.x + (COLLAPSED_W - TOGGLE_SIZE) / 2 : b.x + EDGE
+    @toggle.expanded = !@collapsed
+    @toggle.place(Rect.new(x, b.y + EDGE, TOGGLE_SIZE, TOGGLE_SIZE), c)
+    if @collapsed
+      @edge.place(Rect.new(0_f32, 0_f32, 0_f32, 0_f32), c)
+    else
+      @edge.place(Rect.new(b.x + b.w - EDGE_IN, b.y, EDGE_IN + EDGE_OUT, b.h), c)
+    end
+  end
+
+  # Whether the dragged tab is a square: a cell of the grid, or an icon of the collapsed column.
+  def square? : Bool
+    @drag_pinned || @collapsed
+  end
+
+  # A row's height in the column as it is now, and how far apart the rows are.
+  def row_h : Float32
+    @collapsed ? PIN_CELL : row_height(@colours.shape)
+  end
+
+  def row_step : Float32
+    @collapsed ? PIN_STEP : row_height(@colours.shape) + ROW_GAP
+  end
+
+  # The dragged tab is drawn as the cell or row of its zone, with its grab point under the pointer; an icon of the
+  # collapsed column stays in it.
+  # Its goal follows it too, so the drop glides from where the tab was let go.
+  def dragged(st : StripTab, c : Canvas) : Nil
+    cancel_glide(st.id)
+    h = square? ? PIN_CELL : row_h
+    w = square? ? PIN_CELL : bounds.w - 2 * EDGE
+    x = @drag_px - @drag_fx * w
+    x = x.clamp(0_f32, COLLAPSED_W - w) if @collapsed
+    r = Rect.new(bounds.x + x, bounds.y + @drag_y - @drag_fy * h, w, h)
+    st.place(r, c)
+    st.shown = nil
+    @goals[st.id] = r
+  end
+
+  # The header's button and the resize strip, then the cells and rows, then the New tab row; a
+  # place outside the column is not hit, nor is the scrolled part under the header or the pinned tabs.
+  pub def hit(x : Float32, y : Float32) : Widget?
+    return nil unless bounds.contains?(x, y)
+    return @toggle if @toggle.bounds.contains?(x, y)
+    return @edge if @edge.bounds.w > 0 && @edge.bounds.contains?(x, y)
+    return self if y < bounds.y + TOP
+    return @new_tab if @new_tab.bounds.contains?(x, y)
+    return self if y >= bounds.y + list_end
+    top = @pins_stay && y < bounds.y + @roll
+    @places.each do |pair|
+      next if stays?(pair[1]) != top
+      if h = pair[0].hit(x, y)
+        return h
+      end
+    end
+    self
+  end
+
+  pub def children : Array(Widget)
+    kids = [] of Widget
+    @places.each { |pair| kids << pair[0] }
+    kids << @new_tab
+    kids << @toggle
+    kids << @edge
+    kids
+  end
+
+  # Whether the column is on screen, as the frame lays it out.
+  pub def visible=(on : Bool) : Nil
+    @visible = on
+  end
+
+  # Whether the layout is the one with the column: it has the keyboard from the start of a change to it, and not on the way
+  # out.
+  property on_screen : Bool = false
+
+  # The rows that are closing and still drawn.
+  pub def leaving_size : Int32
+    @leaving.size
+  end
+
+  # Whether a tab is being dragged.
+  pub def dragging? : Bool
+    !@drag.nil?
+  end
+
+  # The id of the tab being dragged.
+  pub def dragging_id : Int32?
+    if d = @drag
+      return d.id
+    end
+    nil
+  end
+
+  # Ends a drag without a drop: Escape.
+  pub def cancel_drag : Nil
+    end_drag(false)
+  end
+
+  # The mouse was taken from the window: no release will come, so any press ends too.
+  pub def lost_capture : Nil
+    end_drag(false)
+    @tabs.each { |t| t.end_press }
+  end
+
+  # A drag of a row, a cell or an icon: phase 0 when it starts, 1 for each move, 2 on the release.
+  # The pointer is in the window's units.
+  def drag_event(t : StripTab, phase : Int32, x : Float32, y : Float32) : Nil
+    case phase
+    when 0
+      return unless @tabs.includes?(t) && @drag.nil?
+      drop_hover
+      @drag_to =@tabs.select { |x2| x2.pinned == t.pinned }.index(t) || 0
+      @drag = t
+      @drag_pinned = t.pinned
+      @drag_px = x - bounds.x
+      @drag_y = y - bounds.y
+      # The line under the grid divides the zones; with no pinned tab, the top of the column does.
+      @split = @line_y || EDGE
+      # The grab is the press's share of the tab as it is drawn now (a glide included).
+      @drag_fx = 0.5_f32
+      @drag_fy = 0.5_f32
+      pr = t.shown || t.bounds
+      if pr.w > 0_f32 && pr.h > 0_f32
+        @drag_fx = (x - pr.x) / pr.w
+        @drag_fy = (y - pr.y) / pr.h
+      end
+      if f = @on_activate
+        f.call(t.id)
+      end
+      if f = @on_drag
+        f.call(true)
+      end
+      invalidate
+    when 1
+      return unless @drag == t
+      @drag_px = x - bounds.x
+      @drag_y = y - bounds.y
+      drag_update
+      refresh_edge
+      tear_check(t, x, y)
+    else
+      return unless @drag == t
+      # Beside the column by a tear's distance, it goes back: a drop there is no move in the list.
+      end_drag(!(x <= bounds.x - TEAR_DISTANCE || x >= bounds.x + bounds.w + TEAR_DISTANCE))
+    end
+  end
+
+  # How far the column scrolls now for the tab dragged at one of its ends: the more the nearer, 0 away from them.
+  def edge_step : Float32
+    return 0_f32 if @drag.nil? || max_scroll <= 0
+    # Over pinned tabs that stay there is nothing to scroll; what scrolls begins under them.
+    return 0_f32 if @pins_stay && @drag_pinned
+    y = @drag_y
+    up = (@pins_stay ? @split : TOP) + DRAG_ZONE - y
+    down = y - (list_end - DRAG_ZONE)
+    return 0_f32 - DRAG_SPEED * (up / DRAG_ZONE).clamp(0_f32, 1_f32) if up > 0 && @scroll > 0
+    return DRAG_SPEED * (down / DRAG_ZONE).clamp(0_f32, 1_f32) if down > 0 && @scroll < max_scroll
+    0_f32
+  end
+
+  def refresh_edge : Nil
+    w = @window
+    return unless w
+    if edge_step != 0
+      @edge_timer = w.every(16) { edge_scroll; nil } if @edge_timer < 0
+    elsif @edge_timer >= 0
+      w.cancel_timer(@edge_timer)
+      @edge_timer = -1
+    end
+  end
+
+  # The column goes on under the pointer, which stays where it is.
+  def edge_scroll : Nil
+    step = edge_step
+    return refresh_edge if step == 0
+    if s = @scroller
+      s.cancel
+      @scroller = nil
+    end
+    @scroll = clamp_scroll(@shown_scroll + step)
+    @shown_scroll = @scroll
+    drag_update
+  end
+
+  # Tells a drag that went TEAR_DISTANCE or more from the column.
+  def tear_check(t : StripTab, x : Float32, y : Float32) : Nil
+    return unless far_from?(bounds, x, y, TEAR_DISTANCE)
+    if f = @on_tear
+      f.call(t.id, x, y)
+    end
+  end
+
+  # The dragged tab follows the pointer's height. Its zone is the grid above the split and the rows
+  # below it; within a zone its place is the cell nearest its centre, or the row its leading edge
+  # has passed to.
+  def drag_update : Nil
+    t = @drag
+    return unless t
+    h = square? ? PIN_CELL : row_h
+    top = @drag_y + @shown_scroll - @drag_fy * h
+    mid = top + h / 2 - (@pins_stay ? @shown_scroll : 0_f32)
+    zone = mid < @split
+    if zone != @drag_pinned
+      @drag_pinned = zone
+      @drag_to = 0
+    end
+    if zone
+      @drag_to = cell_slot(@drag_px, mid, @collapsed ? 1 : pin_columns(bounds.w), others_of(true).size)
+    else
+      sizes = others_of(false).map { |x| row_step }
+      total = 0_f32
+      sizes.each { |s| total += s }
+      @drag_to = slot_at(sizes, @drag_to, top - @rows_y, total - row_h)
+    end
+    invalidate
+  end
+
+  # The drag ends. Dropped, the list is told the tab's zone and its place: a tab that changed zone
+  # is pinned or unpinned first, then moved.
+  def end_drag(drop : Bool) : Nil
+    t = @drag
+    return unless t
+    @drag = nil
+    @crossing << t.id
+    refresh_edge
+    if f = @on_drag
+      f.call(false)
+    end
+    t.end_press
+    if drop
+      rest = @tabs.count { |x| x.pinned && x != t }
+      to = @drag_pinned ? @drag_to : rest + @drag_to
+      if @drag_pinned != t.pinned
+        if f = @on_pin
+          f.call(t.id, @drag_pinned)
+        end
+      end
+      if f = @on_reorder
+        f.call(t.id, to)
+      end
+    end
+    invalidate
+  end
+
+  # The index a tab dropped with its centre at (x, y), in the window's units, would stand at in the
+  # list: in the grid when pinned, else after the pinned tabs. The strip's rule, in two directions.
+  # Collapsed, the icons are the cells.
+  pub def drop_index(x : Float32, y : Float32, pinned : Bool) : Int32
+    cx = x - bounds.x
+    cy = y - bounds.y
+    # Over pinned tabs that stay, one that is not pinned goes to the first place that shows under them.
+    under = @roll + row_h / 2
+    cy = under if @pins_stay && !pinned && cy < under
+    cy += @shown_scroll unless @pins_stay && pinned
+    pins = @tabs.count { |t| t.pinned }
+    if @collapsed
+      n = pinned ? pins : @tabs.count { |t| !t.pinned }
+      k = ((cy - (pinned ? TOP : @rows_y) - PIN_CELL / 2) / PIN_STEP + 0.5_f32).floor.to_i32
+      k = 0 if k < 0
+      k = n if k > n
+      return pinned ? k : pins + k
+    end
+    if pinned
+      return cell_slot(cx, cy, pin_columns(bounds.w), pins)
+    end
+    rh = row_height(@colours.shape)
+    sizes = @tabs.select { |t| !t.pinned }.map { |t| rh + ROW_GAP }
+    pins + slot_at(sizes, 0, cy - rh / 2 - @rows_y, NO_END)
+  end
+
+  # The room kept for a tab coming in at the list's index (nil for none), in its zone.
+  pub def show_gap(at : Int32?, pinned : Bool) : Nil
+    return if at.nil? && @gap.nil?
+    if at.nil?
+      @gap = nil
+    else
+      @gap = at
+      @gap_pinned = pinned
+    end
+    invalidate
+  end
+
+  # A resize drag of the right edge: phase 0 at the press, 1 for each move and 2 on the release,
+  # with the pointer's x in the window's units. The width follows the pointer, held to its range.
+  def resize_drag(phase : Int32, x : Float32) : Nil
+    case phase
+    when 0
+      @resizing = true
+      if f = @on_grab
+        f.call
+      end
+      @resize_x = x
+      @resize_w = push_width
+    when 1
+      return unless @resizing
+      self.width = @resize_w + (x - @resize_x)
+    else
+      return unless @resizing
+      @resizing = false
+      if f = @on_resize
+        f.call(@width)
+      end
+    end
+  end
+
+  # Whether a point is on the resize strip: the column's last EDGE_IN units and the EDGE_OUT past its
+  # right edge (the frame's gap, which the frame sends here). Collapsed, none.
+  pub def edge_zone?(x : Float32, y : Float32) : Bool
+    return false if @collapsed
+    b = bounds
+    x >= b.x + b.w - EDGE_IN && x < b.x + b.w + EDGE_OUT && y >= b.y && y < b.y + b.h
+  end
+
+  # Whether the pointer is at the resize edge (or resizing): the resize cursor shows.
+  pub def resize_cursor? : Bool
+    !@collapsed && (@resizing || @edge.hovered)
+  end
+
+  pub def preferred(c : Canvas) : Size
+    Size.new(push_width, 0_f32)
+  end
+
+  pub def handle(e : Event, ui : Context) : Bool
+    case e
+    when Wheel
+      wheel(e)
+    when KeyDown
+      key(e)
+    else
+      false
+    end
+  end
+
+  # The keyboard comes to the column only while it is on screen.
+  pub def focusable? : Bool
+    !@tabs.empty? && @on_screen
+  end
+
+  # A click on a tab leaves the focus where it is, as in the strip.
+  pub def focus_on_click? : Bool
+    false
+  end
+
+  pub def focus_changed : Nil
+    if focused && (t = @tabs.find { |x| x.active })
+      ring_to(t)
+    else
+      @focused_tab = nil
+    end
+    invalidate
+    report_hover
+  end
+
+  def key(e : KeyDown) : Bool
+    f = @focused_tab || @tabs.find { |t| t.active }
+    return false unless f
+    i = @tabs.index(f) || 0
+    if e.key.menu? || (e.key.f10? && e.mods.shift)
+      tab_menu(f, row_rect(f.id) || f.bounds, true)
+      return true
+    end
+    n = @tabs.size
+    case e.key
+    when Key::Down  then ring_to(@tabs[line_on(i, true)])
+    when Key::Up    then ring_to(@tabs[line_on(i, false)])
+    when Key::Right then ring_to(@tabs[(i + 1) % n])
+    when Key::Left  then ring_to(@tabs[(i + n - 1) % n])
+    when Key::Home  then ring_to(@tabs[0])
+    when Key::End   then ring_to(@tabs[n - 1])
+    when Key::Enter, Key::Space
+      if fn = @on_choose
+        fn.call(f.id)
+      end
+    else
+      return false
+    end
+    true
+  end
+
+  # The tab a line below or above the one at i, round at the ends: in the grid of the pinned ones the cell under or over it,
+  # or the last or first cell where the next line is shorter.
+  def line_on(i : Int32, down : Bool) : Int32
+    n = @tabs.size
+    pins = @tabs.count { |t| t.pinned }
+    cols = @collapsed ? 1 : pin_columns(bounds.w)
+    if down
+      return (i + 1) % n if i >= pins
+      return i + cols if i + cols < pins
+      return pins - 1 if i // cols < (pins - 1) // cols
+      return pins % n
+    end
+    return i - cols if i < pins && i >= cols
+    return n - 1 if i < pins
+    i > 0 ? i - 1 : n - 1
+  end
+
+  # Puts the focus ring on t, scrolled into view.
+  def ring_to(t : StripTab) : Nil
+    @focused_tab = t
+    old = @scroll
+    reveal_tab(t)
+    @scroll = clamp_scroll(@scroll)
+    ease_scroll if old != @scroll
+    invalidate
+    report_hover
+  end
+
+  # The focus ring, over the tab it is on.
+  def ring(c : Canvas) : Nil
+    return unless focused
+    t = @focused_tab
+    return unless t
+    r = @colours.tile(t.shown || t.bounds)
+    c.stroke_round_rect(r, @colours.corner(r.h), @colours.palette.theme.focus_ring)
+  end
+
+  # A notch scrolls the column; at its ends the wheel goes on to whatever is outside it.
+  def wheel(e : Wheel) : Bool
+    return false unless max_scroll > 0
+    d = (0_f32 - e.dy) * WHEEL_STEP
+    return false if d == 0
+    s = clamp_scroll(@scroll + d)
+    return false if s == @scroll
+    # The icon the tip is for moves away from under it, but for a pinned one that stays.
+    drop_hover unless @pins_stay && @tabs.any? { |t| t.id == @hover_id && t.pinned }
+    @scroll = s
+    ease_scroll
+    invalidate
+    true
+  end
+
+  pub def draw(c : Canvas) : Nil
+    p = @colours.palette
+    follow_palette(p)
+    foot = list_end
+    top = @roll_shown > foot ? foot : @roll_shown
+    c.push_clip(Rect.new(bounds.x, bounds.y + top, bounds.w, foot - top))
+    over, under = soft_ends
+    if @colours.glass? && (over > 0 || under > 0)
+      draw_soft_ends(c, p, top, over, under)
+    else
+      draw_items(c, p, !apart?)
+      ramp(c, bounds.y + top, over, p.frame, 1_f32)
+      ramp(c, bounds.y + foot, under, p.frame, -1_f32)
+    end
+    c.pop_clip
+    c.push_clip(Rect.new(bounds.x, bounds.y + TOP, bounds.w, foot - TOP))
+    draw_pins(c, p)
+    c.pop_clip
+    c.push_clip(Rect.new(bounds.x, bounds.y + TOP, bounds.w, bounds.h - TOP))
+    @new_tab.off = new_tab_off
+    @new_tab.draw(c)
+    if d = @drag
+      draw_lifted(c, d, p)
+    end
+    c.pop_clip
+    @toggle.draw(c)
+  end
+
+  # How tall the faded ends are, over and under the tabs: SOFT_END, less where they go on by less than that.
+  pub def soft_ends : Tuple(Float32, Float32)
+    left = max_scroll - @shown_scroll
+    {@shown_scroll.clamp(0_f32, SOFT_END), left.clamp(0_f32, SOFT_END)}
+  end
+
+  # All that scrolls: the rows, with the cells and the line when they do too, and the ring on one of these.
+  def draw_items(c : Canvas, p : Palette, pins : Bool) : Nil
+    @places.each do |pair|
+      st = pair[0]
+      next if st == @drag || (st.pinned && !pins) || over?(st)
+      draw_row(c, st, p)
+    end
+    if (line = @line_y) && pins
+      draw_line(c, line - @shown_scroll, Theme.faded(p.line, line_share))
+    end
+    @leaving.each { |st| draw_row(c, st, p) if pins || !st.pinned }
+    if (t = @focused_tab) && !over?(t) && (pins || !t.pinned)
+      ring(c)
+    end
+  end
+
+  # What stays over that: the pinned tabs with their line, at the edge of what scrolls, and the tabs on their way over it.
+  def draw_pins(c : Canvas, p : Palette) : Nil
+    if apart?
+      draw_line(c, @roll_shown - 1, p.line) if @roll_shown > TOP
+      @places.each { |pair| draw_row(c, pair[0], p) if pair[0].pinned && pair[0] != @drag }
+      @leaving.each { |st| draw_row(c, st, p) if st.pinned }
+    end
+    @places.each { |pair| draw_row(c, pair[0], p) if over?(pair[0]) && !(apart? && pair[0].pinned) }
+    if (t = @focused_tab) && (over?(t) || (apart? && t.pinned))
+      ring(c)
+    end
+  end
+
+  def draw_line(c : Canvas, y : Float32, ink : Color) : Nil
+    lx = @collapsed ? bounds.x + (COLLAPSED_W - PIN_CELL) / 2 : bounds.x + EDGE
+    lw = @collapsed ? PIN_CELL : bounds.w - 2 * EDGE
+    c.fill_rect(Rect.new(lx, bounds.y + y, lw, 1_f32), ink)
+  end
+
+  def over?(st : StripTab) : Bool
+    st != @drag && !st.shown.nil? && @over.includes?(st.id)
+  end
+
+  # Covers what is within `tall` of y, below it (way 1) or above it (way -1), less and less away from y.
+  def ramp(c : Canvas, y : Float32, tall : Float32, colour : Color, way : Float32) : Nil
+    d = pixel_density
+    n = (tall * d).floor.to_i
+    from = way > 0 ? (y * d).round : (y * d).round - 1
+    n.times do |i|
+      c.fill_rect(Rect.new(bounds.x, (from + way * i.to_f32) / d, bounds.w, 1_f32 / d), Theme.faded(colour, 1_f32 - (i.to_f32 + 0.5_f32) / n.to_f32))
+    end
+  end
+
+  def pixel_density : Float32
+    w = @window
+    w ? w.density : 1_f32
+  end
+
+  # The same over a window material, where a ramp to the frame's colour would show as a bar: the items themselves are drawn
+  # fainter toward such an end, one line of pixels after the other, as the strip does.
+  def draw_soft_ends(c : Canvas, p : Palette, top : Float32, over : Float32, under : Float32) : Nil
+    d = pixel_density
+    first = ((bounds.y + top) * d).floor
+    last = ((bounds.y + list_end) * d).ceil
+    a = (over * d).floor.to_i
+    b = (under * d).floor.to_i
+    lines(c, p, first + a.to_f32, last - b.to_f32 - first - a.to_f32, 1_f32)
+    a.times { |i| lines(c, p, first + i.to_f32, 1_f32, (i.to_f32 + 0.5_f32) / a.to_f32) }
+    b.times { |i| lines(c, p, last - 1 - i.to_f32, 1_f32, (i.to_f32 + 0.5_f32) / b.to_f32) }
+  end
+
+  # share of the items over the n device pixels from y down. A clip is rounded outward to whole pixels, so it ends inside
+  # the last one.
+  def lines(c : Canvas, p : Palette, y : Float32, n : Float32, share : Float32) : Nil
+    return if n <= 0
+    d = pixel_density
+    c.push_clip(Rect.new(bounds.x, (y + 0.25_f32) / d, bounds.w, (n - 0.5_f32) / d))
+    draw_items(share < 1 ? FaintCanvas.new(c, share, @colours.row) : c, p, !apart?)
+    c.pop_clip
+  end
+
+  # How far from its place the New tab row is drawn: it goes with the tabs' end as they move, never past the way from where it
+  # was to its place, so at the column's foot it stands still under tabs that move.
+  def new_tab_off : Float32
+    to = @new_rect.y
+    off = rows_off
+    if off == 0
+      @new_y = to
+      return 0_f32
+    end
+    y = @content_h - @shown_scroll + off
+    y = @new_y > to ? y.clamp(to, @new_y) : y.clamp(@new_y, to)
+    @new_y = y
+    y - to
+  end
+
+  # How far the end of the rows as they are drawn is under the end they are going to.
+  def rows_off : Float32
+    return 0_f32 if @drag || @places.empty?
+    drawn = 0_f32
+    ends = 0_f32
+    @places.each do |pair|
+      b = pair[0].bounds
+      s = pair[0].shown || b
+      drawn = s.y + s.h if s.y + s.h > drawn
+      ends = b.y + b.h if b.y + b.h > ends
+    end
+    @leaving.each do |st|
+      s = st.shown || st.bounds
+      drawn = s.y + s.h if s.y + s.h > drawn
+    end
+    drawn - ends
+  end
+
+  # How much of the line between the pinned tabs and the rows shows: it is faint while the row under it is still on its
+  # way, as others may be crossing it.
+  def line_share : Float32
+    pair = @places.find { |x| !x[0].pinned }
+    return 1_f32 if pair.nil?
+    s = pair[0].shown
+    return 1_f32 if s.nil? || s.h <= 0
+    (1_f32 - (s.y - pair[0].bounds.y).abs / s.h).clamp(0_f32, 1_f32)
+  end
+
+  # The dragged cell or row over the rest of the column, on a soft shadow.
+  def draw_lifted(c : Canvas, st : StripTab, p : Palette) : Nil
+    b = st.bounds
+    corner = @colours.corner(b.h)
+    3.times do |i|
+      grow = (3 - i).to_f32 * 2_f32
+      c.fill_round_rect(Rect.new(b.x - grow, b.y - grow + 3, b.w + 2 * grow, b.h + 2 * grow), corner + grow, Color.new(0_u8, 0_u8, 0_u8, p.dark ? 28_u8 : 16_u8))
+    end
+    draw_row(c, st, p)
+  end
+
+  # A cell or row: its fill when active, then the tab itself.
+  # A row that is growing or shrinking is cut to the place it is drawn in, and what is in it shows only while it has room.
+  def draw_row(c : Canvas, st : StripTab, p : Palette) : Nil
+    return unless c.visible?(st.shown || st.bounds)
+    if st.active
+      b = st.shown || st.bounds
+      # An icon alone has only its fill to say that it is the active tab.
+      icon = st.pinned || st.icon_only
+      @colours.lay(c, @colours.tile(b), @colours.corner(b.h), @colours.glass? ? (icon ? @colours.lit : @colours.raised) : p.active_row, 1_f32)
+      c.stroke_round_rect(@colours.tile(b), @colours.corner(b.h), p.line) if p.contrast?
+    end
+    if s = st.shown
+      c.push_clip(s)
+      full = st.bounds.h
+      # A row on its way to an icon is less tall, and stays as clear.
+      st.draw(s.h < full && !st.pinned && @width_tween.nil? ? FaintCanvas.new(c, (s.h / full - ROW_SHOWS) / (1_f32 - ROW_SHOWS), @colours.row) : c)
+      c.pop_clip
+    else
+      st.draw(c)
+    end
+  end
+end

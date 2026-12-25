@@ -1,0 +1,171 @@
+# A page nobody sees gives its RAM back (TabPages#rest_soon). Pages are served from a temporary folder
+# as https://gn.test/ (no network) and hold a heap of 300 000 objects.
+# - A tab that was left is at the engine's low memory level within a few seconds, and its renderer
+#   holds less than half of the RAM it held; its script goes on counting. The shown tab stays at
+#   the usual level. It gives back once more later, and not a third time.
+# - Shown again, it is at the usual level at once, with its heap and its count.
+# - A tab opened in the background gives back too, once it has loaded.
+# - A page that sounds, records, is in a call or has a picture out keeps its RAM until that is over.
+# - A user who goes through the tabs keeps the time from running out.
+# Prints `rest ok` and exits 0, or the reason and 1.
+
+module tests/app/rest_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/process::{Process}
+import std/random::{Random}
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/app/native::{tick_ms}
+import src/frame/palette::{ThemeChoice}
+import src/tabs/tab::{Tab}
+import src/tabs/tab_pages::{REST_AFTER_MS}
+import src/web/memory::{TabMemory, tab_memory}
+import src/web/web_view::{WebView}
+
+HOST = "https://gn.test/"
+
+def fail(why : String) : NoReturn
+  puts "rest FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def page_of(t : Tab) : WebView
+  p = t.page
+  fail("tab #{t.id} has no page") unless p
+  p
+end
+
+def pump(bw : BrowserWindow, what : String, ms : Int32 = 30000, &cond : -> Bool) : Nil
+  start = tick_ms
+  until cond.call
+    fail("still waiting for #{what} after #{ms} ms") if tick_ms - start > ms
+    bw.window.step
+    sleep(10)
+  end
+end
+
+def settle(bw : BrowserWindow, ms : Int32) : Nil
+  start = tick_ms
+  while tick_ms - start < ms
+    bw.window.step
+    sleep(10)
+  end
+end
+
+def loaded(bw : BrowserWindow, t : Tab, what : String) : Nil
+  pump(bw, what) { !t.page.nil? && !t.loading && t.last_nav_ok == true && !t.committed.empty? }
+end
+
+def number(bw : BrowserWindow, t : Tab, js : String) : Int32
+  got = [] of String
+  page_of(t).run_script(js) { |r| got << r; nil }
+  pump(bw, js) { got.size > 0 }
+  got[0].to_i? || -1
+end
+
+# The RAM the tab's renderer holds, in MB.
+def ram(bw : BrowserWindow, t : Tab) : Int32
+  env = bw.pages.env
+  fail("the window has no environment") unless env
+  got = [] of Hash(Int32, TabMemory)
+  tab_memory(env, bw.tabs.tabs) { |m| got << m; nil }
+  pump(bw, "the memory of a tab") { got.size > 0 }
+  m = got[0][t.id]?
+  fail("no memory known of tab #{t.id}") unless m
+  (m.bytes / 1_048_576_u64).to_i
+end
+
+def main : Int32
+  HeldKeys.fake = [] of Int32
+  dir = File.join(Dir.tempdir, "goodnet-test-#{Random.rand(1_000_000_000)}")
+  pages = File.join(dir, "pages")
+  Dir.mkdir_p(pages)
+  heavy = "<!doctype html><title>heavy</title><p>page</p><script>const heap = []; for (let i = 0; i < 300000; i++) heap.push({ id: i, name: 'item ' + i, tags: [i, i + 1] }); let count = 0; setInterval(() => count++, 100)</script>"
+  3.times { |i| File.write(File.join(pages, "p#{i + 1}.html"), heavy) }
+  WebView.map_host("gn.test", pages)
+  app = GoodnetApp.new(File.join(dir, "data"), ThemeChoice::Light, -> { false })
+  bw = app.open(HOST + "p1.html")
+  a = bw.active_tab
+  loaded(bw, a, "the first page")
+  settle(bw, 1000)
+  full = ram(bw, a)
+  b = bw.new_tab(HOST + "p2.html")
+  loaded(bw, b, "the second page")
+
+  # Left, but only just: nothing yet. Then its RAM goes, and it goes on running.
+  expect(!page_of(a).memory_low?, "a tab gave its RAM back as it was left")
+  pump(bw, "the hidden tab to give its RAM back", REST_AFTER_MS + 5000) { page_of(a).memory_low? }
+  expect(!page_of(b).memory_low?, "the shown tab gave its RAM back")
+  before = number(bw, a, "count")
+  settle(bw, 4000)
+  low = ram(bw, a)
+  puts "hidden: #{full} MB while it was shown, #{low} MB now"
+  expect(low * 2 < full, "the hidden tab holds #{low} MB, it held #{full} MB")
+  expect(number(bw, a, "count") > before, "the hidden page stopped counting")
+
+  bw.pages.rest_ms = 600
+
+  # Shown again.
+  expect(page_of(a).given == 1, "the hidden page gave its RAM back #{page_of(a).given} times")
+  bw.pages.rest_again_ms = 600
+  bw.pages.rest_hidden
+  settle(bw, 2500)
+  expect(page_of(a).given == 2 && page_of(a).memory_low?, "the hidden page gave its RAM back #{page_of(a).given} times, want twice")
+  bw.pages.rest_again_ms = 60_000
+  counted = number(bw, a, "count")
+  bw.activate(a.id)
+  expect(!page_of(a).memory_low?, "the tab shown again is still at the low level")
+  expect(number(bw, a, "heap.length") == 300000 && number(bw, a, "heap[299999].id") == 299999, "the page lost its heap")
+  expect(number(bw, a, "count") >= counted, "the page began anew")
+
+  # In the background from the start.
+  c = bw.new_tab(HOST + "p3.html", active: false)
+  bw.pages.ensure(c)
+  loaded(bw, c, "the page in the background")
+  pump(bw, "the tab opened in the background to give its RAM back", 5000) { page_of(c).memory_low? }
+
+  # Busy for the user while hidden: each keeps its RAM, and gives it back once it is over.
+  {16 => "records", 32 => "is in a call", 256 => "has a picture out"}.each do |bits, what|
+    bw.activate(c.id)
+    page_of(c).test_busy(bits)
+    bw.activate(a.id)
+    settle(bw, 1200)
+    expect(!page_of(c).memory_low?, "a page that #{what} gave its RAM back")
+    page_of(c).test_busy(0)
+    pump(bw, "a page that no longer #{what} to give its RAM back", 5000) { page_of(c).memory_low? }
+  end
+  bw.activate(c.id)
+  c.audible = true
+  bw.activate(a.id)
+  settle(bw, 1200)
+  expect(!page_of(c).memory_low?, "a page that plays sound gave its RAM back")
+  c.audible = false
+
+  # Going through the tabs: each step starts the time again.
+  8.times do |i|
+    bw.activate(i.even? ? b.id : c.id)
+    settle(bw, 250)
+  end
+  expect(!page_of(b).memory_low? && !page_of(c).memory_low?, "a tab gave its RAM back while the user goes through the tabs")
+
+  bw.window.after(10000) { fail("the window did not close"); nil }
+  bw.tabs.tabs.dup.each { |t| bw.close_tab(t.id) }
+  app.run
+  tries = 0
+  while Dir.exists?(dir) && tries < 40
+    Process.run("cmd.exe", ["/c", "rd", "/s", "/q", dir])
+    sleep(250) if Dir.exists?(dir)
+    tries += 1
+  end
+  puts "rest ok"
+  0
+end
+
+exit main

@@ -1,0 +1,183 @@
+# The history log through its iyi face: a new store, visits and a prefix query in group and
+# frecency order, the same counters and ids after a reopen, the header's bytes, long titles
+# and addresses, a typed visit, a new title, the time read back, a store whose folder is a
+# file (it runs in memory and nothing blocks), the answer coming on this thread, and the
+# CRC-32C of the processor's instruction agreeing with the table's. Prints `history log ok` and exits 0, or the reason and 1.
+
+module tests/store/history_log_test
+
+import std/file::{File}
+import src/app/native::{current_thread_id, tick_ms}
+import src/store/history_store::{HistoryStore, HistoryRow, OpenResult, QueryMode, Transition, VisitSource}
+import src/store/store_native::{store_visit}
+import tests/support/store_seams::{test_clock, test_crc}
+import tests/support/session_rig::{temp_folder, remove_folder}
+import tests/support/store_rig::{NOW, expect, wait, open_in, ask, urls_of, read_bytes, u32_at, crc32c}
+
+def fixed(store : HistoryStore) : Nil
+  test_clock(NOW)
+  store.clock = -> { NOW }
+end
+
+def check_basics : Nil
+  dir = temp_folder("store-log")
+  store = HistoryStore.new(dir)
+  fixed(store)
+  first = open_in(store)
+  expect(first == OpenResult::New, "an empty folder opened as #{first}")
+  expect(store.open? && !store.memory_only? && store.folder_ok?, "the new store is not open and private")
+
+  store.visit("https://example.com/a", "Alpha", NOW - 5000_i64, Transition::Link)
+  store.visit("https://exact.org/", "Exact", NOW - 4000_i64, Transition::Link)
+  store.visit("https://exact.org/", "Exact", NOW - 3000_i64, Transition::Link)
+  store.visit("https://other.test/exam", "Exams", NOW - 2000_i64, Transition::Link)
+  store.visit("https://flexagon.test/x", "Flat", NOW - 1000_i64, Transition::Link)
+  a = ask(store, "exa")
+  expect(urls_of(a) == ["https://exact.org/", "https://example.com/a", "https://other.test/exam", "https://flexagon.test/x"], "the order was #{urls_of(a)}")
+  expect(a.rows.map { |r| r.match_group } == [2, 2, 3, 4], "the groups were #{a.rows.map { |r| r.match_group }}")
+  expect(a.rows[0].visits == 2 && a.rows[1].visits == 1, "the counters are wrong")
+  expect(a.rows[0].frecency > a.rows[1].frecency, "frecency does not order the first two")
+  puts "query: groups 2, 2, 3, 4 in frecency order"
+
+  # The same counters, titles and ids after a close and an open.
+  before = a.rows.map { |r| {r.id, r.url, r.title, r.visits, r.typed, r.last_visit_ms} }
+  store.close
+  again = HistoryStore.new(dir)
+  fixed(again)
+  expect(open_in(again) == OpenResult::Ok, "a log closed in order did not open as Ok")
+  b = ask(again, "exa")
+  after = b.rows.map { |r| {r.id, r.url, r.title, r.visits, r.typed, r.last_visit_ms} }
+  expect(before == after, "the rows changed over a reopen: #{before} then #{after}")
+  expect(b.rows[0].last_visit_ms == NOW - 3000_i64, "the time read back is #{b.rows[0].last_visit_ms}")
+  puts "reopen: the same ids, counters, titles and times"
+  again.close
+  remove_folder(dir)
+end
+
+def check_header : Nil
+  dir = temp_folder("store-header")
+  store = HistoryStore.new(dir)
+  fixed(store)
+  open_in(store)
+  store.visit("https://a.test/", "A", NOW, Transition::Link)
+  store.close
+  bytes = read_bytes(File.join(dir, "history.log"))
+  expect(bytes.size > 16, "the log has no record")
+  magic = bytes[0, 8].map { |b| b.chr }.join
+  expect(magic == "GNLOG001", "the magic is #{magic.inspect}")
+  expect(u32_at(bytes, 8) == 2_u32, "the version is #{u32_at(bytes, 8)}")
+  expect(u32_at(bytes, 12) == crc32c(bytes, 0, 12), "the header sum is wrong")
+  puts "header: GNLOG001, version 2, a good sum"
+  remove_folder(dir)
+end
+
+def check_limits : Nil
+  dir = temp_folder("store-limits")
+  store = HistoryStore.new(dir)
+  fixed(store)
+  open_in(store)
+  long = "t" * 600
+  store.visit("https://long.test/", long, NOW, Transition::Link)
+  a = ask(store, "long")
+  expect(a.rows.size == 1 && a.rows[0].title.size == 512, "a 600 character title is #{a.rows.empty? ? 0 : a.rows[0].title.size} characters")
+
+  size_before = File.size(File.join(dir, "history.log"))
+  urls_before = store.stats.urls
+  big = "https://big.test/" + "p" * (8193 - 17)
+  expect(big.bytesize == 8193, "the test address is #{big.bytesize} bytes")
+  expect(store_visit(big, "big", NOW, 0, 1, nil) != 0, "an address of 8193 bytes was accepted")
+  store.visit(big, "big", NOW, Transition::Link)
+  ask(store, "big")
+  expect(store.stats.urls == urls_before && File.size(File.join(dir, "history.log")) == size_before, "an address of 8193 bytes changed the store")
+  ok = "https://ok.test/" + "p" * (8192 - 16)
+  expect(ok.bytesize == 8192, "the test address is #{ok.bytesize} bytes")
+  store.visit(ok, "ok", NOW, Transition::Link)
+  expect(wait { store.stats.urls == urls_before + 1 }, "an address of 8192 bytes was refused")
+  puts "limits: a title is cut to 512, an address over 8192 bytes is refused"
+  store.close
+  remove_folder(dir)
+end
+
+def check_typed_title_time : Nil
+  dir = temp_folder("store-typed")
+  store = HistoryStore.new(dir)
+  fixed(store)
+  open_in(store)
+  store.visit("https://typed.test/", "Typed", NOW, Transition::Typed)
+  store.visit("https://linked.test/", "Linked", NOW, Transition::Link)
+  t = ask(store, "typed")
+  l = ask(store, "linked")
+  expect((t.rows[0].frecency - 2.0).abs < 1e-9 && t.rows[0].typed == 1, "a typed visit is #{t.rows[0].frecency}, typed #{t.rows[0].typed}")
+  expect((l.rows[0].frecency - 1.0).abs < 1e-9 && l.rows[0].typed == 0, "a link visit is #{l.rows[0].frecency}")
+  store.retitle("https://linked.test/", "Renamed page")
+  r = ask(store, "renamed")
+  expect(r.rows.size == 1 && r.rows[0].url == "https://linked.test/", "the new title was not found")
+  store.visit("https://timed.test/", "Timed", 1_700_000_123_456_i64, Transition::Link)
+  m = ask(store, "timed", QueryMode::Recent)
+  expect(m.rows.size == 1 && m.rows[0].last_visit_ms == 1_700_000_123_000_i64, "the time read back is #{m.rows[0].last_visit_ms}")
+  puts "typed visit counts 2, a new title is used, a time is kept to the second"
+  store.close
+  remove_folder(dir)
+end
+
+def check_file_as_folder : Nil
+  dir = temp_folder("store-file")
+  path = File.join(dir, "not-a-folder")
+  File.write(path, "plain file")
+  store = HistoryStore.new(path)
+  fixed(store)
+  started = tick_ms
+  expect(open_in(store) == OpenResult::Locked, "a file as the folder did not run in memory")
+  expect(store.memory_only?, "the store is not memory only")
+  store.visit("https://mem.test/", "Memory", NOW, Transition::Link)
+  a = ask(store, "mem")
+  expect(a.rows.size == 1, "the memory store did not answer")
+  store.close
+  expect(tick_ms - started < 5000_i64, "calls on a file as the folder took #{tick_ms - started} ms")
+  expect(File.read(path) == "plain file", "the file was changed")
+  puts "a file as the folder: memory only, nothing blocks, the file is untouched"
+  remove_folder(dir)
+end
+
+def check_thread : Nil
+  dir = temp_folder("store-thread")
+  store = HistoryStore.new(dir)
+  fixed(store)
+  here = current_thread_id
+  seen = [] of UInt32
+  store.on_open { |_r| seen << current_thread_id; nil }
+  store.open
+  expect(wait { !seen.empty? }, "the store did not open")
+  store.visit("https://t.test/", "T", NOW, Transition::Link)
+  got = [] of UInt32
+  store.query("t", QueryMode::Suggest, [] of String) { |_i, _r, _e| got << current_thread_id; nil }
+  expect(wait { !got.empty? }, "no answer")
+  expect(seen[0] == here && got[0] == here, "an answer came on thread #{got[0]}, not #{here}")
+  puts "answers arrive on the thread that opened the store"
+  store.close
+  remove_folder(dir)
+end
+
+def check_crc : Nil
+  state = 2024_u32
+  [0, 1, 7, 8, 9, 15, 16, 63, 64, 65, 1000, 4096].each do |n|
+    bytes = Array(UInt8).new(n, 0_u8)
+    n.times do |i|
+      state = state &* 1664525_u32 &+ 1013904223_u32
+      bytes[i] = (state >> 24).to_u8
+    end
+    want = crc32c(bytes, 0, n)
+    expect(test_crc(bytes, true) == want && test_crc(bytes, false) == want, "the sums of #{n} bytes disagree: #{test_crc(bytes, true)}, #{test_crc(bytes, false)}, #{want}")
+  end
+  puts "CRC-32C: the table and the store's pick agree with a plain one"
+end
+
+check_crc
+check_basics
+check_header
+check_limits
+check_typed_title_time
+check_file_as_folder
+check_thread
+test_clock(0_i64)
+puts "history log ok"

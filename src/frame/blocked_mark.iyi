@@ -1,0 +1,294 @@
+# The panel the blocked chip opens: "Popup blocked", one sentence naming the site
+# and what it tried, then "Allow once" and, for a page with an origin of its own, "Always
+# allow on this site". It is a kept popup below the chip, right edges together, so it
+# never takes the focus from the page or the address box; it closes when answered, on
+# Escape, when its tab is left or closed, or when the tab has no blocked windows left.
+# Its buttons take the keys and the pointer as a menu's rows do.
+
+module src/frame/blocked_mark
+
+import github.com/tuntii/kilim/kilim/geom::{Rect, Size}
+import github.com/tuntii/kilim/kilim/canvas::{Canvas, Color}
+import github.com/tuntii/kilim/kilim/widget::{Widget, Context}
+import github.com/tuntii/kilim/kilim/event::*
+import github.com/tuntii/kilim/kilim/popup::{Popup}
+import github.com/tuntii/kilim/kilim/theme::{Theme}
+import github.com/tuntii/kilim/kilim/wrap::{wrap}
+import src/app/browser_window::{BrowserWindow}
+import src/frame/palette::{Palette}
+import src/frame/text_fit::{fit_host}
+import src/frame/toolbar::{BLOCKED_TEXT}
+import src/nav/url_parts::{host_of, origin_of}
+import src/tabs/tab::{Tab, BlockReason}
+import src/tabs/tab_events::{TabEvent, TabEventKind, TabEvents, TabField}
+
+# The panel's width with its 1 px border; wider only when its buttons need it.
+pub PANEL_W = 300_f32
+PANEL_PAD = 12_f32
+HEAD_GAP = 4_f32
+TEXT_GAP = 10_f32
+BUTTON_H = 28_f32
+BUTTON_PAD = 12_f32
+BUTTON_GAP = 8_f32
+BUTTON_RADIUS = 7_f32
+# The panel's top below the chip.
+DROP = 4_f32
+pub ONCE_TEXT = "Allow once"
+pub ALWAYS_TEXT = "Always allow on this site"
+
+# A button of the panel. A left click on it, or Enter or Space while it is highlighted,
+# chooses it. The main one is filled with the palette's main button colour. The
+# highlighted one has a ring.
+pub class PanelButton < Widget
+  getter label : String
+  getter primary : Bool
+
+  def initialize(@label : String, @primary : Bool, @palette : -> Palette, @action : -> Nil)
+  end
+
+  pub def preferred(c : Canvas) : Size
+    Size.new(c.measure(@label).w + 2 * BUTTON_PAD, BUTTON_H)
+  end
+
+  pub def choose : Nil
+    @action.call
+  end
+
+  # A row of the popup: its keys and the pointer highlight it.
+  pub def focusable? : Bool
+    true
+  end
+
+  pub def handle(e : Event, ui : Context) : Bool
+    case e
+    when MouseDown
+      return false unless e.button.left?
+      self.pressed = true
+      invalidate
+      true
+    when MouseUp
+      return false unless pressed
+      self.pressed = false
+      invalidate
+      choose if bounds.contains?(e.x, e.y)
+      true
+    when KeyDown
+      return false unless e.key.enter? || e.key.space?
+      choose unless e.repeat
+      true
+    else
+      false
+    end
+  end
+
+  pub def focus_changed : Nil
+    invalidate
+  end
+
+  pub def draw(c : Canvas) : Nil
+    p = @palette.call
+    t = Theme.current
+    b = bounds
+    if @primary
+      c.fill_round_rect(b, BUTTON_RADIUS, p.primary)
+      c.stroke_round_rect(b, BUTTON_RADIUS, p.line)
+      ink = p.on_primary
+    else
+      c.fill_round_rect(b, BUTTON_RADIUS, focused || pressed ? p.menu_selection : p.hover)
+      c.stroke_round_rect(b, BUTTON_RADIUS, p.line)
+      ink = (focused || pressed ? p.chosen : p).text
+    end
+    c.stroke_round_rect(b.inset(-2_f32), BUTTON_RADIUS + 2, t.focus_ring) if focused
+    w = c.measure(@label).w
+    c.text(b.x + ((b.w - w) / 2).round, b.y + ((b.h - c.line_height) / 2).round, @label, ink)
+  end
+
+  @palette : -> Palette
+  @action : -> Nil
+end
+
+# What the panel shows: the heading, the sentence, wrapped to the panel's width, and the
+# buttons in a row.
+class PanelContent < Widget
+  getter once : PanelButton
+  getter always : PanelButton?
+
+  def initialize(@sentence : -> String, @palette : -> Palette, @once : PanelButton, @always : PanelButton?)
+    buttons.each { |b| b.parent = self }
+  end
+
+  def buttons : Array(PanelButton)
+    a = @always
+    a ? [@once, a] : [@once]
+  end
+
+  pub def children : Array(Widget)
+    buttons.map { |b| b.as(Widget) }
+  end
+
+  # The content's width: the panel's inside its border, or the buttons' row.
+  pub def width(c : Canvas) : Float32
+    row = 0_f32
+    buttons.each_with_index { |b, i| row += b.preferred(c).w + (i > 0 ? BUTTON_GAP : 0_f32) }
+    w = row + 2 * PANEL_PAD
+    w > PANEL_W - 2 ? w : PANEL_W - 2
+  end
+
+  def lines(c : Canvas, w : Float32) : Array(String)
+    text = @sentence.call
+    chars = [] of Char
+    text.each_char { |ch| chars << ch }
+    wrap(c, text, w - 2 * PANEL_PAD).map do |l|
+      String.build { |s| (l.start...l.stop).each { |i| s << chars[i] } }
+    end
+  end
+
+  pub def preferred(c : Canvas) : Size
+    w = width(c)
+    lh = c.line_height
+    Size.new(w, PANEL_PAD + lh + HEAD_GAP + lines(c, w).size * lh + TEXT_GAP + BUTTON_H + PANEL_PAD)
+  end
+
+  pub def layout(r : Rect, c : Canvas) : Nil
+    super
+    x = r.x + r.w - PANEL_PAD
+    y = r.y + r.h - PANEL_PAD - BUTTON_H
+    buttons.reversed.each do |b|
+      w = b.preferred(c).w
+      b.place(Rect.new(x - w, y, w, BUTTON_H), c)
+      x -= w + BUTTON_GAP
+    end
+  end
+
+  pub def draw(c : Canvas) : Nil
+    p = @palette.call
+    b = bounds
+    lh = c.line_height
+    x = b.x + PANEL_PAD
+    y = b.y + PANEL_PAD
+    c.text(x, y, BLOCKED_TEXT, p.text, true)
+    y += lh + HEAD_GAP
+    lines(c, b.w).each do |l|
+      c.text(x, y, l, p.muted)
+      y += lh
+    end
+    buttons.each { |w| w.draw(c) }
+  end
+end
+
+pub class BlockedPanel
+  # The panel opened last; for tests, which find its buttons here.
+  @@shown : BlockedPanel? = nil
+
+  getter tab : Tab
+  getter content : PanelContent
+  getter popup : Popup?
+
+  # Opens the panel of the tab's blocked windows below the window's blocked chip, right
+  # edges together. Opened from the keyboard, its first button is highlighted.
+  pub def self.open(window : BrowserWindow, tab : Tab) : Popup
+    panel = BlockedPanel.new(window, tab)
+    chip = window.toolbar.blocked_chip.bounds
+    w = panel.content.width(window.window.canvas) + 2
+    anchor = Rect.new(chip.x + chip.w - w, chip.y, w, chip.h + DROP)
+    p = Popup.open(window.window, panel.content, anchor, keep: true)
+    panel.popup = p
+    @@shown = panel
+    p.highlight_first if window.key_open
+    listener = TabEvents.listen { |e| panel.tab_event(e); nil }
+    p.on_closed do
+      TabEvents.unlisten(listener)
+      @@shown = nil if @@shown == panel
+      nil
+    end
+    p
+  end
+
+  pub def self.shown : BlockedPanel?
+    @@shown
+  end
+
+  # The sentence for count windows of the site at host ("" for a page without one)
+  # blocked for reason; nil when the reasons differ. Only windows blocked for want of a
+  # click are said to be so.
+  pub def self.text_for(host : String, count : Int32, reason : BlockReason? = BlockReason::NoClick) : String
+    who = host.empty? ? "This page" : host
+    what = count == 1 ? "a window" : "#{count} windows"
+    case reason
+    when BlockReason::NoClick then "#{who} tried to open #{what} without your click."
+    when BlockReason::TooMany then "#{who} tried to open #{what} too quickly."
+    else                           "#{who} tried to open #{what}."
+    end
+  end
+
+  # Whether a page at the committed address can be allowed for good: only one with an
+  # origin of its own, and never in a private window, which keeps no choices.
+  pub def self.offers_always?(committed : String, private_window : Bool = false) : Bool
+    !private_window && !origin_of(committed).empty?
+  end
+
+  # The reason all the windows were blocked for; nil when they differ.
+  pub def self.reason_of(tab : Tab) : BlockReason?
+    r : BlockReason? = nil
+    tab.blocked.each_with_index do |b, i|
+      return nil if i > 0 && b.reason != r
+      r = b.reason
+    end
+    r
+  end
+
+  def initialize(@window : BrowserWindow, @tab : Tab)
+    @popup = nil
+    @origin = @tab.blocked_origin
+    palette = -> { @window.title_bar.palette }
+    once = PanelButton.new(ONCE_TEXT, false, palette, -> { answer(false) })
+    always = BlockedPanel.offers_always?(@origin, @window.private?) ? PanelButton.new(ALWAYS_TEXT, true, palette, -> { answer(true) }) : nil
+    @content = PanelContent.new(-> { sentence }, palette, once, always)
+  end
+
+  pub def popup=(p : Popup) : Nil
+    @popup = p
+  end
+
+  # The sentence for the tab's blocked windows now; a long host keeps its end.
+  pub def sentence : String
+    c = @window.window.canvas
+    room = PANEL_W - 2 - 2 * PANEL_PAD
+    host = fit_host(host_of(@origin), room) { |s| c.measure(s).w }
+    BlockedPanel.text_for(host, @tab.blocked.size, BlockedPanel.reason_of(@tab))
+  end
+
+  # The panel closes first; then the windows open.
+  def answer(always : Bool) : Nil
+    close
+    @window.allow_blocked(@tab, always, @origin)
+  end
+
+  def close : Nil
+    if p = @popup
+      p.close("blocked panel")
+    end
+  end
+
+  # The tab left, closed or has no blocked windows left: the panel goes. More blocked
+  # windows change the sentence.
+  pub def tab_event(e : TabEvent) : Nil
+    case e.kind
+    when TabEventKind::Removed, TabEventKind::Detached
+      close if e.tab_id == @tab.id
+    when TabEventKind::Activated
+      close if e.window_id == @tab.window_id && e.tab_id != @tab.id
+    when TabEventKind::Updated
+      return unless e.tab_id == @tab.id && e.field == TabField::Blocked
+      if @tab.blocked.empty?
+        close
+      else
+        @content.invalidate
+      end
+    end
+  end
+
+  @window : BrowserWindow
+  # The origin the tab's blocked windows are held against when the panel opened.
+  @origin : String
+end

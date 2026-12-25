@@ -1,0 +1,120 @@
+# Where a page's new window goes: a popup window, a tab in front or behind, a peek
+# over the page, or nowhere. A page the user did not click opens nothing unless its site is allowed, and
+# no page, nor a window's pages together, opens more than SPAM_LIMIT windows in
+# SPAM_WINDOW_MS.
+
+module src/tabs/new_window_router
+
+import src/app/native::{tick_ms}
+import src/nav/url_parts::{origin_of, web_url?}
+import src/tabs/shift_click::{ShiftClick}
+import src/tabs/tab::{Tab, BlockReason}
+import src/web/web_view::{NewWindowRequest}
+
+pub enum Route
+  Popup
+  ForegroundTab
+  BackgroundTab
+  Blocked
+  # The page's picture in picture window: the engine opens it, goodnet does not count it.
+  Engine
+  # A link clicked with Shift: a look at it over the page, or a browser window of its own (ShiftClick).
+  Peek
+  BrowserWindow
+end
+
+pub SPAM_LIMIT = 3
+pub SPAM_WINDOW_MS = 1000_i64
+# The sign-in tabs one opener tab may open while it is open; more are refused like a blocked window.
+pub SIGN_IN_TABS_MAX = 10
+
+# The sites whose pages may open windows without a click: "Always allow on this site".
+# Kept for this run only. What is allowed in a private window counts in private windows alone, and
+# goes with the last of them.
+pub class PopupPermissions
+  @@allowed = [] of String
+  @@private_allowed = [] of String
+
+  pub def self.allow(origin : String, private_window : Bool = false) : Nil
+    list = private_window ? @@private_allowed : @@allowed
+    list << origin unless origin.empty? || list.includes?(origin)
+  end
+
+  pub def self.allowed?(origin : String, private_window : Bool = false) : Bool
+    !origin.empty? && (private_window ? @@private_allowed : @@allowed).includes?(origin)
+  end
+
+  pub def self.clear : Nil
+    @@allowed.clear
+    @@private_allowed.clear
+  end
+
+  # The last private window closed.
+  pub def self.forget_private : Nil
+    @@private_allowed.clear
+  end
+end
+
+# Whether a sized request (a sign-in or payment window) opens as a tab rather than a small popup
+# window (the setting "Sign-in popups"). Read for each request, so a change applies to the next one.
+pub class SignInPopups
+  @@tabs = false
+
+  pub def self.tabs? : Bool
+    @@tabs
+  end
+
+  pub def self.tabs=(v : Bool) : Nil
+    @@tabs = v
+  end
+end
+
+# One per window: its pages' new windows.
+pub class NewWindowRouter
+  # When (tick_ms) the window's pages last had new windows let through.
+  getter opened_at : Array(Int64) = [] of Int64
+  # Why the last request routed was blocked; nil when it was let through.
+  getter reason : BlockReason? = nil
+  # The time the rate limit reads, in milliseconds. Tests replace it to stand still.
+  property clock : Proc(Int64) = -> { tick_ms }
+
+  # The route for a request at the time the clock gives.
+  pub def route_now(req : NewWindowRequest, opener : Tab) : Route
+    route(req, opener, @clock.call)
+  end
+
+  # The route for the request from the opener's page at now_ms (tick_ms). A request let
+  # through counts towards the opener's limit and the window's. The site is the opener's
+  # committed page, never an address only typed.
+  pub def route(req : NewWindowRequest, opener : Tab, now_ms : Int64) : Route
+    if req.pip
+      @reason = nil
+      return Route::Engine
+    end
+    @reason = blocked_for(req, opener, now_ms)
+    return Route::Blocked if @reason
+    opener.opened_at << now_ms
+    @opened_at << now_ms
+    # A sized request is a small popup window, unless the sign-in setting makes it a tab; window
+    # features without a size stay a popup.
+    if req.sized
+      return Route::Popup unless SignInPopups.tabs?
+      opener.sign_in_tabs += 1
+    elsif req.popup
+      return Route::Popup
+    end
+    return Route::BackgroundTab if req.background
+    # A mail address, a page of goodnet's own or what a script made is opened as any link.
+    return ShiftClick.peek? ? Route::Peek : Route::BrowserWindow if req.shift && web_url?(req.url)
+    Route::ForegroundTab
+  end
+
+  def blocked_for(req : NewWindowRequest, opener : Tab, now_ms : Int64) : BlockReason?
+    opener.opened_at.delete_if { |t| now_ms - t >= SPAM_WINDOW_MS }
+    @opened_at.delete_if { |t| now_ms - t >= SPAM_WINDOW_MS }
+    return BlockReason::TooMany if opener.opened_at.size >= SPAM_LIMIT || @opened_at.size >= SPAM_LIMIT
+    return BlockReason::NoClick unless req.user_initiated || PopupPermissions.allowed?(origin_of(opener.committed), opener.private?)
+    return BlockReason::TooMany if req.sized && SignInPopups.tabs? && opener.sign_in_tabs >= SIGN_IN_TABS_MAX
+    nil
+  end
+end

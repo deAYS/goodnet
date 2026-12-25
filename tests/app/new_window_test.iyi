@@ -1,0 +1,854 @@
+# Pages' new windows become tabs. Pages are served from a temporary folder as
+# https://gn.test/ (no network); clicks are DevTools mouse events at (10, 10) on a link or
+# button covering the page. A link with a target opens a tab right of its opener, in
+# front, with its opener set and window.opener working; a second click opens a second
+# child after the first; a middle-click opens a tab behind and the opener stays in front.
+# The child page moving its opener, now behind it, leaves the address box on the child's
+# address until the opener is shown. window.open from a timer without a click is blocked
+# (the page gets null, the opener remembers it); ten window.open calls in one click open
+# one tab and block nine (only the first counts as clicked), told in one or two updates.
+# window.close() in a child closes it and shows its opener; in a window's only tab it
+# closes nothing.
+# A tab opened by a page shows no address and "Loading <host>" until its page commits
+# (see opened_unseen). A page posting a forged click report does not send its next tab behind. A request
+# held while its page navigates is blocked, and the browser lives on. A request whose
+# opener closes while its view is being made closes its tab, or leaves an empty new
+# tab when that is the window's last; one whose own tab closes meanwhile, or whose window
+# closes, is blocked; a URL the user submits meanwhile wins. None leaves a page frozen.
+# A chain of pages opening windows gets no more than three a second in its window.
+# A tab with blocked windows shows the blocked chip while it is in front, and its panel
+# below the chip without taking the focus. "Allow once" opens each blocked http or https
+# address once as a tab right of the opener, with no window.opener, and the mark goes;
+# "Always allow on this site" lets the site's next unclicked window open, still three a
+# second at most; a page with no origin of its own is offered only "Allow once". A new
+# navigation of the tab clears the mark. Tab reaches the chip from the address box,
+# Enter opens the panel with its first button highlighted, the arrows move between its
+# buttons and Escape closes it.
+# Prints `new_window ok` and exits 0, or the reason and 1.
+
+module tests/app/new_window_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/process::{Process}
+import std/random::{Random}
+import std/socket::{IyiSocket}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import github.com/tuntii/kilim/kilim/event::{Key, KeyDown, Mods}
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import github.com/tuntii/kilim/kilim/popup::{Popup}
+import src/app/native::{tick_ms}
+import src/frame/blocked_mark::{BlockedPanel, PanelButton, ONCE_TEXT, ALWAYS_TEXT}
+import src/frame/palette::{ThemeChoice}
+import src/nav/url_parts::{origin_of}
+import src/tabs/new_window_router::{PopupPermissions, SPAM_LIMIT}
+import src/tabs/tab::{Tab, BlockReason, NEW_TAB_TITLE}
+import src/tabs/tab_events::{TabEvents, TabField}
+import src/web/web_view::{NewWindowRequest, WebView}
+import tests/support/page_click::{PageClick}
+
+HOST = "https://gn.test/"
+OPENER = HOST + "opener.html"
+MOVED = OPENER + "?moved"
+CHILD = HOST + "child.html"
+TIMER = HOST + "timer.html"
+BURST = HOST + "burst.html"
+ALONE = CHILD + "?alone"
+AWAY = OPENER + "?away"
+FORGED = HOST + "forged.html"
+SPOOF = HOST + "spoof.html"
+CHAIN = HOST + "chain.html"
+FOUR = HOST + "four.html"
+DATA_TIMER = "data:text/html,<title>data</title><script>setTimeout(() => { document.title = window.open('https://gn.test/child.html?data') === null ? 'blocked' : 'opened' }, 200)</script>"
+VK_DOWN = 0x28
+VK_RIGHT = 0x27
+VK_ESCAPE = 0x1B
+LOADING = "Loading gn.test"
+
+COVER = "<style>html,body{margin:0;height:100%}a,button{position:fixed;left:0;top:0;width:100%;height:100%;display:block}</style>"
+
+PAGES = [
+  {"opener.html", "<!doctype html><title>opener</title>" + COVER + "<a href='child.html' target='_blank' rel='opener'>child</a>"},
+  {"child.html", "<!doctype html><script>document.title = String(window.opener != null)</script>"},
+  {"timer.html", "<!doctype html><title>waiting</title><script>addEventListener('load', () => setTimeout(() => { document.title = window.open('child.html?timer') === null ? 'blocked' : 'opened' }, 200))</script>"},
+  {"burst.html", "<!doctype html><title>burst</title>" + COVER + "<button onclick=\"let n = 0; for (let i = 0; i < 10; i++) { if (window.open('child.html?b' + i) !== null) n++ } document.title = 'opened ' + n\">open</button>"},
+  {"forged.html", "<!doctype html><title>forged</title>" + COVER + "<button onclick=\"chrome.webview?.postMessage('goodnet-click:1:00'); window.open('child.html?forged')\">open</button>"},
+  {"spoof.html", "<!doctype html><title>spoof</title><script>Object.defineProperty(MouseEvent.prototype, 'button', {get() { return 1 }}); Object.defineProperty(MouseEvent.prototype, 'ctrlKey', {get() { return true }})</script>" + COVER + "<button onclick=\"window.open('child.html?spoof')\">open</button>"},
+  {"chain.html", "<!doctype html><title>chain</title><script>addEventListener('load', () => setTimeout(() => { for (let i = 0; i < 3; i++) window.open('chain.html?' + Math.random()) }, 50))</script>"},
+  {"four.html", "<!doctype html><title>four</title><script>addEventListener('load', () => setTimeout(() => { let n = 0; for (let i = 0; i < 4; i++) { if (window.open('child.html?f' + i) !== null) n++ } document.title = 'opened ' + n }, 200))</script>"},
+]
+
+def fail(why : String) : NoReturn
+  puts "new_window FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+# Steps the loop until cond holds, up to 30 s.
+def pump(bw : BrowserWindow, what : String, &cond : -> Bool) : Nil
+  start = tick_ms
+  until cond.call
+    fail("still waiting for #{what} after 30 s") if tick_ms - start > 30000
+    bw.window.step
+    sleep(10)
+  end
+end
+
+def settle(bw : BrowserWindow, ms : Int32) : Nil
+  start = tick_ms
+  while tick_ms - start < ms
+    bw.window.step
+    sleep(10)
+  end
+end
+
+def page_of(t : Tab) : WebView
+  p = t.page
+  fail("tab #{t.id} has no page") unless p
+  p
+end
+
+# A click at (10, 10) of the tab's page, sent through DevTools and confirmed by the page.
+def click_page(bw : BrowserWindow, t : Tab, button : String = "left") : Nil
+  PageClick.click(bw, t, button)
+end
+
+# Runs a script in the tab's page; it must not contain double quotes.
+def run_script(t : Tab, js : String) : Nil
+  page_of(t).devtools("Runtime.evaluate", "{\"expression\":\"#{js}\"}")
+end
+
+# The page answers a script within 5 s: no held request froze it.
+def answers(bw : BrowserWindow, t : Tab, what : String) : Nil
+  got = [] of String
+  page_of(t).run_script("6 * 7") { |r| got << r; nil }
+  start = tick_ms
+  until got.size > 0
+    fail("#{what}: the page did not answer a script in 5 s") if tick_ms - start > 5000
+    bw.window.step
+    sleep(10)
+  end
+  expect(got[0] == "42", "#{what}: the script gave #{got[0].inspect}")
+end
+
+# The opener's and the window's counts of windows let through start again.
+def fresh(bw : BrowserWindow, t : Tab) : Nil
+  t.opened_at.clear
+  bw.router.opened_at.clear
+end
+
+# A click on the tab's link, whose request the test takes and does not answer.
+def hold_request(bw : BrowserWindow, t : Tab) : NewWindowRequest
+  got = [] of NewWindowRequest
+  p = page_of(t)
+  p.on_new_window { |r| got << r; nil }
+  bw.activate(t.id)
+  settle(bw, 100)
+  PageClick.click_until(bw, t, "left", "the held request") { got.size > 0 }
+  pump(bw, "the held request") { got.size > 0 }
+  p.on_new_window { |r| bw.new_window(t, r); nil }
+  fresh(bw, t)
+  expect(got[0].held?, "the taken request is not held")
+  got[0]
+end
+
+# The window routes the held request: its tab is returned with its view being made.
+def route_held(bw : BrowserWindow, opener : Tab, req : NewWindowRequest) : Tab
+  before = bw.tabs.tabs.dup
+  bw.new_window(opener, req)
+  c = bw.tabs.tabs.find { |x| !before.includes?(x) }
+  fail("the held request opened no tab") unless c
+  expect(!c.creating.nil? && c.page.nil?, "the request's tab is not making its view")
+  c
+end
+
+# A tab on the opener page, active, at the end of the strip.
+def opener_tab(bw : BrowserWindow) : Tab
+  x = bw.new_tab(OPENER)
+  loaded(bw, x, "opener")
+  x
+end
+
+def strip_label(bw : BrowserWindow, t : Tab) : String
+  st = bw.title_bar.tabs.tab_for(t.id)
+  st ? st.label : "(no strip tab)"
+end
+
+def loaded(bw : BrowserWindow, t : Tab, title : String) : Nil
+  pump(bw, "tab #{t.id} titled #{title}") { t.title == title && !t.loading && t.last_nav_ok == true }
+end
+
+def shown_views(bw : BrowserWindow) : Int32
+  n = 0
+  bw.tabs.tabs.each do |t|
+    p = t.page
+    n += 1 if p && !p.closed? && p.visible?
+  end
+  n
+end
+
+# A click opens one tab; it is returned once its page reports window.opener.
+def click_opens(bw : BrowserWindow, opener : Tab, button : String = "left") : Tab
+  bw.activate(opener.id)
+  fresh(bw, opener)
+  settle(bw, 100)
+  before = bw.tabs.tabs.dup
+  click_page(bw, opener, button)
+  pump(bw, "a tab from the #{button} click") { bw.tabs.size == before.size + 1 }
+  t = bw.tabs.tabs.find { |x| !before.includes?(x) }
+  fail("no new tab") unless t
+  pump(bw, "the child's page") { t.title == "true" || t.title == "false" }
+  t
+end
+
+def link_opens_tab(bw : BrowserWindow, a : Tab) : Tab
+  c = click_opens(bw, a)
+  expect(bw.tabs.index_of(c.id) == bw.tabs.index_of(a.id) + 1, "the child went to #{bw.tabs.index_of(c.id)}")
+  expect(bw.active_tab == c, "the child is not in front")
+  expect(c.opener_id == a.id, "the child's opener is #{c.opener_id}")
+  expect(c.title == "true", "the child's window.opener reads #{c.title}")
+  pump(bw, "the child's address") { c.url == CHILD && !c.loading }
+  expect(bw.address_text == CHILD, "the box shows #{bw.address_text.inspect}")
+  expect(shown_views(bw) == 1, "#{shown_views(bw)} views shown")
+  puts "a link with a target opens a tab right of its opener, in front, window.opener set"
+  c
+end
+
+# The opener, behind its child, moved by the child's page.
+def opener_moved_behind(bw : BrowserWindow, a : Tab, c : Tab) : Nil
+  run_script(c, "window.opener.location.href = 'opener.html?moved'")
+  pump(bw, "the opener moved") { a.committed == MOVED && !a.loading }
+  expect(bw.active_tab == c && bw.address_text == CHILD, "the box shows #{bw.address_text.inspect} while the child is in front")
+  bw.activate(a.id)
+  expect(bw.address_text == MOVED, "the opener shown: the box shows #{bw.address_text.inspect}")
+  puts "the opener moved behind its child: the box follows only the tab in front"
+end
+
+def second_child(bw : BrowserWindow, a : Tab, c1 : Tab) : Tab
+  c2 = click_opens(bw, a)
+  expect(bw.tabs.index_of(c2.id) == bw.tabs.index_of(c1.id) + 1, "the second child went to #{bw.tabs.index_of(c2.id)}")
+  expect(bw.active_tab == c2 && c2.opener_id == a.id, "the second child is not in front with its opener set")
+  puts "a second click opens a second child after the first"
+  c2
+end
+
+def middle_click(bw : BrowserWindow, a : Tab, c2 : Tab) : Nil
+  c3 = click_opens(bw, a, "middle")
+  expect(bw.active_tab == a, "a middle-click showed tab #{bw.active_tab.id}")
+  expect(bw.tabs.index_of(c3.id) == bw.tabs.index_of(c2.id) + 1, "the background child went to #{bw.tabs.index_of(c3.id)}")
+  expect(c3.opener_id == a.id, "the background child's opener is #{c3.opener_id}")
+  p = page_of(c3)
+  expect(!p.visible? && shown_views(bw) == 1, "the background child's page is shown (#{shown_views(bw)} views shown)")
+  expect(bw.address_text == a.url, "the box shows #{bw.address_text.inspect}")
+  puts "a middle-click opens a tab behind; the opener stays in front"
+end
+
+def timer_blocked(bw : BrowserWindow, a : Tab) : Nil
+  bw.activate(a.id)
+  fresh(bw, a)
+  bw.submit(TIMER)
+  loaded(bw, a, "waiting")
+  count = bw.tabs.size
+  blocked = a.blocked.size
+  pump(bw, "the timer's window.open") { a.title != "waiting" }
+  expect(a.title == "blocked", "window.open from a timer gave #{a.title}")
+  expect(bw.tabs.size == count, "#{bw.tabs.size - count} tabs opened from a timer")
+  last = a.blocked[a.blocked.size - 1]
+  expect(a.blocked.size == blocked + 1 && last.url == HOST + "child.html?timer", "the opener remembers #{a.blocked.size - blocked} blocked")
+  expect(last.reason == BlockReason::NoClick, "a timer's window was blocked for #{last.reason}")
+  puts "window.open from a timer without a click is blocked and remembered"
+end
+
+# A page opening windows in a loop.
+def burst(bw : BrowserWindow, a : Tab) : Tab
+  bw.activate(a.id)
+  bw.submit(BURST)
+  loaded(bw, a, "burst")
+  settle(bw, 100)
+  fresh(bw, a)
+  before = bw.tabs.tabs.dup
+  blocked = a.blocked.size
+  told = 0
+  listener = TabEvents.listen { |e| told += 1 if e.tab_id == a.id && e.field == TabField::Blocked; nil }
+  click_page(bw, a)
+  pump(bw, "the burst's result") { a.title.starts_with?("opened") }
+  settle(bw, 300)
+  TabEvents.unlisten(listener)
+  expect(told >= 1 && told <= 2, "#{told} Blocked updates for nine blocked")
+  expect(a.title == "opened 1", "the page got #{a.title}")
+  expect(bw.tabs.size == before.size + 1, "#{bw.tabs.size - before.size} tabs opened from the burst")
+  expect(a.blocked.size == blocked + 9, "#{a.blocked.size - blocked} blocked from the burst")
+  d = bw.tabs.tabs.find { |x| !before.includes?(x) }
+  fail("no tab from the burst") unless d
+  expect(bw.active_tab == d && d.opener_id == a.id, "the burst's tab is not in front with its opener")
+  pump(bw, "the burst's child") { d.title == "true" }
+  puts "ten window.open calls in one click: one tab, nine blocked"
+  d
+end
+
+def child_closes(bw : BrowserWindow, a : Tab, d : Tab) : Nil
+  expect(bw.tabs.index_of(d.id) == bw.tabs.size - 1, "the burst's child is not the last tab")
+  run_script(d, "window.close()")
+  pump(bw, "the child closed") { bw.tabs.find(d.id).nil? }
+  expect(bw.active_tab == a, "closing the child showed tab #{bw.active_tab.id}, not its opener")
+  p = d.page
+  fail("the closed child has no view") unless p
+  pump(bw, "the closed child's view to close") { p.closed? }
+  puts "window.close() in a child closes it and shows its opener"
+end
+
+def only_tab(app : GoodnetApp, bw : BrowserWindow) : Nil
+  w = app.open(ALONE)
+  t = w.active_tab
+  loaded(w, t, "false")
+  asked = 0
+  page_of(t).on_close_requested { asked += 1; w.close_requested(t); nil }
+  run_script(t, "window.close()")
+  pump(w, "the close request") { asked == 1 }
+  settle(w, 300)
+  expect(!w.window.closed? && w.tabs.size == 1 && w.tabs.find(t.id) == t, "window.close() in the only tab closed it")
+  puts "window.close() in a window's only tab closes nothing"
+  w.close_tab(t.id)
+  pump(bw, "the second window to close") { w.window.closed? }
+end
+
+# No address and "Loading <host>" from the tab's start until its page commits.
+def opened_unseen(bw : BrowserWindow) : Nil
+  x = opener_tab(bw)
+  req = hold_request(bw, x)
+  c = route_held(bw, x, req)
+  expect(bw.active_tab == c, "the request's tab is not in front")
+  expect(c.url == "" && bw.address_text == "", "before its view, the box shows #{bw.address_text.inspect}")
+  expect(c.title == LOADING && strip_label(bw, c) == LOADING, "before its view, the tab is titled #{strip_label(bw, c).inspect}")
+  pump(bw, "the request answered") { req.answered? }
+  expect(c.committed == "", "the page committed as the request was answered: the test is too late")
+  expect(c.url == "" && bw.address_text == "", "answered, not committed: the box shows #{bw.address_text.inspect}")
+  expect(c.title == LOADING && strip_label(bw, c) == LOADING, "answered, not committed: the tab is titled #{strip_label(bw, c).inspect}")
+  pump(bw, "the child's commit") { c.committed == CHILD }
+  expect(c.url == CHILD && bw.address_text == CHILD, "committed: the box shows #{bw.address_text.inspect}")
+  pump(bw, "the child's title") { c.title == "true" }
+  expect(strip_label(bw, c) == "true", "the child's tab is titled #{strip_label(bw, c).inspect}")
+  puts "a tab opened by a page shows no address and \"Loading <host>\" until its page commits"
+  bw.close_tab(c.id)
+  bw.close_tab(x.id)
+end
+
+# A page's forged click report, sent without the shim's nonce, counts for nothing.
+def forged_click(bw : BrowserWindow) : Nil
+  x = bw.new_tab(FORGED)
+  loaded(bw, x, "forged")
+  fresh(bw, x)
+  before = bw.tabs.tabs.dup
+  click_page(bw, x)
+  pump(bw, "the forged page's tab") { bw.tabs.size == before.size + 1 }
+  c = bw.tabs.tabs.find { |t| !before.includes?(t) }
+  fail("no tab from the forged page") unless c
+  expect(bw.active_tab == c, "a forged middle-click report sent the tab behind")
+  puts "a page's forged click report does not send its tab behind"
+  bw.close_tab(c.id)
+  bw.close_tab(x.id)
+end
+
+# A page that redefines the click getters of MouseEvent after the shim's report script ran
+# cannot make its left click a background one.
+def spoofed_click(bw : BrowserWindow) : Nil
+  x = bw.new_tab(SPOOF)
+  loaded(bw, x, "spoof")
+  fresh(bw, x)
+  before = bw.tabs.tabs.dup
+  click_page(bw, x)
+  pump(bw, "the spoofing page's tab") { bw.tabs.size == before.size + 1 }
+  c = bw.tabs.tabs.find { |t| !before.includes?(t) }
+  fail("no tab from the spoofing page") unless c
+  expect(bw.active_tab == c, "redefined getters sent the tab behind")
+  puts "a page that redefines the click getters cannot make its click a background one"
+  bw.close_tab(c.id)
+  bw.close_tab(x.id)
+end
+
+# A request raised while the page's navigation is under way is blocked at once,
+# and the commit that follows leaves the browser alone.
+def request_during_navigation(bw : BrowserWindow, a : Tab) : Nil
+  x = opener_tab(bw)
+  fresh(bw, x)
+  tabs = bw.tabs.size
+  # The old page asks for a window from a timer while its navigation is open.
+  armed = [] of String
+  page_of(x).run_script("setTimeout(() => { document.title = 'during ' + String(window.open('child.html?during') === null) }, 1000); 'armed'") { |r| armed << r; nil }
+  pump(bw, "the timer to be armed") { armed.size > 0 }
+  # Connects, is never answered: the navigation stays open.
+  server = IyiSocket.listen("127.0.0.1", 0)
+  bw.submit("http://127.0.0.1:#{server.local_port}/")
+  pump(bw, "the held navigation to start") { x.loading }
+  pump(bw, "the old page's window.open") { x.title.starts_with?("during") }
+  expect(x.title == "during true", "window.open during the navigation: #{x.title.inspect}")
+  settle(bw, 300)
+  expect(bw.tabs.size == tabs && x.blocked.empty?, "the request reached the window: #{bw.tabs.size - tabs} tabs, #{x.blocked.size} blocked")
+  server.close
+  pump(bw, "the held navigation to end") { !x.loading }
+  settle(bw, 1000)
+  answers(bw, a, "another page after the commit")
+  answers(bw, x, "the page after the commit")
+  puts "a request raised during a navigation is blocked at once, and the commit leaves the browser alone"
+  bw.close_tab(x.id)
+end
+
+# The opener navigates while its request is held.
+def opener_navigates(bw : BrowserWindow, a : Tab) : Nil
+  x = opener_tab(bw)
+  req = hold_request(bw, x)
+  bw.submit(AWAY)
+  pump(bw, "the opener's new page") { x.committed == AWAY }
+  expect(!req.held? && !req.answered?, "the request is still held after its page navigated")
+  # Answering it now reaches nothing.
+  req.block
+  settle(bw, 300)
+  answers(bw, a, "another page after the opener navigated")
+  answers(bw, x, "the opener after it navigated")
+  puts "a request held while its page navigates is blocked; the browser lives on"
+  bw.close_tab(x.id)
+end
+
+# The opener closes while its request's view is being made.
+def opener_closes(bw : BrowserWindow, a : Tab) : Nil
+  count = bw.tabs.size
+  x = opener_tab(bw)
+  req = hold_request(bw, x)
+  c = route_held(bw, x, req)
+  bw.close_tab(x.id)
+  expect(bw.tabs.find(c.id).nil?, "the half-made tab stayed after its opener closed")
+  expect(!req.held?, "the request is held after its page closed")
+  settle(bw, 300)
+  expect(bw.tabs.size == count, "#{bw.tabs.size - count} tabs left")
+  p = c.page
+  expect(p.nil? || p.closed?, "the half-made tab's view is open")
+  answers(bw, a, "the remaining page after the opener closed")
+  puts "the opener closing while its request's view is made closes that tab"
+end
+
+# The request's own tab closes while its view is being made.
+def child_closes_early(bw : BrowserWindow) : Nil
+  x = opener_tab(bw)
+  req = hold_request(bw, x)
+  c = route_held(bw, x, req)
+  bw.close_tab(c.id)
+  expect(req.blocked? && !req.held?, "closing the half-made tab left its request held")
+  settle(bw, 300)
+  answers(bw, x, "the opener after its half-made tab closed")
+  puts "the request's tab closing while its view is made blocks the request"
+  bw.close_tab(x.id)
+end
+
+# A URL the user submits while the request's view is being made is the one opened.
+def user_url_wins(bw : BrowserWindow) : Nil
+  x = opener_tab(bw)
+  req = hold_request(bw, x)
+  c = route_held(bw, x, req)
+  bw.submit(ALONE)
+  expect(req.blocked?, "the request was not blocked for the user's URL")
+  answers(bw, x, "the opener after the user's URL won")
+  pump(bw, "the user's page") { c.committed == ALONE && c.title == "false" }
+  expect(bw.address_text == ALONE, "the box shows #{bw.address_text.inspect}")
+  puts "a URL the user submits while the view is made wins over the request"
+  bw.close_tab(c.id)
+  bw.close_tab(x.id)
+end
+
+# The same in a window's last tab, then the window closing with a request held.
+def last_tab_and_window(app : GoodnetApp, bw : BrowserWindow, a : Tab) : Nil
+  w = app.open(OPENER)
+  x = w.active_tab
+  loaded(w, x, "opener")
+  req = hold_request(w, x)
+  c = route_held(w, x, req)
+  w.close_tab(x.id)
+  expect(!w.window.closed? && w.tabs.size == 1 && w.active_tab == c, "the window's half-made last tab did not stay")
+  expect(!req.held?, "the request is held after its page closed")
+  expect(c.url == "" && w.address_text == "" && strip_label(w, c) == NEW_TAB_TITLE, "the kept tab shows #{w.address_text.inspect}, titled #{strip_label(w, c).inspect}")
+  expect(w.address_box.focused, "the kept tab's address box has no focus")
+  pump(w, "the kept tab's page") { !c.page.nil? && !c.settling }
+  settle(w, 200)
+  expect(c.committed == "" && w.address_text == "" && w.address_box.focused, "the kept tab opened #{c.committed.inspect}, box #{w.address_text.inspect}")
+  expect(strip_label(w, c) == NEW_TAB_TITLE, "the kept tab is titled #{strip_label(w, c).inspect}")
+  answers(w, c, "the kept tab")
+  puts "the opener closing in a window of two keeps the half-made tab as an empty new tab"
+
+  w.submit(OPENER)
+  loaded(w, c, "opener")
+  held = hold_request(w, c)
+  w.close_tab(c.id)
+  pump(bw, "the window to close") { w.window.closed? }
+  expect(!held.held?, "the request is held after its window closed")
+  answers(bw, a, "a page of another window")
+  puts "a window closing with a request held blocks it"
+end
+
+# Allowed pages that each open three more still get three a second in their window. The
+# router's clock stands still, so the whole chain falls in one second however slow the
+# machine is: exactly three tabs open and the pages after them are blocked for too many.
+def chain(app : GoodnetApp, bw : BrowserWindow) : Nil
+  PopupPermissions.allow("https://gn.test")
+  w = app.open(CHAIN)
+  w.router.clock = -> { 5000_i64 }
+  pump(w, "the chain's first child") { w.tabs.size > 1 }
+  too_many = -> { w.tabs.tabs.any? { |t| t.blocked.any? { |b| b.reason == BlockReason::TooMany } } }
+  pump(w, "a page of the chain to be blocked for too many") { too_many.call }
+  settle(w, 300)
+  opened = w.tabs.size - 1
+  expect(opened == SPAM_LIMIT, "the chain opened #{opened} tabs in one second")
+  PopupPermissions.clear
+  puts "a chain of pages opens at most #{SPAM_LIMIT} tabs a second in its window"
+  while w.tabs.size > 1
+    w.close_tab(w.tabs.tabs[w.tabs.size - 1].id)
+  end
+  w.close_tab(w.active_tab.id)
+  pump(bw, "the chain's window to close") { w.window.closed? }
+end
+
+# The panel opened last; it must be open.
+def shown_panel : BlockedPanel
+  p = BlockedPanel.shown
+  fail("no blocked panel") unless p
+  pp = p.popup
+  expect(!pp.nil? && pp.open?, "the blocked panel is not open")
+  p
+end
+
+def always_button(p : BlockedPanel) : PanelButton
+  b = p.content.always
+  fail("the panel has no #{ALWAYS_TEXT.inspect}") unless b
+  b
+end
+
+# The tabs opened since before, which must be n.
+def opened_since(bw : BrowserWindow, before : Array(Tab), n : Int32, what : String) : Array(Tab)
+  pump(bw, what) { bw.tabs.size == before.size + n }
+  bw.tabs.tabs.reject { |t| before.includes?(t) }
+end
+
+# After a blocked window, the chip shows on that tab only.
+def chip_follows_tab(bw : BrowserWindow, a : Tab, c1 : Tab) : Nil
+  chip = bw.toolbar.blocked_chip
+  pump(bw, "the blocked chip") { chip.shown? }
+  expect(chip.count == a.blocked.size, "the chip counts #{chip.count}, the tab #{a.blocked.size}")
+  pump(bw, "the chip's place") { chip.bounds.w > 0 }
+  box = bw.address_box.bounds
+  b = chip.bounds
+  expect(b.x > box.x && b.x + b.w <= box.x + box.w, "the chip #{b} is not inside the address box #{box}")
+  bw.activate(c1.id)
+  expect(!chip.shown? && chip.alpha == 0, "the chip stayed on a tab with nothing blocked")
+  bw.activate(a.id)
+  expect(chip.shown? && chip.alpha == 1, "the chip did not come back with its tab")
+  puts "a blocked window shows the chip on its tab only"
+end
+
+# "Allow once" opens the blocked address as a tab with no opener page; the mark goes.
+def allow_once(bw : BrowserWindow, a : Tab) : Nil
+  focused = bw.window.ui.focused
+  bw.open_blocked
+  p = shown_panel
+  expect(Popup.current(bw.window) == p.popup && bw.blocked_panel == p.popup, "the panel is not the window's popup")
+  expect(bw.window.ui.focused == focused, "opening the panel moved the frame's focus")
+  expect(p.content.once.label == ONCE_TEXT, "the first button reads #{p.content.once.label.inspect}")
+  always_button(p)
+  expect(p.sentence == "gn.test tried to open a window without your click.", "the panel says #{p.sentence.inspect}")
+  before = bw.tabs.tabs.dup
+  p.content.once.choose
+  expect(bw.blocked_panel.nil? && Popup.current(bw.window).nil?, "the panel stayed open after Allow once")
+  t = opened_since(bw, before, 1, "the allowed tab")[0]
+  expect(bw.active_tab == t, "the allowed tab is not in front")
+  expect(bw.tabs.index_of(t.id) > bw.tabs.index_of(a.id) && t.opener_id == a.id, "the allowed tab is not right of its opener")
+  expect(a.blocked.empty?, "the opener still remembers #{a.blocked.size} blocked")
+  pump(bw, "the allowed page") { t.committed == HOST + "child.html?timer" && t.title == "false" }
+  bw.activate(a.id)
+  expect(!bw.toolbar.blocked_chip.shown?, "the chip stayed after Allow once")
+  puts "Allow once opens the address as a tab without an opener and clears the mark"
+  bw.close_tab(t.id)
+end
+
+# Only http and https addresses are opened, each once.
+def allow_web_only(bw : BrowserWindow, a : Tab) : Nil
+  bw.activate(a.id)
+  ["javascript:alert(1)", "file:///C:/Windows/win.ini", "data:text/html,x", "about:blank", HOST + "child.html?ok", HOST + "child.html?ok"].each do |u|
+    a.add_blocked(u, BlockReason::NoClick)
+  end
+  before = bw.tabs.tabs.dup
+  bw.allow_blocked(a, false, origin_of(a.committed))
+  t = opened_since(bw, before, 1, "the one web address")[0]
+  settle(bw, 200)
+  expect(bw.tabs.size == before.size + 1, "#{bw.tabs.size - before.size} tabs for one web address")
+  expect(t.url == HOST + "child.html?ok", "the allowed tab opened #{t.url.inspect}")
+  expect(a.blocked.empty?, "the blocked windows were not forgotten")
+  puts "Allow once opens only http and https addresses, each once"
+  bw.close_tab(t.id)
+end
+
+# "Always allow on this site": the next unclicked window opens, three a second at most.
+def always_allow(bw : BrowserWindow) : Nil
+  x = bw.new_tab(TIMER)
+  loaded(bw, x, "waiting")
+  pump(bw, "the timer's window.open") { x.title != "waiting" }
+  expect(x.title == "blocked", "the timer's window gave #{x.title}")
+  pump(bw, "the blocked chip") { bw.toolbar.blocked_chip.shown? }
+  bw.open_blocked
+  p = shown_panel
+  before = bw.tabs.tabs.dup
+  always_button(p).choose
+  expect(PopupPermissions.allowed?("https://gn.test"), "the site is not allowed")
+  opened = opened_since(bw, before, 1, "the tab Always allow opens")
+  bw.close_tab(opened[0].id)
+  expect(bw.active_tab == x && x.blocked.empty?, "the mark stayed after Always allow")
+
+  fresh(bw, x)
+  before = bw.tabs.tabs.dup
+  bw.submit(TIMER)
+  pump(bw, "the allowed site's timer") { x.title == "opened" }
+  child = opened_since(bw, before, 1, "the allowed site's window")[0]
+  expect(x.blocked.empty?, "the allowed site's window was blocked")
+  bw.close_tab(child.id)
+
+  bw.activate(x.id)
+  fresh(bw, x)
+  before = bw.tabs.tabs.dup
+  bw.submit(FOUR)
+  pump(bw, "four windows from the allowed site") { x.title.starts_with?("opened ") }
+  expect(x.title == "opened 3", "four unclicked windows on an allowed site gave #{x.title}")
+  kids = opened_since(bw, before, SPAM_LIMIT, "three tabs")
+  expect(x.blocked.size == 1 && x.blocked[0].reason == BlockReason::TooMany, "the fourth was not blocked for too many")
+  bw.activate(x.id)
+  pump(bw, "the chip for too many") { bw.toolbar.blocked_chip.shown? }
+  bw.open_blocked
+  expect(shown_panel.sentence == "gn.test tried to open a window too quickly.", "the panel says #{shown_panel.sentence.inspect}")
+  PopupPermissions.clear
+  puts "Always allow lets the site's next unclicked window open, three a second at most"
+
+  # A new navigation of the tab clears the mark and closes its panel.
+  bw.submit(OPENER)
+  pump(bw, "the mark to clear") { x.blocked.empty? && !bw.toolbar.blocked_chip.shown? }
+  expect(BlockedPanel.shown.nil? && Popup.current(bw.window).nil?, "the panel stayed after the tab navigated")
+  puts "a new navigation of the tab clears the mark and closes the panel"
+  kids.each { |k| bw.close_tab(k.id) }
+  bw.close_tab(x.id)
+end
+
+# A page with no origin of its own gets "Allow once" only.
+def opaque_opener(bw : BrowserWindow) : Nil
+  # The window's last second of opened windows does not count here.
+  bw.router.opened_at.clear
+  x = bw.new_tab(DATA_TIMER)
+  pump(bw, "the data page's window.open") { x.title == "blocked" || x.title == "opened" }
+  expect(x.title == "blocked", "the data page's window gave #{x.title}")
+  pump(bw, "the blocked chip") { bw.toolbar.blocked_chip.shown? }
+  bw.open_blocked
+  p = shown_panel
+  expect(p.content.always.nil?, "a data: page is offered #{ALWAYS_TEXT.inspect}")
+  expect(p.sentence == "This page tried to open a window without your click.", "the panel says #{p.sentence.inspect}")
+  before = bw.tabs.tabs.dup
+  p.content.once.choose
+  t = opened_since(bw, before, 1, "the data page's allowed tab")[0]
+  pump(bw, "the data page's allowed page") { t.committed == HOST + "child.html?data" }
+  puts "a page with no origin of its own gets Allow once only"
+  bw.close_tab(t.id)
+  bw.close_tab(x.id)
+end
+
+# Tab from the address box reaches the chip; Enter opens the panel with its first button
+# highlighted; the arrows move; Escape closes it and the chip keeps the focus.
+def chip_keys(bw : BrowserWindow) : Nil
+  bw.router.opened_at.clear
+  x = bw.new_tab(TIMER)
+  loaded(bw, x, "waiting")
+  pump(bw, "the blocked chip") { bw.toolbar.blocked_chip.shown? }
+  chip = bw.toolbar.blocked_chip
+  HeldKeys.fake = [] of Int32
+  bw.window.ui.focus(bw.address_box)
+  bw.window.inject KeyDown.new(Key::Tab, Mods.new)
+  expect(bw.window.ui.focused == chip, "Tab from the address box did not reach the chip")
+  bw.window.inject KeyDown.new(Key::Enter, Mods.new)
+  p = shown_panel
+  pp = bw.blocked_panel
+  fail("Enter on the chip opened no panel") unless pp
+  expect(pp.highlighted == p.content.once, "opened from the keyboard, the first button is not highlighted")
+  expect(bw.key_down(VK_RIGHT, false) == 0_i64 && pp.highlighted == p.content.always, "Right did not move to the second button")
+  expect(bw.key_down(VK_DOWN, false) == 0_i64 && pp.highlighted == p.content.once, "Down did not go round to the first button")
+  bw.key_down(VK_ESCAPE, false)
+  expect(!pp.open? && bw.blocked_panel.nil?, "Escape did not close the panel")
+  expect(bw.window.ui.focused == chip, "the chip lost the focus")
+  HeldKeys.fake = nil
+  puts "Tab reaches the chip, Enter opens the panel, the arrows move, Escape closes it"
+  bw.close_tab(x.id)
+end
+
+# n distinct blocked addresses on the tab, which is active, and its chip shown.
+def seed_blocked(bw : BrowserWindow, t : Tab, n : Int32) : Nil
+  bw.activate(t.id)
+  n.times { |i| t.add_blocked(HOST + "child.html?n#{i}", BlockReason::NoClick) }
+  t.tell_blocked
+  pump(bw, "the blocked chip") { bw.toolbar.blocked_chip.shown? && bw.toolbar.blocked_chip.count == t.blocked.size }
+end
+
+# 20 addresses blocked: Allow once opens the latest three, Always allow the latest one.
+# Allow once does not count towards the router's budget.
+def blocked_limits(bw : BrowserWindow) : Nil
+  x = opener_tab(bw)
+  fresh(bw, x)
+  seed_blocked(bw, x, 20)
+  bw.open_blocked
+  before = bw.tabs.tabs.dup
+  shown_panel.content.once.choose
+  kids = opened_since(bw, before, 3, "three tabs from Allow once")
+  settle(bw, 200)
+  expect(bw.tabs.size == before.size + 3, "#{bw.tabs.size - before.size} tabs from Allow once")
+  urls = kids.map { |k| k.url }
+  [19, 18, 17].each { |i| expect(urls.includes?(HOST + "child.html?n#{i}"), "Allow once did not open n#{i}: #{urls}") }
+  expect(bw.active_tab.url == HOST + "child.html?n19", "the front tab is #{bw.active_tab.url}")
+  expect(x.blocked.empty?, "the rest were not dropped")
+  expect(x.opened_at.empty? && bw.router.opened_at.empty?, "Allow once counted towards the budget")
+  kids.each { |k| bw.close_tab(k.id) }
+
+  seed_blocked(bw, x, 20)
+  bw.open_blocked
+  before = bw.tabs.tabs.dup
+  always_button(shown_panel).choose
+  expect(PopupPermissions.allowed?("https://gn.test"), "Always allow did not allow the site")
+  kids = opened_since(bw, before, 1, "one tab from Always allow")
+  settle(bw, 200)
+  expect(bw.tabs.size == before.size + 1, "#{bw.tabs.size - before.size} tabs from Always allow")
+  expect(kids[0].url == HOST + "child.html?n19", "Always allow opened #{kids[0].url}")
+  PopupPermissions.clear
+  puts "Allow once opens the latest three of many, Always allow the latest one, none counted"
+  kids.each { |k| bw.close_tab(k.id) }
+  bw.close_tab(x.id)
+end
+
+# The tab moved to another origin since the panel opened: nothing is allowed.
+def stale_origin(bw : BrowserWindow) : Nil
+  x = opener_tab(bw)
+  seed_blocked(bw, x, 2)
+  bw.open_blocked
+  p = shown_panel
+  x.committed = "https://other.test/page"
+  before = bw.tabs.tabs.dup
+  always_button(p).choose
+  settle(bw, 200)
+  expect(bw.tabs.size == before.size, "a panel of another origin opened tabs")
+  expect(!PopupPermissions.allowed?("https://gn.test") && !PopupPermissions.allowed?("https://other.test"), "a panel of another origin allowed a site")
+  expect(x.blocked.size == 2, "the blocked windows were touched")
+  x.committed = OPENER
+  puts "a panel whose tab moved to another origin allows nothing"
+  bw.close_tab(x.id)
+end
+
+# The frame's size or scale changing closes the panel; minimising does not.
+def frame_closes_panel(bw : BrowserWindow) : Nil
+  x = opener_tab(bw)
+  seed_blocked(bw, x, 1)
+  bw.open_blocked
+  shown_panel
+  bw.message(5_u32, 1_u64, 0_i64)
+  expect(!bw.blocked_panel.nil?, "minimising closed the panel")
+  bw.message(5_u32, 0_u64, 0_i64)
+  expect(bw.blocked_panel.nil? && Popup.current(bw.window).nil?, "a new size left the panel open")
+  bw.open_blocked
+  shown_panel
+  dpi = (bw.window.density * 96_f32).round.to_u64
+  bw.message(0x02E0_u32, dpi | (dpi << 16), 0_i64)
+  expect(bw.blocked_panel.nil? && Popup.current(bw.window).nil?, "a new scale left the panel open")
+  puts "a new frame size or scale closes the panel"
+  bw.close_tab(x.id)
+end
+
+# The panel closes on a tab switch (the mark does not follow), on the tab's removal and
+# on a navigation.
+def panel_closes(bw : BrowserWindow) : Nil
+  y = opener_tab(bw)
+  x = opener_tab(bw)
+  seed_blocked(bw, x, 2)
+  bw.open_blocked
+  panel = shown_panel
+  bw.activate(y.id)
+  expect(bw.blocked_panel.nil? && Popup.current(bw.window).nil?, "the panel stayed after a tab switch")
+  expect(!bw.toolbar.blocked_chip.shown? && y.blocked.empty?, "the mark leaked to the other tab")
+  bw.open_blocked
+  expect(bw.blocked_panel.nil?, "the other tab got a panel")
+  expect(panel.tab == x && x.blocked.size == 2, "the first tab lost its mark")
+  bw.activate(x.id)
+  bw.open_blocked
+  shown_panel
+  bw.close_tab(x.id)
+  expect(bw.blocked_panel.nil? && Popup.current(bw.window).nil?, "the panel stayed after its tab closed")
+
+  z = opener_tab(bw)
+  seed_blocked(bw, z, 1)
+  bw.open_blocked
+  shown_panel
+  bw.submit(CHILD + "?nav")
+  pump(bw, "the panel to close") { bw.blocked_panel.nil? && z.blocked.empty? }
+  puts "the panel closes on a tab switch, a removal and a navigation, and the mark stays with its tab"
+  bw.close_tab(z.id)
+  bw.close_tab(y.id)
+end
+
+def main : Int32
+  dir = File.join(Dir.tempdir, "goodnet-test-#{Random.rand(1_000_000_000)}")
+  pages = File.join(dir, "pages")
+  Dir.mkdir_p(pages)
+  PAGES.each { |p| File.write(File.join(pages, p[0]), p[1]) }
+  WebView.map_host("gn.test", pages)
+  app = GoodnetApp.new(File.join(dir, "data"), ThemeChoice::Light, -> { false })
+  bw = app.open(OPENER)
+  a = bw.active_tab
+  loaded(bw, a, "opener")
+
+  c1 = link_opens_tab(bw, a)
+  opener_moved_behind(bw, a, c1)
+  c2 = second_child(bw, a, c1)
+  middle_click(bw, a, c2)
+  timer_blocked(bw, a)
+  chip_follows_tab(bw, a, c1)
+  allow_once(bw, a)
+  allow_web_only(bw, a)
+  d = burst(bw, a)
+  child_closes(bw, a, d)
+  only_tab(app, bw)
+  opened_unseen(bw)
+  forged_click(bw)
+  spoofed_click(bw)
+  opener_navigates(bw, a)
+  request_during_navigation(bw, a)
+  opener_closes(bw, a)
+  child_closes_early(bw)
+  user_url_wins(bw)
+  last_tab_and_window(app, bw, a)
+  chain(app, bw)
+  always_allow(bw)
+  opaque_opener(bw)
+  chip_keys(bw)
+  blocked_limits(bw)
+  stale_origin(bw)
+  frame_closes_panel(bw)
+  panel_closes(bw)
+
+  bw.window.after(10000) { fail("the window did not close"); nil }
+  while bw.tabs.size > 1
+    bw.close_tab(bw.tabs.tabs[bw.tabs.size - 1].id)
+  end
+  bw.close_tab(a.id)
+  app.run
+
+  tries = 0
+  while Dir.exists?(dir) && tries < 40
+    Process.run("cmd.exe", ["/c", "rd", "/s", "/q", dir])
+    sleep(250) if Dir.exists?(dir)
+    tries += 1
+  end
+  puts "temp folder left behind: #{dir}" if Dir.exists?(dir)
+  puts "new_window ok"
+  0
+end
+
+exit main

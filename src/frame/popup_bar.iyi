@@ -1,0 +1,529 @@
+# The frame of a sign-in popup window: a title row with the page's
+# title, Minimize and Close; a bar with the address of the page committed last; the
+# page below, in a card with the usual margin. The bar is drawn here, outside the
+# page's window, so the page cannot draw over it. It shows the lock for https, or "Not
+# secure", then the host in the text colour and the rest in the muted one. The host is
+# in its ASCII form (one that has none is "Not secure"), and a host too long for the bar
+# loses its start, so its end, where the site's own name is, always shows.
+
+module src/frame/popup_bar
+
+import github.com/tuntii/kilim/kilim/geom::{Rect, Size}
+import github.com/tuntii/kilim/kilim/canvas::{Canvas, Image}
+import src/frame/ui_size::{UiSize}
+import github.com/tuntii/kilim/kilim/widget::{Widget, Sizing}
+import github.com/tuntii/kilim/kilim/win_window::{HitArea}
+import src/frame/icons::{Glyph, Pen, GRID}
+import src/frame/layout::{FullFrame, PageFrame, notice_place, paint_notice}
+import src/frame/palette::{Palette}
+import src/frame/site_icon::{draw_whole}
+import src/frame/tab_strip::{fade_title_end}
+import src/frame/title_bar::{draw_window_control}
+import src/nav/url_parts::{split_url, userinfo?, display_url}
+import src/frame/text_fit::{fit_host, char_start?}
+
+pub POPUP_CONTROL_W = 40_f32
+# The page area is never smaller than this, in units.
+pub POPUP_MIN_W = 240
+pub POPUP_MIN_H = 180
+# Where the title and the bar's content start, and the gap between the bar's parts.
+POPUP_PAD = 12_f32
+POPUP_GAP = 8_f32
+# The page's icon in the title row.
+pub POPUP_ICON = 16_f32
+LOCK_SIZE = 13_f32
+pub NOT_SECURE = "Not secure"
+pub ELLIPSIS = "…"
+# The most of an address's rest that is drawn, in bytes; the bar is narrower anyway.
+REST_CAP = 512
+# Punycode (RFC 3492).
+PUNY_BASE = 36
+PUNY_TMIN = 1
+PUNY_TMAX = 26
+PUNY_SKEW = 38
+PUNY_DAMP = 700
+# The longest label converted, in characters: a DNS label has at most 63 bytes.
+PUNY_MAX_LABEL = 63
+
+# The address as the bar shows it: the host, the rest and whether it is https. The host
+# is in lower case and ASCII, with its port. An address with a user name or password is
+# not split: it is the host, whole, and never https. A URL
+# without a host has its scheme and ":" as the host ("data:", "about:"). A blob: or
+# filesystem: URL shows the host of the URL inside it, never as https: its page was
+# made by a script, not sent by that host. A host with a label too long for Punycode is
+# shown as it came, never as https.
+pub def address_parts(url : String) : Tuple(String, String, Bool)
+  parts = split_url(url)
+  return {"", url, false} unless parts
+  scheme, authority, rest = parts
+  return {url, "", false} if userinfo?(url) || (authority.nil? && userinfo?(rest))
+  if authority.nil? && (scheme == "blob" || scheme == "filesystem")
+    if (inner = split_url(rest)) && (a = inner[1])
+      host, _ok = bar_host(a)
+      return {host, inner[2], false} unless host.empty?
+    end
+  end
+  return {scheme + ":", rest, false} unless authority
+  host, ok = bar_host(authority)
+  return {scheme + ":", rest, false} if host.empty?
+  {host, rest, ok && scheme == "https"}
+end
+
+# The host as the bar shows it, and false when it is as it came, not in ASCII.
+def bar_host(authority : String) : Tuple(String, Bool)
+  h = ascii_host(authority)
+  h ? {h, true} : {authority.downcase, false}
+end
+
+# The host in lower case, each label with a character outside ASCII in its Punycode form
+# ("xn--"); nil when such a label is longer than a DNS label can be. WebView2 reports
+# hosts in ASCII already; this keeps it so whatever comes.
+pub def ascii_host(host : String) : String?
+  h = host.downcase
+  return h if ascii?(h)
+  labels = [] of String
+  h.split('.').each do |label|
+    if ascii?(label)
+      labels << label
+    elsif p = punycode(label)
+      labels << p
+    else
+      return nil
+    end
+  end
+  labels.join(".")
+end
+
+def ascii?(s : String) : Bool
+  s.bytesize == s.size
+end
+
+# nil for a label of more than PUNY_MAX_LABEL characters. Within it the sums below stay
+# under 0x10FFFF * 64 + 64 * 64, far inside Int32.
+def punycode(label : String) : String?
+  return nil if label.size > PUNY_MAX_LABEL
+  points = [] of Int32
+  label.each_char { |c| points << c.ord }
+  buf = String::Builder.new
+  points.each { |p| buf << p.chr if p < 128 }
+  basic = buf.bytesize
+  buf << '-' if basic > 0
+  n = 128
+  delta = 0
+  bias = 72
+  done = basic
+  while done < points.size
+    m = 0x10FFFF
+    points.each { |p| m = p if p >= n && p < m }
+    delta += (m - n) * (done + 1)
+    n = m
+    points.each do |p|
+      delta += 1 if p < n
+      next unless p == n
+      q = delta
+      k = PUNY_BASE
+      while true
+        t = k <= bias ? PUNY_TMIN : (k >= bias + PUNY_TMAX ? PUNY_TMAX : k - bias)
+        break if q < t
+        buf << puny_digit(t + (q - t) % (PUNY_BASE - t))
+        q = (q - t) // (PUNY_BASE - t)
+        k += PUNY_BASE
+      end
+      buf << puny_digit(q)
+      bias = puny_adapt(delta, done + 1, done == basic)
+      delta = 0
+      done += 1
+    end
+    delta += 1
+    n += 1
+  end
+  "xn--" + buf.to_s
+end
+
+def puny_digit(d : Int32) : Char
+  d < 26 ? (97 + d).chr : (22 + d).chr
+end
+
+def puny_adapt(delta : Int32, points : Int32, first : Bool) : Int32
+  d = first ? delta // PUNY_DAMP : delta // 2
+  d += d // points
+  k = 0
+  while d > ((PUNY_BASE - PUNY_TMIN) * PUNY_TMAX) // 2
+    d = d // (PUNY_BASE - PUNY_TMIN)
+    k += PUNY_BASE
+  end
+  k + (PUNY_BASE - PUNY_TMIN + 1) * d // (d + PUNY_SKEW)
+end
+
+# What an address box shows for a committed https address in place of its text: the
+# host as it fits in room (see fit_host) and the rest. nil for any other address,
+# whose text is shown as it is. A host that had to be cut shows no rest.
+pub def https_mark(url : String, room : Float32, &measure : String -> Float32) : Tuple(String, String)?
+  host, rest, https = address_parts(url)
+  return nil unless https
+  shown = fit_host(host, room, &measure)
+  {shown, shown == host ? cut_bytes(readable_rest(rest), REST_CAP) : ""}
+end
+
+# The rest of an address as a person reads it: a run of %XX escapes that spells one non-ASCII
+# letter shows as that letter (%C5%9F as ş). ASCII escapes stay as they are, and so does any
+# character that could hide or reorder text: controls, spaces, zero-width and direction marks,
+# right-to-left letters, private-use characters.
+pub def readable_rest(rest : String) : String
+  return rest unless rest.includes?("%")
+  n = rest.bytesize
+  String.build do |b|
+    i = 0
+    while i < n
+      if cp = escaped_letter(rest, i)
+        b << cp[0].chr
+        i += cp[1]
+        next
+      end
+      j = i + 1
+      while j < n && !char_start?(rest, j)
+        j += 1
+      end
+      b << rest[i, j - i]
+      i = j
+    end
+  end
+end
+
+# The letter the escapes at i spell, and how many bytes of s they take; nil when they spell
+# none, or one readable_rest keeps escaped.
+def escaped_letter(s : String, i : Int32) : Tuple(Int32, Int32)?
+  lead = escaped_byte(s, i)
+  return nil unless lead && lead >= 0xC2 && lead <= 0xF4
+  len = lead >= 0xF0 ? 4 : (lead >= 0xE0 ? 3 : 2)
+  cp = lead & (len == 2 ? 0x1F : (len == 3 ? 0x0F : 0x07))
+  k = 1
+  while k < len
+    b = escaped_byte(s, i + 3 * k)
+    return nil unless b && (b & 0xC0) == 0x80
+    cp = (cp << 6) | (b & 0x3F)
+    k += 1
+  end
+  return nil if len == 3 && (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF))
+  return nil if len == 4 && (cp < 0x10000 || cp > 0x10FFFF)
+  return nil unless shown_letter?(cp)
+  {cp, 3 * len}
+end
+
+# The byte a %XX escape at i stands for; nil when there is none.
+def escaped_byte(s : String, i : Int32) : Int32?
+  return nil unless i + 2 < s.bytesize && s.byte_at(i) == 37_u8
+  h = hex_value(s.byte_at(i + 1))
+  l = hex_value(s.byte_at(i + 2))
+  return nil if h < 0 || l < 0
+  h * 16 + l
+end
+
+def hex_value(b : UInt8) : Int32
+  c = b.to_i32
+  return c - 48 if c >= 48 && c <= 57
+  return c - 55 if c >= 65 && c <= 70
+  return c - 87 if c >= 97 && c <= 102
+  -1
+end
+
+# Whether a decoded character is safe to show in an address: not a control, space, invisible
+# or direction mark, right-to-left letter, variation selector, tag or private-use character.
+def shown_letter?(cp : Int32) : Bool
+  return false if cp < 0xA1 || cp == 0xAD || cp == 0x34F || cp == 0x61C || cp == 0x115F || cp == 0x1160
+  return false if cp >= 0x0590 && cp <= 0x08FF
+  return false if cp == 0x180E || cp == 0x3000 || cp == 0x3164 || cp == 0xFEFF || cp == 0xFFA0
+  return false if cp >= 0x2000 && cp <= 0x206F
+  return false if cp >= 0xE000 && cp <= 0xF8FF
+  return false if cp >= 0xFB1D && cp <= 0xFDFF
+  return false if cp >= 0xFE00 && cp <= 0xFE0F
+  return false if cp >= 0xFE70 && cp <= 0xFEFF
+  return false if (cp >= 0xFFF0 && cp <= 0xFFFF) || cp >= 0xE0000
+  true
+end
+
+# s cut to at most n bytes, at the start of a character.
+pub def cut_bytes(s : String, n : Int32) : String
+  return s if s.bytesize <= n
+  while n > 0 && !char_start?(s, n)
+    n -= 1
+  end
+  s[0, n]
+end
+
+# The title row: the page's title, then Minimize and Close; the rest is the caption.
+pub class PopupTitle < Widget
+  getter palette : Palette
+  getter title : String = ""
+  # The window control under the pointer (Client for none), and whether it is held.
+  getter control_hover : HitArea = HitArea::Client
+  getter control_pressed : Bool = false
+  # The page's icon, drawn before the title; nil leaves the title where it starts.
+  getter favicon : Image? = nil
+
+  def initialize(@palette : Palette)
+    @sizing = Sizing.fixed(UiSize.popup_title_h())
+  end
+
+  pub def palette=(p : Palette) : Nil
+    @palette = p
+    invalidate
+  end
+
+  pub def favicon=(img : Image?) : Nil
+    old = @favicon
+    return if old.nil? && img.nil?
+    if a = img
+      return if old && old.serial == a.serial
+    end
+    @favicon = img
+    invalidate
+  end
+
+  # Where the icon is drawn.
+  pub def icon_rect : Rect
+    b = bounds
+    Rect.new(b.x + POPUP_PAD, b.y + ((b.h - POPUP_ICON) / 2).round, POPUP_ICON, POPUP_ICON)
+  end
+
+  pub def title=(s : String) : Nil
+    return if s == @title
+    @title = s
+    invalidate
+  end
+
+  # From the window: the pointer over the frame is on area, the button held or not.
+  pub def caption_button(area : HitArea, pressed : Bool) : Nil
+    return if area == @control_hover && pressed == @control_pressed
+    @control_hover = area
+    @control_pressed = pressed
+    invalidate
+  end
+
+  # Where Minimize or Close is.
+  pub def control(a : HitArea) : Rect
+    b = bounds
+    i = a.close? ? 1 : 2
+    Rect.new(b.x + b.w - i * POPUP_CONTROL_W, b.y, POPUP_CONTROL_W, b.h)
+  end
+
+  # What the point is to the system: a control, the caption, or Client outside the row.
+  pub def hit_area(x : Float32, y : Float32) : HitArea
+    return HitArea::Client unless bounds.contains?(x, y)
+    return HitArea::Close if control(HitArea::Close).contains?(x, y)
+    return HitArea::Minimize if control(HitArea::Minimize).contains?(x, y)
+    HitArea::Caption
+  end
+
+  pub def preferred(c : Canvas) : Size
+    Size.new(0_f32, UiSize.popup_title_h())
+  end
+
+  pub def draw(c : Canvas) : Nil
+    b = bounds
+    c.fill_rect(b, @palette.frame)
+    right = control(HitArea::Minimize).x - POPUP_GAP
+    left = b.x + POPUP_PAD
+    if img = @favicon
+      draw_whole(c, img, icon_rect)
+      left += POPUP_ICON + POPUP_GAP
+    end
+    if right > left
+      room = right - left
+      ty = b.y + ((b.h - c.line_height) / 2).round
+      c.push_clip(Rect.new(left, b.y, room, b.h))
+      c.text(left, ty, @title, @palette.text)
+      c.pop_clip
+      fade_title_end(c, Rect.new(left, ty, room, c.line_height), c.measure(@title).w, @palette.frame)
+    end
+    {HitArea::Minimize, HitArea::Close}.each do |a|
+      draw_window_control(c, control(a), a, a == @control_hover, @control_pressed, @palette)
+    end
+  end
+end
+
+# The address bar: nothing until there is a page to name, then the lock or "Not secure",
+# the host and the rest.
+pub class PopupBar < Widget
+  getter palette : Palette
+  # The address shown, and its parts; "" for none.
+  getter url : String = ""
+  getter host : String = ""
+  getter rest : String = ""
+  getter https : Bool = false
+  # Whether a page is shown, with an address or without one.
+  getter page : Bool = false
+  # False after a certificate error: never the lock.
+  getter trusted : Bool = true
+  # The host as last drawn: whole, or cut at its start.
+  getter shown_host : String = ""
+
+  def initialize(@palette : Palette)
+    @sizing = Sizing.fixed(UiSize.popup_bar_h())
+  end
+
+  pub def palette=(p : Palette) : Nil
+    @palette = p
+    invalidate
+  end
+
+  # The page's address; "" shows nothing.
+  pub def url=(u : String) : Nil
+    set_address(u, !u.empty?)
+  end
+
+  # A page without an address to show (a data: URL): "Not secure" alone.
+  pub def unnamed : Nil
+    set_address("", true)
+  end
+
+  def set_address(u : String, page : Bool) : Nil
+    return if u == @url && page == @page
+    @url = u
+    @page = page
+    @host, @rest, @https = u.empty? ? {"", "", false} : address_parts(display_url(u))
+    @rest = cut_bytes(@rest, REST_CAP)
+    invalidate
+  end
+
+  pub def trusted=(t : Bool) : Nil
+    return if t == @trusted
+    @trusted = t
+    invalidate
+  end
+
+  pub def lock? : Bool
+    @page && @https && @trusted
+  end
+
+  # Whether "Not secure" shows.
+  pub def warning? : Bool
+    @page && !lock?
+  end
+
+  pub def preferred(c : Canvas) : Size
+    Size.new(0_f32, UiSize.popup_bar_h())
+  end
+
+  pub def draw(c : Canvas) : Nil
+    b = bounds
+    c.fill_rect(b, @palette.frame)
+    @shown_host = ""
+    return unless @page
+    x = b.x + POPUP_PAD
+    right = b.x + b.w - POPUP_PAD
+    ty = b.y + ((b.h - c.line_height) / 2).round
+    if lock?
+      Pen.new(x, b.y + ((b.h - LOCK_SIZE) / 2).round, LOCK_SIZE / GRID).draw(c, Glyph::Lock, @palette.muted)
+      x += LOCK_SIZE + POPUP_GAP
+    else
+      c.text(x, ty, NOT_SECURE, @palette.warn)
+      x += c.measure(NOT_SECURE).w + POPUP_GAP
+    end
+    return if right <= x || @host.empty?
+    shown = fit_host(@host, right - x) { |s| c.measure(s).w }
+    @shown_host = shown
+    c.push_clip(Rect.new(x, b.y, right - x, b.h))
+    c.text(x, ty, shown, @palette.text)
+    if shown == @host && !@rest.empty?
+      # A scheme ("about:") runs on into its rest ("blank").
+      rx = x + c.measure(shown).w + (shown.ends_with?(':') ? 0_f32 : POPUP_GAP)
+      c.text(rx, ty, @rest, @palette.muted) if rx < right
+    end
+    c.pop_clip
+  end
+end
+
+# The popup window's root: the title row, the bar, and the page with its card margin.
+pub class PopupFrame < FullFrame
+  getter title_row : PopupTitle
+  getter bar : PopupBar
+  getter page : PageFrame
+  # Full screen (src/app/full_screen): the page has the whole window, and the title row and the bar are gone. They
+  # never come back over it, so there is nothing to peek at.
+  getter full : Bool = false
+  getter peek : Float32 = 0_f32
+  # The notice over the page's top edge while it shows, how far it is out, and where.
+  getter notice_text : String? = nil
+  getter notice_shown : Float32 = 0_f32
+  @notice_at : Rect? = nil
+  @on_cut : Proc(Rect?, Nil)? = nil
+
+  def initialize(@title_row : PopupTitle, @bar : PopupBar, @page : PageFrame)
+    @sizing = Sizing.fill
+    @title_row.parent = self
+    @bar.parent = self
+    @page.parent = self
+  end
+
+  pub def full=(on : Bool) : Nil
+    return if on == @full
+    @full = on
+    @page.flush = on
+    invalidate
+  end
+
+  pub def peek=(v : Float32) : Nil
+  end
+
+  pub def notice(text : String?, v : Float32) : Nil
+    return if text == @notice_text && v == @notice_shown
+    @notice_text = text
+    @notice_shown = text ? v : 0_f32
+    invalidate
+  end
+
+  # Told what the page's own window leaves free for the notice.
+  pub def on_cut(&fn : Rect? -> Nil) : Nil
+    @on_cut = fn
+  end
+
+  pub def near_rows?(x : Float32, y : Float32, gap : Float32) : Bool
+    false
+  end
+
+  pub def children : Array(Widget)
+    @full ? [@page] of Widget : [@title_row, @bar, @page] of Widget
+  end
+
+  pub def preferred(c : Canvas) : Size
+    Size.new(0_f32, 0_f32)
+  end
+
+  pub def layout(r : Rect, c : Canvas) : Nil
+    super
+    text = @full ? @notice_text : nil
+    at = text ? notice_place(c, r, text, @notice_shown, 0_f32) : nil
+    if at != @notice_at
+      @notice_at = at
+      if f = @on_cut
+        f.call(at)
+      end
+    end
+    if @full
+      # A card under the bar stands at the page's top edge.
+      @bar.place(Rect.new(r.x, r.y, r.w, 0_f32), c)
+      @page.place(r, c)
+      return
+    end
+    @title_row.place(Rect.new(r.x, r.y, r.w, UiSize.popup_title_h()), c)
+    @bar.place(Rect.new(r.x, r.y + UiSize.popup_title_h(), r.w, UiSize.popup_bar_h()), c)
+    top = r.y + UiSize.popup_title_h() + UiSize.popup_bar_h()
+    h = r.y + r.h - top
+    @page.place(Rect.new(r.x, top, r.w, h < 0 ? 0_f32 : h), c)
+  end
+
+  pub def draw(c : Canvas) : Nil
+    c.fill_rect(bounds, @bar.palette.frame)
+    if @full
+      @page.draw(c)
+      r = @notice_at
+      text = @notice_text
+      paint_notice(c, r, text, @bar.palette) if r && text
+      return
+    end
+    @title_row.draw(c)
+    @bar.draw(c)
+    @page.draw(c)
+  end
+end

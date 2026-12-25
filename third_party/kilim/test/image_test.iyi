@@ -1,0 +1,154 @@
+# Images: premultiplying, PNG reading, the display list's image commands and
+# damage, ImageCache, and ImageView's fit and size.
+
+@[Unsafe("hands the image cache made-up native handles")]
+module test/image_test
+
+import std/png
+import std/png::{Png, Layout}
+import kilim/geom::{Rect, Size}
+import kilim/canvas::{Canvas, Color}
+import kilim/image::{Image}
+import kilim/image_cache::{ImageCache}
+import kilim/image_view::{ImageView}
+import kilim/display_list::{DisplayList}
+import kilim/testing::*
+
+def main : Nil
+  # Straight RGBA to premultiplied BGRA: opaque kept, half-transparent halved, clear zero.
+  rgba = String.build do |io|
+    [255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 0, 10, 20, 30, 255].each { |b| io.write_byte(b.to_u8) }
+  end
+  img = Image.from_rgba(2, 2, rgba)
+  expect(!img.nil?, "from_rgba")
+  if i = img
+    expect_eq(i.pixel(0, 0), {255_u8, 0_u8, 0_u8, 255_u8}, "opaque red")
+    expect_eq(i.pixel(1, 0), {0_u8, 128_u8, 0_u8, 128_u8}, "half green")
+    expect_eq(i.pixel(0, 1), {0_u8, 0_u8, 0_u8, 0_u8}, "clear blue")
+    expect_eq(i.bgra.byte_at(12), 30_u8, "blue first")
+  end
+  expect(Image.from_rgba(2, 2, "short").nil?, "wrong size refused")
+  expect(Image.from_png("not a png").nil?, "not a png")
+
+  # A PNG round trip through std/png.
+  src = String.build do |io|
+    [10, 20, 30, 255, 40, 50, 60, 0, 70, 80, 90, 51].each { |b| io.write_byte(b.to_u8) }
+  end
+  png = Png.encode(Std::Png::Image.new(3, 1, Layout::RGBA, 8, src))
+  if p = Image.from_png(png)
+    expect_eq({p.width, p.height}, {3, 1}, "png size")
+    expect_eq(p.pixel(0, 0), {10_u8, 20_u8, 30_u8, 255_u8}, "png pixel")
+    expect_eq(p.pixel(2, 0), {14_u8, 16_u8, 18_u8, 51_u8}, "png pixel premultiplied")
+  else
+    expect(false, "from_png")
+  end
+
+  # The display list replays an image, and a frame that draws another image is damage.
+  a = Image.from_rgba(1, 1, raw([0, 0, 0, 255])) || raise_none
+  b = Image.from_rgba(1, 1, raw([0, 0, 0, 255])) || raise_none
+  rec = RecordCanvas.new
+  dl = DisplayList.new(rec)
+  surface = Rect.new(0_f32, 0_f32, 100_f32, 100_f32)
+  dl.begin(surface)
+  dl.draw_image(a, Rect.new(10_f32, 10_f32, 20_f32, 20_f32))
+  dl.replay(rec, surface, false)
+  expect_eq(rec.calls, ["image 1x1 10.0,10.0,20.0,20.0"], "replay")
+  dl.begin(surface)
+  dl.draw_image(a, Rect.new(10_f32, 10_f32, 20_f32, 20_f32))
+  expect(dl.damage.nil?, "same image, no damage")
+  dl.begin(surface)
+  dl.draw_image(b, Rect.new(10_f32, 10_f32, 20_f32, 20_f32))
+  expect_eq(dl.damage, Rect.new(10_f32, 10_f32, 20_f32, 20_f32), "another image is damage")
+  dl.begin(surface)
+  dl.push_clip(Rect.new(50_f32, 50_f32, 10_f32, 10_f32))
+  dl.draw_image(b, Rect.new(10_f32, 10_f32, 20_f32, 20_f32))
+  dl.pop_clip
+  rec.calls.clear
+  dl.replay(rec, surface, false)
+  expect(!rec.calls.any?(&.starts_with?("image")), "a clipped-away image is not kept")
+
+  # Images that left the screen are forgotten once all take more than 64 MB (these are
+  # 16 MB each), the one gone longest first; what the last frame drew stays.
+  rec = RecordCanvas.new
+  dl = DisplayList.new(rec)
+  photos = (1..6).map { |i| Image.from_rgba(2000 + i, 2000, "\u{0}" * ((2000 + i) * 2000 * 4)) || raise_none }
+  at = Rect.new(0_f32, 0_f32, 50_f32, 50_f32)
+  photos.first(5).each do |p|
+    dl.begin(surface)
+    dl.draw_image(p, at)
+  end
+  dl.begin(surface)
+  expect_eq(rec.calls, ["forget 2001x2000", "forget 2002x2000"], "the images gone longest are forgotten")
+  rec.calls.clear
+  photos.each { |p| dl.draw_image(p, at) }
+  dl.begin(surface)
+  expect_eq(rec.calls, [] of String, "images on screen are kept, however large")
+  dl.draw_image(photos[0], at)
+  dl.begin(surface)
+  expect_eq(rec.calls.size, 3, "and forgotten once they are not (#{rec.calls})")
+
+  # Once full, the cache drops the image used least lately, through the
+  # block: a was asked for after b was put, so b goes.
+  cache = ImageCache.new(2)
+  dropped = [] of UInt64
+  cache.put(a, Pointer(Void).new(1_u64)) { |v| dropped << v.address }
+  cache.put(b, Pointer(Void).new(2_u64)) { |v| dropped << v.address }
+  got = cache[a]
+  expect_eq(got ? got.address : 0_u64, 1_u64, "cached")
+  c = Image.from_rgba(1, 1, raw([0, 0, 0, 255])) || raise_none
+  cache.put(c, Pointer(Void).new(3_u64)) { |v| dropped << v.address }
+  expect_eq(dropped, [2_u64], "the least lately used dropped")
+  expect_eq(cache.size, 2, "two left")
+  expect(!cache[a].nil? && cache[b].nil? && !cache[c].nil?, "a and c kept")
+  # And by bytes: a 64x64 image (16,384 bytes) over a 16,000-byte budget
+  # is kept, alone, until the next one comes.
+  small = ImageCache.new(10, 16_000)
+  big = Image.from_rgba(64, 64, "\u{0}" * (64 * 64 * 4)) || raise_none
+  gone = [] of UInt64
+  small.put(a, Pointer(Void).new(1_u64)) { |v| gone << v.address }
+  small.put(big, Pointer(Void).new(4_u64)) { |v| gone << v.address }
+  small.put(b, Pointer(Void).new(2_u64)) { |v| gone << v.address }
+  expect_eq(gone, [1_u64, 4_u64], "dropped by bytes, oldest first")
+
+  # ImageView: centred fit with the aspect kept; the image's size, or none.
+  wide = Image.from_rgba(4, 2, "\u{0}" * 32) || raise_none
+  expect_eq(ImageView.fit(wide, Rect.new(0_f32, 0_f32, 40_f32, 40_f32)), Rect.new(0_f32, 10_f32, 40_f32, 20_f32), "fit wide")
+  v = ImageView.new
+  expect_eq(v.preferred(rec), Size.new(0_f32, 0_f32), "no image")
+  v.image = wide
+  expect_eq(v.preferred(rec), Size.new(4_f32, 2_f32), "image size")
+  v.size = Size.new(30_f32, 10_f32)
+  expect_eq(v.preferred(rec), Size.new(30_f32, 10_f32), "size set")
+  v.bounds = Rect.new(0_f32, 0_f32, 8_f32, 8_f32)
+  rec.calls.clear
+  v.draw(rec)
+  expect_eq(rec.calls, ["image 4x2 0.0,2.0,8.0,4.0"], "draws fitted")
+  # iyi 0.22 has no group/spawn on x86_64-darwin.
+  {% unless flag?(:darwin) && flag?(:x86_64) %}
+  # An image is Share: made in a task of its own, it crosses to this one.
+  # (Not from_png: std/png's tables cannot be reached from another thread in iyi 0.22.)
+  ch = Channel(Image).new(1)
+  group do |g|
+    g.spawn(unit: :new) do
+      if made = Image.from_rgba(1, 1, raw([10, 20, 30, 255]))
+        ch.send(made)
+      end
+    end
+  end
+  got = ch.receive
+  expect(got.is_a?(Image), "an image from another thread")
+  expect_eq(got.pixel(0, 0), {10_u8, 20_u8, 30_u8, 255_u8}, "its pixels") if got.is_a?(Image)
+  {% end %}
+  puts "image_test ok"
+end
+
+def raw(list : Array(Int32)) : String
+  String.build { |io| list.each { |b| io.write_byte(b.to_u8) } }
+end
+
+def raise_none : Image
+  puts "FAIL: image"
+  exit 1
+end
+
+main

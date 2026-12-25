@@ -1,0 +1,179 @@
+# Adds an extension from its Store page, as far as the verified package: the download, the check,
+# and the installed version. The package is downloaded and verified on a thread (download.iyi); the
+# message loop looks at it every POLL_MS and reports each step through report. An extension installed
+# at this version or a newer one is reported as Installed, and nothing is written. A new verified
+# package is held, and ask is given it with its manifest, for the permission card. Nothing is written
+# to the extensions folder here: the card's Add adds the held package, and its Cancel discards it.
+
+module src/extensions/install_flow
+
+import std/random::{Random}
+import src/extensions/store::{ExtensionStore, UNPACK_FAILED}
+import src/extensions/index::{ExtRecord}
+import src/extensions/download::{DownloadJob}
+import src/extensions/download_policy::{FetchOutcome, fetch_line}
+import src/extensions/install_note::{InstallNote, InstallPhase}
+import src/extensions/manifest::{read_manifest, version_order, ManifestInfo}
+import src/extensions/unpack::{manifest_text, entry_text}
+import src/extensions/messages::{MESSAGES_MAX}
+import src/extensions/zip_reader::{read_entries, ArchiveEntry}
+import src/web/extension_shim::{CrxPackage, CrxRefusal, refusal_text}
+
+# How often the message loop looks at the download, in milliseconds.
+POLL_MS = 50
+pub BUSY_LINE = "Another extension is being added. Wait for it to finish."
+pub NOT_READY_LINE = "Extensions are not ready yet."
+pub DOWNLOAD_LINE = "Downloading…"
+pub CHECKING_LINE = "Checking…"
+pub CHECKED_LINE = "Checked. Nothing is added yet."
+pub INSTALLED_LINE = "Installed"
+pub NOTHING_HELD_LINE = "Nothing is waiting to be added."
+
+pub class InstallFlow
+  @later : Proc(Int32, Proc(Nil), Nil)
+  @job : DownloadJob? = nil
+  @store : ExtensionStore? = nil
+  @report : Proc(InstallNote, Nil)? = nil
+  @id : String = ""
+  @checking_shown : Bool = false
+  # The percent reported last.
+  @percent : Int32 = 0
+  @held : CrxPackage? = nil
+  # Given the held package and its manifest when a new package verifies; the permission card is shown from it.
+  property ask : Proc(CrxPackage, ManifestInfo, Nil)? = nil
+
+  # later runs a step after ms milliseconds on the message loop.
+  def initialize(@later : Proc(Int32, Proc(Nil), Nil))
+  end
+
+  # What an install asked for while another one runs is told.
+  pub def self.busy_line : String
+    BUSY_LINE
+  end
+
+  pub def busy? : Bool
+    !@job.nil?
+  end
+
+  # The package verified last and not yet added, or nil.
+  pub def held : CrxPackage?
+    @held
+  end
+
+  # Throws the held package away. Nothing was written for it, so nothing is left behind.
+  pub def discard : Nil
+    @held = nil
+    nil
+  end
+
+  # Starts the download and check of extension id for the store's folder. report gets each step. nil
+  # when it started, else the line to show instead.
+  pub def start(store : ExtensionStore, id : String, runtime : String, report : Proc(InstallNote, Nil)) : String?
+    return BUSY_LINE if busy?
+    job = DownloadJob.new(id, runtime, store.root + "\\staging\\" + id + "-" + Random.hex(8) + ".crx")
+    @job = job
+    @store = store
+    @report = report
+    @id = id
+    @checking_shown = false
+    @percent = 0
+    @held = nil
+    job.start
+    report_note(InstallNote.new(InstallPhase::Downloading, DOWNLOAD_LINE))
+    @later.call(POLL_MS, -> { poll; nil })
+    nil
+  end
+
+  # Stops a download that is running; its result is then the line for a stopped download.
+  pub def cancel : Nil
+    if j = @job
+      j.cancel
+    end
+    nil
+  end
+
+  def poll : Nil
+    j = @job
+    return nil if j.nil?
+    job = j.as(DownloadJob)
+    if job.done?
+      finish(job)
+      return nil
+    end
+    if !@checking_shown && job.checking?
+      @checking_shown = true
+      report_note(InstallNote.new(InstallPhase::Checking, CHECKING_LINE))
+    elsif !@checking_shown && job.percent > @percent
+      @percent = job.percent
+      report_note(InstallNote.new(InstallPhase::Downloading, DOWNLOAD_LINE, @percent))
+    end
+    @later.call(POLL_MS, -> { poll; nil })
+    nil
+  end
+
+  def finish(job : DownloadJob) : Nil
+    job.join
+    @job = nil
+    unless job.outcome == FetchOutcome::Ok
+      report_note(InstallNote.new(InstallPhase::Failed, fetch_line(job.outcome)))
+      return nil
+    end
+    pkg = job.package
+    if pkg.nil?
+      refused = job.refusal
+      line = refused.nil? ? fetch_line(FetchOutcome::Failed) : refusal_text(refused.as(CrxRefusal))
+      report_note(InstallNote.new(InstallPhase::Failed, line))
+      return nil
+    end
+    checked(pkg.as(CrxPackage))
+    nil
+  end
+
+  # The installed version decides: the same or a newer one is Installed, and nothing is held.
+  def checked(pkg : CrxPackage) : Nil
+    store = @store.as(ExtensionStore)
+    info = package_manifest(pkg, store)
+    if info.nil?
+      report_note(InstallNote.new(InstallPhase::Failed, UNPACK_FAILED))
+      return nil
+    end
+    manifest = info.as(ManifestInfo)
+    have = store.find(@id)
+    if have && version_order(manifest.version, have.as(ExtRecord).version) <= 0
+      report_note(InstallNote.new(InstallPhase::Installed, INSTALLED_LINE))
+      return nil
+    end
+    @held = pkg
+    prompt_for(pkg, manifest)
+    report_note(InstallNote.new(InstallPhase::Checked, CHECKED_LINE))
+    nil
+  end
+
+  # The manifest in the package's archive, read in memory; nil when the package has none to read.
+  pub def package_manifest(pkg : CrxPackage, store : ExtensionStore) : ManifestInfo?
+    entries = read_entries(pkg.bytes, store.root + "\\staging", pkg.archive_offset)
+    return nil if entries.nil?
+    list = entries.as(Array(ArchiveEntry))
+    text = manifest_text(pkg.bytes, list)
+    return nil if text.nil?
+    info = read_manifest(text.as(String))
+    return nil if info.nil?
+    bytes = pkg.bytes
+    store.localize_with(pkg.id, info.as(ManifestInfo), ->(loc : String) : String? { entry_text(bytes, list, "_locales/" + loc + "/messages.json", MESSAGES_MAX.to_i64) })
+  end
+
+  # The permission card is given the held package and its manifest.
+  def prompt_for(pkg : CrxPackage, info : ManifestInfo) : Nil
+    if f = @ask
+      f.call(pkg, info)
+    end
+    nil
+  end
+
+  def report_note(note : InstallNote) : Nil
+    if r = @report
+      r.call(note)
+    end
+    nil
+  end
+end

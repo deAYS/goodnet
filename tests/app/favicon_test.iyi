@@ -1,0 +1,280 @@
+# Page icons. Pages are served from a temporary folder as https://gn.test/ and
+# https://other.test/ (no network, no favicon fetch by goodnet).
+# - Events and pixels injected into a page: a change asks for the image at 16 units of
+#   the window's scale; more changes than one in 250 ms make one request, the latest
+#   page's, when the time is up; an icon arrives into the tab and the tab's event stream,
+#   one with a side over 256 is not used, an answer of none clears it, and an answer to a
+#   request made before a new document committed is dropped; a new document of the same
+#   origin keeps the icon, one of another origin clears it.
+# - Real icons through WebView2: a PNG icon of a page arrives as premultiplied pixels of
+#   the window's scale; a second page of the site keeps it without a flicker; another
+#   site's clears it until its own arrives; a page without an icon has none, not the
+#   browser's stand-in; the next page's icon comes after it.
+# Prints `favicon ok` and exits 0, or the reason and 1.
+
+module tests/app/favicon_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/process::{Process}
+import std/random::{Random}
+import github.com/tuntii/kilim/kilim/canvas::{Image}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/app/native::{tick_ms}
+import src/frame/palette::{ThemeChoice}
+import src/tabs/tab::{Tab}
+import src/tabs/tab_events::{TabEvents, TabField}
+import src/tabs/tab_pages::{favicon_wait, FAVICON_MS, FAVICON_UNITS}
+import src/web/web_view::{WebView}
+import tests/support/favicon_png::{solid_png}
+
+GN = "https://gn.test/"
+OTHER = "https://other.test/"
+PLAIN = GN + "plain.html"
+RED = 0xFFFF0000_u32
+BLUE = 0xFF0000FF_u32
+
+LINK = "<!doctype html><title>%t</title><link rel='icon' type='image/png' href='%i'>"
+
+def page(title : String, icon : String) : String
+  LINK.gsub("%t", title).gsub("%i", icon)
+end
+
+def fail(why : String) : NoReturn
+  puts "favicon FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+# Steps the loop until cond holds, up to 30 s.
+def pump(bw : BrowserWindow, what : String, &cond : -> Bool) : Nil
+  start = tick_ms
+  until cond.call
+    fail("still waiting for #{what} after 30 s") if tick_ms - start > 30000
+    bw.window.step
+    sleep(10)
+  end
+end
+
+def settle(bw : BrowserWindow, ms : Int32) : Nil
+  start = tick_ms
+  while tick_ms - start < ms
+    bw.window.step
+    sleep(10)
+  end
+end
+
+def page_of(t : Tab) : WebView
+  p = t.page
+  fail("the tab has no page") unless p
+  p
+end
+
+def loaded(bw : BrowserWindow, t : Tab, url : String) : Nil
+  pump(bw, url) { t.committed == url && !t.loading && t.last_nav_ok == true }
+end
+
+def side(bw : BrowserWindow) : Int32
+  (FAVICON_UNITS * bw.window.density).round.to_i
+end
+
+def square(n : Int32, v : UInt32) : Image
+  Image.new(n, n, Array(UInt32).new(n * n, v))
+end
+
+def icon_of(t : Tab) : Image
+  f = t.favicon
+  fail("the tab has no icon") unless f
+  f
+end
+
+# Whether the tab's icon is this picture.
+def has?(t : Tab, img : Image) : Bool
+  f = t.favicon
+  !f.nil? && f.serial == img.serial
+end
+
+def check_wait : Nil
+  expect(favicon_wait(nil, 5000_i64) == 0_i64, "a first request waits")
+  expect(favicon_wait(1000_i64, 1100_i64) == FAVICON_MS - 100_i64, "100 ms after a request, the wait is #{favicon_wait(1000_i64, 1100_i64)}")
+  expect(favicon_wait(1000_i64, 1000_i64 + FAVICON_MS) == 0_i64 && favicon_wait(1000_i64, 9000_i64) == 0_i64, "a request is held after the time is up")
+  puts "pacing: a request is held for the rest of #{FAVICON_MS} ms"
+end
+
+def injected(bw : BrowserWindow) : Nil
+  tab = bw.active_tab
+  page = page_of(tab)
+  requests = [] of Int32
+  WebView.favicon_requester = ->(_v : WebView, px : Int32) { requests << px; nil }
+  now = 10_000_i64
+  bw.pages.clock = -> { now }
+  # Whatever the page itself reported while it loaded is over before this starts.
+  settle(bw, 1500)
+  requests.clear
+
+  page.test_favicon_changed
+  expect(requests == [side(bw)], "a change asked for #{requests}, not one #{side(bw)} pixel image")
+  4.times { page.test_favicon_changed }
+  expect(requests.size == 1, "five changes in a row made #{requests.size} requests at once")
+  settle(bw, 400)
+  expect(requests.size == 2, "the held request was made #{requests.size - 1} times after the time was up")
+  settle(bw, 400)
+  expect(requests.size == 2, "the held request came again")
+  now += 300_i64
+  page.test_favicon_changed
+  expect(requests.size == 3, "a change after the time was up did not ask at once")
+  now += 10_i64
+  page.test_favicon_changed
+  expect(requests.size == 3, "a change 10 ms after a request asked again")
+  settle(bw, 400)
+  expect(requests.size == 4, "that change was dropped, not held")
+  now += 1000_i64
+  puts "debounce: one request at once, one for the changes within 250 ms, none lost"
+
+  states = [] of Bool
+  id = TabEvents.listen do |e|
+    states << !tab.favicon.nil? if e.tab_id == tab.id && e.field == TabField::Favicon
+    nil
+  end
+  page.test_favicon_changed
+  img = square(side(bw), RED)
+  page.test_favicon(img)
+  expect(has?(tab, img) && tab.favicon_origin == "https://gn.test", "the icon did not arrive: #{tab.favicon.nil?} #{tab.favicon_origin.inspect}")
+  expect(states == [true], "the tab told #{states}")
+  strip_tab = bw.title_bar.tabs.tab_for(tab.id)
+  fail("the strip has no widget for the tab") unless strip_tab
+  shown = strip_tab.favicon
+  expect(!shown.nil? && shown.serial == img.serial, "the strip does not have the icon")
+
+  page.test_favicon_changed
+  page.test_favicon(square(300, BLUE))
+  expect(has?(tab, img), "an icon of 300 x 300 replaced it")
+  page.test_favicon(Image.new(256, 256, Array(UInt32).new(256 * 256, BLUE)))
+  expect(!has?(tab, img) && icon_of(tab).width == 256, "an icon of 256 x 256 was not used")
+  page.test_favicon(img)
+  page.test_favicon(nil)
+  expect(tab.favicon.nil?, "no icon did not clear it")
+  page.test_favicon(img)
+  puts "arrival: an icon fills the tab, 300 x 300 is dropped, none clears it"
+
+  # A request made before a new document commits is dropped when its answer comes after.
+  page.test_favicon_changed
+  bw.submit(GN + "plain.html?second")
+  loaded(bw, tab, GN + "plain.html?second")
+  expect(!tab.favicon.nil?, "a document of the same origin cleared the icon")
+  tab.set_favicon(nil)
+  page.test_favicon_changed
+  bw.submit(GN + "plain.html?third")
+  loaded(bw, tab, GN + "plain.html?third")
+  page.test_favicon(img)
+  expect(tab.favicon.nil?, "an answer to a request before a new document was used")
+  tab.set_favicon(img, "https://gn.test")
+  states.clear
+  bw.submit(GN + "plain.html?fourth")
+  loaded(bw, tab, GN + "plain.html?fourth")
+  expect(states.empty? && !tab.favicon.nil?, "a reload within the site flickered: #{states}")
+  bw.submit(OTHER + "plain.html")
+  loaded(bw, tab, OTHER + "plain.html")
+  expect(tab.favicon.nil? && states == [false], "the icon stayed on another origin: #{states}")
+  puts "documents: the same origin keeps the icon, another clears it, an answer from before a document is dropped"
+  TabEvents.unlisten(id)
+  WebView.favicon_requester = nil
+  now = 0_i64
+end
+
+def real_icons(bw : BrowserWindow) : Nil
+  bw.pages.clock = -> { tick_ms }
+  tab = bw.active_tab
+  states = [] of UInt32
+  # Each change of the tab's icon: its middle pixel, 0 for none.
+  TabEvents.listen do |e|
+    if e.tab_id == tab.id && e.field == TabField::Favicon
+      if f = tab.favicon
+        states << f.pixels[f.pixels.size // 2 + f.width // 2]
+      else
+        states << 0_u32
+      end
+    end
+    nil
+  end
+
+  bw.submit(GN + "red.html")
+  pump(bw, "the first icon") { !tab.favicon.nil? }
+  f = icon_of(tab)
+  n = side(bw)
+  expect(f.width == n && f.height == n && f.pixels.size == n * n, "the icon is #{f.width} x #{f.height}, want #{n} x #{n}")
+  expect(f.scale == n / 16_f32, "the icon's scale is #{f.scale}")
+  expect(f.pixels[f.pixels.size // 2 + f.width // 2] == RED && f.pixels[0] == RED, "the icon's pixels are not red: #{f.pixels[0].to_s(16)}")
+  expect(tab.favicon_origin == "https://gn.test", "the icon's origin is #{tab.favicon_origin.inspect}")
+  puts "real icon: #{f.width} x #{f.height} premultiplied pixels of the page's PNG"
+
+  states.clear
+  bw.submit(GN + "red2.html")
+  loaded(bw, tab, GN + "red2.html")
+  settle(bw, 1000)
+  expect(!tab.favicon.nil? && states.none? { |s| s == 0_u32 }, "a second page of the site flickered: #{states}")
+
+  states.clear
+  bw.submit(OTHER + "blue.html")
+  loaded(bw, tab, OTHER + "blue.html")
+  pump(bw, "the other site's icon") { g = tab.favicon; !g.nil? && g.pixels[0] == BLUE }
+  expect(states.size == 2 && states[0] == 0_u32 && states[1] == BLUE, "the icon went #{states.map { |s| s.to_s(16) }}, not none then blue")
+  puts "real icon: another site clears it until its own comes (#{states.size} changes)"
+
+  # A page with no icon of its own shows none, not the browser's stand-in for one.
+  p = page_of(tab)
+  before = p.favicon_replies
+  bw.submit(GN + "plain.html")
+  loaded(bw, tab, GN + "plain.html")
+  pump(bw, "the answer for a page without an icon") { p.favicon_replies > before }
+  settle(bw, 300)
+  expect(tab.favicon.nil?, "a page without an icon got one")
+  puts "real icon: a page without an icon has none"
+
+  bw.submit(GN + "red.html")
+  pump(bw, "the first icon again") { !tab.favicon.nil? }
+  expect(icon_of(tab).pixels[0] == RED, "the icon after a page without one is not red")
+  puts "real icon: the next page's icon comes after it"
+end
+
+def main : Int32
+  dir = File.join(Dir.tempdir, "goodnet-test-#{Random.rand(1_000_000_000)}")
+  pages = File.join(dir, "pages")
+  Dir.mkdir_p(pages)
+  File.write(File.join(pages, "plain.html"), "<!doctype html><title>plain</title>")
+  File.write(File.join(pages, "red.html"), page("red", "red.png"))
+  File.write(File.join(pages, "red2.html"), page("red2", "red.png"))
+  File.write(File.join(pages, "blue.html"), page("blue", "blue.png"))
+  File.write(File.join(pages, "red.png"), solid_png(16, 16, 0xFF0000_u32))
+  File.write(File.join(pages, "blue.png"), solid_png(16, 16, 0x0000FF_u32))
+  WebView.map_host("gn.test", pages)
+  WebView.map_host("other.test", pages)
+  app = GoodnetApp.new(File.join(dir, "data"), ThemeChoice::Light, -> { false })
+  bw = app.open(PLAIN)
+  tab = bw.active_tab
+  loaded(bw, tab, PLAIN)
+
+  check_wait
+  injected(bw)
+  real_icons(bw)
+
+  bw.window.after(10000) { fail("the window did not close"); nil }
+  bw.close_tab(tab.id)
+  app.run
+
+  tries = 0
+  while Dir.exists?(dir) && tries < 40
+    Process.run("cmd.exe", ["/c", "rd", "/s", "/q", dir])
+    sleep(250) if Dir.exists?(dir)
+    tries += 1
+  end
+  puts "temp folder left behind: #{dir}" if Dir.exists?(dir)
+  puts "favicon ok"
+  0
+end
+
+exit main

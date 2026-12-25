@@ -1,0 +1,384 @@
+# The suggestions for typed text, from this PC only: open tabs, bookmarks and their aliases,
+# search shortcuts and history. The memory sources answer at once; history comes back from
+# the store for the newest request only. Nothing here writes to the store.
+
+module src/suggest/suggester
+
+import github.com/tuntii/kilim/kilim/canvas::{Image}
+import src/search/engines::{Engine, ENGINES, engine_for, search_url}
+import src/store/aliases::{search_shortcut?, shortcut_url}
+import src/store/bookmarks::{Bookmarks, BookmarkNode, FoldedNode}
+import src/store/history_store::{HistoryStore, HistoryRow, Frecency, QueryMode}
+import src/suggest/address_rules::{classify, Decision}
+import src/suggest/ranker::{Row, RowKind, fold, group_of, group_of_folded, host_of, key_of, clean_title, matched_ranges, rank}
+import src/nav/url_parts::{origin_of, display_url}
+import src/session/url_filter::{without_secrets}
+import src/tabs/tab::{Tab}
+import src/app/guests::{Guests}
+
+# The most addresses whose frecency is asked of the store.
+EXTRA_MAX = 64
+
+pub class Suggester
+  @tabs : Proc(Array(Tab))
+  @bookmarks : Bookmarks
+  @store : HistoryStore
+  @engine : Proc(Engine)
+  @on_rows : Proc(Array(Row), Nil)? = nil
+  @seq : Int32 = 0
+  @text : String = ""
+  @memory : Array(Row) = [] of Row
+  @hosts : Hash(String, Bool) = {} of String => Bool
+  @sync : Bool = false
+  # The bookmarks that matched the last text (indexes into the folded list). A longer text can
+  # only match among them, once the text is long enough for the rules not to change.
+  @narrow : Array(Int32) = [] of Int32
+  @narrow_text : String = ""
+  @narrow_version : Int32 = -1
+  # The rows the user can see now: what `update` returned, then what the store's answer
+  # replaced them with.
+  @shown : Array(Row) = [] of Row
+  # The addresses removed from history this run: an answer the store began before the removal
+  # does not bring them back.
+  @removed : Hash(String, Bool) = {} of String => Bool
+  # A private window offers its own tabs only (those whose window_id is its own), and a normal
+  # one offers the tabs of every normal window and never a private one; `tabs` gives the tabs
+  # of the windows this one may see, and the tab's own flags decide the rest.
+  property private_window : Bool = false
+  property window_id : Int32 = 0
+  @on_visit : Int32 = 0
+
+  def initialize(@tabs : Proc(Array(Tab)), @bookmarks : Bookmarks, @store : HistoryStore, @engine : Proc(Engine))
+    @on_visit = @store.on_visit { |url| visited(url) }
+  end
+
+  # A visit to the address was recorded: it is in history again, so a removal of it earlier
+  # this run no longer hides it.
+  pub def visited(url : String) : Nil
+    @removed.delete(key_of(url))
+  end
+
+  # The window is going: the store stops telling this suggester about visits.
+  pub def detach : Nil
+    @store.off_visit(@on_visit)
+  end
+
+  # The rows are shown again when the store answers the newest request. The first row can
+  # change then: a history row may now be first. The rule for Enter: it opens the first of
+  # `latest`, the rows the user could see when the key was pressed; an answer that comes
+  # after the key is not applied to it.
+  pub def on_rows(&fn : Array(Row) -> Nil) : Nil
+    @on_rows = fn
+  end
+
+  # The number of the newest update; an answer for another is dropped.
+  pub def request : Int32
+    @seq
+  end
+
+  # The rows the user can see now, which Enter acts on (see on_rows).
+  pub def latest : Array(Row)
+    @shown
+  end
+
+  # Whether host (lowercase, without www. or a port) is the host of an open tab this window
+  # offers, a bookmark, or a history address the newest answer found for the text typed. A
+  # one-word host that is known opens as an address rather than a search.
+  pub def known_host?(host : String) : Bool
+    return true if @hosts.has_key?(host)
+    @tabs.call.each do |tab|
+      next unless offers?(tab)
+      return true if host_of(tab.url) == host
+    end
+    @bookmarks.all_nodes.each do |n|
+      url = n.url
+      next if url.nil?
+      return true if host_of(url) == host
+    end
+    false
+  end
+
+  # The search shortcut the word starts: a bookmark's alias with a %s, or an engine's keyword.
+  pub def chip_for(word : String) : (Engine | BookmarkNode)?
+    w = fold(word)
+    if !Guests.on? && (n = @bookmarks.by_alias(w))
+      if (url = n.url) && search_shortcut?(url)
+        return n
+      end
+      return nil
+    end
+    engine_for(w)
+  end
+
+  # Removes an address and its visits from history, and from the rows shown at once.
+  pub def remove(url : String, &done : Bool -> Nil) : Nil
+    key = key_of(url)
+    @removed[key] = true
+    @shown = @shown.reject { |r| r.kind == RowKind::History && key_of(r.url) == key }
+    @store.remove(url) { |ok| done.call(ok) }
+  end
+
+  # The tab with the id, when this window may offer it.
+  pub def tab_for(id : Int32) : Tab?
+    @tabs.call.each do |tab|
+      return tab if tab.id == id && offers?(tab)
+    end
+    nil
+  end
+
+  # Gives the icon kept for a host (without "www."), or nil. A private window has none.
+  property saved_icon : Proc(String, Image?)? = nil
+
+  # The icon of the page a row stands for: its own tab's, else that of an open tab of the same
+  # site, else the one kept for its host; nil when none has one.
+  pub def favicon_for(row : Row) : Image?
+    return nil if Guests.on?
+    if id = row.tab_id
+      if tab = tab_for(id)
+        img = tab.favicon
+        return img if img
+      end
+    end
+    return nil if row.url.empty?
+    origin = origin_of(row.url)
+    return nil if origin.empty?
+    @tabs.call.each do |tab|
+      next unless offers?(tab)
+      img = tab.favicon
+      return img if img && tab.favicon_origin == origin
+    end
+    if f = @saved_icon
+      return f.call(host_of(row.url))
+    end
+    nil
+  end
+
+  # The rows for the text from memory, at once; those of history follow through on_rows.
+  pub def update(text : String) : Array(Row)
+    @seq += 1
+    mine = @seq
+    @text = text
+    @memory = [] of Row
+    @hosts = {} of String => Bool
+    typed = text.strip
+    if typed.empty?
+      @shown = [] of Row
+      return @shown
+    end
+    engine = @engine.call
+    if Guests.on?
+      # What was typed and nothing the user has: no tab, bookmark, address or search of theirs, and the store is not asked. A
+      # name of theirs with no dot ("router") goes on being an address, not a word to search for.
+      @hosts[typed.downcase] = true if !typed.includes?(" ") && known_host?(typed.downcase)
+      @shown = finish(rank(typed, @memory, decide(typed, engine), engine), typed)
+      return @shown
+    end
+    collect(text, typed)
+    rows = finish(rank(typed, @memory, decide(typed, engine), engine), typed)
+    @shown = rows
+    # The store knows an address by its exact text: ask for both forms of each, with and
+    # without the closing slash.
+    extra = [] of String
+    asked = {} of String => Bool
+    @memory.each do |r|
+      next if r.url.empty?
+      key = key_of(r.url)
+      next if asked.has_key?(key)
+      asked[key] = true
+      extra << key
+      extra << key + "/"
+      break if extra.size >= EXTRA_MAX
+    end
+    @sync = true
+    @store.query(typed, QueryMode::Suggest, extra.first(EXTRA_MAX)) { |_id, found, asked_for| answered(mine, typed, found, asked_for) }
+    @sync = false
+    rows
+  end
+
+  # The addresses most visited, by frecency, for the new tab's shortcuts; done gets them once the
+  # store answers (at once with no store). Addresses removed from history are left out.
+  pub def top_sites(&done : Array(HistoryRow) -> Nil) : Nil
+    return if Guests.on?
+    @store.query("", QueryMode::Top, [] of String) do |_id, found, _asked|
+      done.call(found.select { |h| !h.url.empty? && !@removed.has_key?(key_of(h.url)) })
+      nil
+    end
+    nil
+  end
+
+  # History only, newest first, for the text (all of it for none); done gets the rows once, if
+  # no newer request has come. Nothing else is looked at.
+  pub def recent(text : String, &done : Array(Row) -> Nil) : Nil
+    @seq += 1
+    mine = @seq
+    typed = text.strip
+    @shown = [] of Row
+    return if Guests.on?
+    @store.query(typed, QueryMode::Recent, [] of String) do |_id, found, _asked|
+      if mine == @seq
+        rows = [] of Row
+        found.each do |h|
+          next if h.url.empty? || @removed.has_key?(key_of(h.url))
+          t = clean_title(h.title)
+          t = clean_title(display_url(h.url)) if t.empty?
+          rows << Row.new(RowKind::History, t, h.url, nil, h.match_group, h.frecency, matched_ranges(typed, t), nil, nil, h.host_visits)
+        end
+        @shown = rows
+        done.call(rows)
+      end
+      nil
+    end
+  end
+
+  def decide(typed : String, engine : Engine) : Decision
+    known = @hosts
+    classify(typed, ->(host : String) { known.has_key?(host) }, engine)
+  end
+
+  def answered(mine : Int32, typed : String, found : Array(HistoryRow), asked : Array(Frecency)) : Nil
+    return if mine != @seq
+    return if @sync
+    # Asked for before the guests came.
+    return if Guests.on?
+    fn = @on_rows
+    return if fn.nil?
+    frecency = {} of String => Frecency
+    asked.each do |f|
+      key = key_of(f.url)
+      old = frecency[key]?
+      frecency[key] = f if old.nil? || f.value > old.value
+    end
+    candidates = [] of Row
+    @memory.each do |r|
+      if f = frecency[key_of(r.url)]?
+        candidates << r.with_frecency(f.value, f.host_visits)
+      else
+        candidates << r
+      end
+    end
+    found.each do |h|
+      next if h.url.empty?
+      next if @removed.has_key?(key_of(h.url))
+      @hosts[host_of(h.url)] = true if h.match_group == 2
+      candidates << Row.new(RowKind::History, clean_title(h.title), h.url, nil, h.match_group, h.frecency, [] of Tuple(Int32, Int32), nil, nil, h.host_visits)
+    end
+    engine = @engine.call
+    rows = finish(rank(typed, candidates, decide(typed, engine), engine), typed)
+    @shown = rows
+    fn.call(rows)
+    nil
+  end
+
+  def collect(text : String, typed : String) : Nil
+    collect_tabs(typed)
+    collect_bookmarks(typed)
+    collect_shortcuts(text)
+  end
+
+  def note_host(url : String, group : Int32) : Nil
+    @hosts[host_of(url)] = true if group == 2
+  end
+
+  # The rows as shown: titles plain and at most TITLE_SHOWN long (an empty one is the address),
+  # with the matched letters. Done for the few rows kept, not for every candidate.
+  def finish(rows : Array(Row), typed : String) : Array(Row)
+    rows.map do |r|
+      if r.kind == RowKind::SwitchTab || r.kind == RowKind::Bookmark || r.kind == RowKind::History
+        t = clean_title(r.title)
+        t = clean_title(display_url(r.url)) if t.empty?
+        r.shown_as(t, r.matched.empty? ? matched_ranges(typed, t) : r.matched)
+      else
+        r
+      end
+    end
+  end
+
+  def label(title : String, url : String) : String
+    shown = clean_title(title)
+    shown.empty? ? clean_title(display_url(url)) : shown
+  end
+
+  # Whether the tab may be offered in this window.
+  def offers?(tab : Tab) : Bool
+    return false if tab.agent_tab?
+    return false if tab.private? != @private_window
+    return false if @private_window && tab.window_id != @window_id
+    true
+  end
+
+  def collect_tabs(typed : String) : Nil
+    @tabs.call.each do |tab|
+      next unless offers?(tab)
+      # A secret in the address of a page is not looked for, and not shown to who looks on.
+      url = without_secrets(tab.url)
+      next if url.empty? || url == "about:blank"
+      # What a page put before its host as a user name is no host to match.
+      g = group_of(typed, display_url(url), tab.title)
+      next if g.nil?
+      note_host(url, g)
+      @memory << Row.new(RowKind::SwitchTab, tab.title, url, nil, g, 0.0, [] of Tuple(Int32, Int32), tab.id)
+    end
+  end
+
+  def collect_bookmarks(typed : String) : Nil
+    wanted = fold(typed)
+    marks = @bookmarks.folded_marks(->(s : String) { fold(s) })
+    version = @bookmarks.version
+    ids = candidates_for(wanted, version, marks)
+    matched = [] of Int32
+    scan = ids ? ids.size : marks.size
+    i = 0
+    while i < scan
+      at = ids ? ids[i] : i
+      i += 1
+      f = marks[at]
+      n = f.node
+      url = n.url
+      next if url.nil? || search_shortcut?(url)
+      g = group_of_folded(wanted, f.url, f.title)
+      matched << at unless g.nil?
+      mine = n.alias
+      if mine && mine == wanted
+        g = 1
+      end
+      next if g.nil?
+      note_host(url, g)
+      @memory << Row.new(RowKind::Bookmark, n.title, url, mine, g)
+    end
+    @narrow = matched
+    @narrow_text = wanted
+    @narrow_version = version
+  end
+
+  # The bookmarks worth looking at for the text: those that matched the last one when this one
+  # only adds to it, plus the one the text is the alias of; nil for all of them. The rules
+  # change below 3 characters (a match anywhere starts there) and while the text may still be
+  # the start of "www." or a scheme, so only longer text narrows.
+  def candidates_for(wanted : String, version : Int32, marks : Array(FoldedNode)) : Array(Int32)?
+    return nil unless version == @narrow_version && @narrow_text.size >= 3 && wanted.starts_with?(@narrow_text)
+    return nil if "www.".starts_with?(@narrow_text) || "http://".starts_with?(@narrow_text) || "https://".starts_with?(@narrow_text)
+    ids = @narrow
+    if n = @bookmarks.by_alias(wanted)
+      mine = marks.index { |f| f.node == n }
+      ids = (ids + [mine]).sorted if mine && !ids.includes?(mine)
+    end
+    ids
+  end
+
+  # An alias or keyword that is the typed text, or its first word followed by a space, gives a
+  # search shortcut row.
+  def collect_shortcuts(text : String) : Nil
+    typed = text.lstrip
+    space = typed.byte_index(" ", 0)
+    word = fold(space ? typed[0, space] : typed.strip)
+    query = space ? typed[space + 1, typed.bytesize - space - 1].strip : ""
+    return if word.empty?
+    if n = @bookmarks.by_alias(word)
+      if (url = n.url) && search_shortcut?(url)
+        @memory << Row.new(RowKind::SearchShortcut, label(n.title, url), shortcut_url(url, query), word, 1, 0.0, [] of Tuple(Int32, Int32), nil, n.title)
+      end
+    elsif e = engine_for(word)
+      @memory << Row.new(RowKind::SearchShortcut, e.name, search_url(e, query), word, 1, 0.0, [] of Tuple(Int32, Int32), nil, e.name)
+    end
+  end
+end

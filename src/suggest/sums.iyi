@@ -1,0 +1,363 @@
+# The command bar's answer to a sum ("18% of 240", "(12+7)*3") or a change of unit ("5 ft in cm", "72f to c"), worked
+# out here; nothing is asked anywhere. It answers only when the whole text is one. What may well be something else (a
+# date, a phone number, "24/7", a screen's "1920x1080") is a sum only with spaces round its sign or with an "=".
+
+module src/suggest/sums
+
+import std/float
+import std/text
+
+# An answer: the sum as asked, what it comes to (with its unit), and what is copied (without).
+pub class Answer
+  getter asked : String
+  getter result : String
+  getter value : String
+
+  def initialize(@asked : String, @result : String, @value : String)
+  end
+
+  pub def line : String
+    "#{@asked} = #{@result}"
+  end
+end
+
+TEXT_MAX = 200
+DEPTH_MAX = 50
+# The largest answer shown; past it a float has no exact units left.
+VALUE_MAX = 1e15
+VALUE_LEAST = 1e-6
+SUM_DIGITS = 12
+UNIT_DIGITS = 6
+
+# The kinds of unit, each unit as {its names, how many of the kind's base it is, the name it is shown with}.
+UNITS = [
+  [{["mm", "millimeter", "millimeters", "millimetre", "millimetres"], 0.001, "mm"}, {["cm", "centimeter", "centimeters", "centimetre", "centimetres"], 0.01, "cm"},
+   {["m", "meter", "meters", "metre", "metres"], 1.0, "m"}, {["km", "kilometer", "kilometers", "kilometre", "kilometres"], 1000.0, "km"},
+   {["in", "inch", "inches", "\""], 0.0254, "in"}, {["ft", "foot", "feet", "'"], 0.3048, "ft"}, {["yd", "yard", "yards"], 0.9144, "yd"},
+   {["mi", "mile", "miles"], 1609.344, "mi"}, {["nmi"], 1852.0, "nmi"}],
+  [{["mg"], 0.000001, "mg"}, {["g", "gram", "grams"], 0.001, "g"}, {["kg", "kilo", "kilos", "kilogram", "kilograms"], 1.0, "kg"}, {["t", "tonne", "tonnes"], 1000.0, "t"},
+   {["oz", "ounce", "ounces"], 0.028349523125, "oz"}, {["lb", "lbs", "pound", "pounds"], 0.45359237, "lb"}, {["st", "stone"], 6.35029318, "st"}],
+  [{["ml", "milliliter", "milliliters", "millilitre", "millilitres"], 0.001, "ml"}, {["cl"], 0.01, "cl"}, {["l", "liter", "liters", "litre", "litres"], 1.0, "l"},
+   {["tsp", "teaspoon", "teaspoons"], 0.00492892159375, "tsp"}, {["tbsp", "tablespoon", "tablespoons"], 0.01478676478125, "tbsp"},
+   {["cup", "cups"], 0.2365882365, "cups"}, {["pt", "pint", "pints"], 0.473176473, "pt"}, {["qt", "quart", "quarts"], 0.946352946, "qt"}, {["gal", "gallon", "gallons"], 3.785411784, "gal"}],
+  [{["km/h", "kmh", "kph"], 0.2777777777777778, "km/h"}, {["mph"], 0.44704, "mph"}, {["m/s"], 1.0, "m/s"}, {["kn", "knot", "knots"], 0.5144444444444445, "kn"}],
+  [{["ms"], 0.001, "ms"}, {["s", "sec", "second", "seconds"], 1.0, "s"}, {["min", "minute", "minutes"], 60.0, "min"}, {["h", "hour", "hours"], 3600.0, "h"},
+   {["day", "days"], 86400.0, "days"}, {["week", "weeks"], 604800.0, "weeks"}],
+  [{["kb"], 1e3, "KB"}, {["mb"], 1e6, "MB"}, {["gb"], 1e9, "GB"}, {["tb"], 1e12, "TB"}, {["kib"], 1024.0, "KiB"}, {["mib"], 1048576.0, "MiB"}, {["gib"], 1073741824.0, "GiB"}, {["tib"], 1099511627776.0, "TiB"}],
+  [{["m2", "m²", "sqm"], 1.0, "m²"}, {["km2", "km²"], 1e6, "km²"}, {["ha", "hectare", "hectares"], 10000.0, "ha"}, {["acre", "acres"], 4046.8564224, "acres"}, {["ft2", "ft²", "sqft"], 0.09290304, "ft²"}],
+]
+WARMTH = {"c" => "C", "°c" => "C", "celsius" => "C", "f" => "F", "°f" => "F", "fahrenheit" => "F", "k" => "K", "kelvin" => "K"}
+BETWEEN = [" in ", " to ", " into ", " as "]
+
+pub def answer_of(text : String) : Answer?
+  typed = text.strip
+  return nil if typed.empty? || typed.bytesize > TEXT_MAX
+  sure = typed.starts_with?("=") || typed.ends_with?("=")
+  body = typed
+  body = body[1, body.bytesize - 1].strip if body.starts_with?("=")
+  body = body[0, body.bytesize - 1].strip if body.ends_with?("=")
+  return nil if body.empty?
+  if a = change_of_unit(body)
+    return a
+  end
+  return nil unless sure || plain_sum?(body)
+  sum = Sum.new(body)
+  v = sum.value
+  return nil if v.nil? || (sum.steps == 0 && !sure)
+  shown = number_text(v, SUM_DIGITS)
+  shown ? Answer.new(body, shown, shown) : nil
+end
+
+# Whether a text with no "=" is meant as a sum: a sign that is not only a dash, a slash or an x between digits.
+def plain_sum?(body : String) : Bool
+  chars = body.chars
+  chars.each_with_index do |ch, i|
+    return true if ch == '*' || ch == '×' || ch == '÷' || ch == '^' || ch == '%' || ch == '('
+    return true if ch == '+' && i > 0
+    if ch == '-' || ch == '/' || ch == 'x' || ch == '−'
+      return true if i > 0 && i + 1 < chars.size && chars[i - 1] == ' ' && chars[i + 1] == ' '
+    end
+  end
+  false
+end
+
+# A sum read from left to right with the usual order of the signs. A percentage added or taken away is one of what is
+# before it (200 + 10% is 220).
+class Sum
+  # How many signs there were.
+  getter steps : Int32 = 0
+  @at : Int32 = 0
+  @depth : Int32 = 0
+  @failed : Bool = false
+
+  def initialize(text : String)
+    @chars = text.chars
+  end
+
+  @chars : Array(Char)
+
+  # The value, or nil when the text is no sum.
+  def value : Float64?
+    v = sum
+    space
+    return nil if @failed || @at < @chars.size
+    return nil if v != v || v.abs > VALUE_MAX
+    v
+  end
+
+  def fail : Float64
+    @failed = true
+    0.0
+  end
+
+  def space : Nil
+    while @at < @chars.size && @chars[@at] == ' '
+      @at += 1
+    end
+    nil
+  end
+
+  def peek : Char?
+    space
+    @at < @chars.size ? @chars[@at] : nil
+  end
+
+  def sum : Float64
+    @depth += 1
+    return fail if @depth > DEPTH_MAX
+    v = product
+    v = v / 100.0 if percent?
+    until @failed
+      ch = peek
+      break unless ch == '+' || ch == '-' || ch == '−'
+      @at += 1
+      @steps += 1
+      w = product
+      w = v * w / 100.0 if percent?
+      v = ch == '+' ? v + w : v - w
+    end
+    @depth -= 1
+    v
+  end
+
+  # A "%" that ends a part; "18% of 240" and "50% * 3" are products (see product).
+  def percent? : Bool
+    return false unless peek == '%'
+    @at += 1
+    true
+  end
+
+  def product : Float64
+    v = power
+    until @failed
+      kept = @at
+      part = false
+      if peek == '%'
+        @at += 1
+        part = true
+      end
+      ch = peek
+      if part && word?("of")
+        @steps += 1
+        v = v / 100.0 * power
+      elsif ch == '*' || ch == '×' || ch == 'x' || ch == '/' || ch == '÷'
+        @at += 1
+        @steps += 1
+        v = v / 100.0 if part
+        w = power
+        if peek == '%'
+          @at += 1
+          w = w / 100.0
+        end
+        if ch == '/' || ch == '÷'
+          return fail if w == 0.0
+          v = v / w
+        else
+          v = v * w
+        end
+      else
+        @at = kept
+        break
+      end
+    end
+    v
+  end
+
+  def word?(w : String) : Bool
+    space
+    list = w.chars
+    return false if @at + list.size > @chars.size
+    list.each_with_index { |ch, i| return false unless @chars[@at + i] == ch }
+    @at += list.size
+    true
+  end
+
+  def power : Float64
+    v = atom
+    if peek == '^'
+      @at += 1
+      @steps += 1
+      @depth += 1
+      return fail if @depth > DEPTH_MAX
+      n = power
+      @depth -= 1
+      # Whole powers only, up to what a value can hold.
+      return fail if n != n.round || n.abs > 1000.0 || (v == 0.0 && n < 0.0)
+      n < 0.0 ? 1.0 / (v ** (-n).to_i) : v ** n.to_i
+    else
+      v
+    end
+  end
+
+  def atom : Float64
+    ch = peek
+    return fail if ch.nil?
+    if ch == '-' || ch == '−'
+      @at += 1
+      @depth += 1
+      return fail if @depth > DEPTH_MAX
+      v = -power
+      @depth -= 1
+      return v
+    end
+    if ch == '('
+      @at += 1
+      v = sum
+      return fail unless peek == ')'
+      @at += 1
+      return v
+    end
+    start = @at
+    while @at < @chars.size && (@chars[@at].ascii_number? || @chars[@at] == '.' || @chars[@at] == ',')
+      @at += 1
+    end
+    n = read_number(String.build { |b| (start...@at).each { |i| b << @chars[i] } })
+    # Two numbers with nothing between them are no sum.
+    after = peek
+    return fail if n.nil? || (after && after.ascii_number?)
+    n
+  end
+end
+
+# A number as people write it: 1234.5, 1,234.5 or 1234,5. A comma with three digits after it parts thousands.
+pub def read_number(text : String) : Float64?
+  return nil if text.empty?
+  dots = text.split('.').size - 1
+  parts = text.split(',')
+  plain = text
+  if parts.size > 1
+    grouped = (1...parts.size).to_a.all? { |i| parts[i].split('.')[0].bytesize == 3 && (i == parts.size - 1 || !parts[i].includes?(".")) } && !parts[0].empty? && parts[0].bytesize <= 3 && !parts[0].includes?(".")
+    if grouped
+      plain = parts.join("")
+    elsif parts.size == 2 && dots == 0
+      plain = parts.join(".")
+    else
+      return nil
+    end
+  end
+  return nil if plain.split('.').size > 2 || plain == "." || plain.ends_with?(".")
+  plain = "0" + plain if plain.starts_with?(".")
+  digits = 0_i64
+  places = 0
+  point = false
+  plain.each_char do |ch|
+    if ch == '.'
+      point = true
+    else
+      return nil if digits > 90_000_000_000_000_000_i64
+      digits = digits * 10_i64 + (ch.ord - 48).to_i64
+      places += 1 if point
+    end
+  end
+  scale = 1.0
+  places.times { scale = scale * 10.0 }
+  digits.to_f64 / scale
+end
+
+# "5 ft in cm": a number, a unit, a word between, and a unit of the same kind.
+def change_of_unit(body : String) : Answer?
+  low = body.downcase
+  i = 0
+  i += 1 if low.starts_with?("-")
+  while i < low.bytesize && ((low.byte_at(i) >= 48_u8 && low.byte_at(i) <= 57_u8) || low.byte_at(i) == 46_u8 || low.byte_at(i) == 44_u8)
+    i += 1
+  end
+  minus = low.starts_with?("-")
+  n = read_number(low[minus ? 1 : 0, i - (minus ? 1 : 0)])
+  return nil if n.nil?
+  n = -n if minus
+  rest = " " + low[i, low.bytesize - i].strip
+  # The last word between counts: "5 in in cm" is inches.
+  cut = -1
+  size = 0
+  BETWEEN.each do |w|
+    at = rest.byte_index(w, 0)
+    while at
+      if at > cut
+        cut = at
+        size = w.bytesize
+      end
+      at = rest.byte_index(w, at + 1)
+    end
+  end
+  return nil if cut < 1
+  from = rest[0, cut].strip
+  to = rest[cut + size, rest.bytesize - cut - size].strip
+  if (a = WARMTH[from]?) && (b = WARMTH[to]?)
+    kelvin = a == "C" ? n + 273.15 : (a == "F" ? (n - 32.0) * 5.0 / 9.0 + 273.15 : n)
+    return nil if kelvin < 0.0
+    v = b == "C" ? kelvin - 273.15 : (b == "F" ? (kelvin - 273.15) * 9.0 / 5.0 + 32.0 : kelvin)
+    return unit_answer(n, a == "K" ? "K" : "°" + a, v, b == "K" ? "K" : "°" + b)
+  end
+  UNITS.each do |kind|
+    a = kind.find { |u| u[0].includes?(from) }
+    b = kind.find { |u| u[0].includes?(to) }
+    return unit_answer(n, a[2], n * a[1] / b[1], b[2]) if a && b
+  end
+  nil
+end
+
+def unit_answer(n : Float64, from : String, v : Float64, to : String) : Answer?
+  given = number_text(n, SUM_DIGITS)
+  shown = number_text(v, UNIT_DIGITS)
+  return nil unless given && shown
+  Answer.new("#{given} #{from}", "#{shown} #{to}", shown)
+end
+
+# A value with at most this many digits that count, with no zeros at its end; nil when it is too large or too small
+# to be shown plainly.
+pub def number_text(v : Float64, digits : Int32) : String?
+  return "0" if v == 0.0
+  size = v.abs
+  return nil if size > VALUE_MAX || size < VALUE_LEAST
+  # The digits before the point.
+  whole = 0
+  while size >= 1.0
+    size = size / 10.0
+    whole += 1
+  end
+  while size < 0.1
+    size = size * 10.0
+    whole -= 1
+  end
+  places = digits - whole
+  places = 0 if places < 0
+  scale = 1.0
+  places.times { scale = scale * 10.0 }
+  scaled = v.abs * scale
+  # A long whole number is shown as it is.
+  return nil if scaled > 9.0e17
+  n = scaled.round.to_i64
+  text = n.to_s
+  if places > 0
+    text = text.rjust(places + 1, '0')
+    point = text.bytesize - places
+    tail = text[point, places]
+    while tail.ends_with?("0")
+      tail = tail[0, tail.bytesize - 1]
+    end
+    text = text[0, point]
+    text += "." + tail unless tail.empty?
+  end
+  v < 0.0 && text != "0" ? "-" + text : text
+end

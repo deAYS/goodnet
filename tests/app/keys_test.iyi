@@ -1,0 +1,667 @@
+# Keyboard shortcuts and focus between the page and the frame.
+#
+# Without real input: the accelerator table's encoding and contents, the command a
+# posted accelerator names, F6, F5 and Alt or F10 sent to the frame, F6 in the address
+# box, Tab past the frame's last control and Shift+Tab before its first reaching the
+# page, Escape in the address box putting the page's address back, and the address box
+# getting its focus and selection back when the window is activated again.
+#
+# With real input (SendInput), only while this test's own window is in front: Escape
+# reaches the page unless a menu is open, and then closes the menu without reaching
+# the page; Ctrl+J opens and closes the downloads popup, and Escape closes it when a click
+# on its button opened it; Ctrl+L focuses the address box and selects its text; Enter goes
+# back to the page; F5 reloads it; Ctrl+Plus and Ctrl+0 zoom; Alt+Left and Alt+Right go back and
+# forward; Alt alone opens the menu with the frame holding the focus; Tab and Shift+Tab
+# out of the page reach the address box and the menu button; Ctrl+Minus in the frame
+# zooms; the page gets the focus back when the window is activated again. That part
+# brings the window in front of whatever the user is doing, so it runs only with
+# GOODNET_REAL_INPUT set, and is skipped with a message when Windows keeps another
+# window in front or the keys sent never arrive.
+#
+# Focus and activation are only certain with no other test's window coming and going,
+# so all but the table runs only with GOODNET_TEST_ALONE set: build.ps1 -Test runs
+# this test again alone with it.
+#
+# Prints `keys ok` and exits 0, or the reason and 1.
+
+@[Unsafe("sends window messages and real key input to its own window")]
+module tests/app/keys_test
+
+import std/dir::{Dir}
+import std/env::{ENV}
+import std/file::{File}
+import std/process::{Process}
+import std/random::{Random}
+import github.com/tuntii/kilim/kilim/event::{TextInput, MouseDown, MouseUp, MouseButton}
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import github.com/tuntii/kilim/kilim/win32::{WM_CLOSE}
+import github.com/tuntii/kilim/kilim/popup::{Popup}
+import github.com/tuntii/kilim/kilim/widget::{Widget}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/app/shortcuts::*
+import src/frame/palette::{ThemeChoice}
+import src/frame/toolbar_buttons::{ToolbarButtons}
+import src/web/shim::{WV_EVENT_ACCELERATOR, WV_MOD_CTRL, WV_MOD_SHIFT, WV_MOD_ALT, WV_MOD_REPEAT}
+import tests/support/view_seams::{test_alt, test_accelerator}
+
+ONE_URL = "data:text/html,<title>one</title>"
+# A new title on every load, and the last key the page saw.
+KEY_URL = "data:text/html,<script>document.title=`load ${performance.timeOrigin}`;onkeydown=e=>{document.title=`key ${e.key}`}</script>"
+
+WM_KEYDOWN_T    = 0x0100_u32
+WM_SYSKEYDOWN_T = 0x0104_u32
+WM_SYSKEYUP_T   = 0x0105_u32
+WM_ACTIVATE_T   = 0x0006_u32
+WM_PARENTNOTIFY_T = 0x0210_u32
+WM_LBUTTONDOWN_T = 0x0201_u32
+WA_INACTIVE     = 0_u64
+WA_ACTIVE       = 1_u64
+WA_CLICKACTIVE  = 2_u64
+# lParam bit 30: the key was already down (an auto-repeat).
+REPEAT_BIT = 1_i64 << 30
+VK_SHIFT_T   = 0x10
+VK_LSHIFT_T  = 0xA0
+VK_CONTROL_T = 0x11
+VK_RETURN_T  = 0x0D
+VK_TAB_T     = 0x09
+VK_K         = 0x4B
+INPUT_KEYBOARD   = 1_u32
+KEYEVENTF_EXTENDEDKEY = 0x1_u32
+KEYEVENTF_KEYUP  = 0x2_u32
+
+@[Link("user32")]
+@[Link("kernel32")]
+lib LibKeysTest
+  # An INPUT of type INPUT_KEYBOARD (40 bytes on 64-bit Windows): the type, then
+  # KEYBDINPUT. Sent through kilim's SendInput, which names the mouse kind.
+  struct KeyInput
+    kind : UInt32
+    pad : UInt32
+    vk : UInt16
+    scan : UInt16
+    flags : UInt32
+    time : UInt32
+    extra : UInt64
+    tail : UInt64
+  end
+
+  fun MapVirtualKeyW(code : UInt32, map : UInt32) : UInt32
+  fun GetFocus : Void*
+  fun SetFocus(hwnd : Void*) : Void*
+  fun GetForegroundWindow : Void*
+  fun SetForegroundWindow(hwnd : Void*) : Int32
+  fun BringWindowToTop(hwnd : Void*) : Int32
+  fun GetWindowThreadProcessId(hwnd : Void*, pid : UInt32*) : UInt32
+  fun AttachThreadInput(attach : UInt32, to : UInt32, on : Int32) : Int32
+  fun GetCurrentThreadId : UInt32
+end
+
+# A left click at the middle of w through the window's input path (the mouse is not moved).
+def click_widget(bw : BrowserWindow, w : Widget) : Nil
+  b = w.bounds
+  bw.window.inject MouseDown.new(b.x + b.w / 2, b.y + b.h / 2, MouseButton::Left)
+  bw.window.inject MouseUp.new(b.x + b.w / 2, b.y + b.h / 2, MouseButton::Left)
+end
+
+def fail(why : String) : NoReturn
+  puts "keys FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def now_ms : Int64
+  LibWin.GetTickCount64.unsafe_to_i64
+end
+
+# Steps the loop until cond holds, up to 20 s.
+def pump(bw : BrowserWindow, what : String, &cond : -> Bool) : Nil
+  start = now_ms
+  until cond.call
+    fail("still waiting for #{what} after 20 s") if now_ms - start > 20000
+    bw.window.step
+    sleep(10)
+  end
+end
+
+# Steps the loop until cond holds, up to ms milliseconds; whether it held.
+def within(bw : BrowserWindow, ms : Int32, &cond : -> Bool) : Bool
+  start = now_ms
+  until cond.call
+    return false if now_ms - start > ms
+    bw.window.step
+    sleep(10)
+  end
+  true
+end
+
+# Steps the loop for ms milliseconds.
+def idle(bw : BrowserWindow, ms : Int32) : Nil
+  start = now_ms
+  while now_ms - start < ms
+    bw.window.step
+    sleep(10)
+  end
+end
+
+# A key message to the frame, seeing no modifier held, or only Shift, whatever the user
+# holds meanwhile. No input is sent.
+def key_message(bw : BrowserWindow, msg : UInt32, vk : Int32, repeat : Bool = false, shift : Bool = false) : Int64
+  HeldKeys.fake = shift ? [VK_SHIFT_T, VK_LSHIFT_T] : [] of Int32
+  r = LibWin.SendMessageW(bw.window.handle, msg, vk.to_u64, repeat ? REPEAT_BIT | 1_i64 : 1_i64)
+  HeldKeys.fake = [] of Int32
+  r
+end
+
+def frame_has_focus?(bw : BrowserWindow) : Bool
+  LibKeysTest.GetFocus.address == bw.window.handle.address
+end
+
+def menu_open?(bw : BrowserWindow) : Bool
+  !Popup.current(bw.window).nil?
+end
+
+def close_menu(bw : BrowserWindow) : Nil
+  if p = Popup.current(bw.window)
+    p.close
+  end
+end
+
+# The frame's controls in Tab order.
+def frame_controls(bw : BrowserWindow) : Array(Widget)
+  acc = [] of Widget
+  collect(bw.frame, acc)
+  acc
+end
+
+def collect(w : Widget, acc : Array(Widget)) : Nil
+  acc << w if w.focusable?
+  w.children.each { |c| collect(c, acc) }
+end
+
+# The Win32 focus on the frame's window, and the page's report of losing it. A control has it there: the frame does not keep
+# the keyboard for nothing.
+def frame_focus(bw : BrowserWindow) : Nil
+  bw.window.ui.focus(bw.address_box)
+  LibKeysTest.SetFocus(bw.window.handle)
+  pump(bw, "the page's focus loss") { !bw.page_focused }
+end
+
+def check_table : Nil
+  t = shortcuts(false)
+  t.each do |s|
+    e = s.encoded
+    expect(e & 0xFFFF == s.vk && (e >> 16) & 0xFF == s.mods && e >> 24 == s.command.value, "entry #{s.vk}/#{s.mods}/#{s.command} encodes as #{e}")
+  end
+  l = Shortcut.new(VK_L, WV_MOD_CTRL, Command::FocusAddress).encoded
+  expect(l == 0x0101004C, "Ctrl+L encodes as 0x#{l.to_s(16)}, want 0x0101004c")
+  want = [
+    {VK_L, WV_MOD_CTRL, Command::FocusAddress}, {VK_D, WV_MOD_CTRL, Command::Bookmark}, {0x43, WV_MOD_CTRL | WV_MOD_SHIFT, Command::CopyAddress}, {0x53, WV_MOD_CTRL, Command::ToggleSidebar}, {VK_F6, 0, Command::NextPart}, {VK_F1, 0, Command::KeysCard}, {0x78, 0, Command::Guests}, {0x46, WV_MOD_CTRL | WV_MOD_SHIFT, Command::FindInTabs},
+    {0x46, WV_MOD_CTRL, Command::FindOnPage}, {0x72, 0, Command::FindOnPage}, {0x47, WV_MOD_CTRL, Command::FindOnPage},
+    {VK_D, WV_MOD_ALT, Command::FocusAddress}, {0xAA, 0, Command::FocusAddress}, {0xA6, 0, Command::Back}, {0xA7, 0, Command::Forward}, {0xA8, 0, Command::Reload},
+    {VK_R, WV_MOD_CTRL | WV_MOD_SHIFT, Command::HardReload}, {VK_F5, WV_MOD_CTRL, Command::HardReload}, {VK_F5, WV_MOD_SHIFT, Command::HardReload},
+    {VK_F5, 0, Command::Reload}, {VK_R, WV_MOD_CTRL, Command::Reload},
+    {VK_LEFT, WV_MOD_ALT, Command::Back}, {VK_RIGHT, WV_MOD_ALT, Command::Forward},
+    {VK_OEM_PLUS, WV_MOD_CTRL, Command::ZoomIn}, {VK_ADD, WV_MOD_CTRL, Command::ZoomIn},
+    {VK_OEM_PLUS, WV_MOD_CTRL | WV_MOD_SHIFT, Command::ZoomIn},
+    {VK_OEM_MINUS, WV_MOD_CTRL, Command::ZoomOut}, {VK_SUBTRACT, WV_MOD_CTRL, Command::ZoomOut},
+    {VK_0, WV_MOD_CTRL, Command::ZoomReset}, {VK_NUMPAD0, WV_MOD_CTRL, Command::ZoomReset},
+    {VK_P, WV_MOD_CTRL, Command::Print}, {VK_F11, 0, Command::FullScreen}, {VK_F10, 0, Command::Menu}, {VK_MENU, 0, Command::Menu},
+    {VK_N, WV_MOD_CTRL, Command::NewWindow}, {VK_N, WV_MOD_CTRL | WV_MOD_SHIFT, Command::NewPrivateWindow}, {VK_W, WV_MOD_CTRL | WV_MOD_SHIFT, Command::CloseWindow},
+    {VK_Q, WV_MOD_CTRL | WV_MOD_SHIFT, Command::Quit},
+    {VK_T, WV_MOD_CTRL | WV_MOD_SHIFT, Command::ReopenTab},
+    {0x48, WV_MOD_CTRL, Command::History}, {0x4B, WV_MOD_CTRL | WV_MOD_SHIFT, Command::CommandBar},
+    {0x4B, WV_MOD_CTRL, Command::CommandBar},
+    {0x2E, WV_MOD_CTRL | WV_MOD_SHIFT, Command::ClearData}, {0x4A, WV_MOD_CTRL, Command::Downloads},
+  ]
+  # The tab keys; tests/app/tab_keys_test checks them.
+  tab_keys = t.count { |s| tab_command?(s.command) }
+  want.each do |w|
+    s = find_shortcut(t, w[0], w[1])
+    expect(!s.nil? && s.command == w[2], "#{w[0]} with modifiers #{w[1]} is not #{w[2]}")
+  end
+  expect(t.size == want.size + tab_keys, "the table has #{t.size} entries, want #{want.size} and the tab keys")
+  # Exactly the modifiers held: Ctrl+Shift+L and Ctrl+Alt+L (AltGr+L) are not Ctrl+L.
+  expect(find_shortcut(t, VK_L, WV_MOD_CTRL | WV_MOD_SHIFT).nil?, "Ctrl+Shift+L matched")
+  expect(find_shortcut(t, VK_L, WV_MOD_CTRL | WV_MOD_ALT).nil?, "Ctrl+Alt+L matched")
+  t.each do |s|
+    repeats = s.command == Command::ZoomIn || s.command == Command::ZoomOut || s.command == Command::NextTab || s.command == Command::PrevTab
+    expect(s.repeats? == repeats, "#{s.command} repeats? is #{s.repeats?}")
+    expect(s.repeats? == (s.mods & WV_MOD_REPEAT != 0), "#{s.command}: repeats? is not the REPEAT bit")
+  end
+  expect(find_shortcut(t, VK_ESCAPE, 0).nil?, "Escape is taken from the page with no popup open")
+  esc = find_shortcut(shortcuts(true), VK_ESCAPE, 0)
+  expect(!esc.nil? && esc.command == Command::ClosePopup, "Escape is not taken while a popup is open")
+  expect(command_for(Command::Reload.value) == Command::Reload, "command_for(Reload)")
+  expect(command_for(Command::ClosePopup.value) == Command::ClosePopup, "command_for(ClosePopup)")
+  expect(command_for(0).nil? && command_for(99).nil?, "command_for gives a command for an unknown id")
+  puts "table: #{t.size} entries, Escape only with a popup, zoom and tab switching repeat"
+end
+
+# Commands posted by the shim, and keys sent to the frame as messages.
+def check_without_input(bw : BrowserWindow) : Nil
+  page = bw.page
+  fail("no page") unless page
+  page.event(WV_EVENT_ACCELERATOR, Command::ZoomIn.value, "")
+  expect(page.zoom == 1.1, "a posted ZoomIn left the zoom at #{page.zoom}")
+  page.event(WV_EVENT_ACCELERATOR, Command::ZoomReset.value, "")
+  expect(page.zoom == 1.0, "a posted ZoomReset left the zoom at #{page.zoom}")
+  page.event(WV_EVENT_ACCELERATOR, 99, "")
+  expect(bw.last_command == Command::ZoomReset, "an unknown posted id ran #{bw.last_command}")
+  bw.window.ui.focus(nil)
+  page.event(WV_EVENT_ACCELERATOR, Command::FocusAddress.value, "")
+  expect(bw.address_box.focused, "a posted FocusAddress did not focus the address box")
+  expect(!bw.address_text.empty? && bw.address_box.selected_text == bw.address_text, "a posted FocusAddress selected #{bw.address_box.selected_text.inspect}")
+  puts "posted commands: zoom in, zoom reset, focus address"
+
+  # The shim's own state, through its test hook (the real events take the same path):
+  # Alt down, focus lost and gained (Alt+Tab away and back), Alt up: no lone Alt.
+  test_alt(page, 0)
+  test_alt(page, 1)
+  test_alt(page, 2)
+  expect(!test_alt(page, 3), "Alt released after the focus moved was taken as a lone Alt")
+  test_alt(page, 0)
+  expect(test_alt(page, 3), "a plain Alt press and release was not taken as a lone Alt")
+  test_alt(page, 0)
+  page.cancel_alt
+  expect(!test_alt(page, 3), "Alt released after a click into the page was taken as a lone Alt")
+  puts "shim: a lone Alt is forgotten when the focus moves or a click comes"
+
+  bw.window.ui.focus(nil)
+  expect(key_message(bw, WM_KEYDOWN_T, VK_F6) == 0, "F6 was left to the window's default")
+  expect(bw.address_box.focused && bw.address_box.selected_text == bw.address_text, "F6 in the frame did not focus and select the address box")
+  title = bw.page_title
+  key_message(bw, WM_KEYDOWN_T, VK_F5)
+  pump(bw, "a reload after F5 in the frame") { bw.page_title != title && bw.page_title.starts_with?("load ") }
+  title = bw.page_title
+  key_message(bw, WM_KEYDOWN_T, VK_F5, true)
+  idle(bw, 500)
+  expect(bw.page_title == title, "an auto-repeated F5 reloaded the page")
+  puts "frame: F6 selects the address, F5 reloads, a repeated F5 does not"
+
+  # Leaving the frame for the page: F6 in the address box, Tab on the frame's last
+  # control, Shift+Tab on its first.
+  frame_focus(bw)
+  bw.window.ui.focus(bw.address_box)
+  expect(key_message(bw, WM_KEYDOWN_T, VK_F6) == 0, "F6 in the address box was left to the window's default")
+  expect(bw.window.ui.focused.nil?, "F6 in the address box left the frame's focus on #{bw.window.ui.focused}")
+  pump(bw, "the page's focus after F6 in the address box") { bw.page_focused }
+  controls = frame_controls(bw)
+  expect(controls.size >= 3, "the frame has #{controls.size} controls")
+  frame_focus(bw)
+  bw.window.ui.focus(controls[controls.size - 1])
+  expect(key_message(bw, WM_KEYDOWN_T, VK_TAB_T) == 0, "Tab on the frame's last control was left to the frame")
+  expect(bw.window.ui.focused.nil?, "Tab on the frame's last control moved the focus to #{bw.window.ui.focused}")
+  pump(bw, "the page's focus after Tab on the last control") { bw.page_focused }
+  frame_focus(bw)
+  bw.window.ui.focus(controls[0])
+  key_message(bw, WM_KEYDOWN_T, VK_TAB_T, shift: true)
+  expect(bw.window.ui.focused.nil?, "Shift+Tab on the frame's first control moved the focus to #{bw.window.ui.focused}")
+  pump(bw, "the page's focus after Shift+Tab on the first control") { bw.page_focused }
+  frame_focus(bw)
+  bw.window.ui.focus(controls[0])
+  key_message(bw, WM_KEYDOWN_T, VK_TAB_T)
+  expect(bw.window.ui.focused == controls[1], "Tab on the first control did not move to the second")
+  key_message(bw, WM_KEYDOWN_T, VK_TAB_T, shift: true)
+  expect(bw.window.ui.focused == controls[0], "Shift+Tab on the second control did not move to the first")
+  puts "frame: F6 in the address box, Tab past the last control and Shift+Tab before the first reach the page"
+
+  # Escape in the address box puts the page's address back and gives the page the focus;
+  # a second Escape does nothing more.
+  frame_focus(bw)
+  bw.window.ui.focus(bw.address_box)
+  bw.address_box.text = "half typed"
+  expect(key_message(bw, WM_KEYDOWN_T, VK_ESCAPE) == 0, "Escape in the address box was left to the frame")
+  expect(bw.address_text == bw.active_tab.url, "Escape left #{bw.address_text.inspect} in the address box, want the page's address")
+  expect(!bw.address_box.focused, "Escape left the focus in the address box")
+  pump(bw, "the page's focus after Escape in the address box") { bw.page_focused }
+  last = bw.last_command
+  key_message(bw, WM_KEYDOWN_T, VK_ESCAPE)
+  expect(bw.address_text == bw.active_tab.url && !bw.address_box.focused && bw.last_command == last && !menu_open?(bw), "a second Escape changed something")
+  puts "address box: Escape restores the page's address and returns to the page"
+
+  expect(!menu_open?(bw), "a menu is open before Alt")
+  key_message(bw, WM_SYSKEYDOWN_T, VK_MENU)
+  expect(key_message(bw, WM_SYSKEYUP_T, VK_MENU) == 0, "Alt's release was left to the window's default (its system menu)")
+  expect(menu_open?(bw), "Alt alone did not open the menu")
+  key_message(bw, WM_SYSKEYDOWN_T, VK_MENU)
+  key_message(bw, WM_SYSKEYUP_T, VK_MENU)
+  expect(!menu_open?(bw), "Alt alone did not close the open menu")
+  key_message(bw, WM_SYSKEYDOWN_T, VK_MENU)
+  key_message(bw, WM_SYSKEYDOWN_T, VK_K)
+  key_message(bw, WM_SYSKEYUP_T, VK_MENU)
+  expect(!menu_open?(bw), "Alt with a key between opened the menu")
+  expect(key_message(bw, WM_SYSKEYDOWN_T, VK_F10) == 0, "F10 was left to the window's default")
+  expect(menu_open?(bw), "F10 did not open the menu")
+  key_message(bw, WM_KEYDOWN_T, VK_ESCAPE)
+  expect(!menu_open?(bw), "Escape in the frame did not close the menu")
+  puts "frame: Alt alone and F10 open the menu, Alt again closes it, Alt with a key does not"
+
+  # With the menu open over the address box, Escape closes it and leaves the typed text and
+  # the focus; F6 and Tab are the menu's, not the address box's.
+  frame_focus(bw)
+  bw.window.ui.focus(bw.address_box)
+  bw.address_box.select_all
+  bw.window.inject TextInput.new("half typed")
+  key_message(bw, WM_SYSKEYDOWN_T, VK_F10)
+  expect(menu_open?(bw), "F10 did not open the menu over the address box")
+  key_message(bw, WM_KEYDOWN_T, VK_F6)
+  expect(menu_open?(bw) && bw.address_box.focused, "F6 with the menu open moved the focus off the address box")
+  key_message(bw, WM_KEYDOWN_T, VK_TAB_T)
+  expect(menu_open?(bw) && bw.address_box.focused, "Tab with the menu open moved the focus off the address box")
+  key_message(bw, WM_KEYDOWN_T, VK_ESCAPE)
+  expect(!menu_open?(bw), "Escape in the address box did not close the open menu")
+  expect(bw.address_text == "half typed", "Escape with the menu open changed the address box to #{bw.address_text.inspect}")
+  expect(bw.address_box.focused, "Escape with the menu open took the focus from the address box")
+  puts "address box: an open menu has Escape, F6 and Tab"
+
+  # A press into the page between Alt's press and release: no menu.
+  key_message(bw, WM_SYSKEYDOWN_T, VK_MENU)
+  LibWin.SendMessageW(bw.window.handle, WM_PARENTNOTIFY_T, WM_LBUTTONDOWN_T.to_u64, 0_i64)
+  key_message(bw, WM_SYSKEYUP_T, VK_MENU)
+  expect(!menu_open?(bw), "Alt released after a click into the page opened the menu")
+  puts "frame: a click into the page cancels a lone Alt"
+
+  # A quiet test window is never active: left to DefWindowProc, a sent WM_ACTIVATE would
+  # activate it for real and move the Win32 focus. Only the frame's own handling is under test.
+  quiet = [ENV["KILIM_QUIET"]? == "1"]
+  bw.window.on_message do |msg, _wp, _lp|
+    if quiet[0] && msg == WM_ACTIVATE_T
+      0_i64
+    else
+      nil
+    end
+  end
+  # Switched away and back: the address box has its focus and selection again.
+  bw.window.ui.focus(bw.address_box)
+  bw.address_box.select_all
+  sel = bw.address_box.selected_text
+  LibWin.SendMessageW(bw.window.handle, WM_ACTIVATE_T, WA_INACTIVE, 0_i64)
+  expect(!bw.address_box.focused, "the address box kept the focus while the window was inactive")
+  LibWin.SendMessageW(bw.window.handle, WM_ACTIVATE_T, WA_ACTIVE, 0_i64)
+  expect(bw.address_box.focused, "the address box did not get the focus back on activation")
+  expect(bw.address_box.selected_text == sel, "the selection is #{bw.address_box.selected_text.inspect} after activation, want #{sel.inspect}")
+  bw.address_box.caret = 3
+  LibWin.SendMessageW(bw.window.handle, WM_ACTIVATE_T, WA_INACTIVE, 0_i64)
+  LibWin.SendMessageW(bw.window.handle, WM_ACTIVATE_T, WA_CLICKACTIVE, 0_i64)
+  expect(bw.address_box.focused && bw.address_box.caret == 3, "a click activation did not give the box its focus and caret back")
+  bw.window.ui.focus(nil)
+  LibWin.SendMessageW(bw.window.handle, WM_ACTIVATE_T, WA_INACTIVE, 0_i64)
+  LibWin.SendMessageW(bw.window.handle, WM_ACTIVATE_T, WA_ACTIVE, 0_i64)
+  expect(!bw.address_box.focused, "activation focused an address box that had no focus before")
+  quiet[0] = false
+  puts "activation: the address box gets its focus, selection and caret back"
+end
+
+# Brings this test's own window to the front; false when Windows keeps another there.
+def bring_to_front(bw : BrowserWindow) : Bool
+  h = bw.window.handle
+  5.times do
+    return true if LibKeysTest.GetForegroundWindow.address == h.address
+    fg = LibKeysTest.GetForegroundWindow
+    me = LibKeysTest.GetCurrentThreadId
+    them = LibKeysTest.GetWindowThreadProcessId(fg, Pointer(UInt32).new(0_u64))
+    attached = them != 0 && them != me && LibKeysTest.AttachThreadInput(me, them, 1) != 0
+    LibKeysTest.BringWindowToTop(h)
+    LibKeysTest.SetForegroundWindow(h)
+    LibKeysTest.AttachThreadInput(me, them, 0) if attached
+    idle(bw, 200)
+  end
+  LibKeysTest.GetForegroundWindow.address == h.address
+end
+
+class Keyboard
+  getter skipped : Bool = false
+
+  def initialize(@bw : BrowserWindow)
+  end
+
+  def input(vk : Int32, up : Bool) : LibKeysTest::KeyInput
+    i = LibKeysTest::KeyInput.new
+    i.kind = INPUT_KEYBOARD
+    i.vk = vk.to_u16
+    i.scan = LibKeysTest.MapVirtualKeyW(vk.to_u32, 0_u32).to_u16
+    flags = up ? KEYEVENTF_KEYUP : 0_u32
+    flags |= KEYEVENTF_EXTENDEDKEY if vk == VK_LEFT || vk == VK_RIGHT
+    i.flags = flags
+    i
+  end
+
+  # Presses the keys in order and releases them in reverse, as one batch, only while
+  # this test's window is in front. False (and skipped from then on) when it is not.
+  def press(keys : Array(Int32)) : Bool
+    return false if @skipped
+    unless LibKeysTest.GetForegroundWindow.address == @bw.window.handle.address
+      @skipped = true
+      puts "keys: real input stopped: another window came to the front"
+      return false
+    end
+    batch = [] of LibKeysTest::KeyInput
+    keys.each { |k| batch << input(k, false) }
+    keys.reversed.each { |k| batch << input(k, true) }
+    sent = LibWin.SendInput(batch.size.to_u32, batch.to_unsafe.as(LibWin::MouseInput*), sizeof(LibKeysTest::KeyInput).to_i32)
+    fail("SendInput sent #{sent} of #{batch.size} inputs") unless sent == batch.size.to_u32
+    true
+  end
+end
+
+def focus_page(bw : BrowserWindow) : Nil
+  page = bw.page
+  fail("no page") unless page
+  page.move_focus
+  pump(bw, "the page's focus event") { bw.page_focused }
+  expect(!frame_has_focus?(bw), "the page reported the focus while the frame holds it")
+end
+
+# The page's accelerators as the shim takes them: each table shortcut reaches its command,
+# Ctrl+K is left to the page, Ctrl+J toggles the downloads popup, and Escape closes the
+# open popup, menu and card first and is left to the page when none is open.
+def check_page_table(bw : BrowserWindow) : Nil
+  page = bw.page
+  fail("no page") unless page
+  page_shortcuts(false).each do |s|
+    # Alt alone is the shim's own lone-Alt handling (test_alt), not a key press.
+    next if s.vk == VK_MENU
+    got = test_accelerator(page, s.vk, s.mods & 7, false)
+    expect(got == s.command.value, "#{s.command} (key #{s.vk}, mods #{s.mods}) reached the page as #{got}")
+  end
+  expect(test_accelerator(page, VK_K, WV_MOD_CTRL, false) == 0, "Ctrl+K was taken from the page")
+  expect(test_accelerator(page, VK_ESCAPE, 0, false) == 0, "Escape was taken from the page with nothing open")
+  puts "page table: every shortcut reaches its command, Ctrl+K and Escape with nothing open stay with the page"
+
+  expect(!bw.downloads_open?, "the downloads popup was open before the test")
+  expect(test_accelerator(page, VK_J, WV_MOD_CTRL, true) == Command::Downloads.value, "Ctrl+J was not taken from the page")
+  pump(bw, "Ctrl+J to open the downloads popup") { bw.downloads_open? }
+  expect(test_accelerator(page, VK_J, WV_MOD_CTRL, true) == Command::Downloads.value, "Ctrl+J was not taken while the downloads popup is open")
+  pump(bw, "Ctrl+J to close the downloads popup") { !bw.downloads_open? }
+  expect(test_accelerator(page, VK_J, WV_MOD_CTRL, true) == Command::Downloads.value, "Ctrl+J was not taken to open the downloads popup again")
+  pump(bw, "Ctrl+J to open the downloads popup again") { bw.downloads_open? }
+  expect(test_accelerator(page, VK_ESCAPE, 0, true) == Command::ClosePopup.value, "Escape was not taken with the downloads popup open")
+  pump(bw, "Escape to close the downloads popup") { !bw.downloads_open? }
+  expect(test_accelerator(page, VK_ESCAPE, 0, false) == 0, "Escape was taken after the downloads popup closed")
+  puts "page table: Ctrl+J toggles the downloads popup, Escape closes it"
+
+  bw.open_menu
+  expect(menu_open?(bw), "the menu did not open")
+  expect(test_accelerator(page, VK_ESCAPE, 0, true) == Command::ClosePopup.value, "Escape was not taken with the menu open")
+  pump(bw, "Escape to close the menu") { !menu_open?(bw) }
+  puts "page table: Escape closes the menu"
+
+  bw.open_clear_card
+  expect(menu_open?(bw), "the clear card did not open")
+  expect(test_accelerator(page, VK_ESCAPE, 0, true) == Command::ClosePopup.value, "Escape was not taken with the clear card open")
+  pump(bw, "Escape to close the clear card") { !menu_open?(bw) }
+  expect(test_accelerator(page, VK_ESCAPE, 0, false) == 0, "Escape was taken after the card closed")
+  puts "page table: Escape closes the clear card"
+end
+
+# The downloads popup with real keys: with the page focused, Ctrl+J opens it and Ctrl+J closes
+# it again; opened by a click on its button, Escape closes it.
+def check_downloads_input(bw : BrowserWindow, kb : Keyboard) : Nil
+  focus_page(bw)
+  expect(!bw.downloads_open?, "the downloads popup was open before the real keys")
+  return unless kb.press([VK_CONTROL_T, VK_J])
+  pump(bw, "real Ctrl+J to open the downloads popup") { bw.downloads_open? }
+  puts "downloads: real Ctrl+J opens the popup"
+  return unless kb.press([VK_CONTROL_T, VK_J])
+  pump(bw, "real Ctrl+J to close the downloads popup") { !bw.downloads_open? }
+  puts "downloads: real Ctrl+J closes the popup"
+
+  bw.toolbar_buttons = ToolbarButtons.new(false, true, true, true, false, false)
+  pump(bw, "the downloads button in the toolbar") { bw.toolbar.downloads.bounds.w > 0 }
+  click_widget(bw, bw.toolbar.downloads)
+  pump(bw, "a click on the downloads button to open the popup") { bw.downloads_open? }
+  # The frame holds the focus too: a click moves it there in a real window.
+  LibKeysTest.SetFocus(bw.window.handle)
+  return unless kb.press([VK_ESCAPE])
+  pump(bw, "real Escape to close the downloads popup opened by its button") { !bw.downloads_open? }
+  puts "downloads: real Escape closes the popup opened by its button"
+  bw.toolbar_buttons = ToolbarButtons.standard
+end
+
+def check_with_input(bw : BrowserWindow) : Nil
+  unless ENV["GOODNET_REAL_INPUT"]?
+    puts "keys: real input skipped: GOODNET_REAL_INPUT is not set"
+    return
+  end
+  unless bring_to_front(bw)
+    puts "keys: real input skipped: Windows kept another window in front"
+    return
+  end
+  kb = Keyboard.new(bw)
+  page = bw.page
+  fail("no page") unless page
+  focus_page(bw)
+
+  # A key no shortcut takes: if it never reaches the page, no sent key does here.
+  return unless kb.press([VK_K])
+  unless within(bw, 5000) { bw.page_title == "key k" }
+    puts "keys: real input skipped: the keys sent did not arrive"
+    return
+  end
+  return unless kb.press([VK_ESCAPE])
+  pump(bw, "Escape to reach the page") { bw.page_title == "key Escape" }
+  return unless kb.press([VK_K])
+  pump(bw, "K to reach the page") { bw.page_title == "key k" }
+  bw.open_menu
+  expect(menu_open?(bw), "the menu did not open")
+  expect(bw.page_focused && !frame_has_focus?(bw), "opening the menu took the focus from the page")
+  return unless kb.press([VK_ESCAPE])
+  pump(bw, "Escape to close the menu") { !menu_open?(bw) }
+  expect(bw.last_command == Command::ClosePopup, "the menu closed without the page's Escape command (#{bw.last_command})")
+  idle(bw, 300)
+  expect(bw.page_title == "key k", "Escape that closed the menu reached the page (title #{bw.page_title.inspect})")
+  puts "page: Escape reaches the page; with the menu open it closes the menu only"
+
+  check_downloads_input(bw, kb)
+  # The address box still holds the text the frame checks typed: the key page's address goes
+  # back first, so that Enter loads the page.
+  bw.address_box.text = KEY_URL
+  return unless kb.press([VK_CONTROL_T, VK_L])
+  pump(bw, "Ctrl+L to focus the address box") { bw.address_box.focused }
+  expect(!bw.address_text.empty? && bw.address_box.selected_text == bw.address_text, "Ctrl+L selected #{bw.address_box.selected_text.inspect} of #{bw.address_text.inspect}")
+  expect(frame_has_focus?(bw), "Ctrl+L left the Win32 focus off the frame")
+  pump(bw, "the page's focus loss") { !bw.page_focused }
+  puts "page: Ctrl+L focuses the address box and selects it"
+
+  title = bw.page_title
+  return unless kb.press([VK_RETURN_T])
+  pump(bw, "Enter to load the page and give it the focus") { bw.page_focused && bw.page_title != title && bw.page_title.starts_with?("load ") }
+  expect(!bw.address_box.focused, "the address box kept the focus after Enter")
+  puts "address box: Enter loads and the page has the focus (focus event 1)"
+
+  title = bw.page_title
+  return unless kb.press([VK_F5])
+  pump(bw, "F5 to reload the page") { bw.page_title != title && bw.page_title.starts_with?("load ") }
+  expect(bw.last_command == Command::Reload, "F5 reloaded without the Reload command (#{bw.last_command})")
+  expect(bw.page_focused, "the page lost the focus on reload")
+  puts "page: F5 reloads"
+
+  return unless kb.press([VK_CONTROL_T, VK_OEM_PLUS])
+  pump(bw, "Ctrl+Plus to zoom in") { page.zoom == 1.1 }
+  return unless kb.press([VK_CONTROL_T, VK_0])
+  pump(bw, "Ctrl+0 to reset the zoom") { page.zoom == 1.0 }
+  puts "page: Ctrl+Plus zooms in, Ctrl+0 resets"
+
+  return unless kb.press([VK_MENU, VK_LEFT])
+  pump(bw, "Alt+Left to go back") { bw.page_title == "one" }
+  expect(bw.last_command == Command::Back, "Alt+Left went back without the Back command (#{bw.last_command})")
+  focus_page(bw)
+  return unless kb.press([VK_MENU, VK_RIGHT])
+  pump(bw, "Alt+Right to go forward") { bw.page_title.starts_with?("load ") }
+  expect(bw.last_command == Command::Forward, "Alt+Right went forward without the Forward command (#{bw.last_command})")
+  expect(!menu_open?(bw), "Alt+Left or Alt+Right opened the menu")
+  puts "page: Alt+Left goes back, Alt+Right forward"
+
+  focus_page(bw)
+  return unless kb.press([VK_MENU])
+  pump(bw, "Alt to open the menu") { menu_open?(bw) }
+  expect(bw.last_command == Command::Menu, "the menu opened without the Menu command (#{bw.last_command})")
+  expect(frame_has_focus?(bw), "the menu opened from the page without the frame taking the focus")
+  return unless kb.press([VK_ESCAPE])
+  pump(bw, "Escape to close the menu") { !menu_open?(bw) }
+  puts "page: Alt alone opens the menu, the frame takes the focus first"
+
+  focus_page(bw)
+  return unless kb.press([VK_TAB_T])
+  pump(bw, "Tab out of the page") { bw.address_box.focused }
+  expect(frame_has_focus?(bw), "Tab out of the page left the Win32 focus off the frame")
+  focus_page(bw)
+  return unless kb.press([VK_SHIFT_T, VK_TAB_T])
+  pump(bw, "Shift+Tab out of the page") { bw.window.ui.focused == bw.toolbar.more }
+  puts "page: Tab out reaches the address box, Shift+Tab the menu button"
+
+  return unless kb.press([VK_CONTROL_T, VK_OEM_MINUS])
+  pump(bw, "Ctrl+Minus in the frame") { page.zoom == 0.9 }
+  return unless kb.press([VK_CONTROL_T, VK_NUMPAD0])
+  pump(bw, "Ctrl+0 on the keypad in the frame") { page.zoom == 1.0 }
+  puts "frame: Ctrl+Minus zooms out, Ctrl+keypad 0 resets"
+
+  # Switched away and back with the page focused: the page gets the focus again.
+  focus_page(bw)
+  LibWin.SendMessageW(bw.window.handle, WM_ACTIVATE_T, WA_INACTIVE, 0_i64)
+  frame_focus(bw)
+  LibWin.SendMessageW(bw.window.handle, WM_ACTIVATE_T, WA_ACTIVE, 0_i64)
+  pump(bw, "the page's focus after activation") { bw.page_focused }
+  expect(!frame_has_focus?(bw), "the frame holds the focus after activation")
+  puts "activation: the page gets the focus back"
+end
+
+def main : Int32
+  check_table
+  unless ENV["GOODNET_TEST_ALONE"]?
+    puts "keys: window checks skipped: GOODNET_TEST_ALONE is not set"
+    puts "keys ok"
+    return 0
+  end
+  dir = File.join(Dir.tempdir, "goodnet-test-#{Random.rand(1_000_000_000)}")
+  app = GoodnetApp.new(dir, ThemeChoice::Light, -> { false })
+  bw = app.open(ONE_URL)
+  pump(bw, "the first page") { bw.page_title == "one" && bw.last_nav_ok == true }
+  pump(bw, "layout") { bw.toolbar.more.bounds.w > 0 }
+  bw.submit(KEY_URL)
+  pump(bw, "the key page") { bw.page_title.starts_with?("load ") }
+  HeldKeys.fake = [] of Int32
+  check_without_input(bw)
+  check_page_table(bw)
+  # Real input is read from the keyboard.
+  HeldKeys.fake = nil
+  check_with_input(bw)
+
+  LibWin.PostMessageW(bw.window.handle, WM_CLOSE, 0_u64, 0_i64)
+  app.run
+  tries = 0
+  while Dir.exists?(dir) && tries < 40
+    Process.run("cmd.exe", ["/c", "rd", "/s", "/q", dir])
+    sleep(250) if Dir.exists?(dir)
+    tries += 1
+  end
+  puts "temp folder left behind: #{dir}" if Dir.exists?(dir)
+  puts "keys ok"
+  0
+end
+
+exit main

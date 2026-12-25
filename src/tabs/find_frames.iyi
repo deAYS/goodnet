@@ -1,0 +1,206 @@
+# The frames of other sites in a page, for "Find in all tabs": comments, maps and players from elsewhere. The
+# page's own script cannot reach into them (src/tabs/find_script), so each is asked by itself, in an isolated world of
+# its own, through the session the engine gave it or, for one in the page's own process, the page's. A frame
+# the page can reach answers that it has nothing, as the page has answered for it.
+
+module src/tabs/find_frames
+
+import std/json::{JSON, Any}
+import src/tabs/find_script::{find_call}
+import src/web/web_view::{WebView}
+
+# No more frames than this are asked, and they have this long together (milliseconds): a page has
+# many of advertisers, and one that hangs holds up nobody.
+pub FRAMES_MOST = 32
+pub FRAMES_MS = 600
+WORLD = "goodnet find"
+
+# A frame: its engine session ("" is the page's own), its id, and the session its element is in.
+struct FarFrame
+  getter session : String
+  getter id : String
+  getter above : String
+
+  def initialize(@session : String, @id : String, @above : String)
+  end
+end
+
+pub class FindFrames
+  @page : WebView
+  @after : Proc(Int32, Proc(Nil), Nil)
+
+  # after: calls once, that many milliseconds later.
+  def initialize(@page : WebView, @after : Proc(Int32, Proc(Nil), Nil))
+  end
+
+  # Gives done the first answer of a frame that has the text, "" when none has.
+  pub def find(text : String, done : Proc(String, Nil)) : Nil
+    frames do |list|
+      answers = Array(String?).new(list.size, nil)
+      left = list.size
+      told = false
+      finish = -> {
+        unless told
+          told = true
+          done.call(answers.compact.find { |a| has?(a) } || "")
+        end
+        nil
+      }
+      list.each_with_index do |f, i|
+        run(f, find_call(text), ->(answer : String) {
+          answers[i] = answer
+          left -= 1
+          finish.call if left == 0
+          nil
+        })
+      end
+      list.empty? ? finish.call : @after.call(FRAMES_MS, finish)
+      nil
+    end
+  end
+
+  # Brings the place into view in the first frame that has the text, and the frame in the page; done gets where it is in
+  # the page's window, [x, y, width, height], nil for none.
+  pub def show(text : String, line : String, place : Proc(String, Array(Float64)?), done : Proc(Array(Float64)?, Nil)) : Nil
+    frames { |list| show_in(list, 0, find_call(text, line), place, done); nil }
+  end
+
+  def show_in(list : Array(FarFrame), i : Int32, js : String, place : Proc(String, Array(Float64)?), done : Proc(Array(Float64)?, Nil)) : Nil
+    f = list[i]?
+    return done.call(nil) if f.nil?
+    run(f, js, ->(answer : String) {
+      if at = place.call(answer)
+        climb(list, f, at, 0, done)
+      else
+        show_in(list, i + 1, js, place, done)
+      end
+      nil
+    })
+  end
+
+  # From a place in the frame to the place in the frame about it, up to the page.
+  def climb(list : Array(FarFrame), f : FarFrame, at : Array(Float64), depth : Int32, done : Proc(Array(Float64)?, Nil)) : Nil
+    return done.call(nil) if depth > 20
+    call("DOM.enable", "{}", f.above) { |_h| nil }
+    call("DOM.getFrameOwner", "{\"frameId\":#{Any.new(f.id).to_json}}", f.above) do |h|
+      node = h ? int(h["backendNodeId"]?) : nil
+      if node.nil?
+        done.call(nil)
+      else
+        rect = "{\"x\":#{at[0]},\"y\":#{at[1]},\"width\":#{at[2]},\"height\":#{at[3]}}"
+        call("DOM.scrollIntoViewIfNeeded", "{\"backendNodeId\":#{node},\"rect\":#{rect}}", f.above) { |_h| nil }
+        call("DOM.getBoxModel", "{\"backendNodeId\":#{node}}", f.above) do |b|
+          corner = b ? corner_of(b) : nil
+          up = list.find { |x| x.session == f.above && x.above != x.session }
+          if corner.nil?
+            done.call(nil)
+          else
+            whole = [at[0] + corner[0], at[1] + corner[1], at[2], at[3]]
+            f.above.empty? || up.nil? ? done.call(whole) : climb(list, up, whole, depth + 1, done)
+          end
+          nil
+        end
+      end
+      nil
+    end
+  end
+
+  # Where the inside of an element begins in its window.
+  def corner_of(h : Hash(String, Any)) : Tuple(Float64, Float64)?
+    model = (v = h["model"]?) ? v.as_h? : nil
+    quad = model && (c = model["content"]?) ? c.as_a? : nil
+    return nil unless quad && quad.size == 8
+    x = number(quad[0])
+    y = number(quad[1])
+    x && y ? {x, y} : nil
+  end
+
+  def number(v : Any) : Float64?
+    whole = v.as_i64?
+    whole ? whole.to_f64 : v.as_f?
+  end
+
+  def int(v : Any?) : Int64?
+    v ? v.as_i64? : nil
+  end
+
+  def text_of(h : Hash(String, Any), name : String) : String
+    v = h[name]?
+    s = v ? v.as_s? : nil
+    s || ""
+  end
+
+  # Whether an answer of the script has a place in it.
+  def has?(answer : String) : Bool
+    doc = JSON.parse?(answer)
+    h = doc ? doc.as_h? : nil
+    n = h ? int(h["count"]?) : nil
+    !n.nil? && n > 0
+  end
+
+  # The frames to ask, the page's own first.
+  def frames(&done : Array(FarFrame) -> Nil) : Nil
+    sessions = [{"", ""}]
+    doc = JSON.parse?(@page.dev_sessions_json)
+    if tracked = doc ? doc.as_a? : nil
+      tracked.each do |v|
+        h = v.as_h?
+        sessions << {text_of(h, "sessionId"), text_of(h, "parent")} if h && text_of(h, "type") == "iframe" && sessions.size <= FRAMES_MOST
+      end
+    end
+    found = Array(Array(FarFrame)).new(sessions.size) { [] of FarFrame }
+    left = sessions.size
+    sessions.each_with_index do |s, i|
+      call("Page.getFrameTree", "{}", s[0]) do |h|
+        tree = h ? h["frameTree"]? : nil
+        gather(tree.as_h?, s[0], s[1], "", s[0].empty?, found[i]) if tree
+        left -= 1
+        if left == 0
+          list = [] of FarFrame
+          found.each { |part| list.concat(part) }
+          done.call(list.size > FRAMES_MOST ? list[0, FRAMES_MOST] : list)
+        end
+        nil
+      end
+    end
+  end
+
+  # The frames of a frame tree that are of another origin than the frame about them; known: the tree's root was asked.
+  def gather(tree : Hash(String, Any)?, session : String, above : String, origin : String, known : Bool, into : Array(FarFrame)) : Nil
+    h = tree ? ((v = tree["frame"]?) ? v.as_h? : nil) : nil
+    return unless tree && h
+    mine = text_of(h, "securityOrigin")
+    near = known || mine == origin || text_of(h, "url").starts_with?("about:")
+    into << FarFrame.new(session, text_of(h, "id"), above) unless near
+    kids = (k = tree["childFrames"]?) ? k.as_a? : nil
+    return unless kids
+    kids.each { |x| gather(x.as_h?, session, session, near && !known ? origin : mine, false, into) }
+  end
+
+  # Runs the script in an isolated world of the frame; "" when it did not answer with a text.
+  def run(f : FarFrame, js : String, done : Proc(String, Nil)) : Nil
+    call("Page.createIsolatedWorld", "{\"frameId\":#{Any.new(f.id).to_json},\"worldName\":\"#{WORLD}\"}", f.session) do |h|
+      world = h ? int(h["executionContextId"]?) : nil
+      if world.nil?
+        done.call("")
+      else
+        call("Runtime.evaluate", "{\"expression\":\"#{js}\",\"contextId\":#{world},\"awaitPromise\":true,\"returnByValue\":true}", f.session) do |r|
+          v = r ? r["result"]? : nil
+          rh = v ? v.as_h? : nil
+          done.call(rh ? text_of(rh, "value") : "")
+          nil
+        end
+      end
+      nil
+    end
+  end
+
+  def call(method : String, params : String, session : String, &done : Hash(String, Any)? -> Nil) : Nil
+    sent = @page.dev_call(method, params, session) do |hr, json|
+      doc = hr == 0 ? JSON.parse?(json) : nil
+      done.call(doc ? doc.as_h? : nil)
+      nil
+    end
+    done.call(nil) unless sent
+  end
+end

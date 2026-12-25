@@ -1,0 +1,583 @@
+# Dragging the tabs of the Vertical sidebar, in browser windows without a page engine, on a fake
+# clock, with injected kilim events only:
+# - a dragged row or cell is drawn under the pointer at each move, its centre the pointer less the
+#   offset it was grabbed with, and the others sit in the zone's places at rest with the gap at the
+#   place nearest the dragged tab;
+# - a row dragged past a neighbour takes its place, the others glide out of the way (at once under
+#   Off), and a release there moves the tab in the list;
+# - Escape puts a dragged tab back where it was, gliding at Full, and the release after it is no click;
+# - a row dragged up over the grid's line (or past the top of the list with no pinned tab) is
+#   pinned, and a pinned cell dragged down into the rows is unpinned; each keeps its place in the list;
+#   a row dropped in the grid and a cell dropped in the rows take their places;
+# - a tab coming from another window lands where a drop in the rows says, with room kept for it;
+# - a drag that goes 40 units or more beyond the sidebar hands the tab to the app, and a release
+#   beside the sidebar keeps the order;
+# - a lifted cell or row is painted with its grab point under the pointer after each move, as the
+#   painter draws it (not the model), for cells and rows, scrolled or not, and across a change of
+#   shape at the divider;
+# - after each drag the window's frame loop is idle, at Full, Reduced and Off.
+# Prints `vertical_tabs_drag ok` and exits 0, or the reason and 1.
+
+module tests/frame/vertical_tabs_drag_test
+
+import github.com/tuntii/kilim/kilim/geom::{Rect}
+import github.com/tuntii/kilim/kilim/event::*
+import github.com/tuntii/kilim/kilim/canvas::{Color}
+import github.com/tuntii/kilim/kilim/testing::{RecordCanvas}
+import github.com/tuntii/kilim/kilim/clock::{Clock}
+import github.com/tuntii/kilim/kilim/animation::{Motion, MotionLevel}
+import src/app/browser_window::{BrowserWindow}
+import src/frame/layout::{LayoutMode}
+import src/frame/tab_strip::{StripTab}
+import src/frame/vertical_tabs::{VerticalTabs}
+import src/tabs/tab::{Tab}
+
+PERIOD = 10.0
+HIGH = 600_f32
+VK_ESCAPE = 0x1B
+WM_KEYDOWN = 0x0100_u32
+PAGE_FOCUS = 0x7001_u64
+# Where a drag presses a tab, from its centre.
+GRAB_DX = 12_f32
+GRAB_DY = 8_f32
+
+def fail(why : String) : NoReturn
+  puts "vertical_tabs_drag FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+class Fake
+  @@now = 5000.0
+
+  def self.start : Nil
+    Clock.fake = @@now
+    Clock.fake_period = PERIOD
+  end
+
+  def self.run(bw : BrowserWindow, ms : Float64) : Nil
+    t = 0.0
+    while t < ms - 0.001
+      t += PERIOD
+      @@now += PERIOD
+      Clock.fake = @@now
+      bw.window.step
+    end
+  end
+end
+
+def open(count : Int32) : BrowserWindow
+  level = Motion.level
+  Motion.level = MotionLevel::Off
+  bw = BrowserWindow.new(nil)
+  bw.show(false)
+  bw.window.inject Resize.new(804_f32, HIGH)
+  (count - 1).times { bw.new_tab(active: false) }
+  bw.layout = LayoutMode::Vertical
+  bw.window.step
+  Motion.level = level
+  bw
+end
+
+def side(bw : BrowserWindow) : VerticalTabs
+  if s = bw.frame.sidebar
+    return s
+  end
+  fail("the frame has no sidebar")
+end
+
+def row(bw : BrowserWindow, id : Int32) : StripTab
+  if st = side(bw).tabs.find { |t| t.id == id }
+    return st
+  end
+  fail("tab #{id} has no sidebar row")
+end
+
+def ids(bw : BrowserWindow) : Array(Int32)
+  bw.tabs.tabs.map { |t| t.id }
+end
+
+def pinned_ids(bw : BrowserWindow) : Array(Int32)
+  bw.tabs.tabs.select { |t| t.pinned }.map { |t| t.id }
+end
+
+def centre(r : Rect) : Tuple(Float32, Float32)
+  {r.x + r.w / 2, r.y + r.h / 2}
+end
+
+# The places of a zone's tabs at rest, in the list's order.
+def zone_slots(bw : BrowserWindow, pinned : Bool) : Array(Rect)
+  bw.tabs.tabs.select { |t| t.pinned == pinned }.map { |t| row(bw, t.id).bounds }
+end
+
+# The place nearest a centre.
+def nearest(slots : Array(Rect), c : Tuple(Float32, Float32)) : Int32
+  best = 0
+  best_d = -1_f32
+  i = 0
+  while i < slots.size
+    s = centre(slots[i])
+    dx = s[0] - c[0]
+    dy = s[1] - c[1]
+    d = dx * dx + dy * dy
+    if best_d < 0_f32 || d < best_d
+      best = i
+      best_d = d
+    end
+    i += 1
+  end
+  best
+end
+
+# Presses inside the tab, off its centre, and moves a little, so the drag begins. Returns the pointer.
+def grab(bw : BrowserWindow, id : Int32) : Tuple(Float32, Float32)
+  c = centre(row(bw, id).bounds)
+  x = c[0] + GRAB_DX
+  y = c[1] + GRAB_DY
+  bw.window.inject MouseMove.new(x, y)
+  bw.window.inject MouseDown.new(x, y, MouseButton::Left)
+  bw.window.inject MouseMove.new(x, y + 10_f32)
+  bw.window.step
+  {x, y + 10_f32}
+end
+
+# The size of the tab a drag pressed: its grab, an offset from the centre, is a share of it.
+class Press
+  @@w : Float32 = 1_f32
+  @@h : Float32 = 1_f32
+
+  def self.set(w : Float32, h : Float32) : Nil
+    @@w = w
+    @@h = h
+  end
+
+  def self.w : Float32
+    @@w
+  end
+
+  def self.h : Float32
+    @@h
+  end
+end
+
+# Grabs a tab and returns the offset the pointer was pressed at from its centre, and the pointer.
+def begin_drag(bw : BrowserWindow, id : Int32) : Tuple(Float32, Float32, Float32, Float32)
+  r = row(bw, id).bounds
+  Press.set(r.w, r.h)
+  x, y = grab(bw, id)
+  {GRAB_DX, GRAB_DY, x, y}
+end
+
+def move_to(bw : BrowserWindow, x : Float32, y : Float32) : Nil
+  bw.window.inject MouseMove.new(x, y)
+  bw.window.step
+end
+
+def release(bw : BrowserWindow, x : Float32, y : Float32) : Nil
+  bw.window.inject MouseUp.new(x, y, MouseButton::Left)
+  bw.window.step
+end
+
+# The pointer that holds the dragged tab's centre at a place.
+def pointer_at(slot : Rect, ox : Float32, oy : Float32) : Tuple(Float32, Float32)
+  c = centre(slot)
+  {c[0] + ox, c[1] + oy}
+end
+
+# The dragged tab's centre is the pointer less the grab, which keeps its share of the tab's size as the
+# tab changes shape (a row becomes a cell at the divider), within a unit.
+def follow(bw : BrowserWindow, id : Int32, x : Float32, y : Float32, ox : Float32, oy : Float32, what : String) : Nil
+  r = row(bw, id).bounds
+  c = centre(r)
+  expect((c[0] - (x - ox * r.w / Press.w)).abs <= 1_f32 && (c[1] - (y - oy * r.h / Press.h)).abs <= 1_f32, "#{what}: the tab is centred at #{c[0]}, #{c[1]}, not under the pointer at #{x}, #{y}")
+end
+
+# The pointer moves from one place to another in four steps, the tab under it at each.
+def steer(bw : BrowserWindow, id : Int32, from : Tuple(Float32, Float32), to : Tuple(Float32, Float32), ox : Float32, oy : Float32) : Tuple(Float32, Float32)
+  i = 1
+  while i <= 4
+    t = i.to_f32 / 4_f32
+    x = from[0] + (to[0] - from[0]) * t
+    y = from[1] + (to[1] - from[1]) * t
+    move_to(bw, x, y)
+    follow(bw, id, x, y, ox, oy, "step #{i}")
+    i += 1
+  end
+  to
+end
+
+# The others of the zone sit in its places at rest, in their order, with the gap at the place
+# nearest the dragged tab's centre. Returns that place.
+def gap_check(bw : BrowserWindow, id : Int32, pinned : Bool, slots : Array(Rect), what : String) : Int32
+  g = nearest(slots, centre(row(bw, id).bounds))
+  others = bw.tabs.tabs.select { |t| t.pinned == pinned && t.id != id }
+  j = 0
+  while j < others.size
+    slot = j < g ? j : j + 1
+    r = row(bw, others[j].id).bounds
+    expect((r.x - slots[slot].x).abs <= 1_f32 && (r.y - slots[slot].y).abs <= 1_f32, "#{what}: tab #{others[j].id} is not in place #{slot} with the gap at #{g}: #{r.x}, #{r.y}")
+    j += 1
+  end
+  g
+end
+
+def release_at(bw : BrowserWindow, p : Tuple(Float32, Float32)) : Nil
+  release(bw, p[0], p[1])
+end
+
+def idle(bw : BrowserWindow, what : String) : Nil
+  Fake.run(bw, 600.0)
+  expect(!side(bw).dragging?, "#{what}: a drag is still on")
+  expect(!bw.window.animating?, "#{what}: the frame loop is not idle")
+end
+
+# Pins a row or a cell by dragging it up past the top of the column.
+def pin_by_drag(bw : BrowserWindow, id : Int32) : Nil
+  x, y = grab(bw, id)
+  move_to(bw, x, y - 140_f32)
+  release(bw, x, y - 140_f32)
+end
+
+def check_rows : Nil
+  bw = open(4)
+  a, b, c, d = ids(bw)
+  slots = zone_slots(bw, false)
+  ox, oy, px, py = begin_drag(bw, a)
+  expect(side(bw).dragging_id == a, "the drag of row a did not start")
+  follow(bw, a, px, py, ox, oy, "the grab")
+  p = steer(bw, a, {px, py}, pointer_at(slots[2], ox, oy), ox, oy)
+  expect(gap_check(bw, a, false, slots, "row a at 2") == 2, "row a's gap is not at 2")
+  p = steer(bw, a, p, pointer_at(slots[1], ox, oy), ox, oy)
+  expect(gap_check(bw, a, false, slots, "row a at 1") == 1, "row a's gap is not at 1")
+  p = steer(bw, a, p, pointer_at(slots[2], ox, oy), ox, oy)
+  release_at(bw, p)
+  expect(ids(bw) == [b, c, a, d], "the drop did not reorder the list: #{ids(bw)}")
+  expect(row(bw, a).bounds.y > slots[0].y, "row a is not below its old place")
+  idle(bw, "after the row drop")
+end
+
+def check_escape : Nil
+  bw = open(3)
+  a, b, c = ids(bw)
+  top = row(bw, a).bounds.y
+  slots = zone_slots(bw, false)
+  ox, oy, px, py = begin_drag(bw, a)
+  p = steer(bw, a, {px, py}, pointer_at(slots[2], ox, oy), ox, oy)
+  expect(side(bw).dragging?, "the drag did not run")
+  expect(bw.key_down(VK_ESCAPE, false) != nil, "Escape was not taken during a row drag")
+  bw.window.step
+  expect(!side(bw).dragging?, "Escape did not end the drag")
+  expect(ids(bw) == [a, b, c], "Escape moved the tab: #{ids(bw)}")
+  expect(row(bw, a).bounds.y == top, "Escape did not put row a back")
+  if Motion.level == MotionLevel::Full
+    expect(row(bw, a).shown != nil, "Escape did not glide row a back")
+  end
+  release_at(bw, p)
+  expect(ids(bw) == [a, b, c], "the release after Escape moved the tab")
+  idle(bw, "after Escape")
+  expect(row(bw, a).bounds.y == top, "row a did not stay in its place after Escape")
+end
+
+# A page had the keyboard focus: the row drag takes it to the frame, and Escape, sent to the
+# focused window, ends the drag and gives the focus back to the page.
+def check_escape_focus : Nil
+  bw = open(3)
+  a, b, c = ids(bw)
+  top = row(bw, a).bounds.y
+  focus = PAGE_FOCUS
+  held = false
+  frame = bw.frame_address
+  bw.input_seam(->{ focus }, ->(addr : UInt64) { focus = addr; nil }, ->{ held })
+  slots = zone_slots(bw, false)
+  ox, oy, px, py = begin_drag(bw, a)
+  p = steer(bw, a, {px, py}, pointer_at(slots[2], ox, oy), ox, oy)
+  expect(side(bw).dragging? && focus == frame, "the row drag did not take the focus: #{focus}")
+  r = bw.message(WM_KEYDOWN, VK_ESCAPE.to_u64, 0_i64)
+  expect(!r.nil? && !side(bw).dragging?, "Escape did not end the row drag")
+  bw.window.step
+  expect(focus == PAGE_FOCUS, "Escape did not give the focus back to the page: #{focus}")
+  expect(ids(bw) == [a, b, c] && row(bw, a).bounds.y == top, "Escape moved row a")
+  release_at(bw, p)
+  idle(bw, "after Escape with the page focused")
+  expect(ids(bw) == [a, b, c], "the release after Escape moved the tab: #{ids(bw)}")
+  puts "escape focus: the row drag holds the focus and Escape ends it through the frame"
+  bw.window.close
+end
+
+def check_pin : Nil
+  bw = open(4)
+  a, b, c, d = ids(bw)
+  # Up past the top of the list (no pinned tab yet, so no line): the row becomes a cell.
+  x, y = grab(bw, c)
+  move_to(bw, x, y - 140_f32)
+  release(bw, x, y - 140_f32)
+  expect(pinned_ids(bw) == [c], "dragging c into the grid did not pin it: #{pinned_ids(bw)}")
+  expect(ids(bw)[0] == c, "the pinned tab is not first: #{ids(bw)}")
+  expect(side(bw).line_y != nil, "no line under the new cell")
+  idle(bw, "after the pin")
+  # Down from the grid into the rows: the cell is a row again.
+  cell = row(bw, c).bounds
+  x, y = centre(cell)
+  bw.window.inject MouseMove.new(x, y)
+  bw.window.inject MouseDown.new(x, y, MouseButton::Left)
+  bw.window.inject MouseMove.new(x, y + 10_f32)
+  move_to(bw, x, y + 70_f32)
+  release(bw, x, y + 70_f32)
+  expect(pinned_ids(bw).empty?, "dragging the cell into the rows did not unpin it: #{pinned_ids(bw)}")
+  expect(ids(bw) == [c, a, b, d], "the unpinned tab left the top of the list: #{ids(bw)}")
+  idle(bw, "after the unpin")
+end
+
+# Cells: a cell moved to another cell's place takes it, the others slide; a row dropped in the grid
+# is pinned at its place; a cell dropped in the rows is unpinned at its place.
+def check_grid : Nil
+  bw = open(4)
+  a, b, c, d = ids(bw)
+  pin_by_drag(bw, c)
+  pin_by_drag(bw, a)
+  expect(pinned_ids(bw).size == 2, "two cells were not pinned: #{pinned_ids(bw)}")
+  idle(bw, "after two pins")
+  first, second = pinned_ids(bw)
+  cells = zone_slots(bw, true)
+  ox, oy, px, py = begin_drag(bw, second)
+  follow(bw, second, px, py, ox, oy, "the grab of a cell")
+  p = steer(bw, second, {px, py}, pointer_at(cells[0], ox, oy), ox, oy)
+  expect(gap_check(bw, second, true, cells, "cell at 0") == 0, "the cell's gap is not at 0")
+  release_at(bw, p)
+  expect(pinned_ids(bw) == [second, first], "the cell did not take the first place: #{pinned_ids(bw)}")
+  idle(bw, "after the cell move")
+  # A row dropped in the grid takes the place under the pointer.
+  cells = zone_slots(bw, true)
+  rows = zone_slots(bw, false)
+  ox, oy, px, py = begin_drag(bw, b)
+  p = steer(bw, b, {px, py}, pointer_at(cells[1], ox, oy), ox, oy)
+  release_at(bw, p)
+  expect(pinned_ids(bw).size == 3 && pinned_ids(bw)[1] == b, "the row did not pin at 1: #{pinned_ids(bw)}")
+  idle(bw, "after the row pin")
+  # A cell dropped in the rows is unpinned at the place under the pointer.
+  rows = zone_slots(bw, false)
+  ox, oy, px, py = begin_drag(bw, b)
+  p = steer(bw, b, {px, py}, pointer_at(rows[0], ox, oy), ox, oy)
+  release_at(bw, p)
+  expect(pinned_ids(bw).size == 2 && !pinned_ids(bw).includes?(b), "the cell did not unpin: #{pinned_ids(bw)}")
+  expect(ids(bw)[2] == b, "the unpinned cell is not at the top of the rows: #{ids(bw)}")
+  idle(bw, "after the cell unpin")
+end
+
+# Escape puts a dragged cell back in its place.
+def check_grid_escape : Nil
+  bw = open(3)
+  a, b, c = ids(bw)
+  pin_by_drag(bw, c)
+  pin_by_drag(bw, b)
+  idle(bw, "before the escape")
+  before = pinned_ids(bw)
+  cells = zone_slots(bw, true)
+  home = row(bw, before[1]).bounds
+  ox, oy, px, py = begin_drag(bw, before[1])
+  p = steer(bw, before[1], {px, py}, pointer_at(cells[0], ox, oy), ox, oy)
+  expect(bw.key_down(VK_ESCAPE, false) != nil, "Escape was not taken during a cell drag")
+  bw.window.step
+  expect(!side(bw).dragging?, "Escape did not end the cell drag")
+  expect(pinned_ids(bw) == before, "Escape moved the cell: #{pinned_ids(bw)}")
+  expect(row(bw, before[1]).bounds.x == home.x && row(bw, before[1]).bounds.y == home.y, "Escape did not put the cell back")
+  release_at(bw, p)
+  idle(bw, "after the cell escape")
+end
+
+# A row dropped in the grid and a cell dropped in the rows change zone at the pointer.
+def check_zones : Nil
+  bw = open(4)
+  a, b, c, d = ids(bw)
+  pin_by_drag(bw, c)
+  idle(bw, "before the zones")
+  cells = zone_slots(bw, true)
+  rows = zone_slots(bw, false)
+  # Row a from the rows into the grid, at the cell's place.
+  ox, oy, px, py = begin_drag(bw, a)
+  p = steer(bw, a, {px, py}, pointer_at(cells[0], ox, oy), ox, oy)
+  release_at(bw, p)
+  expect(pinned_ids(bw) == [a, c], "the row did not pin in front: #{pinned_ids(bw)}")
+  idle(bw, "after the row into the grid")
+  # Cell c from the grid into the rows, at the first row's place.
+  rows = zone_slots(bw, false)
+  ox, oy, px, py = begin_drag(bw, c)
+  p = steer(bw, c, {px, py}, pointer_at(rows[0], ox, oy), ox, oy)
+  release_at(bw, p)
+  expect(pinned_ids(bw) == [a], "the cell did not unpin: #{pinned_ids(bw)}")
+  expect(ids(bw)[1] == c, "the cell is not the first row: #{ids(bw)}")
+  idle(bw, "after the cell into the rows")
+end
+
+def check_drop_in : Nil
+  bw = open(4)
+  a, b, c, d = ids(bw)
+  s = side(bw)
+  top = row(bw, b).bounds
+  cx = top.x + top.w / 2
+  # A tab dropped with its centre 97 units into the column (its top past row a's middle) lands
+  # after a, at index 1.
+  at = bw.drop_index(cx, s.bounds.y + 97_f32, false)
+  expect(at == 1, "a drop past row a's middle did not land at index 1: #{at}")
+  bw.drop_gap(1, false, 240_f32)
+  bw.window.step
+  expect(row(bw, b).bounds.y > top.y, "the room kept for an incoming tab did not move row b down")
+  bw.drop_gap(nil, false, 0_f32)
+  bw.window.step
+  expect(row(bw, b).bounds.y == top.y, "the room did not go when the drop left the sidebar")
+  idle(bw, "after the room")
+end
+
+def check_tear : Nil
+  bw = open(3)
+  a, b, c = ids(bw)
+  torn = [] of Int32
+  bw.on_tear { |t, x, y| torn << t.id; nil }
+  x, y = grab(bw, b)
+  sb = side(bw).bounds
+  move_to(bw, sb.x - 60_f32, y)
+  expect(torn == [b], "a drag 60 units beside the sidebar did not tear tab b: #{torn}")
+  release(bw, sb.x - 60_f32, y)
+  expect(ids(bw) == [a, b, c], "a release beside the sidebar moved the tab: #{ids(bw)}")
+  idle(bw, "after the tear")
+end
+
+# The lifted tile as it is painted: its shadow rings are drawn 3 units lower than the tile, the
+# outermost first, so the last ring is the tile grown by 2.
+class Lifted < RecordCanvas
+  getter shadows : Array(Rect) = [] of Rect
+
+  pub def fill_round_rect(r : Rect, radius : Float32, c : Color) : Nil
+    super
+    if c.r == 0_u8 && c.g == 0_u8 && c.b == 0_u8 && (c.a == 16_u8 || c.a == 28_u8)
+      @shadows << r
+    end
+  end
+end
+
+def lifted_rect(bw : BrowserWindow) : Rect
+  c = Lifted.new
+  bw.frame.draw(c)
+  expect(c.shadows.size >= 3, "no lifted tile is painted (#{c.shadows.size} shadow rings)")
+  r = c.shadows[c.shadows.size - 1]
+  Rect.new(r.x + 2_f32, r.y - 1_f32, r.w - 4_f32, r.h - 4_f32)
+end
+
+# The pointer at the left edge + 3 (at 0), the centre (1) or the right edge - 3 (2) of a tab.
+def press_x(o : Rect, at : Int32) : Float32
+  return o.x + 3_f32 if at == 0
+  return o.x + o.w - 3_f32 if at == 2
+  o.x + o.w / 2
+end
+
+# The grab point of the painted tile is under the pointer: the share of the tab's width and height
+# that the press was at is kept as the tab changes shape (a row becomes a cell at the divider).
+def lift_check(bw : BrowserWindow, o : Rect, press : Tuple(Float32, Float32), p : Tuple(Float32, Float32), what : String) : Nil
+  t = lifted_rect(bw)
+  gx = t.x + (press[0] - o.x) / o.w * t.w
+  gy = t.y + (press[1] - o.y) / o.h * t.h
+  expect((gx - p[0]).abs <= 0.5_f32 && (gy - p[1]).abs <= 0.5_f32, "#{what}: the grab point is painted at #{gx}, #{gy}, not under the pointer at #{p[0]}, #{p[1]}")
+end
+
+# Presses a tab, moves the pointer by each (dx, dy) in turn, and checks the painted lift at each step.
+def lift_drag(bw : BrowserWindow, id : Int32, at : Int32, moves : Array(Tuple(Float32, Float32)), what : String) : Nil
+  o = row(bw, id).bounds
+  x = press_x(o, at)
+  y = o.y + o.h / 2
+  bw.window.inject MouseMove.new(x, y)
+  bw.window.inject MouseDown.new(x, y, MouseButton::Left)
+  bw.window.inject MouseMove.new(x, y + 10_f32)
+  bw.window.step
+  expect(side(bw).dragging_id == id, "#{what}: the drag did not start")
+  px = x
+  py = y + 10_f32
+  lift_check(bw, o, {x, y}, {px, py}, "#{what}, at the start")
+  i = 0
+  while i < moves.size
+    px += moves[i][0]
+    py += moves[i][1]
+    move_to(bw, px, py)
+    lift_check(bw, o, {x, y}, {px, py}, "#{what}, move #{i + 1}")
+    i += 1
+  end
+  release(bw, px, py)
+  idle(bw, what)
+end
+
+def lift_moves : Array(Tuple(Float32, Float32))
+  [{57_f32, 3_f32}, {123_f32, -2_f32}, {-40_f32, 60_f32}]
+end
+
+# A cell dragged along the grid, and down out of it into the rows.
+def check_lift_grid(level : MotionLevel, at : Int32) : Nil
+  bw = open(4)
+  a, b, c, d = ids(bw)
+  pin_by_drag(bw, c)
+  pin_by_drag(bw, a)
+  idle(bw, "before the cell lift")
+  second = pinned_ids(bw)[1]
+  lift_drag(bw, second, at, [{57_f32, 3_f32}, {123_f32, -2_f32}, {-40_f32, 2_f32}], "#{level} grid to grid")
+  pin_by_drag(bw, b)
+  second = pinned_ids(bw)[1]
+  lift_drag(bw, second, at, lift_moves, "#{level} grid to row")
+end
+
+# A row dragged along the rows of a scrolled column, and a row dragged up into the grid.
+def check_lift_rows(level : MotionLevel, at : Int32) : Nil
+  bw = open(20)
+  s = side(bw)
+  x = s.bounds.x + s.bounds.w / 2
+  y = s.bounds.y + s.bounds.h / 2
+  bw.window.inject Wheel.new(x, y, -2_f32)
+  bw.window.step
+  idle(bw, "before the row lift")
+  expect(s.scroll > 0_f32, "the column did not scroll")
+  lift_drag(bw, ids(bw)[5], at, lift_moves, "#{level} row to row")
+
+  bw = open(4)
+  a, b, c, d = ids(bw)
+  pin_by_drag(bw, c)
+  idle(bw, "before the row into the grid")
+  lift_drag(bw, ids(bw)[1], at, [{57_f32, 3_f32}, {123_f32, -2_f32}, {-40_f32, -150_f32}], "#{level} row to grid")
+end
+
+def check_lift : Nil
+  levels = [MotionLevel::Full, MotionLevel::Reduced, MotionLevel::Off]
+  levels.each do |level|
+    Motion.level = level
+    at = 0
+    while at < 3
+      check_lift_grid(level, at)
+      check_lift_rows(level, at)
+      at += 1
+    end
+  end
+end
+
+def main : Int32
+  Fake.start
+  levels = [MotionLevel::Full, MotionLevel::Reduced, MotionLevel::Off]
+  levels.each do |level|
+    Motion.level = level
+    check_rows
+    check_escape
+    check_escape_focus
+    check_pin
+    check_grid
+    check_grid_escape
+    check_zones
+    check_drop_in
+    check_tear
+  end
+  check_lift
+  Motion.level = MotionLevel::Off
+  Clock.fake = nil
+  Clock.fake_period = nil
+  puts "vertical_tabs_drag ok"
+  0
+end
+
+exit main

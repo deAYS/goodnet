@@ -1,0 +1,475 @@
+# What Rewind keeps, in its file and out of it, with the shim's own worker and a clock of the test's: every promise is looked for
+# in the bytes of the file as well as in what is read back.
+# - only changes are written, and the tabs of any moment come back as they were: address, title, pinned, window, order;
+# - private and agent tabs never come here (the app gives none), an address the session would not keep is not kept, one with a
+#   sign-in code is kept without it;
+# - a page tab changing its address without end, and a title that ticks, are written now and then;
+# - the end is cut off, a byte is another, another version, not ours, held by another program, a full disk;
+# - a clear, a removed address, history off, the limits in days and in size;
+# - a page taken out while a tab shows it stays out, also in the next run, until history has it again;
+# - a crash, a sleep and a clock that was set.
+# Prints `rewind file ok` and exits 0, or the reason and 1.
+
+module tests/rewind/rewind_file_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import github.com/tuntii/kilim/kilim/win_window::{WinWindow}
+import src/app/native::{delete_file}
+import src/rewind/rewind_keeper::{RewindKeeper, TabNow, numbered, FILE_MOST}
+import src/rewind/rewind_log::{RewindWeek, Stay}
+import tests/support/file_lock::{lock_file}
+import tests/support/rewind_rig::{RewindRig, bytes_of, holds?, T0, MIN, HOUR, DAY}
+import tests/support/session_rig::{temp_folder, remove_folder}
+import tests/support/store_rig::{text_bytes, write_bytes}
+
+A = "https://a.test/one"
+B = "https://b.test/two"
+C = "https://c.test/three"
+
+def fail(why : String) : NoReturn
+  puts "rewind file FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def words(week : RewindWeek, at : Int64) : String
+  list = week.open_at(at).map { |i| week.stay(i) }
+  list = list.sorted_by { |s| s.window.to_f64 * 1000.0 + s.place }
+  list.map { |s| "#{s.window}:#{s.pinned ? "*" : ""}#{s.url}|#{s.title}" }.join(" ")
+end
+
+def check_moments(rig : RewindRig) : Nil
+  rig.tabs = [rig.tab(1, A, "one", pinned: true), rig.tab(2, B, "two")]
+  rig.start
+  first = rig.now
+  rig.wait(10_i64 * MIN)
+  before = rig.stats[0]
+  rig.tabs = [rig.tab(1, A, "one", pinned: true), rig.tab(3, C, "three"), rig.tab(2, B, "two")]
+  rig.changed
+  second = rig.now
+  grown = rig.stats[0] - before
+  # Only the new tab, not the one after it: a block's head (17), the tab (18) and its two texts with their lengths (29).
+  expect(grown == 64, "a tab put between two others wrote #{grown} bytes")
+  rig.wait(10_i64 * MIN)
+  rig.tabs = [rig.tab(3, C, "three"), rig.tab(2, B, "two", window: 2)]
+  rig.changed
+  third = rig.now
+  rig.wait(MIN)
+  w = rig.week
+  expect(words(w, first + MIN) == "1:*#{A}|one 1:#{B}|two", "the first moment: #{words(w, first + MIN)}")
+  expect(words(w, second + MIN) == "1:*#{A}|one 1:#{C}|three 1:#{B}|two", "the second moment: #{words(w, second + MIN)}")
+  expect(words(w, third + 1000) == "1:#{C}|three 2:#{B}|two", "the third moment: #{words(w, third + 1000)}")
+  expect(words(w, first - MIN) == "", "before the first moment: #{words(w, first - MIN)}")
+  expect((0...w.steps).map { |i| w.step(i)[1] } == [2, 3, 2, 0], "the counts are #{(0...w.steps).map { |i| w.step(i)[1] }}")
+  # Nothing changed: nothing is written.
+  writes = rig.stats[1]
+  rig.changed
+  expect(rig.stats[1] == writes, "a look that found nothing new wrote")
+end
+
+def check_addresses(rig : RewindRig) : Nil
+  secret = "sesame-open-9"
+  rig.tabs = [
+    rig.tab(1, "https://a.test/in?x=1&code=#{secret}#part", "signing in"),
+    rig.tab(2, "https://user:#{secret}@b.test/", "a name and a password"),
+    rig.tab(3, "file:///C:/#{secret}.txt", "a file"),
+    rig.tab(4, "goodnet://settings/privacy", "Settings"),
+    rig.tab(5, "data:text/html,#{secret}", "data"),
+  ]
+  rig.start
+  rig.wait(MIN)
+  w = rig.week
+  got = words(w, rig.now - 1000)
+  expect(got == "1:https://a.test/in?x=1|signing in 1:goodnet://settings/privacy|Settings", "kept #{got}")
+  expect(!holds?(bytes_of(rig.path), secret), "the file holds a secret of an address")
+  expect(!holds?(bytes_of(rig.path), "#part"), "the file holds the part after #")
+end
+
+def check_noise(rig : RewindRig) : Nil
+  rig.tabs = [rig.tab(1, A, "(0) inbox"), rig.tab(2, "https://map.test/@0", "map")]
+  rig.start
+  size = rig.stats[0]
+  n = 0
+  # An hour of a title that ticks and an address that moves, every 3 seconds.
+  1200.times do |i|
+    n += 1
+    rig.tabs = [rig.tab(1, A, "(#{i}) inbox"), rig.tab(2, "https://map.test/@#{i}", "map")]
+    rig.changed(3000_i64, light: true)
+  end
+  grown = rig.stats[0] - size
+  expect(grown < 9000, "an hour of noise wrote #{grown} bytes")
+  expect(grown > 500, "an hour of noise wrote only #{grown} bytes")
+end
+
+def check_damage(rig : RewindRig) : Nil
+  rig.tabs = [rig.tab(1, A, "one")]
+  rig.start
+  first = rig.now
+  rig.wait(HOUR)
+  rig.finish
+  rig.tabs = [rig.tab(1, B, "two")]
+  rig.start
+  second = rig.now
+  rig.wait(HOUR)
+  whole = bytes_of(rig.path).size
+  rig.tabs = [rig.tab(1, B, "two"), rig.tab(2, C, "three")]
+  rig.changed
+  with_c = bytes_of(rig.path).size
+  rig.finish
+  good = bytes_of(rig.path)
+
+  # The power went in the middle of the last write: every length the file may have then.
+  (whole...good.size).each do |n|
+    next unless n % 7 == 0
+    rig.put(good.first(n))
+    # With no tab the new run is short: what was written of the tab that did not make it would be left behind it.
+    rig.tabs = [] of TabNow
+    rig.start
+    expect(n >= with_c || !holds?(bytes_of(rig.path), "https://c"), "cut at #{n}: a part of an address is left in the file")
+    w = rig.week
+    expect(words(w, first + MIN) == "1:#{A}|one" && words(w, second + MIN) == "1:#{B}|two", "cut at #{n}: #{words(w, first + MIN)}, #{words(w, second + MIN)}")
+    rig.finish
+  end
+
+  # The power went as a clear was putting the new file in the place of the old one: the new one goes.
+  rig.put(good)
+  write_bytes(rig.path + ".new", text_bytes("a week with https://e.test/ in it"))
+  rig.start
+  expect(Dir.children(rig.dir).size == 1, "the file of a clear that was cut off is left: #{Dir.children(rig.dir)}")
+  rig.finish
+
+  # A zeroed end, as a disk leaves it.
+  rig.put(good + Array(UInt8).new(4000, 0_u8))
+  rig.start
+  expect(words(rig.week, second + MIN) == "1:#{B}|two", "after a zeroed end the week is gone")
+  rig.finish
+
+  # Any one byte another: goodnet goes on, and from the next run on all is there.
+  k = 0
+  while k < good.size
+    bad = good.dup
+    bad[k] = bad[k] ^ 0x5A_u8
+    rig.put(bad)
+    rig.tabs = [rig.tab(9, C, "later")]
+    rig.start
+    expect(rig.keeper.on? && !rig.keeper.shut_out, "byte #{k} another: Rewind is off")
+    rig.wait(MIN)
+    w = rig.week
+    expect(words(w, rig.now - 1000).includes?(C), "byte #{k} another: the present is not kept")
+    # What is read is what was written, or nothing.
+    expect(["", "1:#{A}|one"].includes?(words(w, first + MIN)) && ["", "1:#{B}|two"].includes?(words(w, second + MIN)), "byte #{k} another: it says #{words(w, first + MIN)}, #{words(w, second + MIN)}")
+    # The second run is whole when the damage lies in the first.
+    if k > 24 && k < 40
+      expect(words(w, second + MIN) == "1:#{B}|two", "byte #{k} of the first run is another, and the second is gone: #{words(w, second + MIN)}")
+    end
+    rig.finish
+    k += 5
+  end
+end
+
+def check_versions(rig : RewindRig) : Nil
+  rig.tabs = [rig.tab(1, A, "one")]
+  rig.start
+  rig.finish
+  good = bytes_of(rig.path)
+  [0_u8, 2_u8, 200_u8].each do |v|
+    other = good.dup
+    other[8] = v
+    rig.put(other)
+    rig.tabs = [rig.tab(1, B, "two")]
+    rig.start
+    rig.wait(MIN)
+    expect(words(rig.week, rig.now - 1000) == "1:#{B}|two", "over a file of version #{v} nothing is kept")
+    expect(!holds?(bytes_of(rig.path), A), "a file of version #{v} left its addresses")
+    expect(Dir.children(rig.dir).size == 1, "a file of version #{v} left a copy: #{Dir.children(rig.dir)}")
+    rig.finish
+  end
+  rig.put(text_bytes("not of goodnet: https://a.test/one"))
+  rig.start
+  rig.wait(MIN)
+  expect(words(rig.week, rig.now - 1000) == "1:#{B}|two" && !holds?(bytes_of(rig.path), A), "over another file nothing is kept, or it stayed")
+  rig.finish
+  rig.put([] of UInt8)
+  rig.start
+  rig.wait(MIN)
+  expect(words(rig.week, rig.now - 1000) == "1:#{B}|two", "over an empty file nothing is kept")
+end
+
+def check_locked(rig : RewindRig) : Nil
+  rig.tabs = [rig.tab(1, A, "one")]
+  rig.start
+  rig.finish
+  lock = lock_file(rig.path)
+  rig.start
+  expect(rig.keeper.shut_out, "a file held by another program is not told of")
+  rig.wait(MIN)
+  expect(rig.week.stays == 0, "a file held by another program gave a week")
+  lock.release
+  rig.finish
+  rig.start
+  expect(!rig.keeper.shut_out, "let go, the file is still said to be held")
+end
+
+def check_full_disk(rig : RewindRig) : Nil
+  rig.tabs = [rig.tab(1, A, "one")]
+  rig.start
+  rig.disk_full(true)
+  rig.tabs = [rig.tab(1, A, "one"), rig.tab(2, B, "two")]
+  rig.changed
+  rig.tabs = [rig.tab(1, A, "one"), rig.tab(2, B, "two"), rig.tab(3, C, "three")]
+  rig.changed
+  expect(rig.said.size == 1, "a full disk was said #{rig.said.size} times")
+  rig.disk_full(false)
+  rig.wait(MIN)
+  w = rig.week
+  expect(words(w, rig.now - 1000) == "1:#{A}|one 1:#{B}|two 1:#{C}|three", "after a full disk the tabs are #{words(w, rig.now - 1000)}")
+end
+
+def check_clear(rig : RewindRig) : Nil
+  rig.tabs = [rig.tab(1, A, "one", pinned: true)]
+  rig.start
+  first = rig.now
+  rig.wait(2_i64 * HOUR)
+  cut = rig.now
+  rig.wait(MIN)
+  # Came in the span and went in it; came in it and is open still.
+  rig.tabs = [rig.tab(1, A, "one", pinned: true), rig.tab(2, B, "two-title"), rig.tab(3, C, "three-title")]
+  rig.changed
+  rig.wait(10_i64 * MIN)
+  rig.tabs = [rig.tab(1, A, "one", pinned: true), rig.tab(3, C, "three-title")]
+  rig.changed
+  rig.wait(10_i64 * MIN)
+  expect(holds?(bytes_of(rig.path), B) && holds?(bytes_of(rig.path), "three-title"), "the span is not in the file before it is cleared")
+  expect(rig.clear(cut, rig.now + DAY), "the clear says that it failed")
+  data = bytes_of(rig.path)
+  [B, C, "two-title", "three-title"].each { |x| expect(!holds?(data, x), "after the clear the file holds #{x}") }
+  expect(Dir.children(rig.dir).size == 1, "the clear left a copy: #{Dir.children(rig.dir)}")
+  rig.wait(10_i64 * MIN)
+  # The tab still shows the page that was cleared: a change beside it does not bring it back.
+  rig.tabs = [rig.tab(1, A, "one", pinned: true), rig.tab(3, C, "three-title"), rig.tab(4, "https://d.test/", "four")]
+  rig.changed
+  expect(!holds?(bytes_of(rig.path), C) && !holds?(bytes_of(rig.path), "three-title"), "the page that was cleared is back while its tab stood still")
+  rig.wait(2000_i64)
+  w = rig.week
+  expect(words(w, first + MIN) == "1:*#{A}|one", "what lay before the span is #{words(w, first + MIN)}")
+  expect(words(w, cut + 5_i64 * MIN) == "", "in the span is #{words(w, cut + 5_i64 * MIN)}")
+  expect(words(w, rig.now - 1000) == "1:*#{A}|one 1:https://d.test/|four", "after the span is #{words(w, rig.now - 1000)}")
+
+  # The same in the next run: the page is not there again because its tab came back.
+  rig.finish
+  rig.start
+  rig.wait(MIN)
+  expect(!holds?(bytes_of(rig.path), C) && !holds?(bytes_of(rig.path), "three-title"), "the page that was cleared is back with the next run")
+  # History has it again.
+  rig.keeper.visited(C)
+  rig.changed
+  expect(holds?(bytes_of(rig.path), C), "the page was visited again and is not kept")
+
+  # All of it.
+  rig.tabs = [rig.tab(1, A, "one", pinned: true), rig.tab(3, C, "three-title")]
+  rig.changed
+  expect(rig.clear(0_i64, rig.now + DAY), "the clear of all time failed")
+  data = bytes_of(rig.path)
+  [A, B, C, "one", "title", "d.test"].each { |x| expect(!holds?(data, x), "after all was cleared the file holds #{x}") }
+  expect(rig.week.stays == 0, "after all was cleared #{rig.week.stays} stays are left")
+
+  # Where the new file cannot take the old one's place, nothing of it stays all the same.
+  rig.tabs = [rig.tab(7, B, "two-title")]
+  rig.changed
+  rig.no_swap(true)
+  expect(rig.clear(0_i64, rig.now + DAY), "a clear with no swap says that it failed")
+  rig.no_swap(false)
+  expect(!holds?(bytes_of(rig.path), B), "with no swap the file holds what was cleared")
+  expect(Dir.children(rig.dir).size == 1, "with no swap a copy is left: #{Dir.children(rig.dir)}")
+end
+
+def check_part(rig : RewindRig) : Nil
+  rig.tabs = [rig.tab(1, A, "one")]
+  rig.start
+  start = rig.now
+  rig.wait(5_i64 * HOUR)
+  expect(rig.clear(start + HOUR, start + 2_i64 * HOUR), "the clear of an hour failed")
+  w = rig.week
+  expect(words(w, start + 30_i64 * MIN) == "1:#{A}|one", "the hour before is gone")
+  expect(words(w, start + 90_i64 * MIN) == "", "the hour itself is there")
+  expect(!w.running_at?(start + 90_i64 * MIN), "the hour says that goodnet ran")
+  expect(words(w, start + 3_i64 * HOUR) == "1:#{A}|one", "the hour after is gone: #{words(w, start + 3_i64 * HOUR)}")
+  rig.wait(HOUR)
+  expect(words(rig.week, rig.now - 1000) == "1:#{A}|one", "the tab that was open all the while is not there now")
+end
+
+def check_forget(rig : RewindRig) : Nil
+  rig.tabs = [rig.tab(1, A, "one"), rig.tab(2, B, "two-title")]
+  rig.start
+  first = rig.now
+  rig.wait(DAY)
+  rig.keeper.forget(B)
+  rig.settle
+  expect(!holds?(bytes_of(rig.path), "b.test") && !holds?(bytes_of(rig.path), "two-title"), "the file holds an address that was removed")
+  expect(words(rig.week, first + MIN) == "1:#{A}|one", "the rest is #{words(rig.week, first + MIN)}")
+  # Its tab goes on to another page, and that one is kept.
+  rig.tabs = [rig.tab(1, A, "one"), rig.tab(2, C, "three")]
+  rig.changed
+  rig.wait(1000_i64)
+  expect(words(rig.week, rig.now - 500) == "1:#{A}|one 1:#{C}|three", "the tab's next page is not kept: #{words(rig.week, rig.now - 500)}")
+  expect(rig.keeper.silent_count == 0, "a page nobody shows is still marked")
+  # Many at once are few writes: those that wait go together.
+  rig.tabs = Array(TabNow).new(30) { |i| rig.tab(10 + i, "https://e.test/#{i}", "e") }
+  rig.changed
+  rig.tabs = [rig.tab(1, A, "one")]
+  rig.changed
+  rewrites = rig.stats[2]
+  30.times { |i| rig.keeper.forget("https://e.test/#{i}") }
+  rig.settle
+  expect(!holds?(bytes_of(rig.path), "e.test"), "after 30 removals the file holds one of them")
+  expect(rig.stats[2] - rewrites <= 10, "30 removals wrote the file anew #{rig.stats[2] - rewrites} times")
+end
+
+def check_off(rig : RewindRig) : Nil
+  rig.tabs = [rig.tab(1, A, "one")]
+  rig.start
+  rig.wait(MIN)
+  rig.keeper.turn_off
+  expect(Dir.children(rig.dir).empty?, "history off left #{Dir.children(rig.dir)}")
+  rig.tabs = [rig.tab(1, A, "one"), rig.tab(2, B, "two")]
+  rig.changed
+  rig.wait(10_i64 * MIN)
+  expect(Dir.children(rig.dir).empty?, "with history off a file was made")
+  expect(rig.week.stays == 0, "with history off there is a week")
+  rig.start
+  rig.wait(MIN)
+  expect(words(rig.week, rig.now - 1000) == "1:#{A}|one 1:#{B}|two", "on again, the tabs are not kept")
+end
+
+def check_limits(rig : RewindRig) : Nil
+  rig.tabs = [rig.tab(1, "https://old.test/", "old")]
+  rig.start
+  rig.wait(DAY)
+  rig.tabs = [rig.tab(1, A, "one")]
+  rig.changed
+  8.times { rig.wait(DAY) }
+  # The page left more than seven days ago is gone from the file while goodnet runs.
+  expect(!holds?(bytes_of(rig.path), "old.test"), "a page of nine days ago is still in the file")
+  w = rig.week
+  first = w.first.as(Int64)
+  expect(rig.now - first <= 7_i64 * DAY && rig.now - first > 6_i64 * DAY, "the week goes back #{(rig.now - first) // HOUR} hours")
+  # Over the size the oldest go.
+  long = "x" * 7000
+  700.times do |i|
+    rig.tabs = [rig.tab(1, "https://a.test/#{i}?#{long}", "page #{i}")]
+    rig.changed(70_000_i64)
+  end
+  size = rig.stats[0]
+  expect(size <= FILE_MOST + 8000_i64, "the file has #{size} bytes")
+  expect(size > FILE_MOST // 2, "the file was cut down to #{size} bytes")
+  data = bytes_of(rig.path)
+  expect(holds?(data, "/699?") && !holds?(data, "/3?"), "not the oldest pages went")
+end
+
+def check_run_ends(rig : RewindRig) : Nil
+  rig.tabs = [rig.tab(1, A, "one")]
+  rig.start
+  first = rig.now
+  rig.wait(HOUR)
+  # A crash: no word of the end. The next run begins three hours later.
+  crashed = rig.now
+  rig.crash
+  rig.pass(3_i64 * HOUR)
+  rig.tabs = [rig.tab(1, B, "two")]
+  rig.start
+  second = rig.now
+  rig.wait(MIN)
+  w = rig.week
+  expect(words(w, crashed - 6_i64 * MIN) == "1:#{A}|one", "before the crash: #{words(w, crashed - 6_i64 * MIN)}")
+  expect(words(w, crashed + 6_i64 * MIN) == "" && !w.running_at?(crashed + 6_i64 * MIN), "after the crash the tabs are open still")
+  expect(!words(w, second + 1000).includes?(A), "the next run has the tab of the one before")
+
+  # The PC sleeps for eight hours.
+  rig.wait(10_i64 * MIN)
+  slept = rig.now
+  rig.sleep_for(8_i64 * HOUR)
+  rig.wait(10_i64 * MIN)
+  w = rig.week
+  expect(w.naps == 1, "#{w.naps} times asleep")
+  nap = w.nap(0)
+  expect((nap[0] - slept).abs <= 5_i64 * MIN && (nap[1] - slept - 8_i64 * HOUR).abs <= 5_i64 * MIN, "asleep from #{nap[0] - slept} until #{nap[1] - slept}")
+  expect(w.asleep_at?(slept + HOUR) && words(w, slept + HOUR) == "1:#{B}|two", "asleep, the tab was not open")
+
+  # The clock is set back two hours: this run's moments go with it, and none lies in the future.
+  opened = rig.now
+  rig.tabs = [rig.tab(1, B, "two"), rig.tab(2, C, "three")]
+  rig.changed
+  rig.wait(30_i64 * MIN)
+  rig.set_clock(-2_i64 * HOUR)
+  rig.wait(10_i64 * MIN)
+  w = rig.week
+  expect(words(w, opened - 2_i64 * HOUR + 5_i64 * MIN) == "1:#{B}|two 1:#{C}|three", "the clock was set back: #{words(w, opened - 2_i64 * HOUR + 5_i64 * MIN)}")
+  expect(words(w, opened - 2_i64 * HOUR - 5_i64 * MIN) == "1:#{B}|two", "the clock was set back, before: #{words(w, opened - 2_i64 * HOUR - 5_i64 * MIN)}")
+  (0...w.stays).each { |i| expect(w.stay(i).till <= rig.now + 1, "a stay ends in the future") }
+
+  # The clock was ahead in the last run and is right in this one.
+  rig.finish
+  rig.pass(-HOUR)
+  rig.tabs = [rig.tab(1, A, "one")]
+  rig.start
+  rig.wait(20_i64 * MIN)
+  w = rig.week
+  expect(words(w, rig.now - 10_i64 * MIN) == "1:#{A}|one", "two runs lie over each other: #{words(w, rig.now - 10_i64 * MIN)}")
+end
+
+def check_places : Nil
+  none = [nil, nil, nil] of Float64?
+  expect(numbered(none) == [0.0, 1.0, 2.0], "three new tabs are at #{numbered(none)}")
+  moved = [1.0, 2.0, 3.0, 0.0] of Float64?
+  expect(numbered(moved) == [1.0, 2.0, 3.0, 4.0], "the first tab moved to the end: #{numbered(moved)}")
+  front = [3.0, 0.0, 1.0, 2.0] of Float64?
+  expect(numbered(front) == [-1.0, 0.0, 1.0, 2.0], "the last tab moved to the front: #{numbered(front)}")
+  between = [0.0, nil, nil, 1.0] of Float64?
+  b = numbered(between)
+  expect(b[0] == 0.0 && b[3] == 1.0 && b[1] > 0.0 && b[2] > b[1] && b[2] < 1.0, "two between two: #{b}")
+  # Always one more at the same place: the numbers go up whatever comes.
+  list = [0.0, 1.0] of Float64?
+  200.times do |i|
+    list.insert(1, nil)
+    placed = numbered(list)
+    k = 1
+    while k < placed.size
+      expect(placed[k] > placed[k - 1], "after #{i} tabs put at one place the order is gone")
+      k += 1
+    end
+    list = placed.map { |v| v.as(Float64?) }
+  end
+end
+
+def run_one(name : String, &check : RewindRig -> Nil) : Nil
+  rig = RewindRig.new(temp_folder("rewind-#{name}"))
+  check.call(rig)
+  rig.finish
+  remove_folder(rig.dir)
+  puts "  #{name}"
+end
+
+def main : Int32
+  check_places
+  run_one("moments") { |r| check_moments(r) }
+  run_one("addresses") { |r| check_addresses(r) }
+  run_one("noise") { |r| check_noise(r) }
+  run_one("damage") { |r| check_damage(r) }
+  run_one("versions") { |r| check_versions(r) }
+  run_one("locked") { |r| check_locked(r) }
+  run_one("full-disk") { |r| check_full_disk(r) }
+  run_one("clear") { |r| check_clear(r) }
+  run_one("part") { |r| check_part(r) }
+  run_one("forget") { |r| check_forget(r) }
+  run_one("off") { |r| check_off(r) }
+  run_one("limits") { |r| check_limits(r) }
+  run_one("runs") { |r| check_run_ends(r) }
+  puts "rewind file ok"
+  0
+end
+
+exit main

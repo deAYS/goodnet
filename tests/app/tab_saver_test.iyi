@@ -1,0 +1,256 @@
+# "Unload tabs you don't use" with real pages in two windows (https://gn.test/, no network); the time, the memory of the
+# PC and what the pages hold are the test's.
+# - Smart with plenty of memory lets tabs be for hours and then unloads them; the shown tab of either window stays.
+# - Without a network nothing is unloaded, as it could not come back.
+# - Short of memory it unloads the least missed and biggest first, in whichever window, one after the other, and stops
+#   once enough is free; one that is typed in stays, and is not asked again and again.
+# - What sounds, is in a call, was given a file, or is shared is let be, however short memory is.
+# - A page that keeps the processor busy goes after half an hour, no other.
+# - Never unloads nothing. A chosen time is obeyed as soon as it is chosen, from goodnet's settings.
+# - A site of "Sites that stay loaded" is let be; Ctrl+K puts the site there and takes it off again, not in a private window.
+# - The time the PC slept does not count, nor does a tab the user only passed by as one gone back to.
+# - A page of goodnet's own goes like any other and comes back at its section; the practice page stays.
+# - One look a minute, however many windows there are.
+
+module tests/app/tab_saver_test
+
+import std/json::{Any}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/app/commands::{KEEP_LABEL, UNKEEP_LABEL}
+import src/app/settings_values::{SettingValues}
+import src/app/shortcuts::{Command}
+import src/tabs/tab::{Tab, BUSY_CALL, BUSY_FILES}
+import src/tabs/tab_rest::{MemoryNow, UnloadAfter}
+import src/web/memory::{TabMemory}
+import src/web/network::{Network}
+import tests/support/private_rig::{Rig}
+import tests/support/record_rig::{Folders, make_app}
+
+HOST = "https://gn.test/"
+MB = 1_048_576_u64
+GB = 1_073_741_824_u64
+MIN = 60_000_i64
+HOUR = 3_600_000_i64
+CLOCK = [1_000_000_i64]
+# The memory that is free, what each tab's page holds, in MB, and the processor time its process has used.
+FREE = [16_u64 * GB]
+SIZES = {} of Int32 => Int32
+CPU = {} of Int32 => Float64
+LOOKS = [0]
+
+def tab_on(bw : BrowserWindow, file : String) : Tab
+  t = bw.new_tab(HOST + file + ".html")
+  Rig.loaded(bw, t, file)
+  t
+end
+
+# A process number that stands for the tab.
+def pid(t : Int32) : UInt32
+  (t + 7000).to_u32
+end
+
+def fake(app : GoodnetApp) : Nil
+  s = app.tab_saver
+  s.clock = -> { CLOCK[0] }
+  s.memory = -> { MemoryNow.new(FREE[0], 32_u64 * GB, 40_u64 * GB) }
+  s.measure = ->(list : Array(Tuple(BrowserWindow, Tab)), done : Proc(Hash(Int32, TabMemory), Nil)) {
+    LOOKS[0] += 1
+    found = {} of Int32 => TabMemory
+    list.each { |c| found[c[1].id] = TabMemory.new(MB, 0, pid(c[1].id)) }
+    done.call(found)
+    nil
+  }
+  s.use = ->(p : UInt32) {
+    id = p.to_i32 - 7000
+    {(SIZES[id]? || 50).to_u64 * MB, CPU[id]? || 0.0}.as(Tuple(UInt64, Float64)?)
+  }
+end
+
+# So much time goes by, with a look each minute; on is told of each.
+def pass_time(app : GoodnetApp, bw : BrowserWindow, ms : Int64, &on : -> Nil) : Nil
+  left = ms
+  while left > 0
+    step = left < MIN ? left : MIN
+    CLOCK[0] += step
+    left -= step
+    on.call
+    app.tab_saver.check
+  end
+  Rig.settle(bw, 700)
+end
+
+def pass_time(app : GoodnetApp, bw : BrowserWindow, ms : Int64) : Nil
+  pass_time(app, bw, ms) { nil }
+end
+
+def gone(list : Array(Tab)) : String
+  list.select { |t| t.asleep && t.page.nil? }.map { |t| t.title }.join(" ")
+end
+
+def show(bw : BrowserWindow, t : Tab) : Nil
+  docs = t.documents
+  asleep = t.asleep
+  bw.activate(t.id)
+  Rig.pump(bw, "the page of #{t.title}") { !t.page.nil? && !t.loading && (!asleep || t.documents > docs) }
+end
+
+# Every tab loaded, and hidden now, with the first of each window shown.
+def fresh(bw : BrowserWindow, two : BrowserWindow, list : Array(Tab)) : Nil
+  list.each { |t| show(t.window_id == bw.id ? bw : two, t) }
+  bw.activate(bw.tabs.tabs[0].id)
+  two.activate(two.tabs.tabs[0].id)
+  list.each { |t| t.returns = 0.0 }
+  Rig.settle(bw, 300)
+end
+
+def main : Int32
+  Rig.name = "tab saver"
+  Network.fake = true
+  f = Folders.new("tab-saver")
+  ["home", "a", "b", "c", "d", "other", "e"].each { |n| f.page("#{n}.html", "<!doctype html><title>#{n}</title><p>#{n}</p><textarea id=t></textarea>") }
+  app = make_app(f)
+  bw = app.open(HOST + "home.html")
+  Rig.loaded(bw, bw.active_tab, "home")
+  two = app.open(HOST + "other.html")
+  Rig.loaded(two, two.active_tab, "other")
+  [bw, two].each { |w| w.pages.clock = -> { CLOCK[0] } }
+  a, b, c, d = tab_on(bw, "a"), tab_on(bw, "b"), tab_on(bw, "c"), tab_on(bw, "d")
+  e = tab_on(two, "e")
+  list = [a, b, c, d, e]
+  fresh(bw, two, list)
+  Rig.expect(app.tab_saver.how.smart?, "at first it is #{app.tab_saver.how}")
+  fake(app)
+
+  pass_time(app, bw, 12_i64 * HOUR - MIN)
+  Rig.expect(gone(list).empty?, "with plenty of memory Smart unloaded #{gone(list)}")
+  Network.fake = false
+  pass_time(app, bw, 3_i64 * MIN)
+  Rig.expect(gone(list).empty?, "without a network Smart unloaded #{gone(list)}")
+  Network.fake = true
+  pass_time(app, bw, MIN)
+  Rig.pump(bw, "the tabs to go") { gone(list) == "a b c d e" }
+  Rig.expect(!bw.active_tab.page.nil? && !two.active_tab.page.nil?, "a shown tab was unloaded")
+  puts "plenty: tabs stay for twelve hours"
+
+  # Short of memory: 1 GB is free, 3 GB are to be.
+  fresh(bw, two, list)
+  {a => 300, b => 1500, c => 700, d => 2500, e => 1200}.each { |t, mb| SIZES[t.id] = mb }
+  Rig.ask(bw, d, "document.getElementById('t').value = 'a letter'; 1", "the letter")
+  Rig.page_of(d).test_busy(64)
+  FREE[0] = GB
+  pass_time(app, bw, 4_i64 * MIN)
+  Rig.expect(gone(list).empty?, "within five minutes it unloaded #{gone(list)}")
+  FREE[0] = GB
+  CLOCK[0] += MIN
+  app.tab_saver.check
+  Rig.settle(bw, 1500)
+  Rig.expect(gone(list) == "b e", "for 2 GB of 1 it unloaded #{gone(list)}")
+  FREE[0] = 3_u64 * GB + GB // 2
+  pass_time(app, bw, 10_i64 * MIN)
+  Rig.expect(gone(list) == "b e", "with enough free it unloaded #{gone(list)}")
+  FREE[0] = GB
+  CLOCK[0] += MIN
+  app.tab_saver.check
+  Rig.settle(bw, 1500)
+  Rig.expect(gone(list) == "a b c e" && !d.asleep, "with typed text in d it unloaded #{gone(list)}")
+  FREE[0] = 16_u64 * GB
+  puts "short: the biggest first, in both windows, until enough is free; typed text stays"
+
+  Rig.page_of(d).test_busy(0)
+  Rig.ask(bw, d, "document.getElementById('t').value = ''; 1", "the letter taken back")
+  fresh(bw, two, list)
+  a.audible = true
+  Rig.page_of(b).test_busy(BUSY_CALL)
+  Rig.page_of(c).test_busy(BUSY_FILES)
+  Rig.page_of(d).test_busy(128)
+  bw.pages.stop_probe(d)
+  FREE[0] = GB // 4
+  pass_time(app, bw, 60_i64 * MIN)
+  Rig.expect(gone(list) == "e", "in use, but it unloaded #{gone(list)}")
+  a.audible = false
+  FREE[0] = 16_u64 * GB
+  [b, c, d].each { |t| Rig.page_of(t).test_busy(0) }
+  puts "in use: sound, a call, a file given and a download keep a tab, however short memory is"
+
+  # A page that keeps the processor busy.
+  fresh(bw, two, list)
+  list.each { |t| CPU[t.id] = 0.0 }
+  pass_time(app, bw, 40_i64 * MIN) { CPU[b.id] += 0.2 * MIN.to_f64; CPU[c.id] += 0.02 * MIN.to_f64; nil }
+  Rig.expect(gone(list) == "b", "of a busy and a quiet page it unloaded #{gone(list)}")
+  puts "busy: a page that takes a fifth of a core for half an hour goes, no other"
+
+  # The choices, by the settings.
+  fresh(bw, two, list)
+  Rig.expect(app.choose_setting("tabs.unload", Any.new("never")) && app.tab_saver.how.never?, "Never was not taken")
+  FREE[0] = GB // 4
+  pass_time(app, bw, 30_i64 * HOUR)
+  Rig.expect(gone(list).empty?, "Never unloaded #{gone(list)}")
+  FREE[0] = 16_u64 * GB
+  fresh(bw, two, list)
+  app.choose_setting("tabs.keep_loaded", Any.new([Any.new("gn.test")]))
+  app.choose_setting("tabs.unload", Any.new("15m"))
+  pass_time(app, bw, 20_i64 * MIN)
+  Rig.expect(gone(list).empty?, "a site that stays loaded lost #{gone(list)}")
+
+  # Ctrl+K takes the site off, and puts it back.
+  name = ->(w : BrowserWindow) { (i = w.command_list.find { |x| x.command == Command::KeepLoaded }) ? i.name : "" }
+  Rig.expect(name.call(bw) == UNKEEP_LABEL, "Ctrl+K says #{name.call(bw).inspect} for a site that stays loaded")
+  bw.run_command(Command::KeepLoaded)
+  Rig.expect(SettingValues.texts(app.settings.value_of("tabs.keep_loaded")).empty? && name.call(bw) == KEEP_LABEL, "the site is still on the list")
+  bw.run_command(Command::KeepLoaded)
+  Rig.expect(SettingValues.texts(app.settings.value_of("tabs.keep_loaded")) == ["gn.test"], "the list is #{SettingValues.texts(app.settings.value_of("tabs.keep_loaded"))}")
+  Rig.expect(bw.toolbar.zoom_pill.text == "Stays loaded", "it says #{bw.toolbar.zoom_pill.text.inspect}")
+  bw.run_command(Command::KeepLoaded)
+  CLOCK[0] += 1
+  app.tab_saver.check
+  Rig.pump(bw, "the tabs whose time was over") { gone(list) == "a b c d e" }
+  puts "settings: Never, a time, and the sites that stay loaded; Ctrl+K changes those"
+
+  # The PC sleeps for ten hours in between.
+  fresh(bw, two, list)
+  app.tab_saver.check
+  pass_time(app, bw, 10_i64 * MIN)
+  CLOCK[0] += 10_i64 * HOUR
+  app.tab_saver.check
+  Rig.settle(bw, 500)
+  Rig.expect(gone(list).empty?, "after the PC slept it unloaded #{gone(list)}")
+  pass_time(app, bw, 5_i64 * MIN)
+  Rig.expect(gone(list) == "a b c d e", "15 minutes of use after which it unloaded #{gone(list)}")
+
+  # Going back.
+  fresh(bw, two, list)
+  CLOCK[0] += 20_000
+  show(bw, a)
+  CLOCK[0] += 1000
+  show(bw, b)
+  show(bw, a)
+  Rig.expect(a.returns == 1.0 && b.returns == 1.0, "went back #{a.returns} and #{b.returns} times")
+
+  # goodnet's own pages.
+  mine = bw.new_tab("goodnet://settings/memory")
+  Rig.pump(bw, "the settings page") { mine.title == "Settings" && !mine.loading }
+  learn = bw.new_tab("goodnet://practice")
+  Rig.pump(bw, "the practice page") { !learn.page.nil? && !learn.loading && learn.committed.starts_with?("goodnet://practice") }
+  bw.activate(bw.tabs.tabs[0].id)
+  pass_time(app, bw, 16_i64 * MIN)
+  Rig.expect(mine.asleep && !learn.asleep, "of goodnet's pages the settings are unloaded: #{mine.asleep}, the practice: #{learn.asleep}")
+  show(bw, mine)
+  Rig.expect(mine.committed == "goodnet://settings/memory" && mine.title == "Settings", "the settings came back at #{mine.committed}")
+  bw.close_tab(mine.id)
+  bw.close_tab(learn.id)
+
+  # One look for all windows.
+  app.choose_setting("tabs.unload", Any.new("smart"))
+  LOOKS[0] = 0
+  CLOCK[0] += MIN
+  app.tab_saver.tick
+  CLOCK[0] += 50
+  app.tab_saver.tick
+  Rig.expect(LOOKS[0] == 1, "two windows look #{LOOKS[0]} times")
+  puts "time: the PC's sleep is left out, a tab passed by is not gone back to, one look a minute"
+  puts "tab saver ok"
+  exit 0
+end
+
+exit main

@@ -1,0 +1,288 @@
+# What a change of the volume does to a page that plays already, with the real engine: it holds no page up, and is heard as a
+# change of loudness and nothing else. Nothing is heard here: the browser of a test is muted, and a tap reads the page's graphs.
+# - A page that keeps 60 MB of small objects is not held up while its sound is searched, wherever that is: in a class with private
+#   parts, in a bound loop, beside a table with a million names, or in an element that is nowhere in the page.
+# - A sound no name leads to is found in a small page. In a large one the tab stays at 100 % and says that it needs a reload; at
+#   0 % it is silent all the same, and the reload brings the volume that was asked for.
+# - The first change is a slide, not a step; from 100 to 101 % nothing gets quieter; back at 100 % an element has its own sound
+#   before the louder one ends.
+# - Back at 100 % for a while, none of the nodes that were put into the page's graph is left.
+# Prints `volume hold ok` and exits 0, or the reason and 1.
+
+module tests/app/volume_hold_test
+
+import github.com/tuntii/kilim/kilim/event::*
+import github.com/tuntii/kilim/kilim/popup::{Popup}
+import src/app/browser_window::{BrowserWindow}
+import src/frame/volume_card::{VolumeCard}
+import src/tabs/tab::{Tab}
+import tests/support/private_rig::{Rig}
+import tests/support/record_rig::{Folders, make_app}
+
+HERE = "https://gn.test/"
+# The longest the page may be held up, in one of three tries: what else runs on the PC only adds to it. It is some 10 ms here, and
+# 45 in the small page; the engine's search through 60 MB takes 800.
+MOST_MS = 100.0
+TRIES = 3
+# How long the louder sound of an element goes on once it has its own again, at least.
+OVER_MS = 22.0
+
+# gaps() is the longest time the page could not do anything since it was asked last, in ms. ends() reads what reaches the ends of
+# the graphs (the loudest of 85 ms; it leads to no node of the page), trace(ms) the same as it goes, in parts of 5 ms: the numbers, with the volume of an element v.
+TOOLS = "<script>(() => { const join = AudioNode.prototype.connect, part = AudioNode.prototype.disconnect, own = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'volume'); let taps = [];" \
+  " AudioNode.prototype.connect = function (to) { if (to instanceof AudioDestinationNode) { const a = new AnalyserNode(this.context, { fftSize: 4096 }), s = new AnalyserNode(this.context, { fftSize: 256 }); join.call(this, a); join.call(this, s); taps.push({ of: new WeakRef(this), a, s }); } return join.apply(this, arguments); };" \
+  " AudioNode.prototype.disconnect = function (to) { const r = part.apply(this, arguments); if (!to || to instanceof AudioDestinationNode) taps = taps.filter(t => { if (t.of.deref() !== this) return true; if (to) { part.call(this, t.a); part.call(this, t.s); } return false; }); return r; };" \
+  " const top = which => { let s = 0; for (const t of taps) { const b = new Float32Array(t[which].fftSize); t[which].getFloatTimeDomainData(b); let q = 0; for (const x of b) q = Math.max(q, Math.abs(x)); s += q; } return s; };" \
+  " window.raw = el => own.get.call(el); window.ends = async () => { await new Promise(r => setTimeout(r, 200)); return Math.round(top('a') * 1000) / 1000; };" \
+  " window.trace = ms => { window.steps = []; const c = new MessageChannel(), end = performance.now() + ms; c.port1.onmessage = () => { steps.push([Math.round(performance.now() * 10) / 10, Math.round(top('s') * 1000) / 1000, window.v ? raw(v) : 0]); if (performance.now() < end) setTimeout(() => c.port2.postMessage(0), 0); }; c.port2.postMessage(0); };" \
+  " let last = performance.now(), most = 0; const c = new MessageChannel(); c.port1.onmessage = () => { const n = performance.now(); most = Math.max(most, n - last); last = n; setTimeout(() => c.port2.postMessage(0), 0); }; c.port2.postMessage(0);" \
+  " window.gaps = () => { const m = Math.max(most, performance.now() - last); most = 0; last = performance.now(); return Math.round(m); };" \
+  " window.fill = mb => { const keep = []; for (let i = 0; i < mb * 10000; i++) keep.push({ a: i, b: { c: i + 0.5 }, d: 'k' + i }); return keep; }; })();</script>"
+
+GRAPH = "const c = new AudioContext(), o = new OscillatorNode(c, { frequency: 330 }), g = new GainNode(c, { gain: 0.2 }); o.connect(g).connect(c.destination); o.start();"
+
+# A second of a tone as an element's source, made in the page.
+TONE = "const tone = () => { const n = 48000, b = new DataView(new ArrayBuffer(44 + 2 * n)), s = (o, t) => { for (let i = 0; i < t.length; i++) b.setUint8(o + i, t.charCodeAt(i)); };" \
+  " s(0, 'RIFF'); b.setUint32(4, 36 + 2 * n, true); s(8, 'WAVEfmt '); b.setUint32(16, 16, true); b.setUint16(20, 1, true); b.setUint16(22, 1, true); b.setUint32(24, n, true); b.setUint32(28, 2 * n, true); b.setUint16(32, 2, true); b.setUint16(34, 16, true); s(36, 'data'); b.setUint32(40, 2 * n, true);" \
+  " for (let i = 0; i < n; i++) b.setInt16(44 + 2 * i, 0.2 * 32767 * Math.sin(2 * Math.PI * 440 * i / n), true); return URL.createObjectURL(new Blob([b.buffer], { type: 'audio/wav' })); };"
+
+def expect(ok : Bool, what : String) : Nil
+  Rig.expect(ok, what)
+end
+
+# A call of the page with the user's hand in it, waited for; its answer as text.
+def call(bw : BrowserWindow, t : Tab, js : String) : String
+  got = [] of String
+  text = js.gsub("\\", "\\\\").gsub("\"", "\\\"")
+  Rig.page_of(t).dev_call("Runtime.evaluate", "{\"expression\":\"(async () => String(await (#{text})))()\",\"awaitPromise\":true,\"returnByValue\":true,\"userGesture\":true}") { |hr, json| got << (hr == 0 ? json : "failed #{hr}"); nil }
+  Rig.pump(bw, js, 20000) { got.size > 0 }
+  at = got[0].index("\"value\":\"")
+  return got[0] if at.nil?
+  rest = got[0][at + 9, got[0].bytesize - at - 9]
+  rest[0, rest.index('"') || rest.bytesize]
+end
+
+def number(bw : BrowserWindow, t : Tab, js : String) : Float64
+  s = call(bw, t, js)
+  s.to_f? || Rig.fail("#{js} gave #{s}")
+end
+
+def near(a : Float64, b : Float64, off : Float64 = 0.02) : Bool
+  (a - b).abs <= off
+end
+
+# Opens a page at 100 % and has it play.
+def opened(bw : BrowserWindow, t : Tab, page : String) : Nil
+  before = t.documents
+  bw.pages.set_volume(t, 100)
+  Rig.page_of(t).navigate(HERE + page)
+  Rig.pump(bw, page, 20000) { t.documents > before && t.committed == HERE + page && !t.loading }
+  bw.pages.set_volume(t, 100)
+  # The page does not keep the name it is begun by: nothing leads from the window to its sound.
+  call(bw, t, "(() => { const f = go; delete window.go; return f(); })()")
+  Rig.settle(bw, 600)
+  call(bw, t, "gaps()")
+end
+
+def comes_to(bw : BrowserWindow, t : Tab, js : String, want : Float64) : Float64
+  got = 0.0
+  12.times do
+    got = number(bw, t, js)
+    break if near(got, want)
+    Rig.settle(bw, 100)
+  end
+  got
+end
+
+# The page's sound is found at the first change, and the page is not held up for it.
+def found(bw : BrowserWindow, t : Tab, page : String, what : String) : Nil
+  held = 0.0
+  TRIES.times do
+    opened(bw, t, page)
+    first = number(bw, t, "ends()")
+    expect(near(first, 0.2), "#{what} plays at #{first}")
+    call(bw, t, "gaps()")
+    bw.pages.set_volume(t, 50)
+    got = comes_to(bw, t, "ends()", 0.1)
+    held = number(bw, t, "gaps()")
+    expect(near(got, 0.1), "#{what} is at #{got} with a volume of 50 %")
+    break if held < MOST_MS
+  end
+  expect(held < MOST_MS, "#{what}: the first change held the page up for #{held} ms")
+  puts "found: #{what}, the page held up for #{held.to_i} ms"
+end
+
+def unseen(bw : BrowserWindow, t : Tab) : Nil
+  opened(bw, t, "unseen.html")
+  Rig.page_of(t).test_heard(true)
+  bw.pages.set_volume(t, 50)
+  got = comes_to(bw, t, "level()", 0.5)
+  held = number(bw, t, "gaps()")
+  expect(near(got, 0.5, 0.001), "an element that is nowhere in the page is at #{got}")
+  expect(held < MOST_MS, "an element that is nowhere in the page: it was held up for #{held} ms")
+  Rig.page_of(t).test_heard(false)
+  puts "found: an element that is nowhere in the page, held up for #{held.to_i} ms"
+end
+
+# What a function says of all objects of a kind the page holds, a number; it is a small page that can be searched whole.
+def of_all(bw : BrowserWindow, t : Tab, kind : String, js : String) : Float64
+  page = Rig.page_of(t)
+  got = [] of String
+  field = ->(hr : Int32, json : String) {
+    at = json.index("\"objectId\":\"") || Rig.fail("no object: #{hr} #{json}")
+    rest = json[at + 12, json.bytesize - at - 12]
+    rest[0, rest.index('"') || 0]
+  }
+  page.dev_call("Runtime.evaluate", "{\"expression\":\"#{kind}.prototype\",\"objectGroup\":\"all\"}") do |hr, a|
+    page.dev_call("Runtime.queryObjects", "{\"prototypeObjectId\":\"#{field.call(hr, a)}\",\"objectGroup\":\"all\"}") do |hr2, b|
+      page.dev_call("Runtime.callFunctionOn", "{\"objectId\":\"#{field.call(hr2, b)}\",\"returnByValue\":true,\"functionDeclaration\":\"function () { return 'n' + (#{js})(this); }\"}") { |_hr3, json| got << json; nil }
+      nil
+    end
+    nil
+  end
+  Rig.pump(bw, "the nodes", 10000) { got.size > 0 }
+  # What DevTools gave is held by it until it is let go of.
+  page.dev_call("Runtime.releaseObjectGroup", "{\"objectGroup\":\"all\"}") { |_hr, _json| nil }
+  at = got[0].index("\"value\":\"n") || Rig.fail("no count: #{got[0]}")
+  rest = got[0][at + 10, got[0].bytesize - at - 10]
+  rest[0, rest.index('"') || 0].to_f? || Rig.fail("no count: #{got[0]}")
+end
+
+# How many audio nodes the page holds.
+def nodes(bw : BrowserWindow, t : Tab) : Int32
+  of_all(bw, t, "AudioNode", "all => { let n = 0; for (const a of all) try { if (a.context) n++; } catch (e) {} return n; }").to_i32
+end
+
+# How loud the page's graphs are behind the script's gains, where it was there before anything of the page: by the script's ears.
+def behind(bw : BrowserWindow, t : Tab) : Float64
+  of_all(bw, t, "AnalyserNode", "all => { let p = 0; const b = new Float32Array(32768); for (const a of all) try { if (a.fftSize !== 32768) continue; a.getFloatTimeDomainData(b); for (const x of b) p = Math.max(p, Math.abs(x)); } catch (e) {} return p; }")
+end
+
+def nameless(bw : BrowserWindow, t : Tab) : Nil
+  opened(bw, t, "nameless.html")
+  page = Rig.page_of(t)
+  page.test_heard(true)
+  bw.pages.set_volume(t, 50)
+  Rig.pump(bw, "the word that the page needs a reload", 12000) { t.volume_stop.reload? }
+  held = number(bw, t, "gaps()")
+  expect(held < MOST_MS, "a sound that cannot be reached: the page was held up for #{held} ms")
+  got = number(bw, t, "ends()")
+  expect(t.volume == 100 && t.heard_volume == 100 && t.asked_volume == 50 && near(got, 0.2), "the tab says #{t.heard_volume} % and #{t.asked_volume} asked for, and the page is at #{got}")
+  # Silent at 0 % all the same, by the engine.
+  bw.pages.set_volume(t, 0)
+  Rig.pump(bw, "the engine to mute the page", 3000) { page.engine_mutes? }
+  expect(t.heard_volume == 0, "at 0 % the tab says #{t.heard_volume}")
+  bw.pages.set_volume(t, 150)
+  Rig.pump(bw, "the engine to let the page be heard", 3000) { !page.engine_mutes? }
+  expect(t.volume == 100 && t.asked_volume == 150 && t.volume_stop.reload?, "150 % asked for: the tab is at #{t.volume}, #{t.volume_stop}, #{t.asked_volume}")
+  bw.pages.set_volume(t, 50)
+  page.test_heard(false)
+  before = t.documents
+  # By the card's button, with the keys.
+  t.audible = true
+  Rig.settle(bw, 100)
+  bw.open_volume_card(t, true)
+  card = VolumeCard.shown
+  popup = card ? card.popup : nil
+  expect(!popup.nil?, "no card for the tab")
+  [Key::Tab, Key::Enter].each { |k| popup.as(Popup).key(KeyDown.new(k, Mods.new)) }
+  Rig.pump(bw, "the reload") { t.documents > before && !t.loading }
+  expect(t.volume == 50 && t.volume_stop.none?, "after the reload the tab is at #{t.volume}, #{t.volume_stop}")
+  call(bw, t, "go()")
+  Rig.settle(bw, 1200)
+  got = behind(bw, t)
+  expect(near(got, 0.1), "after the reload the page is at #{got}")
+  popup.as(Popup).close("done") if popup.as(Popup).open?
+  puts "a sound without a name in a large page: the tab says so, is silent at 0 %, and a reload helps"
+end
+
+# What a trace has: the lowest and the highest in it from the time something changed, and how many of its parts lie between two.
+def traced(bw : BrowserWindow, t : Tab, js : String) : Float64
+  number(bw, t, "(() => { const s = steps; return #{js}; })()")
+end
+
+def sound(bw : BrowserWindow, t : Tab) : Nil
+  slides = lowest = 0.0
+  4.times do
+    opened(bw, t, "plain.html")
+    call(bw, t, "trace(900)")
+    bw.pages.set_volume(t, 50)
+    Rig.settle(bw, 1100)
+    slides = traced(bw, t, "s.filter(x => x[1] > 0.112 && x[1] < 0.188).length")
+    break if slides >= 2.0
+  end
+  expect(slides >= 2.0, "the first change of the volume is a step: #{slides} parts of it lie between the one and the other")
+  4.times do
+    opened(bw, t, "plain.html")
+    bw.pages.set_volume(t, 99)
+    comes_to(bw, t, "ends()", 0.198)
+    Rig.settle(bw, 300)
+    call(bw, t, "trace(900)")
+    bw.pages.set_volume(t, 101)
+    Rig.settle(bw, 1100)
+    lowest = traced(bw, t, "Math.min(...s.map(x => x[1]))")
+    break if lowest > 0.12
+  end
+  expect(lowest > 0.12, "from 99 to 101 % a tone of 0.2 goes down to #{lowest} for a moment")
+  # The element's own volume is back at once, and the louder sound goes on for some 35 ms, as the engine takes that long.
+  overs = [] of Float64
+  opened(bw, t, "element.html")
+  5.times do
+    bw.pages.set_volume(t, 180)
+    comes_to(bw, t, "ends()", 0.36)
+    call(bw, t, "trace(900)")
+    bw.pages.set_volume(t, 100)
+    Rig.settle(bw, 1100)
+    overs << traced(bw, t, "(() => { const own = s.find(x => x[2] > 0.5), lifted = s.filter(x => x[1] > 0.2).pop(); return own && lifted ? lifted[0] - own[0] : -1; })()")
+  end
+  over = overs.sorted[2]
+  expect(over >= OVER_MS, "going back to 100 % the louder sound ends #{over.round.to_i} ms after the element has its own volume again: it is silent between")
+  puts "sound: the first change slides, 101 % is not quieter than 99, and an element is not silent on its way back"
+end
+
+def left(bw : BrowserWindow, t : Tab) : Nil
+  opened(bw, t, "bare.html")
+  first = nodes(bw, t)
+  bw.pages.set_volume(t, 180)
+  Rig.settle(bw, 700)
+  more = nodes(bw, t)
+  expect(more > first, "at 180 % the page has #{more} nodes, #{first} before")
+  bw.pages.set_volume(t, 100)
+  Rig.settle(bw, 6200)
+  last = nodes(bw, t)
+  expect(last == first, "back at 100 % the page has #{last} nodes, #{first} before anything was changed")
+  puts "left: of #{more - first} nodes put in none"
+end
+
+def main : Int32
+  Rig.name = "volume hold"
+  f = Folders.new("volume-hold")
+  page = ->(name : String, body : String) { f.page(name, "<!doctype html><title>#{name}</title>#{TOOLS}<script>#{body}</script>"); nil }
+  page.call("class.html", "(() => { class Sound { #out; constructor() { #{GRAPH} this.#out = g; } level() { return this.#out.gain.value; } }" \
+    " class Game { constructor() { this.sound = new Sound(); this.data = fill(60); this.loop = this.loop.bind(this); addEventListener('keydown', this.loop); requestAnimationFrame(this.loop); } loop() { this.n = this.data.length + this.sound.level(); requestAnimationFrame(this.loop); } }" \
+    " window.go = () => { new Game(); }; })();")
+  page.call("table.html", "(() => { let data, table = {}, out; window.go = () => { data = fill(20); for (let i = 0; i < 1000000; i++) table['n' + i] = i; #{GRAPH} out = g; document.onclick = () => [data, table, out]; }; })();")
+  page.call("unseen.html", "(() => { #{TONE} let data; window.go = () => { data = fill(60); const a = new Audio(tone()); a.loop = true; window.level = () => raw(a); return a.play(); }; document.onclick = () => data; })();")
+  page.call("small.html", "window.go = () => { fill(10); #{GRAPH} };")
+  page.call("nameless.html", "(() => { let data; window.go = () => { data = fill(performance.getEntriesByType('navigation')[0].type === 'reload' ? 0 : 60); #{GRAPH} }; document.onclick = () => data; })();")
+  page.call("plain.html", "window.go = () => { #{GRAPH} window.g = g; };")
+  page.call("element.html", "#{TONE} window.go = () => { const a = window.v = new Audio(tone()); document.body.append(a); a.loop = true; return a.play(); };")
+  # Without the tools, whose taps are nodes too.
+  f.page("bare.html", "<!doctype html><title>bare</title><script>window.gaps = () => 0; window.go = () => { #{GRAPH} window.g = g; };</script>")
+  app = make_app(f)
+  bw = app.open(HERE + "plain.html")
+  t = bw.active_tab
+  Rig.loaded(bw, t, "plain.html")
+  # Its garbage does not make it a large page.
+  found(bw, t, "small.html", "a sound without a name in a small page")
+  found(bw, t, "class.html", "a game in a class with private parts")
+  found(bw, t, "table.html", "a sound beside a table with a million names")
+  unseen(bw, t)
+  nameless(bw, t)
+  sound(bw, t)
+  left(bw, t)
+  puts "volume hold ok"
+  exit 0
+end
+
+exit main

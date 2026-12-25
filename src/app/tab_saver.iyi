@@ -1,0 +1,206 @@
+# Unloads the tabs nobody uses, by the setting "Unload tabs you don't use". One for all windows, since they share the
+# PC's memory. src/tabs/tab_rest has the rules and says which tab; TabPages#sleep_soon looks at its page, asks it, and
+# closes the view. The windows' timers call `check` once a minute while a hidden tab has a page: there is no timer else.
+
+module src/app/tab_saver
+
+import src/app/browser_window::{BrowserWindow}
+import src/app/free_memory::{memory_now}
+import src/app/native::{tick_ms}
+import src/app/process_memory::{process_use}
+import src/frame/tab_tip::{TabTip}
+import src/nav/url_parts::{host_of}
+import src/tabs/tab::{Tab}
+import src/tabs/tab_pages::{SLEEP_CHECK_MS}
+import src/tabs/tab_rest::{UnloadAfter, FreeMemory, MemoryNow, TabUse, faded, in_sites?, in_turn, limit_of, overdue, ASK_AGAIN_MS, HOT_LOOKS, HOT_SHARE}
+import src/web/memory::{TabMemory, tab_memory}
+import src/web/network::{Network}
+import src/web/web_view::{WebEnv}
+
+# Looks that come within this time of the last one are those of the other windows.
+SOON_MS = SLEEP_CHECK_MS // 2
+# A longer time between two looks, and the PC was asleep: nobody left the tabs alone for that time.
+SLEPT_MS = 5_i64 * SLEEP_CHECK_MS
+
+# What a tab's page has used of the processor: its process, the time it had used then, when that was, and in how many
+# looks in a row it was busy.
+struct Burn
+  getter pid : UInt32
+  getter cpu : Float64
+  getter at : Int64
+  getter busy : Int32
+
+  def initialize(@pid : UInt32, @cpu : Float64, @at : Int64, @busy : Int32)
+  end
+end
+
+pub class TabSaver
+  property how : UnloadAfter = UnloadAfter::Smart
+  # The sites whose tabs goodnet never unloads by itself.
+  property sites : Array(String) = [] of String
+  # Tests put their own in the place of each: the time, the memory the PC has left, what the pages of tabs hold (as the
+  # engine's process list has it), and what a process uses.
+  property clock : Proc(Int64) = -> { tick_ms }
+  property memory : Proc(MemoryNow) = -> { memory_now }
+  property measure : Proc(Array(Tuple(BrowserWindow, Tab)), Proc(Hash(Int32, TabMemory), Nil), Nil)
+  property use : Proc(UInt32, Tuple(UInt64, Float64)?) = ->(pid : UInt32) { process_use(pid) }
+  # The windows whose tabs there are.
+  property windows : Proc(Array(BrowserWindow)) = -> { [] of BrowserWindow }
+  # Counts the looks: an answer to an older one is dropped.
+  @run : Int32 = 0
+  @looked_at : Int64 = -1_i64
+  # The tabs that could not go, and until when they are left alone.
+  @spared : Hash(Int32, Int64) = {} of Int32 => Int64
+  @burns : Hash(Int32, Burn) = {} of Int32 => Burn
+
+  def initialize
+    @measure = ->(list : Array(Tuple(BrowserWindow, Tab)), done : Proc(Hash(Int32, TabMemory), Nil)) { TabSaver.measure_pages(list, done); nil }
+  end
+
+  # A window's timer: the first of a minute looks at the tabs of all windows.
+  pub def tick : Nil
+    return if @looked_at >= 0 && @clock.call - @looked_at < SOON_MS
+    check
+  end
+
+  pub def check : Nil
+    now = @clock.call
+    skip_sleep(now)
+    @looked_at = now
+    @run += 1
+    # Without a network a page that is unloaded cannot come back.
+    return if @how.never? || !Network.online?
+    list = candidates(now)
+    if limit_of(@how)
+      overdue(@how, FreeMemory::Plenty, list.map { |c| use_of(c[1], now, nil) }).each { |u| unload(list, u) { |_gone| nil } }
+      return
+    end
+    return if list.empty?
+    run = @run
+    @measure.call(list, ->(found : Hash(Int32, TabMemory)) { choose(list, found, now) if run == @run; nil })
+  end
+
+  # Whether goodnet leaves the tabs of this address alone.
+  pub def keeps?(url : String) : Bool
+    in_sites?(host_of(url), @sites)
+  end
+
+  # The hidden tabs that may go, in all windows.
+  def candidates(now : Int64) : Array(Tuple(BrowserWindow, Tab))
+    @spared = @spared.reject { |_id, till| till <= now }
+    out = [] of Tuple(BrowserWindow, Tab)
+    @windows.call.each do |w|
+      next if w.closing?
+      w.tabs.tabs.each do |t|
+        next if t.hidden_at.nil? || @spared.has_key?(t.id) || keeps?(t.committed)
+        out << {w, t} if w.pages.restful?(t)
+      end
+    end
+    out
+  end
+
+  # Smart: what is over its time goes, and while the PC is short of memory the next ones in turn, until enough is free.
+  def choose(list : Array(Tuple(BrowserWindow, Tab)), found : Hash(Int32, TabMemory), now : Int64) : Nil
+    burns = {} of Int32 => Burn
+    uses = list.map do |c|
+      t = c[1]
+      if b = burn_of(t, found[t.id]?, now)
+        burns[t.id] = b
+      end
+      use_of(t, now, found[t.id]?, (b = burns[t.id]?) ? b.busy >= HOT_LOOKS : false)
+    end
+    @burns = burns
+    mem = @memory.call
+    late = overdue(@how, mem.level, uses)
+    late.each { |u| unload(list, u) { |_gone| nil } }
+    back = 0_u64
+    late.each { |u| back += u.bytes }
+    wanted = mem.wanted
+    return if wanted <= back
+    ids = late.map { |u| u.id }
+    win(list, in_turn(uses.reject { |u| ids.includes?(u.id) }), wanted - back, @run)
+  end
+
+  # Unloads the first in turn, and then the next until the memory wanted is won. One that could not go wins nothing.
+  def win(list : Array(Tuple(BrowserWindow, Tab)), turn : Array(TabUse), wanted : UInt64, run : Int32) : Nil
+    u = turn.first?
+    return if u.nil? || run != @run
+    rest = turn[1, turn.size - 1]
+    unload(list, u) do |gone|
+      won = gone ? u.bytes : 0_u64
+      win(list, rest, wanted - won, run) if won < wanted
+      nil
+    end
+  end
+
+  def unload(list : Array(Tuple(BrowserWindow, Tab)), u : TabUse, &done : Bool -> Nil) : Nil
+    c = list.find { |x| x[1].id == u.id }
+    return done.call(false) if c.nil? || c[0].closing? || c[0].tabs.find(u.id).nil?
+    till = @clock.call + ASK_AGAIN_MS
+    asked = c[0].pages.sleep_soon(c[1]) do |gone|
+      @spared[u.id] = till unless gone
+      done.call(gone)
+      nil
+    end
+    done.call(false) unless asked
+  end
+
+  def use_of(t : Tab, now : Int64, m : TabMemory?, hot : Bool = false) : TabUse
+    at = t.hidden_at
+    bytes = 0_u64
+    if m
+      # A process several tabs share gives nothing back until the last of them goes.
+      u = @use.call(m.pid)
+      bytes = (u ? u[0] : m.bytes) // (m.shared_with + 1).to_u64
+    end
+    TabUse.new(t.id, at ? now - at : 0_i64, bytes, faded(t.returns, now - t.returned_at), t.pinned, t.edited?, hot)
+  end
+
+  # What the page used since the last look; nil when that is not known, or not its own.
+  def burn_of(t : Tab, m : TabMemory?, now : Int64) : Burn?
+    return nil if m.nil? || m.shared_with > 0
+    u = @use.call(m.pid)
+    return nil if u.nil?
+    was = @burns[t.id]?
+    busy = 0
+    if was && was.pid == m.pid && now > was.at
+      share = (u[1] - was.cpu) / (now - was.at).to_f64
+      busy = share >= HOT_SHARE ? was.busy + 1 : 0
+    end
+    Burn.new(m.pid, u[1], now, busy)
+  end
+
+  # The PC slept since the last look: for the tabs that were hidden before it that time does not count.
+  def skip_sleep(now : Int64) : Nil
+    last = @looked_at
+    return if last < 0 || now - last <= SLEPT_MS
+    lost = now - last - SLEEP_CHECK_MS
+    @windows.call.each do |w|
+      w.tabs.tabs.each do |t|
+        at = t.hidden_at
+        t.hidden_at = at + lost if at && at <= last && !t.page.nil?
+      end
+    end
+  end
+
+  # What the pages of the tabs hold, asked of each engine they run in; done is not called when one of them ends meanwhile.
+  def self.measure_pages(list : Array(Tuple(BrowserWindow, Tab)), done : Proc(Hash(Int32, TabMemory), Nil)) : Nil
+    envs = [] of WebEnv
+    list.each do |c|
+      env = TabTip.env_of(c[0], c[1])
+      envs << env if env && !envs.includes?(env)
+    end
+    all = {} of Int32 => TabMemory
+    waits = [envs.size]
+    done.call(all) if envs.empty?
+    windows = list.map { |c| c[0] }.uniq
+    envs.each do |env|
+      tab_memory(env, TabTip.same_env_tabs(windows, env)) do |found|
+        found.each { |id, m| all[id] = m }
+        waits[0] -= 1
+        done.call(all) if waits[0] == 0
+        nil
+      end
+    end
+  end
+end

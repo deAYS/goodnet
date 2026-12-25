@@ -1,0 +1,228 @@
+# goodnet's page menu for what the engine really reports, on a real page (the right clicks come through
+# DevTools; nothing real is pressed). A misspelled word in a field has Windows' own suggestions on top, and the
+# one chosen takes its place. A video has its own rows and none of an image's, also when its address is a blob,
+# and "Loop" makes it loop. "Open link in new window" opens a window, not a tab. A script link offers nothing to
+# open. Back and Forward are goodnet's: Forward cannot be chosen where the tab has nothing ahead. A canvas can be
+# saved. A frame can be opened on its own. While the menu is open the frame has the keyboard focus, so arrows,
+# Enter and letters reach the menu, and the page never hears that it lost it; afterwards the page has it again.
+# In a private window nothing opens outside it. Prints `page menu live ok` and exits 0, or the reason and 1.
+
+@[Unsafe("gives the test's own off-screen window the focus of this thread")]
+module tests/app/page_menu_live_test
+
+import std/file::{File}
+import github.com/tuntii/kilim/kilim/event::*
+import github.com/tuntii/kilim/kilim/popup::{Popup}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/tabs/tab_events::{WindowKind}
+import src/app/native::{tick_ms, holds_focus?}
+import src/frame/page_menu::{PageMenu, PageMenuRow}
+import src/web/page_context::{PageContext, MenuItem}
+import src/web/shim::{spelling}
+import tests/support/private_rig::{Rig}
+import tests/support/key_rig::{focus_page}
+import tests/support/record_rig::{Folders, make_app, arrived}
+
+@[Link("user32")]
+lib LibMenuFocus
+  fun SetFocus(hwnd : Void*) : Void*
+end
+
+AT = "position:absolute;left:0;margin:0;"
+TWO = "https://gn.test/two.html"
+LINK_PAGE = "https://gn.test/link.html"
+PAGE = "<!doctype html><title>wait</title><body lang=en style=\"margin:0\">" +
+  "<a href=\"#{TWO}\" style=\"#{AT}top:0;display:block;width:200px;height:20px\">plain link</a>" +
+  "<a href=\"javascript:void(0)\" style=\"#{AT}top:30px;display:block;width:200px;height:20px\">script</a>" +
+  "<canvas id=c width=100 height=20 style=\"#{AT}top:60px\"></canvas>" +
+  "<video id=v style=\"#{AT}top:90px;width:160px;height:90px;background:#000\"></video>" +
+  "<textarea id=i spellcheck=true style=\"#{AT}top:200px;width:200px;height:40px\"></textarea>" +
+  "<iframe src=\"frame.html\" style=\"#{AT}top:250px;width:200px;height:60px\"></iframe>" +
+  "<script>window.lost=0;addEventListener('blur',function(){lost++});i.onblur=function(){lost++};" +
+  "var g=c.getContext('2d');g.fillStyle='red';g.fillRect(0,0,100,20);" +
+  "fetch('clip.webm').then(function(r){return r.blob()}).then(function(b){v.src=URL.createObjectURL(b);v.onloadeddata=function(){document.title='ready'}})</script></body>"
+
+def shot(bw : BrowserWindow, method : String, params : String) : Nil
+  Rig.page_of(bw.active_tab).devtools(method, params)
+end
+
+def mouse(bw : BrowserWindow, x : Int32, y : Int32, button : String, bit : Int32) : Nil
+  shot(bw, "Input.dispatchMouseEvent", "{\"type\":\"mousePressed\",\"x\":#{x},\"y\":#{y},\"button\":\"#{button}\",\"buttons\":#{bit},\"clickCount\":1}")
+  shot(bw, "Input.dispatchMouseEvent", "{\"type\":\"mouseReleased\",\"x\":#{x},\"y\":#{y},\"button\":\"#{button}\",\"buttons\":0,\"clickCount\":1}")
+end
+
+# Right clicks until the menu comes: the engine drops a press sent before it is ready.
+def menu_at(bw : BrowserWindow, x : Int32, y : Int32, what : String) : PageMenu
+  Rig.pump(bw, "the last menu to go") { PageMenu.shown.nil? && Popup.current(bw.window).nil? }
+  tries = 0
+  while tries < 8
+    tries += 1
+    mouse(bw, x, y, "right", 2)
+    start = tick_ms
+    while tick_ms - start < 1500
+      bw.window.step
+      sleep(5)
+      if m = PageMenu.shown
+        puts "#{what}: #{m.rows.map { |r| r.enabled ? r.label : r.label + " (off)" }.join(" | ")}"
+        return m
+      end
+    end
+  end
+  Rig.fail("no menu for #{what}")
+end
+
+def labels(m : PageMenu) : Array(String)
+  m.rows.map { |r| r.label }
+end
+
+# Whether the menu has the row and it can be chosen.
+def on?(m : PageMenu, label : String) : Bool
+  r = m.row(label)
+  Rig.fail("no #{label} row") unless r
+  r.enabled
+end
+
+def choose(m : PageMenu, label : String) : Nil
+  r = m.row(label)
+  Rig.fail("no #{label} row") unless r
+  r.choose
+end
+
+def ask(bw : BrowserWindow, js : String) : String
+  Rig.ask(bw, bw.active_tab, js, js)
+end
+
+def type_word(bw : BrowserWindow, word : String) : Nil
+  LibMenuFocus.SetFocus(bw.window.handle)
+  focus_page(bw, bw.active_tab)
+  ask(bw, "i.value = ''; i.focus(); 1")
+  word.each_char do |c|
+    shot(bw, "Input.dispatchKeyEvent", "{\"type\":\"char\",\"text\":\"#{c}\"}")
+    Rig.settle(bw, 20)
+  end
+  Rig.settle(bw, 700)
+end
+
+def main : Int32
+  Rig.name = "page menu live"
+  f = Folders.new("page-menu")
+  f.page("one.html", PAGE)
+  f.page("two.html", "<!doctype html><title>two</title>second")
+  f.page("link.html", "<!doctype html><title>link</title>link")
+  f.page("frame.html", "<!doctype html><title>frame</title>inside")
+  clip = File.read?("tests/fixtures/pip_clip.webm")
+  Rig.fail("no clip") unless clip.is_a?(String)
+  File.write(File.join(f.pages, "clip.webm"), clip)
+  app = make_app(f)
+  bw = app.open
+  Rig.pump(bw, "the first tab's view") { !bw.active_tab.page.nil? }
+  bw.submit("https://gn.test/one.html")
+  Rig.pump(bw, "the page and its video") { bw.active_tab.title == "ready" && !bw.active_tab.loading }
+
+  # A video whose address is a blob.
+  m = menu_at(bw, 80, 130, "a video")
+  Rig.expect(labels(m).includes?("Loop") && labels(m).includes?("Picture in picture") && labels(m).includes?("Save video as"), "a video's rows are #{labels(m)}")
+  Rig.expect(!labels(m).any? { |l| l.includes?("image") }, "a video offers #{labels(m)}")
+  choose(m, "Loop")
+  Rig.pump(bw, "the video to loop", 5000) { ask(bw, "v.loop") == "true" }
+  m = menu_at(bw, 80, 130, "the video again")
+  Rig.expect(on?(m, "Loop") && m.row("Loop").as(PageMenuRow).checked, "Loop has no check mark on a video that loops")
+  m.close
+
+  # A script link has nothing to open or copy.
+  m = menu_at(bw, 10, 40, "a script link")
+  Rig.expect(!labels(m).any? { |l| l.includes?("link") }, "a script link offers #{labels(m)}")
+  m.close
+
+  m = menu_at(bw, 10, 70, "a canvas")
+  Rig.expect(labels(m).includes?("Save image as") && labels(m).includes?("Copy image"), "a canvas offers #{labels(m)}")
+  m.close
+
+  # The page itself, with a place behind it and none ahead.
+  Rig.expect(!bw.active_tab.can_forward, "the tab can go forward")
+  m = menu_at(bw, 400, 300, "the page")
+  Rig.expect(!on?(m, "Forward"), "Forward can be chosen with nothing ahead")
+  Rig.expect(on?(m, "Back") == bw.active_tab.can_back, "Back is not the tab's")
+  m.close
+
+  m = menu_at(bw, 100, 290, "a frame")
+  Rig.expect(labels(m).includes?("Open frame in new tab"), "a frame offers #{labels(m)}")
+  m.close
+
+  type_word(bw, "world ")
+
+  # The keys are the menu's while it is open, and the page has not heard of it.
+  m = menu_at(bw, 15, 212, "a field")
+  Rig.pump(bw, "the frame's focus", 5000) { holds_focus?(bw.window) }
+  ask(bw, "lost = 0")
+  Rig.settle(bw, 200)
+  Rig.expect(ask(bw, "[lost, document.hasFocus(), document.activeElement.id].join()") == "\"0,true,i\"", "the page lost its focus: #{ask(bw, "[lost, document.hasFocus()].join()")}")
+  p = Popup.current(bw.window).as(Popup)
+  # Down goes to the first row that can be chosen, S to the only one that starts with it, which is chosen.
+  p.key(KeyDown.new(Key::Down, Mods.new))
+  Rig.expect(p.highlighted == m.rows.find { |r| r.enabled }, "Down did not highlight the first row")
+  bw.key_down(0x53, false)
+  Rig.expect(PageMenu.shown.nil?, "S did not choose Select all")
+  Rig.pump(bw, "the page's focus again", 5000) { bw.page_focused && !holds_focus?(bw.window) }
+  Rig.pump(bw, "the text to be selected", 5000) { ask(bw, "i.selectionEnd - i.selectionStart") == "6" }
+  Rig.expect(ask(bw, "lost") == "0", "the page heard of the menu")
+  # It hears of a real loss afterwards.
+  LibMenuFocus.SetFocus(bw.window.handle)
+  Rig.pump(bw, "the page to hear that it lost the focus", 5000) { ask(bw, "lost") != "0" }
+  puts "focus: the menu has the keys, the page never lost its focus"
+
+  # A misspelled word. The engine marks none in some runs, when its page started before its dictionary was read;
+  # tests/app/page_menu_test.iyi holds the rows for a marked word either way.
+  offered = spelling("wrold", 4)
+  tries = 0
+  type_word(bw, "wrold ")
+  m = menu_at(bw, 15, 212, "a misspelled word")
+  while !offered.empty? && labels(m)[0] != offered[0] && tries < 4
+    tries += 1
+    m.close
+    type_word(bw, "wrold ")
+    m = menu_at(bw, 15, 212, "a misspelled word")
+  end
+  if offered.empty? || labels(m)[0] != offered[0]
+    puts "spelling: #{offered.empty? ? "Windows has no words for it" : "the engine marked no word"} in this run, not tested"
+    m.close
+  else
+    Rig.expect(labels(m).first(offered.size) == offered, "the first rows are #{labels(m)}, Windows offers #{offered}")
+    m.rows[0].choose
+    Rig.pump(bw, "the word to be put right", 5000) { ask(bw, "i.value") == "\"#{offered[0]} \"" }
+    puts "spelling: #{offered[0]} took the word's place"
+  end
+
+  # The link's window.
+  tabs = bw.tabs.tabs.size
+  m = menu_at(bw, 10, 10, "a link")
+  Rig.expect(labels(m) == ["Open link in new tab", "Open beside", "Peek", "Open link in new window", "Open link in private window", "Save link as", "Copy link address", "Hide this part"], "a link's rows are #{labels(m)}")
+  choose(m, "Open link in new window")
+  Rig.pump(bw, "a second window", 10000) { app.window_count == 2 }
+  Rig.expect(bw.tabs.tabs.size == tabs, "the link's window came as a tab")
+  made = app.windows.find { |w| w.id != bw.id }.as(BrowserWindow)
+  Rig.expect(made.kind == WindowKind::Normal && made.active_tab.url == TWO, "the new window is #{made.kind} at #{made.active_tab.url}")
+  made.close_window
+  Rig.pump(bw, "it to close", 10000) { app.window_count == 1 }
+
+  # In a private window everything stays private.
+  w = app.open_private(LINK_PAGE).as(BrowserWindow)
+  Rig.pump(w, "the private page", 20000) { w.active_tab.title == "link" && !w.active_tab.loading }
+  # The card that tells what a private window is goes first.
+  Rig.pump(w, "the card of the first private window", 10000) { !Popup.current(w.window).nil? }
+  Popup.current(w.window).as(Popup).close("test")
+  # A window that is not shown takes no mouse press, so its page's menu is opened with what the engine reports.
+  items = [MenuItem.new("copyLinkLocation", "", "", 50104, true, false, 0, [] of MenuItem)]
+  w.open_page_menu(w.active_tab, 10, 10, false, PageContext.new(0, 10, 10, false, false, LINK_PAGE, LINK_PAGE, TWO, "plain link", nil, nil, items), ->(_c : Int32) { nil })
+  m = PageMenu.shown.as(PageMenu)
+  Rig.expect(!labels(m).includes?("Open link in private window"), "a private window offers #{labels(m)}")
+  choose(m, "Open link in new window")
+  Rig.pump(w, "a second private window", 20000) { app.window_count == 3 }
+  Rig.expect(app.windows.count { |x| x.private? } == 2, "a private link opened a normal window")
+  puts "private: the link's window is private"
+  puts "page menu live ok"
+  exit 0
+end
+
+exit main

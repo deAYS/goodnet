@@ -1,0 +1,314 @@
+# MarkdownView: what it draws and how it wraps, links, selecting and copying, styling, and
+# that a very long text never holds up a frame.
+
+module test/markdown_view_test
+
+import std/float
+import std/time::{Time}
+import kilim/geom::{Rect, Size}
+import kilim/canvas::{Color, Font}
+import kilim/event::*
+import kilim/widget::*
+import kilim/style::{Cursor}
+import kilim/box::*
+import kilim/scroll::{Scroll}
+import kilim/css::*
+import kilim/ui::{Ui}
+import kilim/markdown_view::{MarkdownView}
+import kilim/theme::*
+import kilim/testing::*
+
+# A window with one view, 8 px a character and 16 px a line.
+class Bench
+  getter md : MarkdownView
+  getter ui : Ui
+  getter rc : RecordCanvas
+  getter mem : MemoryClipboard
+  getter opened : Array(String) = [] of String
+
+  def initialize(text : String, w : Float32 = 400_f32, h : Float32 = 300_f32, css : String = "", scroll : Bool = false, @rc : RecordCanvas = RecordCanvas.new)
+    @mem = MemoryClipboard.new
+    log = @opened
+    @md = MarkdownView.new(text, ->(url : String) { log << url; nil })
+    child = scroll ? Scroll.new(@md).as(Widget) : @md.as(Widget)
+    @ui = Ui.new(Box.new(Axis::Column, [child] of Widget), @rc, @mem)
+    unless css.empty?
+      r = Stylesheet.parse(css)
+      if r.is_a?(StyleError)
+        puts "FAIL: #{r}"
+        exit 1
+      end
+      @ui.stylesheet = r
+    end
+    @ui.resize(w, h)
+    @ui.frame
+  end
+
+  # Draws the whole window again and answers its calls.
+  def draw : Array(String)
+    @rc.calls.clear
+    @rc.colors.clear
+    @ui.repaint_all
+    @ui.frame
+    @rc.calls
+  end
+
+  # The texts drawn, each as "x,y,text font".
+  def texts : Array(String)
+    draw.select { |c| c.starts_with?("text ") }.map { |c| c[5, c.size - 5] }
+  end
+
+  # Where the text s is drawn: its left end and the middle of its line.
+  def at(s : String) : {Float32, Float32}
+    t = texts.find { |c| c.split(',')[2..].join(",").starts_with?(s) }
+    raise "#{s} is not drawn: #{texts}" unless t
+    p = t.split(',')
+    {p[0].to_f.to_f32, p[1].to_f.to_f32 + 8}
+  end
+
+  def color_of(s : String) : Color
+    i = draw.index { |c| c.starts_with?("text ") && c.split(',')[2..].join(",").starts_with?(s) }
+    raise "#{s} is not drawn" unless i
+    @rc.colors[i]
+  end
+
+  # The tops and bottoms of what is drawn in pure red.
+  def bars : Array({Float64, Float64})
+    found = [] of {Float64, Float64}
+    draw.each_with_index do |c, i|
+      next unless @rc.colors[i] == Color.new(255_u8, 0_u8, 0_u8)
+      p = c.split(' ')[1].split(',')
+      found << {p[1].to_f, p[1].to_f + p[3].to_f}
+    end
+    found
+  end
+
+  def click(x : Float32, y : Float32, clicks : Int32 = 1) : Nil
+    @ui.dispatch MouseDown.new(x, y, MouseButton::Left, clicks)
+    @ui.dispatch MouseUp.new(x, y, MouseButton::Left)
+  end
+
+  def drag(a : {Float32, Float32}, b : {Float32, Float32}) : Nil
+    @ui.dispatch MouseDown.new(a[0], a[1], MouseButton::Left)
+    @ui.dispatch MouseMove.new(b[0], b[1])
+    @ui.dispatch MouseUp.new(b[0], b[1], MouseButton::Left)
+  end
+
+  def key(k : Key, primary : Bool = false) : Nil
+    @ui.dispatch KeyDown.new(k, Mods.new(primary: primary))
+  end
+end
+
+# A canvas on which measuring costs what it can on a real one with a text not seen before.
+class SlowCanvas < RecordCanvas
+  getter measured : Int32 = 0
+
+  pub def measure(s : String) : Size
+    @measured += 1
+    t0 = Time.monotonic_nanoseconds
+    while Time.monotonic_nanoseconds - t0 < 20_000
+    end
+    super
+  end
+end
+
+def ms(& : -> Nil) : Float64
+  t0 = Time.monotonic_nanoseconds
+  yield
+  (Time.monotonic_nanoseconds - t0) / 1_000_000.0
+end
+
+def main : Int32
+  # test_text_and_fonts
+  b = Bench.new("# Big\n\nplain **bold** *slant* `code` end\n\n## Mid\n### Small\n###### Six")
+  t = b.texts
+  expect t.any? { |c| c.ends_with?(",Big 24.0 bold") }, "h1 is 24 bold: #{t}"
+  expect t.any? { |c| c.ends_with?(",bold 15.0 bold") }, "bold: #{t}"
+  expect t.any? { |c| c.ends_with?(",slant 15.0 italic") }, "italic: #{t}"
+  expect t.any? { |c| c.ends_with?(",code") } && t.any? { |c| c.ends_with?(", end") }, "code and the text after it: #{t}"
+  expect_eq t.select { |c| c.includes?("Six") || c.includes?("Small") }.map { |c| c.split(' ')[1..].join(" ") }.uniq.size, 1, "level 6 looks like level 3"
+  x, y = b.at("plain")
+  expect_eq b.at("bold")[0], x + 6 * 8, "a run starts where the one before it ends"
+  expect b.draw.any? { |c| c.starts_with?("rfill") && c.includes?(",#{4 * 8 + 4.0_f32},") }, "a box behind the code: #{b.rc.calls}"
+
+  # test_wrap: 10 characters a line; a word of several runs stays whole.
+  b = Bench.new("aaa bb**cc**dd ee", w: 80_f32 + 2 * PADDING)
+  y0 = b.at("aaa")[1]
+  expect_eq b.at("cc")[1], y0, "bbccdd fits on the first line"
+  expect_eq b.at("ee")[1], y0 + 16, "ee does not"
+  b = Bench.new("aaaaa bb**cc**dd ee", w: 80_f32 + 2 * PADDING)
+  y0 = b.at("aaaaa")[1]
+  expect_eq [b.at("bb")[1], b.at("cc")[1], b.at("dd")[1]], [y0 + 16, y0 + 16, y0 + 16], "the whole word moves down"
+  # A word wider than the line is cut.
+  b = Bench.new("a" * 25, w: 80_f32 + 2 * PADDING)
+  expect_eq b.texts.map { |c| c.split(',')[2].size }, [10, 10, 5], "a long word is cut at the line's end"
+  expect_eq b.md.bounds.h, 3 * 16 + 2 * PADDING, "as high as its lines"
+  b.ui.resize(160_f32 + 2 * PADDING, 300_f32)
+  b.ui.frame
+  expect_eq b.md.bounds.h, 2 * 16 + 2 * PADDING, "and lower in a wider window"
+  b.md.text = "one\ntwo"
+  expect_eq b.texts.map { |c| c.split(',')[2] }, ["one", "two"], "text= draws the new text"
+
+  # test_blocks
+  b = Bench.new("- one\n- two\n  1. deep\n\n> said\n\n```\nlet  x\n  y\n```\n\n- [ ] todo\n- [x] done\n\n---\n\nlast")
+  c = b.draw
+  expect b.at("two")[1] - b.at("one")[1] < 24, "items stand close"
+  expect b.at("deep")[0] > b.at("two")[0] && b.at("two")[0] > b.at("last")[0], "lists are indented"
+  expect b.texts.any? { |x2| x2.ends_with?(",1.") }, "the number is drawn"
+  expect b.texts.any? { |x2| x2.ends_with?(",let  x") } && b.texts.any? { |x2| x2.ends_with?(",  y") }, "code keeps its spaces: #{b.texts}"
+  expect b.at("said")[0] > b.at("last")[0], "a quote is indented"
+  expect_eq b.color_of("said"), LIGHT.muted, "and muted"
+  expect_eq c.count { |x2| x2.starts_with?("rstroke") && x2.includes?(",14.0,14.0 ") }, 2, "two task boxes: #{c}"
+  expect c.count { |x2| x2.starts_with?("line ") } == 2, "one ticked"
+
+  # test_quote_bar: one bar through a quote, not one for each of its blocks, which would show
+  # where they meet.
+  red = "markdown::quote { background: #ff0000; border-radius: 2px }"
+  b = Bench.new("> a\n>\n> b\n>\n> > c\n\nout\n\n> d", css: red)
+  expect_eq b.bars.size, 3, "the outer quote, the one in it and the last: #{b.bars}"
+  b = Bench.new((1..200).map { |i| "> line #{i}" }.join("\n>\n"), css: red, scroll: true)
+  b.ui.dispatch Wheel.new(20_f32, 20_f32, -10_f32)
+  bar = b.bars
+  expect bar.size == 1 && bar[0][0] <= 0 && bar[0][1] >= 300, "a scrolled quote has one bar from edge to edge: #{bar}"
+
+  # test_links
+  b = Bench.new("see [the *docs*](https://a.b/c) or http://d.e.\n\n[no](javascript:x)")
+  expect_eq b.color_of("the "), LIGHT.accent, "a link is in the accent colour"
+  x, y = b.at("the ")
+  b.click(x + 4, y)
+  expect_eq b.opened, ["https://a.b/c"], "a click opens it"
+  b.click(b.at("docs")[0] + 4, y)
+  b.click(b.at("http://d.e")[0] + 4, y)
+  expect_eq b.opened, ["https://a.b/c", "https://a.b/c", "http://d.e"], "both runs of one link, and a bare address"
+  b.click(b.at("see")[0] + 4, y)
+  b.click(b.at("[no](j")[0] + 12, b.at("[no](j")[1])
+  b.click(b.md.bounds.x + b.md.bounds.w - 2, y)
+  expect_eq b.opened.size, 3, "text, another scheme and the space beside a line open nothing"
+  b.drag({x + 4, y}, {x + 40, y})
+  expect_eq b.opened.size, 3, "a drag that starts on a link selects"
+  b.ui.dispatch MouseMove.new(x + 4, y)
+  expect_eq b.ui.cursor, Cursor::Pointer, "a hand over a link"
+  b.ui.dispatch MouseMove.new(b.at("see")[0] + 4, y)
+  expect_eq b.ui.cursor, Cursor::Text, "a text pointer over text"
+
+  # test_links_by_keyboard
+  b.opened.clear
+  b.ui.focus(b.md)
+  b.key(Key::Enter)
+  expect b.opened.empty?, "Enter without a chosen link"
+  b.key(Key::Right)
+  b.key(Key::Enter)
+  b.key(Key::Down)
+  b.key(Key::Down)
+  b.key(Key::Enter)
+  b.key(Key::Left)
+  b.key(Key::Enter)
+  expect_eq b.opened, ["https://a.b/c", "http://d.e", "https://a.b/c"], "arrows go through the links, Enter opens"
+
+  # A view whose app takes no links leaves them to the window; this one has no browser.
+  b.md.on_link = nil
+  b.key(Key::Enter)
+  asked = [] of String
+  b.ui.opener = ->(url : String) { asked << url; true }
+  b.key(Key::Enter)
+  expect_eq asked, ["https://a.b/c"], "the window opens it"
+  expect !b.ui.open_url("javascript:alert(1)") && !b.ui.open_url("file:///etc/passwd") && !b.ui.open_url("https://a b") && !b.ui.open_url("https://a\nb") && asked.size == 1, "and nothing but http and https"
+
+  # test_selecting
+  b = Bench.new("# Head\n\nsome **bold** text\n- [x] item\n- two")
+  b.key(Key::C, primary: true)
+  b.drag({b.at("some")[0] + 5 * 8, b.at("some")[1]}, {b.at("item")[0] + 2 * 8, b.at("item")[1]})
+  expect_eq b.md.selected_text, "bold text\n\n- [x] it", "a drag over two blocks"
+  b.draw
+  expect_eq b.rc.colors.count { |k| k == LIGHT.selection }, 2, "marked on both lines"
+  b.key(Key::C, primary: true)
+  expect_eq b.mem.get, "bold text\n\n- [x] it", "Ctrl+C copies it"
+  b.key(Key::A, primary: true)
+  b.key(Key::C, primary: true)
+  expect_eq b.mem.get, "Head\n\nsome bold text\n\n- [x] item\n- two", "Ctrl+A takes all"
+  x, y = b.at(" text")
+  b.click(x + 20, y, 2)
+  expect_eq b.md.selected_text, "text", "a double click takes the word"
+  b.click(x + 20, y)
+  expect_eq b.md.selected_text, "", "a click selects nothing"
+  b.md.select_all
+  b.md.text = "new"
+  expect_eq b.md.selected_text, "", "nor does a new text"
+
+  # test_disabled
+  b = Bench.new("[a](https://a.b)")
+  x, y = b.at("a")
+  b.md.disabled = true
+  b.click(x + 4, y)
+  b.ui.dispatch MouseMove.new(x + 4, y)
+  expect b.opened.empty? && b.ui.cursor == Cursor::Default, "a disabled view takes no clicks"
+
+  # test_stylesheet
+  b = Bench.new("# T\n\na `c` [l](https://a.b)\n\n> q", css: "markdown { font-size: 30; color: #123456 } markdown::h1 { font-size: 40; font-weight: normal } markdown::link { color: #ff0000 } markdown::link:hover { color: #00ff00 }")
+  expect b.texts.any? { |c2| c2.ends_with?(",T 40.0") } && b.texts.any? { |c2| c2.ends_with?(",a  30.0") }, "sizes from the sheet: #{b.texts}"
+  expect_eq b.color_of("a "), Color.new(0x12_u8, 0x34_u8, 0x56_u8), "colours too"
+  expect_eq b.color_of("l"), Color.new(255_u8, 0_u8, 0_u8), "a link's"
+  x, y = b.at("l")
+  b.ui.dispatch MouseMove.new(x + 4, y)
+  expect_eq b.color_of("l"), Color.new(0_u8, 255_u8, 0_u8), "and under the pointer"
+
+  # test_scroll: only the lines that show are drawn, and a chosen link comes into view.
+  b = Bench.new((1..5000).map { |i| "line #{i}" }.join("\n\n") + "\n\n[end](https://a.b)", scroll: true)
+  while b.ui.needs_frame?
+    b.ui.frame
+  end
+  expect b.texts.size < 20, "#{b.texts.size} lines drawn"
+  b.ui.focus(b.md)
+  b.key(Key::Right)
+  b.ui.frame
+  expect b.texts.any? { |c2| c2.ends_with?(",end") }, "the link is scrolled into view: #{b.texts}"
+  expect b.texts.any? { |c2| c2.ends_with?(",line 5000") } && b.texts.size < 20, "with the lines around it"
+
+  # test_long_text: 1 MB, of ordinary text and of the worst kinds. Where measuring is slow
+  # the lines come over several frames and none takes long.
+  words = String.build { |o| i = 0; while o.bytesize < 1_000_000; i += 1; o << "word#{i} **b#{i}** `c`" << (i % 9 == 0 ? "\n\n" : " "); end }
+  {"words" => words, "one word" => "x" * 1_000_000, "lines" => "\n- a" * 250_000, "code" => "```\n" + "a b\n" * 250_000,
+   "accents" => "́" * 500_000, "spaces" => "a" + " " * 1_000_000 + "b", "stars" => "*a " * 330_000, "links" => "https://a.b/c " * 70_000}.each do |name, text|
+    b = Bench.new("short", scroll: true)
+    set = ms { b.md.text = text }
+    first = ms { b.ui.frame }
+    worst = 0.0
+    n = 0
+    while b.ui.needs_frame?
+      f = ms { b.ui.frame }
+      worst = f if f > worst
+      n += 1
+      expect n < 5000, "#{name}: never done"
+    end
+    wide = ms { b.ui.resize(500_f32, 300_f32); b.ui.frame }
+    wheel = ms { 20.times { b.ui.dispatch Wheel.new(50_f32, 50_f32, -3_f32); b.ui.frame } } / 20
+    all = ms { b.ui.focus(b.md); b.key(Key::A, primary: true); b.key(Key::C, primary: true); b.ui.frame }
+    puts "1 MB of #{name}: text= #{set.round.to_i} ms, first frame #{first.round.to_i}, worst of #{n} more #{worst.round.to_i}, resize #{wide.round.to_i}, scroll step #{wheel.round(1)}, copy all #{all.round.to_i}"
+    expect set < 5000 && first < 500 && worst < 500 && wide < 1000 && wheel < 200 && all < 2000, "1 MB of #{name} is too slow"
+    expect b.rc.calls.size < 100_000, "#{b.rc.calls.size} calls"
+  end
+  slow = SlowCanvas.new
+  b = Bench.new("short", scroll: true, rc: slow)
+  b.md.text = words
+  first = ms { b.ui.frame }
+  expect first < 200, "the first frame waits for nothing: #{first} ms"
+  expect b.texts.size > 5, "and has its lines"
+  h = b.md.bounds.h
+  n = 0
+  while b.ui.needs_frame?
+    b.ui.frame
+    n += 1
+  end
+  expect n > 5, "the rest came over #{n} frames"
+  expect (b.md.bounds.h - h).abs < h / 4, "the height was well guessed: #{h}, then #{b.md.bounds.h}"
+  m = slow.measured
+  b.ui.resize(380_f32, 300_f32)
+  while b.ui.needs_frame?
+    b.ui.frame
+  end
+  expect slow.measured - m < 1000, "a resize measures nothing again: #{slow.measured - m}"
+  puts "markdown view ok"
+  0
+end
+
+exit main

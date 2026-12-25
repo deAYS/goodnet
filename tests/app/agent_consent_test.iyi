@@ -1,0 +1,538 @@
+# An AI agent's first action, the card that asks, the bar and Stop, through the real relay:
+# `build\goodnet.exe --mcp` is started with redirected pipes as an MCP client starts it,
+# against an app in this process on a pipe of its own name.
+# - Without an answer a call waits, and the card names the agent (from its client info),
+#   the program that started the relay as goodnet read it from Windows (this test's own
+#   path, not signed) and offers Allow and Deny (no Always: it is not signed).
+# - Deny: the call is refused and no bar shows. Allow: the call runs (the test tool
+#   ping), the bar shows above the page card (30 px, the page moves down by 30) with the
+#   agent's name, the program's file name and the last action; the rate limit answers an
+#   error past five actions in a second.
+# - The bar's Stop button ends the connection (the relay exits) and takes the bar away;
+#   the next connection asks again. Always allow lets the same program in without a card
+#   until Stop takes it back.
+# - Turning agent access off ends the sessions and takes the bar away.
+# - The card offers "Always allow" only for a signed program outside the user's writable
+#   folders that is not an interpreter, says so for an interpreter, and says that the
+#   program that started the relay has closed when it has.
+# - The card's keys: Deny is highlighted first, Tab and Shift+Tab move, Enter chooses the
+#   highlighted one, Escape denies. Presses on its buttons in the first 400 ms are ignored
+#   (Enter is not). A menu taking its place is not an answer: the card comes back when the
+#   menu closes.
+# - The card has a box "Also allow local addresses (localhost and your network)", unticked for each
+#   session, ticked by a click, Space or Enter (never answering the card), ignored in the first
+#   400 ms; the agent session takes its state.
+# - The bar slides with the motion level: at once under Off, over time under Full.
+# Prints `agent_consent ok` and exits 0, or the reason and 1.
+
+@[Unsafe("sends window messages to the test windows")]
+module tests/app/agent_consent_test
+
+import std/dir::{Dir}
+import std/env::{ENV}
+import std/file::{File}
+import std/json::{JSON, Any}
+import std/process::{Process, Redirect, ChildProcess, ProcessError}
+import std/random::{Random}
+import std/time::{Time}
+import github.com/tuntii/kilim/kilim/win32::*
+import github.com/tuntii/kilim/kilim/event::*
+import github.com/tuntii/kilim/kilim/widget::{Widget}
+import github.com/tuntii/kilim/kilim/popup::{Popup}
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import github.com/tuntii/kilim/kilim/animation::{Motion, MotionLevel}
+import github.com/tuntii/kilim/kilim/win_window::{WinApp}
+import src/agent/access::{AgentAccess}
+import src/agent/mcp::{WAITING_TEXT, DENIED_TEXT, RATE_TEXT}
+import src/agent/program::{file_name_of, Program, NOT_SIGNED, INTERPRETER_TEXT, CLOSED_TEXT}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/frame/agent_bar::{BAR_H, STOP_TEXT, BarInfo}
+import src/frame/consent_card::{ConsentCard, ALLOW_TEXT, ALWAYS_TEXT, DENY_TEXT, CONSENT_HEAD, CLICK_DELAY_MS}
+import src/frame/palette::{ThemeChoice}
+
+EXE = "build\\test\\goodnet.exe"
+
+def fail(why : String) : NoReturn
+  puts "agent_consent FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def lparam(x : Int32, y : Int32) : Int64
+  (x & 0xFFFF).to_i64 | ((y & 0xFFFF).to_i64 << 16)
+end
+
+def now_ms : Int64
+  LibWin.GetTickCount64.unsafe_to_i64
+end
+
+def pump(what : String, &cond : -> Bool) : Nil
+  start = now_ms
+  until cond.call
+    fail("still waiting for #{what} after 30 s") if now_ms - start > 30000
+    WinApp.step
+    sleep(5)
+  end
+end
+
+# A first tool call, as an agent of the current protocol sends it.
+CALL = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"ping\",\"arguments\":{},\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientInfo\":{\"name\":\"Test Client\",\"version\":\"1\"},\"io.modelcontextprotocol/clientCapabilities\":{}}}}"
+VK_TAB = 0x09
+VK_RETURN = 0x0D
+VK_SHIFT = 0x10
+VK_ESCAPE = 0x1B
+
+# The time the consent card measures its first 400 ms by: the test moves it.
+NOW = [1_000_000_i64]
+
+# A press on a card's button, as a click would send it, with the card long past its 400 ms.
+def click_in(p : Popup, w : Widget) : Nil
+  NOW[0] += 1000_i64
+  press_in(p, w)
+end
+
+def press_in(p : Popup, w : Widget) : Nil
+  d = p.window.density
+  b = w.bounds
+  at = lparam(((b.x + b.w / 2) * d).round.to_i, ((b.y + b.h / 2) * d).round.to_i)
+  LibWin.SendMessageW(p.window.handle, WM_LBUTTONDOWN, 1_u64, at)
+  LibWin.SendMessageW(p.window.handle, WM_LBUTTONUP, 0_u64, at)
+end
+
+def click(bw : BrowserWindow, w : Widget) : Nil
+  b = w.bounds
+  bw.window.inject MouseDown.new(b.x + b.w / 2, b.y + b.h / 2, MouseButton::Left)
+  bw.window.inject MouseUp.new(b.x + b.w / 2, b.y + b.h / 2, MouseButton::Left)
+end
+
+# The relay as a child, with the lines it wrote so far.
+class Client
+  getter lines : Array(String) = [] of String
+  getter child : ChildProcess
+  @next : Int32 = 1
+
+  def initialize(name : String)
+    env = {"GOODNET_MCP_PIPE" => name, "GOODNET_MCP_NO_START" => "1"} of String => String
+    r = Process.spawn(EXE, ["--mcp"], input: Redirect::Pipe, output: Redirect::Pipe, error: Redirect::Pipe, env: env)
+    fail("the relay did not start: #{r.message}") if r.is_a?(ProcessError)
+    @child = r
+  end
+
+  def read_out(g) : Nil
+    g.spawn do
+      while (l = @child.stdout.read_line)
+        break unless l.is_a?(String)
+        @lines << l
+      end
+      nil
+    end
+    g.spawn do
+      while (l = @child.stderr.read_line)
+        break unless l.is_a?(String)
+      end
+      nil
+    end
+  end
+
+  def send(line : String) : Nil
+    @child.stdin.write(line + "\n")
+  end
+
+  # Sends a request; the id it carries.
+  def request(method : String, params : String = "{}") : Int32
+    id = @next
+    @next += 1
+    send("{\"jsonrpc\":\"2.0\",\"id\":#{id},\"method\":\"#{method}\",\"params\":#{params}}")
+    id
+  end
+
+  def call(name : String) : Int32
+    request("tools/call", "{\"name\":\"#{name}\",\"arguments\":{},\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientInfo\":{\"name\":\"Test Client\",\"version\":\"1\"},\"io.modelcontextprotocol/clientCapabilities\":{}}}")
+  end
+
+  # The reply to a request, once it came.
+  def reply(id : Int32) : Any
+    pump("the reply to #{id}") { answered(id) }
+    found(id) || fail("no reply")
+  end
+
+  def answered(id : Int32) : Bool
+    !found(id).nil?
+  end
+
+  def found(id : Int32) : Any?
+    @lines.each do |l|
+      a = JSON.parse?(l)
+      next if a.nil?
+      if i = a["id"]?
+        return a if i.as_i64? == id.to_i64
+      end
+    end
+    nil
+  end
+
+  def text(id : Int32) : String
+    reply(id)["result"]["content"][0]["text"].as_s
+  end
+
+  def error?(id : Int32) : Bool
+    reply(id)["result"]["isError"].as_bool
+  end
+
+  def ended? : Bool
+    @child.ended?
+  end
+
+  def close : Nil
+    @child.stdin.close
+  end
+end
+
+def main : Int32
+  HeldKeys.fake = [] of Int32
+  ConsentCard.clock = -> { NOW[0] }
+  name = "goodnet-test-consent-#{Random.rand(1_000_000_000)}"
+  access = AgentAccess.new(name)
+  dir = File.join(Dir.tempdir, "goodnet-test-#{Random.rand(1_000_000_000)}")
+  app = GoodnetApp.new(dir, ThemeChoice::Light, -> { false }, agents: access)
+  bw = app.open
+  pump("the page") { !bw.page.nil? && !bw.placed.nil? }
+  pump("layout") { bw.toolbar.more.bounds.w > 0 }
+  expect access.enable, "the switch turns on"
+  me = Process.executable || fail("no program path")
+  mine = file_name_of(me)
+  bar = bw.agent_bar
+  host = bw.host
+  top = host.bounds.y
+  expect bar.slot == 0_f32 && !bar.on?, "no bar before an agent is allowed"
+
+  group do |g|
+    # Deny.
+    c = Client.new(name)
+    c.read_out(g)
+    id = c.request("tools/list")
+    expect c.reply(id)["result"]["tools"][0]["name"].as_s == "ping", "the list is open without consent"
+    id = c.call("ping")
+    pump("the card") { !ConsentCard.shown.nil? }
+    card = ConsentCard.shown || fail("no card")
+    expect c.text(id) == WAITING_TEXT && c.error?(id), "the first call waits for the user"
+    cp = card.popup || fail("the card has no popup")
+    cp.window.step
+    expect card.paragraphs[0] == "\"Test Client\" wants to open tabs and read and use pages in goodnet.", "the card says #{card.paragraphs[0]}"
+    expect card.paragraphs[1] == "Started by: #{mine}", "the card names the program: #{card.paragraphs[1]}"
+    expect card.paragraphs[2].downcase == me.downcase, "the card shows the path goodnet read: #{card.paragraphs[2]}"
+    expect card.paragraphs[3] == "Publisher: not signed", "the card shows the publisher: #{card.paragraphs[3]}"
+    expect card.allow.label == ALLOW_TEXT && card.deny.label == DENY_TEXT, "the buttons are Allow and Deny"
+    expect card.always.nil?, "an unsigned program is offered Always"
+    expect card.allow.primary && !card.deny.primary, "Allow is the main button"
+    expect bar.slot == 0_f32, "no bar while asked"
+    id2 = c.call("ping")
+    expect c.text(id2) == WAITING_TEXT, "a second call while asked still waits"
+    expect ConsentCard.shown == card, "a second call does not ask again"
+    click_in(cp, card.deny)
+    pump("the card to go") { ConsentCard.shown.nil? }
+    id = c.call("ping")
+    expect c.text(id) == DENIED_TEXT && c.error?(id), "after Deny the call is refused"
+    expect bar.slot == 0_f32 && ConsentCard.shown.nil?, "Deny shows no bar and asks no more"
+    c.close
+    pump("the connection to end") { c.ended? && app.mcp.sessions.empty? }
+    puts "deny: waits, card names the agent and the program, refused after Deny"
+
+    # Allow, the bar and the rate limit.
+    c = Client.new(name)
+    c.read_out(g)
+    id = c.call("ping")
+    pump("the card") { !ConsentCard.shown.nil? }
+    card = ConsentCard.shown || fail("no card")
+    cp = card.popup || fail("the card has no popup")
+    cp.window.step
+    expect c.text(id) == WAITING_TEXT, "waits again on a new connection"
+    click_in(cp, card.allow)
+    pump("the card to go") { ConsentCard.shown.nil? }
+    id = c.call("ping")
+    expect c.text(id) == "pong" && !c.error?(id), "after Allow the tool runs"
+    pump("the bar") { bar.on? && bar.slot > 0 }
+    bw.window.step
+    expect bar.slot == BAR_H && BAR_H == 30_f32, "the bar is 30 high"
+    expect bar.shown == 1_f32, "under Off the bar is there at once"
+    b = bar.bounds
+    expect b.h == BAR_H, "the bar's bounds are #{b.h} high"
+    expect b.y == bw.toolbar.bounds.y + bw.toolbar.bounds.h, "the bar sits under the toolbar"
+    expect host.bounds.y == top + BAR_H, "the page card moved down by the bar: #{host.bounds.y} from #{top}"
+    info = bar.info || fail("the bar has no text")
+    expect info.who == "Test Client (#{mine})", "the bar names the agent and its program: #{info.who}"
+    expect info.action == "ping" && info.detail == "ping", "the bar shows the last action: #{info.detail}"
+    expect bar.stop.label == STOP_TEXT && bar.stop.primary, "Stop is a main button"
+    sb = bar.stop.bounds
+    expect sb.x + sb.w <= b.x + b.w && sb.y >= b.y && sb.y + sb.h <= b.y + b.h, "Stop is inside the bar"
+    expect app.mcp.live.size == 1, "one session is live"
+
+    ids = [] of Int32
+    8.times { ids << c.call("ping") }
+    limited = 0
+    ids.each { |i| limited += 1 if c.error?(i) && c.text(i) == RATE_TEXT }
+    expect limited >= 1, "the rate limit answered no error in eight quick calls"
+    puts "allow: tool runs, bar 30 high above the page, rate limit"
+
+    # Stop.
+    click(bw, bar.stop)
+    pump("the relay to end") { c.ended? }
+    pump("the bar to go") { !bar.on? && bar.slot == 0_f32 }
+    bw.window.step
+    expect host.bounds.y == top, "the page card is back up: #{host.bounds.y}"
+    pump("the session to go") { app.mcp.sessions.empty? && access.peers.empty? }
+    expect app.mcp.live.empty?, "nobody is live after Stop"
+
+    # The next connection asks again, and Always allow remembers the program (a signed
+    # one: the test's own file is not).
+    signed = Program.new("C:\\Tools\\Agent.exe", "Test Publisher", "AB12CD34")
+    app.mcp.identify = ->(pid : UInt32) : Program? { signed }
+    c = Client.new(name)
+    c.read_out(g)
+    id = c.call("ping")
+    pump("the card after Stop") { !ConsentCard.shown.nil? }
+    card = ConsentCard.shown || fail("no card")
+    cp = card.popup || fail("the card has no popup")
+    cp.window.step
+    expect c.text(id) == WAITING_TEXT, "after Stop the call waits again"
+    expect (card.always || fail("no Always button")).label == ALWAYS_TEXT, "the third button is not Always"
+    click_in(cp, card.always || fail("no Always button"))
+    pump("the card to go") { ConsentCard.shown.nil? }
+    id = c.call("ping")
+    expect c.text(id) == "pong", "after Always the tool runs"
+    c.close
+    pump("the connection to end") { c.ended? && app.mcp.sessions.empty? }
+    pump("the bar to go") { !bar.on? }
+    puts "stop: relay ends, bar goes, asks again; always allow remembers the program"
+
+    c = Client.new(name)
+    c.read_out(g)
+    id = c.call("ping")
+    expect c.text(id) == "pong", "an always-allowed program is not asked again"
+    expect ConsentCard.shown.nil?, "no card for an always-allowed program"
+    pump("the bar") { bar.on? && bar.slot > 0 }
+    # Stop takes the always-allow back.
+    click(bw, bar.stop)
+    pump("the relay to end") { c.ended? }
+    pump("the bar to go") { !bar.on? && bar.slot == 0_f32 }
+    c = Client.new(name)
+    c.read_out(g)
+    id = c.call("ping")
+    pump("the card") { !ConsentCard.shown.nil? }
+    expect c.text(id) == WAITING_TEXT, "Stop took the always-allow back: the call waits"
+    # The agent leaving while asked takes the card down.
+    c.close
+    pump("the card to go") { ConsentCard.shown.nil? }
+    pump("the connection to end") { c.ended? && app.mcp.sessions.empty? }
+    puts "always allow: no card until Stop; Stop revokes it; leaving takes the card down"
+
+    # Turning agent access off.
+    c = Client.new(name)
+    c.read_out(g)
+    id = c.call("ping")
+    pump("the card") { !ConsentCard.shown.nil? }
+    card = ConsentCard.shown || fail("no card")
+    cp = card.popup || fail("the card has no popup")
+    cp.window.step
+    click_in(cp, card.allow)
+    pump("the card to go") { ConsentCard.shown.nil? }
+    id = c.call("ping")
+    expect c.text(id) == "pong", "allowed again"
+    pump("the bar") { bar.on? }
+    access.disable
+    pump("the bar to go") { !bar.on? && bar.slot == 0_f32 }
+    pump("the relay to end") { c.ended? }
+    expect app.mcp.sessions.empty? && app.mcp.live.empty?, "switching off ends the sessions"
+    puts "switch off: sessions end, bar goes"
+  end
+
+  # Cards for programs goodnet is told about (no relay): who may be always allowed, and
+  # what the card says. Each is answered by the keyboard.
+  real_temp = (ENV["TEMP"]? || "C:\\Windows\\Temp") + "\\Agent.exe"
+  cases = [
+    {"signed", Program.new("C:\\Tools\\Agent.exe", "Acme Ltd", "AB12CD"), true, ""},
+    {"unsigned", Program.new("C:\\Tools\\Agent.exe", NOT_SIGNED), false, ""},
+    {"in the temporary folder", Program.new(real_temp, "Acme Ltd", "AB12CD"), false, ""},
+    {"an interpreter", Program.new("C:\\Program Files\\nodejs\\node.exe", "Acme Ltd", "AB12CD"), false, INTERPRETER_TEXT},
+    {"closed", Program.new("C:\\Tools\\goodnet.exe", "Acme Ltd", "AB12CD", true), false, CLOSED_TEXT},
+  ]
+  cases.each_with_index do |(what, prog, offered, line), i|
+    app.mcp.identify = ->(pid : UInt32) : Program? { prog }
+    conn = 300 + i
+    app.mcp.respond(conn, CALL)
+    pump("the card for #{what}") { !ConsentCard.shown.nil? }
+    card = ConsentCard.shown || fail("no card")
+    (card.popup || fail("no popup")).window.step
+    expect card.always.nil? == !offered, "#{what}: Always offered is #{!card.always.nil?}"
+    expect line.empty? || card.paragraphs.includes?(line), "#{what}: the card does not say #{line.inspect}: #{card.paragraphs}"
+    expect !line.empty? || (!card.paragraphs.includes?(INTERPRETER_TEXT) && !card.paragraphs.includes?(CLOSED_TEXT)), "#{what}: the card says more than it should"
+    expect bw.key_down(VK_ESCAPE, false) == 0_i64, "Escape was not taken"
+    pump("the card for #{what} to go") { ConsentCard.shown.nil? }
+    expect app.mcp.sessions[conn].grant.denied?, "#{what}: Escape did not deny"
+  end
+  puts "always: offered for a signed program in a plain folder only; interpreter and closed say so"
+
+  # The keyboard: Deny first, Tab and Shift+Tab, Enter, Escape.
+  good = Program.new("C:\\Tools\\Agent.exe", "Acme Ltd", "AB12CD")
+  app.mcp.identify = ->(pid : UInt32) : Program? { good }
+  app.mcp.respond(400, CALL)
+  pump("the card") { !ConsentCard.shown.nil? }
+  card = ConsentCard.shown || fail("no card")
+  cp = card.popup || fail("no popup")
+  cp.window.step
+  always = card.always || fail("no Always button")
+  expect cp.highlighted == card.deny, "Deny is not the highlighted button when the card opens"
+  expect bw.key_down(VK_TAB, false) == 0_i64 && cp.highlighted == card.allow, "Tab did not move on to Allow"
+  expect bw.key_down(VK_TAB, false) == 0_i64 && cp.highlighted == always, "Tab did not move on to Always"
+  expect bw.key_down(VK_TAB, false) == 0_i64 && cp.highlighted == card.local, "Tab did not wrap to the local addresses box"
+  expect bw.key_down(VK_TAB, false) == 0_i64 && cp.highlighted == card.deny, "Tab did not move on from the box to Deny"
+  HeldKeys.fake = [VK_SHIFT]
+  expect bw.key_down(VK_TAB, false) == 0_i64 && cp.highlighted == card.local, "Shift+Tab did not move back to the box"
+  HeldKeys.fake = [] of Int32
+  expect bw.key_down(VK_TAB, false) == 0_i64 && cp.highlighted == card.deny, "Tab did not move back to Deny"
+  expect bw.key_down(VK_TAB, false) == 0_i64 && cp.highlighted == card.allow, "Tab did not move to Allow"
+  expect app.mcp.sessions[400].grant.asking?, "the card was answered by moving"
+  # A key typed for the page as the card came must not let an agent in: Allow and Always wait as they do for a press.
+  expect bw.key_down(VK_RETURN, false) == 0_i64 && ConsentCard.shown == card && app.mcp.sessions[400].grant.asking?, "Enter on Allow let the agent in as the card came"
+  expect bw.key_down(0x20, false) == 0_i64 && ConsentCard.shown == card && app.mcp.sessions[400].grant.asking?, "Space on Allow let the agent in as the card came"
+  NOW[0] += CLICK_DELAY_MS
+  expect bw.key_down(VK_RETURN, false) == 0_i64, "Enter was not taken"
+  pump("the card to go") { ConsentCard.shown.nil? }
+  expect app.mcp.sessions[400].grant.allowed? && !app.mcp.always?(good), "Enter on Allow allows, once"
+  app.mcp.respond(401, CALL)
+  pump("the card") { !ConsentCard.shown.nil? }
+  expect bw.key_down(VK_RETURN, false) == 0_i64, "Enter was not taken"
+  pump("the card to go") { ConsentCard.shown.nil? }
+  expect app.mcp.sessions[401].grant.denied?, "Enter on the first highlight (Deny) did not deny"
+  app.mcp.respond(402, CALL)
+  pump("the card") { !ConsentCard.shown.nil? }
+  expect bw.key_down(VK_TAB, false) == 0_i64 && bw.key_down(VK_TAB, false) == 0_i64 && bw.key_down(VK_RETURN, false) == 0_i64, "Tab, Tab and Enter were not taken"
+  expect !ConsentCard.shown.nil? && app.mcp.sessions[402].grant.asking? && !app.mcp.always?(good), "Tab then Enter allowed the program for good as the card came"
+  NOW[0] += CLICK_DELAY_MS
+  expect bw.key_down(VK_RETURN, false) == 0_i64, "Enter was not taken"
+  pump("the card to go") { ConsentCard.shown.nil? }
+  expect app.mcp.sessions[402].grant.allowed? && app.mcp.always?(good), "Tab then Enter on Always allows for good"
+  app.mcp.stop
+  puts "keys: Deny first, Tab and Shift+Tab move, Enter chooses, Escape denies"
+
+  # The box for local addresses: unticked, ticked by a click or Space or Enter, ignored in the
+  # first 400 ms, per session, and it never answers the card.
+  NOW[0] += 1000
+  app.mcp.respond(430, CALL)
+  pump("the card") { !ConsentCard.shown.nil? }
+  card = ConsentCard.shown || fail("no card")
+  cp = card.popup || fail("no popup")
+  cp.window.step
+  expect card.local.label == "Also allow local addresses (localhost and your network)", "the box says #{card.local.label.inspect}"
+  expect !card.local.checked && !app.mcp.sessions[430].allow_local, "the box is ticked by default"
+  expect cp.highlighted == card.deny, "the box took the first highlight from Deny"
+  press_in(cp, card.local)
+  expect !card.local.checked, "a press on the box at once ticked it"
+  NOW[0] += CLICK_DELAY_MS
+  press_in(cp, card.local)
+  expect card.local.checked && app.mcp.sessions[430].allow_local && ConsentCard.shown == card && app.mcp.sessions[430].grant.asking?, "a click did not tick the box (or answered the card)"
+  press_in(cp, card.local)
+  expect !card.local.checked && !app.mcp.sessions[430].allow_local, "a second click did not untick the box"
+  steps = 0
+  until cp.highlighted == card.local || steps > 4
+    bw.key_down(VK_TAB, false)
+    steps += 1
+  end
+  expect cp.highlighted == card.local, "Tab did not reach the box in #{steps} steps (always offered: #{!card.always.nil?})"
+  expect bw.key_down(0x20, false) == 0_i64 && card.local.checked && app.mcp.sessions[430].allow_local, "Space did not tick the box"
+  expect bw.key_down(VK_RETURN, false) == 0_i64 && !card.local.checked && ConsentCard.shown == card && app.mcp.sessions[430].grant.asking?, "Enter on the box did not untick it and leave the card up"
+  expect bw.key_down(0x20, false) == 0_i64 && card.local.checked, "Space did not tick the box again"
+  press_in(cp, card.allow)
+  pump("the card to go") { ConsentCard.shown.nil? }
+  expect app.mcp.sessions[430].grant.allowed? && app.mcp.sessions[430].allow_local, "Allow lost the ticked box"
+  expect app.agent_session(app.mcp.sessions[430]).allow_local, "the agent session did not take the ticked box"
+  # Another session starts unticked, and Deny leaves it so.
+  app.mcp.respond(431, CALL)
+  pump("the card") { !ConsentCard.shown.nil? }
+  card = ConsentCard.shown || fail("no card")
+  (card.popup || fail("no popup")).window.step
+  expect !card.local.checked && !app.mcp.sessions[431].allow_local, "the box stayed ticked for another session"
+  NOW[0] += CLICK_DELAY_MS
+  press_in(card.popup || fail("no popup"), card.allow)
+  pump("the card to go") { ConsentCard.shown.nil? }
+  expect !app.agent_session(app.mcp.sessions[431]).allow_local, "an unticked box allowed local addresses"
+  app.mcp.stop
+  puts "local addresses box: unticked by default, per session, ticked by click, Space or Enter, ignored for 400 ms, never answers the card"
+
+  # Presses on the card's buttons mean nothing in its first 400 ms; Enter on Deny does.
+  app.mcp.respond(410, CALL)
+  pump("the card") { !ConsentCard.shown.nil? }
+  card = ConsentCard.shown || fail("no card")
+  cp = card.popup || fail("no popup")
+  cp.window.step
+  press_in(cp, card.allow)
+  expect ConsentCard.shown == card && app.mcp.sessions[410].grant.asking?, "a press at once chose"
+  NOW[0] += CLICK_DELAY_MS - 1
+  press_in(cp, card.allow)
+  expect ConsentCard.shown == card && app.mcp.sessions[410].grant.asking?, "a press 399 ms after the card opened chose"
+  NOW[0] += 1
+  press_in(cp, card.allow)
+  pump("the card to go") { ConsentCard.shown.nil? }
+  expect app.mcp.sessions[410].grant.allowed?, "a press 400 ms after the card opened did not choose"
+  app.mcp.respond(411, CALL)
+  pump("the card") { !ConsentCard.shown.nil? }
+  expect bw.key_down(VK_RETURN, false) == 0_i64, "Enter was not taken"
+  pump("the card to go") { ConsentCard.shown.nil? }
+  expect app.mcp.sessions[411].grant.denied?, "Enter in the first 400 ms did not answer"
+  app.mcp.stop
+  puts "delay: nothing but a key on Deny answers for 400 ms"
+
+  # Another popup takes the card's place: no answer, and the card comes back.
+  app.mcp.respond(420, CALL)
+  pump("the card") { !ConsentCard.shown.nil? }
+  first = ConsentCard.shown || fail("no card")
+  click(bw, bw.toolbar.more)
+  menu = Popup.current(bw.window) || fail("the menu did not open")
+  menu.window.step
+  expect ConsentCard.shown.nil? && !(first.popup || fail("no popup")).open?, "the card stayed under the menu"
+  expect app.mcp.sessions[420].grant.asking? && !first.answered?, "the menu taking its place answered the card"
+  menu.close
+  pump("the card to come back") { !ConsentCard.shown.nil? }
+  again = ConsentCard.shown || fail("no card")
+  expect again != first && app.mcp.sessions[420].grant.asking?, "the card did not come back whole"
+  expect bw.key_down(VK_ESCAPE, false) == 0_i64, "Escape was not taken by the card that came back"
+  pump("the card to go") { ConsentCard.shown.nil? }
+  expect app.mcp.sessions[420].grant.denied?, "Escape did not deny"
+  app.mcp.stop
+  puts "menu: the card gives way and comes back; only Escape and Deny deny"
+
+  # The bar slides under Full motion.
+  Motion.level = MotionLevel::Full
+  bw.show_agent(BarInfo.new("Slider", "x.exe", "", ""))
+  if bar.moving?
+    expect bar.slot == BAR_H && bar.shown < 1_f32, "while sliding in the bar has its room"
+    pump("the slide in") { !bar.moving? }
+    expect bar.shown == 1_f32, "the bar ends in place"
+    bw.show_agent(nil)
+    expect bar.slot == BAR_H, "while sliding out the bar keeps its room"
+    pump("the slide out") { !bar.moving? }
+    expect bar.slot == 0_f32 && !bar.on?, "the bar ends gone"
+    puts "slide: moves under Full, ends in place"
+  else
+    puts "slide: the test window cannot animate; checked under Off only"
+    bw.show_agent(nil)
+  end
+  Motion.level = MotionLevel::Off
+
+  LibWin.PostMessageW(bw.window.handle, 0x0010_u32, 0_u64, 0_i64)
+  app.run
+  tries = 0
+  while Dir.exists?(dir) && tries < 40
+    Process.run("cmd.exe", ["/c", "rd", "/s", "/q", dir])
+    sleep(250) if Dir.exists?(dir)
+    tries += 1
+  end
+  puts "agent_consent ok"
+  0
+end
+
+exit main

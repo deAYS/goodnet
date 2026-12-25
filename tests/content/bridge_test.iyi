@@ -1,0 +1,210 @@
+# The browser's message bridge (src/content/bridge.iyi), without a view: the source parser, each
+# row's valid messages and their refusals (type, schema, size, rate, token, origin), the reply cap,
+# and a seeded fuzz of 1000 messages that run no handler. Prints `bridge ok` and exits 0, or the
+# reason and 1.
+
+module tests/content/bridge_test
+
+import std/json::{JSON, Any}
+import std/random::{Random}
+import src/content/messages::{MessageRow, Field, message_rows}
+import src/content/bridge::{Bridge, MESSAGE_MAX, REPLY_MAX, RATE_PER_SECOND}
+import src/content/answer::{Answer}
+
+TOKEN = "0123456789abcdef0123456789abcdef"
+SETTINGS = "goodnet://settings/"
+
+def fail(why : String) : NoReturn
+  puts "bridge FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+# The text the shim forwards: the source, the navigation's token and the message, one per line.
+def forwarded(source : String, token : String, body : String) : String
+  "#{source}\n#{token}\n#{body}"
+end
+
+# The message rows of the browser, plus rows that use every kind of field.
+def rows : Array(MessageRow)
+  message_rows + [
+    MessageRow.new("test.all", "settings", [Field.text("text", true, 5_i64), Field.integer("count", false, 1_i64, 10_i64), Field.flag("on", false), Field.choice("pick", false, ["a", "b"])]),
+    MessageRow.new("test.history", "history", [Field.text("name", false, 64_i64)]),
+  ]
+end
+
+# A bridge whose handlers count their calls in calls and answer with the size each one is given.
+def bridge_with(now : Array(Int64), calls : Array(Int32), size : Array(Int32)) : Bridge
+  handlers = {} of String => Proc(Hash(String, Any), Bool, Answer)
+  handlers["settings.get"] = ->(h : Hash(String, Any), p : Bool) { calls[0] += 1; Answer.done(Any.new("x" * (size[0] - 2))) }
+  handlers["test.all"] = ->(h : Hash(String, Any), p : Bool) { calls[0] += 1; Answer.done(Any.new({} of String => Any)) }
+  clock = -> { now[0] }
+  Bridge.new(rows, handlers, clock)
+end
+
+def fresh : Bridge
+  bridge_with([0_i64], [0], [2])
+end
+
+def refused_with(b : Bridge, text : String, code : String) : Bool
+  reply = b.receive(true, text)
+  reply.includes?("\"ok\":false") && reply.includes?("\"code\":\"#{code}\"")
+end
+
+def ok_reply(b : Bridge, text : String) : Bool
+  b.receive(true, text).includes?("\"ok\":true")
+end
+
+def main : Int32
+  # The source: exactly goodnet://<host> or goodnet://<host>/ for a page host.
+  ["settings", "history", "downloads", "bookmarks", "practice"].each do |host|
+    expect(Bridge.origin_host("goodnet://#{host}") == host, "goodnet://#{host} is refused")
+    expect(Bridge.origin_host("goodnet://#{host}/") == host, "goodnet://#{host}/ is refused")
+  end
+  ["goodnet://settings.evil", "goodnet://settings@evil.com", "goodnet://settings:443",
+   "goodnet://SETTINGS", "goodnet://settings.", "goodnet://settings//", "goodnet://",
+   "goodnet://history/x", "goodnet://settings/a//", "goodnet://settings/./", "goodnet://settings/..", "goodnet://settings/%2e",
+   "goodnet://settings/a%20b", "goodnet://settings/a\\b","goodnet://settings/?x", "goodnet://nope/", "https://gn.test/", "https://settings/", "goodnet:settings"].each do |src|
+    expect(Bridge.origin_host(src).nil?, "#{src} is accepted as a page")
+  end
+  ["goodnet://settings/privacy", "goodnet://settings/privacy/", "goodnet://settings/x.js", "goodnet://settings/NOPE"].each do |src|
+    expect(Bridge.origin_host(src) == "settings", "#{src} is refused as a settings page")
+  end
+  puts "the sources are the five hosts and nothing that only starts like one"
+
+  # Each row takes its valid messages.
+  b = fresh
+  expect(ok_reply(b, forwarded(SETTINGS, TOKEN, "{\"type\":\"settings.get\",\"id\":1,\"token\":\"#{TOKEN}\"}")), "settings.get without a name")
+  expect(ok_reply(b, forwarded(SETTINGS, TOKEN, "{\"type\":\"settings.get\",\"id\":2,\"token\":\"#{TOKEN}\",\"name\":\"a\"}")), "settings.get with a name")
+  expect(ok_reply(b, forwarded(SETTINGS, TOKEN, "{\"type\":\"settings.set\",\"id\":3,\"token\":\"#{TOKEN}\",\"name\":\"a\",\"value\":\"b\"}")), "settings.set")
+  expect(ok_reply(b, forwarded(SETTINGS, TOKEN, "{\"type\":\"test.all\",\"id\":4,\"token\":\"#{TOKEN}\",\"text\":\"hello\",\"count\":10,\"on\":false,\"pick\":\"b\"}")), "test.all with every field")
+  expect(ok_reply(b, forwarded("goodnet://history/", TOKEN, "{\"type\":\"test.history\",\"id\":5,\"token\":\"#{TOKEN}\"}")), "test.history from history")
+  # Letters of more than one byte, which a text's size counts as one.
+  ["é", "ışık İstanbul", "日本語", "a 😀 b"].each do |word|
+    expect(ok_reply(b, forwarded("goodnet://history/", TOKEN, "{\"name\":\"#{word}\",\"type\":\"test.history\",\"id\":5,\"token\":\"#{TOKEN}\"}")), "a message with #{word} in it")
+  end
+  puts "each row accepts a valid message"
+
+  # Each row refuses a missing field, a wrong type, an extra field, an oversize string and a number
+  # out of range; every one is a schema refusal.
+  bad = [
+    "{\"type\":\"test.all\",\"id\":6,\"token\":\"#{TOKEN}\",\"count\":1}",
+    "{\"type\":\"test.all\",\"id\":6,\"token\":\"#{TOKEN}\",\"text\":5}",
+    "{\"type\":\"test.all\",\"id\":6,\"token\":\"#{TOKEN}\",\"text\":\"hello\",\"extra\":1}",
+    "{\"type\":\"test.all\",\"id\":6,\"token\":\"#{TOKEN}\",\"text\":\"abcdef\"}",
+    "{\"type\":\"test.all\",\"id\":6,\"token\":\"#{TOKEN}\",\"text\":\"hello\",\"count\":11}",
+    "{\"type\":\"test.all\",\"id\":6,\"token\":\"#{TOKEN}\",\"text\":\"hello\",\"count\":0}",
+    "{\"type\":\"test.all\",\"id\":6,\"token\":\"#{TOKEN}\",\"text\":\"hello\",\"on\":\"yes\"}",
+    "{\"type\":\"test.all\",\"id\":6,\"token\":\"#{TOKEN}\",\"text\":\"hello\",\"pick\":\"c\"}",
+    "{\"type\":\"settings.set\",\"id\":6,\"token\":\"#{TOKEN}\",\"name\":\"a\"}",
+    "{\"type\":\"settings.get\",\"id\":6,\"token\":\"#{TOKEN}\",\"path\":\"/etc/x\"}",
+    "{\"type\":\"settings.get\",\"id\":6,\"token\":\"#{TOKEN}\",\"name\":\"#{"n" * 65}\"}",
+  ]
+  bad.each do |body|
+    b = fresh
+    expect(refused_with(b, forwarded(SETTINGS, TOKEN, body), "schema"), "a schema violation was not refused: #{body}")
+    expect(b.refused("schema") == 1, "a schema refusal was not counted: #{body}")
+  end
+  puts "a schema violation is refused and counted"
+
+  # An unknown type, and another page's type, are dropped as type refusals.
+  b = fresh
+  expect(refused_with(b, forwarded(SETTINGS, TOKEN, "{\"type\":\"nope\",\"id\":7,\"token\":\"#{TOKEN}\"}"), "type"), "an unknown name was accepted")
+  expect(refused_with(b, forwarded(SETTINGS, TOKEN, "{\"type\":\"test.history\",\"id\":7,\"token\":\"#{TOKEN}\"}"), "type"), "history's type from settings was accepted")
+  expect(refused_with(b, forwarded("goodnet://history/", TOKEN, "{\"type\":\"settings.set\",\"id\":7,\"token\":\"#{TOKEN}\",\"name\":\"a\",\"value\":\"b\"}"), "type"), "settings.set from history was accepted")
+  expect(b.refused("type") == 3, "type refusals counted #{b.refused("type")}")
+  puts "an unknown message name and another page's type are dropped"
+
+  # The source, the child frame, the token and the id.
+  b = fresh
+  body = "{\"type\":\"settings.get\",\"id\":8,\"token\":\"#{TOKEN}\"}"
+  expect(refused_with(b, forwarded("goodnet://settings.evil/", TOKEN, body), "origin"), "settings.evil was accepted")
+  expect(refused_with(b, forwarded("goodnet://settings@evil.com/", TOKEN, body), "origin"), "settings@evil.com was accepted")
+  expect(b.receive(false, forwarded(SETTINGS, TOKEN, body)).includes?("\"code\":\"origin\""), "a child frame was accepted")
+  expect(refused_with(b, "not three lines", "origin"), "a text without two lines was accepted")
+  expect(refused_with(b, forwarded(SETTINGS, "", "{\"type\":\"settings.get\",\"id\":9,\"token\":\"\"}"), "token"), "an empty token was accepted")
+  expect(refused_with(b, forwarded(SETTINGS, TOKEN, "{\"type\":\"settings.get\",\"id\":10,\"token\":\"ffffffffffffffffffffffffffffffff\"}"), "token"), "another navigation's token was accepted")
+  expect(refused_with(b, forwarded(SETTINGS, TOKEN, "{\"type\":\"settings.get\",\"id\":0,\"token\":\"#{TOKEN}\"}"), "schema"), "id 0 was accepted")
+  expect(refused_with(b, forwarded(SETTINGS, TOKEN, "not json"), "schema"), "text that is not JSON was accepted")
+  expect(b.refused("origin") == 4, "origin refusals counted #{b.refused("origin")}")
+  puts "sources that only start like goodnet, child frames, and tokens of another navigation are refused"
+
+  # The size: a message over 16 KB is refused before it is read; the bridge never reads it.
+  b = fresh
+  long = "{\"type\":\"settings.get\",\"id\":11,\"token\":\"#{TOKEN}\",\"name\":\"" + ("n" * MESSAGE_MAX) + "\"}"
+  expect(long.bytesize > MESSAGE_MAX, "the test message is not over the cap")
+  expect(refused_with(b, forwarded(SETTINGS, TOKEN, long), "size"), "an oversize message was not refused")
+  puts "a message over 16 KB is refused"
+
+  # An oversize message takes its place in the rate: 50 of them in one second use up the budget.
+  now = [0_i64]
+  b = bridge_with(now, [0], [2])
+  (1..RATE_PER_SECOND).each do |i|
+    expect(refused_with(b, forwarded(SETTINGS, TOKEN, long), "size"), "oversize message #{i} was not refused for size")
+  end
+  expect(refused_with(b, forwarded(SETTINGS, TOKEN, "{\"type\":\"settings.get\",\"id\":12,\"token\":\"#{TOKEN}\"}"), "rate"), "a message after 50 oversize ones was not refused for rate")
+  expect(b.refused("size") == RATE_PER_SECOND, "oversize refusals counted #{b.refused("size")}")
+  puts "an oversize message counts against the rate"
+
+  # The rate: 50 messages in a second, and the 51st refused; a second later, accepted again.
+  now = [0_i64]
+  b = bridge_with(now, [0], [2])
+  (1..RATE_PER_SECOND).each do |i|
+    expect(ok_reply(b, forwarded(SETTINGS, TOKEN, "{\"type\":\"settings.get\",\"id\":#{i},\"token\":\"#{TOKEN}\"}")), "message #{i} of the second was refused")
+  end
+  expect(refused_with(b, forwarded(SETTINGS, TOKEN, "{\"type\":\"settings.get\",\"id\":51,\"token\":\"#{TOKEN}\"}"), "rate"), "the 51st message was accepted")
+  expect(b.refused("rate") == 1, "the rate refusal was counted #{b.refused("rate")}")
+  now[0] = 1000_i64
+  expect(ok_reply(b, forwarded(SETTINGS, TOKEN, "{\"type\":\"settings.get\",\"id\":52,\"token\":\"#{TOKEN}\"}")), "a message a second later was refused")
+  puts "51 messages in one second: the 51st is refused, a second later is accepted"
+
+  # A rate refusal names the message's id, so the page's request settles with the refusal.
+  now = [0_i64]
+  b = bridge_with(now, [0], [2])
+  (1..RATE_PER_SECOND).each do |i|
+    b.receive(true, forwarded(SETTINGS, TOKEN, "{\"type\":\"settings.get\",\"id\":#{i},\"token\":\"#{TOKEN}\"}"))
+  end
+  expect(b.receive(true, forwarded(SETTINGS, TOKEN, "{\"type\":\"settings.get\",\"id\":77,\"token\":\"#{TOKEN}\"}")) == "{\"id\":77,\"ok\":false,\"code\":\"rate\"}", "the rate refusal does not carry the message's id")
+  puts "a rate refusal carries the message's id"
+
+  # The answer: exactly REPLY_MAX is sent, one more byte is refused.
+  overhead = "{\"id\":1,\"ok\":true,\"data\":}".bytesize
+  size = [REPLY_MAX - overhead]
+  calls = [0]
+  b = bridge_with([0_i64], calls, size)
+  reply = b.receive(true, forwarded(SETTINGS, TOKEN, "{\"type\":\"settings.get\",\"id\":1,\"token\":\"#{TOKEN}\"}"))
+  expect(reply.bytesize == REPLY_MAX, "an answer of the cap is #{reply.bytesize} bytes, not #{REPLY_MAX}")
+  size[0] = REPLY_MAX - overhead + 1
+  b = bridge_with([0_i64], calls, size)
+  reply = b.receive(true, forwarded(SETTINGS, TOKEN, "{\"type\":\"settings.get\",\"id\":1,\"token\":\"#{TOKEN}\"}"))
+  expect(reply == "{\"id\":1,\"ok\":false,\"code\":\"reply\"}", "an answer over the cap was not refused whole: #{reply}")
+  puts "an answer of 256 KB is sent and one byte more is refused whole"
+
+  # A seeded fuzz: 1000 messages from a web page's origin, a child frame and a cross-site source
+  # change nothing: no handler runs and every answer is a refusal.
+  rng = Random.new(20261217)
+  alphabet = "{}[]\":,\\ \n\tabcdeftypeidtokenname0123456789-.@/"
+  calls = [0]
+  b = bridge_with([0_i64], calls, [2])
+  1000.times do |i|
+    len = rng.rand(120)
+    junk = ""
+    len.times do
+      k = rng.rand(alphabet.size)
+      junk += alphabet[k, 1]
+    end
+    source = i % 3 == 0 ? "https://gn.test/" : (i % 3 == 1 ? SETTINGS : "goodnet://settings.evil/")
+    reply = b.receive(i % 2 == 0, forwarded(source, TOKEN, junk))
+    expect(reply.includes?("\"ok\":false"), "fuzz message #{i} was answered #{reply}")
+  end
+  expect(calls[0] == 0, "the fuzz ran a handler #{calls[0]} times")
+  puts "1000 fuzzed messages change nothing"
+
+  puts "bridge ok"
+  0
+end
+
+exit main

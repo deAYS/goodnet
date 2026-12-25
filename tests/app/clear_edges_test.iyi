@@ -1,0 +1,210 @@
+# The edges of clearing browsing data, with a real store, session file and page engine in temporary
+# folders (pages from https://gn.test/, no real input, no network):
+# - a clear asked for right after launch, before the store has opened, waits for it and removes
+#   the history that is on disk, and its line comes after;
+# - a second clear while one is going says so and changes nothing; a part that never answers ends
+#   the run after the time allowed, "could not be removed", and the next clear works;
+# - the engine's part needs no view: a clear started from a window that is closed at once still
+#   ends, and clears the cookie;
+# - with every tab asleep (no page at all) the cookies still go;
+# - a quit during a clear leaves no marker in the data folder, session.json or session.bak.
+# Prints `clear edges ok` and exits 0, or the reason and 1.
+
+module tests/app/clear_edges_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/time::{Time}
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/frame/restore_note::{RestoreNote}
+import src/store/clearing::{Range, ClearChoice}
+import src/store/history_store::{HistoryStore, Transition}
+import src/tabs/closed_tabs::{ClosedTab}
+import src/tabs/tab::{Tab}
+import src/tabs/tab_history::{HistoryEntry}
+import tests/support/private_rig::{Rig}
+import tests/support/record_rig::{HOST, Folders, make_app, arrived, files_holding}
+import tests/support/store_rig::{ask, wait, open_in}
+import tests/support/store_seams::{test_stall}
+
+MIN = 60_000_i64
+LAUNCH = "launch-visit-m1"
+QUIT_VISIT = "quit-visit-m2"
+QUIT_CLOSED = "quit-closed-m3"
+STILL_GOING = "Clearing is still going."
+
+def expect(ok : Bool, what : String) : Nil
+  Rig.expect(ok, what)
+end
+
+def close_notes : Nil
+  if n = RestoreNote.shown
+    if p = n.popup
+      p.close("test")
+    end
+  end
+end
+
+def live_page?(t : Tab) : Bool
+  if pg = t.page
+    return !pg.closed?
+  end
+  false
+end
+
+def noted?(text : String) : Bool
+  if n = RestoreNote.shown
+    return n.text == text
+  end
+  false
+end
+
+def clear_and_wait(app : GoodnetApp, bw : BrowserWindow, choice : ClearChoice, what : String) : String
+  before = app.clears_done
+  app.clear_data(bw, choice)
+  Rig.pump(bw, what, 30000) { app.clears_done > before }
+  close_notes
+  app.clear_line
+end
+
+def cookies_only : ClearChoice
+  ClearChoice.new(Range::All, false, false, false, true, false)
+end
+
+def closed_tab(url : String) : ClosedTab
+  ClosedTab.new(url, "Closed", 0, false, nil, [HistoryEntry.new(url, "Closed")], 0)
+end
+
+def set_cookie(bw : BrowserWindow, t : Tab) : Nil
+  Rig.ask(bw, t, "document.cookie = 'gnc=1; path=/; max-age=3600'; 1", "the cookie to be set")
+  expect(Rig.ask(bw, t, "document.cookie", "the cookie").includes?("gnc=1"), "the cookie was not set")
+end
+
+def cookie_gone(bw : BrowserWindow, t : Tab, what : String) : Nil
+  expect(!Rig.ask(bw, t, "document.cookie", what).includes?("gnc=1"), "the cookie stayed #{what}")
+end
+
+def main : Int32
+  Rig.name = "clear_edges"
+  f = Folders.new("clear-edges")
+  f.page("start.html", "<!doctype html><title>start</title>")
+  f.page("cookie.html", "<!doctype html><title>cookie</title>")
+  f.page("other.html", "<!doctype html><title>other</title>")
+  HeldKeys.fake = [] of Int32
+  now = Time.utc.to_unix_ms
+
+  # A history file with a visit in it, from an earlier run.
+  seed = HistoryStore.new(f.store)
+  open_in(seed)
+  seed.visit("https://#{LAUNCH}.test/p", "Launch", now - 10 * MIN, Transition::Link)
+  expect(wait { seed.stats.visits == 1 }, "the seed visit was not written")
+  seed.close
+
+  app = make_app(f)
+  app.clear_clock = -> { now }
+  bw = app.open(HOST + "start.html")
+  expect(!app.store.open?, "the store had opened before the first clear was asked for")
+
+  # Right after launch: the clear waits for the store and then runs.
+  line = clear_and_wait(app, bw, ClearChoice.new(Range::Hour, true, false, false, false, false), "the clear right after launch")
+  expect(line == "Removed 1 visit.", "the line after the launch clear is #{line.inspect}")
+  expect(app.store.open? && ask(app.store, LAUNCH).rows.empty?, "the visit is still in the store")
+  puts "a clear right after launch waits for the store and removes what is on disk: #{line}"
+
+  t = bw.active_tab
+  Rig.pump(bw, "the first page", 60000) { !t.page.nil? && !t.loading && t.last_nav_ok == true }
+
+  # Two clears at once: the second says so and changes nothing.
+  held = [] of Proc(Bool, Nil)
+  app.engine_clearer = ->(_k : Int32, _f : Int64, _t : Int64, ended : Proc(Bool, Nil)) { held << ended; nil }
+  before = app.clears_done
+  app.clear_data(bw, cookies_only)
+  expect(held.size == 1, "the first clear did not start its engine part")
+  app.clear_data(bw, cookies_only)
+  Rig.pump(bw, "the note that clearing is still going", 10000) { noted?(STILL_GOING) }
+  expect(held.size == 1 && app.clears_done == before, "the second clear started or ended something: #{held.size} parts, #{app.clears_done - before} ended")
+  close_notes
+  held[0].call(true)
+  Rig.pump(bw, "the first clear to end", 10000) { app.clears_done > before }
+  Rig.settle(bw, 300)
+  expect(app.clears_done == before + 1 && app.clear_line == "Removed cookies and site data.", "after two clears: #{app.clears_done - before} ended, line #{app.clear_line.inspect}")
+  close_notes
+  puts "a second clear while one is going says so and starts nothing"
+
+  # A part that never answers: the run ends after the time allowed, and the next clear works.
+  held.clear
+  app.clear_timeout_ms = 400
+  line = clear_and_wait(app, bw, cookies_only, "the clear whose part never answers")
+  expect(held.size == 1 && line == "Removed cookies and site data. Some of it could not be removed.", "the line after the timeout is #{line.inspect}")
+  held[0].call(true)
+  Rig.settle(bw, 100)
+  expect(app.clear_line == line, "a late answer changed the line to #{app.clear_line.inspect}")
+  app.engine_clearer = nil
+  app.clear_timeout_ms = 30_000
+  line = clear_and_wait(app, bw, cookies_only, "the clear after the timeout")
+  expect(line == "Removed cookies and site data.", "the next clear says #{line.inspect}")
+  puts "a part that never answers ends the run as not removed, and the next clear works"
+
+  # No view needed: the window that asks closes at once.
+  bw.submit("gn.test/cookie.html")
+  arrived(bw, t, HOST + "cookie.html", "the cookie page")
+  set_cookie(bw, t)
+  w2 = app.open(HOST + "other.html")
+  w2t = w2.active_tab
+  Rig.pump(w2, "the second window's page", 60000) { !w2t.page.nil? && !w2t.loading && w2t.last_nav_ok == true }
+  before = app.clears_done
+  app.clear_data(w2, cookies_only)
+  w2.close_window
+  Rig.pump(bw, "the clear whose window closed", 30000) { app.clears_done > before }
+  expect(app.clear_line == "Removed cookies and site data.", "the line is #{app.clear_line.inspect}")
+  close_notes
+  cookie_gone(bw, t, "after a clear started from a window that closed at once")
+  Rig.pump(bw, "the second window to go", 10000) { app.live.size == 1 }
+  puts "a clear started from a window that closes at once still ends and clears the cookie"
+
+  # Every tab asleep: no page is alive, the cookie goes all the same.
+  set_cookie(bw, t)
+  blank = bw.new_tab(nil, true)
+  Rig.pump(bw, "the tab to sleep", 30000) { bw.unload_tab(t); t.page.nil? }
+  # The tab that is shown has no live view either (its view went, as a crashed one's does).
+  if pg = blank.page
+    pg.close
+  end
+  Rig.settle(bw, 200)
+  live = bw.tabs.tabs.count { |x| live_page?(x) }
+  expect(live == 0, "#{live} tabs have a live page")
+  line = clear_and_wait(app, bw, cookies_only, "the clear with every tab asleep")
+  expect(line == "Removed cookies and site data.", "the line with every tab asleep is #{line.inspect}")
+  bw.activate(t.id)
+  Rig.pump(bw, "the sleeping tab to wake", 60000) { !t.page.nil? && !t.loading && t.last_nav_ok == true }
+  cookie_gone(bw, t, "after a clear with every tab asleep")
+  puts "a clear with every tab asleep removes the cookie"
+
+  # A quit during a clear: a history row and a closed tab are being cleared when goodnet ends.
+  app.store.visit("https://#{QUIT_VISIT}.test/p", "Quit", now - 5 * MIN, Transition::Link)
+  Rig.settle(bw, 300)
+  expect(ask(app.store, QUIT_VISIT).rows.size == 1, "the row did not reach the store")
+  app.closed.push(closed_tab("https://#{QUIT_CLOSED}.test/"))
+  done = [] of Bool
+  app.session.clear_closed(0_i64, 0_i64) { |_n, ok| done << ok; nil }
+  Rig.pump(bw, "the session file to be written twice", 15000) { !done.empty? }
+  expect(files_holding(File.dirname(f.session), QUIT_CLOSED).includes?(f.session + ".bak"), "the closed tab is not in the session backup before the clear")
+  test_stall(700)
+  app.clear_data(bw, ClearChoice.standard(Range::All))
+  app.quit
+  bw.window.after(30000) { Rig.fail("the window did not close"); nil }
+  app.run
+  test_stall(0)
+  [QUIT_VISIT, QUIT_CLOSED].each do |m|
+    expect(files_holding(f.store, m).empty? && files_holding(File.dirname(f.session), m).empty?, "#{m} is in #{files_holding(f.store, m)} #{files_holding(File.dirname(f.session), m)} after the quit")
+  end
+  expect(!File.exists?(File.join(f.store, "history.log.bak")) && !File.exists?(File.join(f.store, "history.log.bad")), "a backup of the log is left: #{Dir.children(f.store)}")
+  puts "a quit during a clear leaves no marker in the data folder, session.json or session.bak"
+  Rig.remove(f.root)
+  puts "clear edges ok"
+  0
+end
+
+exit main

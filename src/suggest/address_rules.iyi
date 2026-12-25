@@ -1,0 +1,243 @@
+# What typed text is: an address to open, a search, or something goodnet does not open from the
+# box. The address box, the command bar and a start with an address all ask this one table.
+
+module src/suggest/address_rules
+
+import src/nav/url_input::{with_known_scheme, authority, host_part, host_like?, local_host?, file_url}
+import src/search/engines::{Engine, search_url}
+import src/web/shim::{download_risky_type?}
+
+# Text longer than this is refused, as the session file refuses a longer address.
+pub MAX_TEXT_BYTES = 8192
+
+# What a refused Enter says, in plain words.
+pub NOTE_SCRIPT = "goodnet does not open javascript: addresses typed here"
+pub NOTE_DATA = "goodnet does not open data: addresses typed here"
+pub NOTE_NETWORK = "Network paths are not opened from the address box"
+pub NOTE_LONG = "That text is too long to open from the address box"
+pub NOTE_FOLDER = "Folders are not opened from the address box"
+pub NOTE_PROGRAM = "This kind of file can run programs, so it is not opened from the address box"
+pub NOTE_MISSING = "That file is not there any more"
+pub NOTE_GOODNET = "goodnet has no page at this address"
+pub NOTE_BROWSER = "goodnet does not open this address"
+
+# The names of goodnet's own pages: goodnet://<name> opens that page from the box.
+PAGE_NAMES = ["settings", "history", "downloads", "bookmarks", "practice"]
+# The longest settings section name the box opens.
+SECTION_MAX = 30
+
+OPEN_SCHEMES = ["http", "https", "about", "view-source", "mailto", "file"]
+# The schemes of another browser's own pages: a typed address with "//" after one is refused.
+BROWSER_SCHEMES = ["edge", "chrome", "devtools"]
+
+pub enum Typed
+  Address
+  Search
+  Page
+  Refused
+end
+
+# url is the address to open or the search's address; nil for nothing to do (empty text, a
+# Page, or Refused). page is the goodnet:// address of a Page, which goodnet opens itself.
+# text is the typed text without the spaces around it. note says why a Refused text is not
+# opened.
+pub struct Decision
+  getter kind : Typed
+  getter url : String?
+  getter text : String
+  getter note : String?
+  getter page : String?
+
+  def initialize(@kind : Typed, @url : String?, @text : String, @note : String? = nil, @page : String? = nil)
+  end
+end
+
+def scheme_of(text : String) : String?
+  colon = text.byte_index(":", 0)
+  return nil unless colon && colon > 0
+  text[0, colon].downcase
+end
+
+def slash?(b : UInt8) : Bool
+  b == 47_u8 || b == 92_u8
+end
+
+# Whether a file: address (its scheme already lowercase) names a file on another computer:
+# opening it can send the Windows login to that computer. file:///C:/x and file://localhost/x
+# are on this one.
+def network_file?(known : String) : Bool
+  rest = known[5, known.bytesize - 5]
+  slashes = 0
+  while slashes < rest.bytesize && slash?(rest.byte_at(slashes))
+    slashes += 1
+  end
+  return false if slashes < 2 || slashes == 3
+  return true if slashes > 3
+  i = 2
+  while i < rest.bytesize
+    c = rest.byte_at(i)
+    break if slash?(c) || c == 63_u8 || c == 35_u8
+    i += 1
+  end
+  host = rest[2, i - 2].downcase
+  return false if host.empty? || host == "localhost"
+  # file://C:/x names a drive.
+  !(host.bytesize == 2 && host.byte_at(1) == 58_u8)
+end
+
+def word_char?(c : Char) : Bool
+  c.alphanumeric? || c == '-' || c == '_' || c.ord > 127
+end
+
+# A name without dots, as intranet and nas are: one word.
+def word?(host : String) : Bool
+  return false if host.empty?
+  host.each_char { |c| return false unless word_char?(c) }
+  true
+end
+
+# host:port with a port from 1 to 65535.
+def port_form?(auth : String) : Bool
+  parts = auth.split(':')
+  return false unless parts.size == 2 && word?(parts[0])
+  port = parts[1]
+  return false if port.empty? || port.bytesize > 5
+  port.each_char { |c| return false unless c.digit? }
+  n = port.to_i
+  n >= 1 && n <= 65535
+end
+
+# The goodnet:// address of one of goodnet's pages that typed text names: any case, a trailing
+# "/" allowed, and settings/<section> for a section of the settings page (a name of letters and
+# dashes; the page opens Appearance for one it does not have). nil for any other goodnet:// text.
+pub def goodnet_page(typed : String) : String?
+  rest = typed.downcase
+  rest = rest[0, rest.bytesize - 1] if rest.ends_with?("/")
+  return nil unless rest.starts_with?("goodnet://")
+  name = rest[10, rest.bytesize - 10]
+  return "goodnet://" + name if PAGE_NAMES.includes?(name)
+  return nil unless name.starts_with?("settings/")
+  section = name[9, name.bytesize - 9]
+  return nil if section.empty? || section.bytesize > SECTION_MAX
+  section.each_char { |c| return nil unless (c >= 'a' && c <= 'z') || c == '-' }
+  "goodnet://" + name
+end
+
+def spaced(text : String) : String
+  text.split(' ').join("%20")
+end
+
+pub def classify(text : String, known_host : Proc(String, Bool), engine : Engine) : Decision
+  typed = text.strip
+  return Decision.new(Typed::Search, nil, "") if typed.empty?
+  return Decision.new(Typed::Refused, nil, typed, NOTE_LONG) if typed.bytesize > MAX_TEXT_BYTES
+  return Decision.new(Typed::Refused, nil, typed, NOTE_NETWORK) if typed.starts_with?("\\\\")
+  if path = file_url(typed)
+    return Decision.new(Typed::Refused, nil, typed, NOTE_PROGRAM) if program_file?(path)
+    return Decision.new(Typed::Address, path, typed)
+  end
+  if scheme = scheme_of(typed)
+    return Decision.new(Typed::Refused, nil, typed, NOTE_SCRIPT) if scheme == "javascript"
+    return Decision.new(Typed::Refused, nil, typed, NOTE_DATA) if scheme == "data"
+    if scheme == "goodnet"
+      if page = goodnet_page(typed)
+        return Decision.new(Typed::Page, nil, typed, nil, page)
+      end
+      return Decision.new(Typed::Refused, nil, typed, NOTE_GOODNET)
+    end
+    return Decision.new(Typed::Refused, nil, typed, NOTE_BROWSER) if BROWSER_SCHEMES.includes?(scheme) && typed.downcase.starts_with?(scheme + "://")
+    if OPEN_SCHEMES.includes?(scheme)
+      if known = with_known_scheme(typed)
+        return Decision.new(Typed::Refused, nil, typed, NOTE_NETWORK) if scheme == "file" && network_file?(known)
+        return Decision.new(Typed::Refused, nil, typed, NOTE_PROGRAM) if scheme == "file" && program_file?(known)
+        # Only about:blank is opened among the about: addresses; any other is text to search for.
+        return Decision.new(Typed::Address, known, typed) if scheme != "about" || known.downcase == "about:blank"
+      end
+    end
+  end
+  if host_like?(typed)
+    prefix = local_host?(host_part(typed)) ? "http://" : "https://"
+    return Decision.new(Typed::Address, prefix + spaced(typed), typed)
+  end
+  auth = authority(typed)
+  unless auth.includes?(" ")
+    host = host_part(typed)
+    if port_form?(auth)
+      return Decision.new(Typed::Address, "http://" + typed, typed)
+    end
+    if word?(host)
+      if typed.ends_with?("/") || known_host.call(host.downcase)
+        return Decision.new(Typed::Address, "https://" + typed, typed)
+      end
+    end
+  end
+  Decision.new(Typed::Search, search_url(engine, typed), typed)
+end
+
+# The address Enter opens for a decision, or nil. The windows' tests open their pages as data:
+# addresses, so a test build (data_seam) lets a typed data: address through; goodnet itself
+# never does.
+pub def url_to_open(decision : Decision, data_seam : Bool) : String?
+  if url = decision.url
+    return url
+  end
+  return decision.text if data_seam && decision.kind == Typed::Refused && decision.text.downcase.starts_with?("data:")
+  nil
+end
+
+# Whether the file's last extension, without case and after trailing dots and spaces, is a
+# risky type of the downloads list: report.pdf.exe is an exe. The shim keeps the one list.
+pub def risky_type?(path : String) : Bool
+  download_risky_type?(path)
+end
+
+def hex_value(b : UInt8) : Int32
+  return (b - 48_u8).to_i32 if b >= 48_u8 && b <= 57_u8
+  return (b - 55_u8).to_i32 if b >= 65_u8 && b <= 70_u8
+  return (b - 87_u8).to_i32 if b >= 97_u8 && b <= 102_u8
+  -1
+end
+
+# The name a file: address opens, as a browser reads it: the text before any ? or #, with the
+# %XX escapes of ASCII characters read back, so %65xe is exe. Other bytes stay as they are.
+def file_name_text(url : String) : String
+  stop = url.bytesize
+  i = 0
+  while i < url.bytesize
+    c = url.byte_at(i)
+    if c == 63_u8 || c == 35_u8
+      stop = i
+      break
+    end
+    i += 1
+  end
+  bytes = [] of UInt8
+  i = 0
+  while i < stop
+    c = url.byte_at(i)
+    if c == 37_u8 && i + 2 < stop
+      hi = hex_value(url.byte_at(i + 1))
+      lo = hex_value(url.byte_at(i + 2))
+      if hi >= 0 && lo >= 0 && hi * 16 + lo < 128
+        bytes << (hi * 16 + lo).to_u8
+        i += 3
+        next
+      end
+    end
+    bytes << c
+    i += 1
+  end
+  String.new(bytes)
+end
+
+# Whether a file: address (or the file address of a drive path) names a file of a risky type.
+def program_file?(url : String) : Bool
+  risky_type?(file_name_text(url))
+end
+
+# Whether the path names a file on another computer (\server\share, or the same with
+# forward slashes).
+pub def network_path?(path : String) : Bool
+  return false if path.bytesize < 2
+  slash?(path.byte_at(0)) && slash?(path.byte_at(1))
+end

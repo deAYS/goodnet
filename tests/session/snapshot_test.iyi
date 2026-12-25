@@ -1,0 +1,262 @@
+# What the snapshot takes from windows (no page engine here): normal windows and the user's
+# own tabs only, saved at the committed page, or at the address of a first page still loading,
+# cleaned, capped. Prints `snapshot ok` and exits 0, or the reason and 1.
+
+module tests/session/snapshot_test
+
+import std/time::{Time}
+import github.com/tuntii/kilim/kilim/animation::{Motion, MotionLevel}
+import github.com/tuntii/kilim/kilim/event::*
+import src/app/browser_window::{BrowserWindow}
+import src/app/placement::{Monitor, Place}
+import src/session/session_model::{SessionData, SavedWindow, SavedClosed, SavedTab, SavedEntry, ClosedKind, encode, MAX_WINDOWS, MAX_TABS}
+import src/session/snapshot::{build_snapshot, saved_tab, saved_closed}
+import src/tabs/closed_tabs::{ClosedEntry, ClosedTab}
+import src/tabs/tab::{Tab, AgentTag}
+import src/tabs/tab_events::{WindowKind}
+import src/tabs/tab_history::{HistoryEntry}
+import src/web/web_view::{NavKind}
+
+def fail(why : String) : NoReturn
+  puts "snapshot FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+# A window with `count` tabs, each committed at https://gn.test/<prefix><n>.
+def open(count : Int32, prefix : String = "t", kind : WindowKind = WindowKind::Normal) : BrowserWindow
+  level = Motion.level
+  Motion.level = MotionLevel::Off
+  bw = BrowserWindow.new(nil, kind)
+  bw.show(false)
+  bw.window.inject Resize.new(804_f32, 600_f32)
+  (count - 1).times { bw.new_tab(active: false) }
+  bw.window.step
+  Motion.level = level
+  bw.tabs.tabs.each_with_index { |t, i| t.committed = "https://gn.test/#{prefix}#{i}" }
+  bw
+end
+
+def monitors : Array(Monitor)
+  [Monitor.new("DISPLAY1", 96, 0, 0, 1920, 1040, true), Monitor.new("DISPLAY2", 144, 1920, 0, 2560, 1400, false)]
+end
+
+def places : Hash(Int32, Place)
+  {} of Int32 => Place
+end
+
+def build(windows : Array(BrowserWindow), active : BrowserWindow? = nil, running : Bool = true) : SessionData
+  reader = ->(w : BrowserWindow) { Place.new(100, 50, 1000, 700, false).as(Place?) }
+  build_snapshot(windows, active, [] of SavedClosed, 0_i64, running, reader, monitors)
+end
+
+def urls(d : SessionData, w : Int32 = 0) : Array(String)
+  d.windows[w].tabs.map { |t| t.url }
+end
+
+def check_kinds : Nil
+  a = open(3, "a")
+  p = open(2, "private-", WindowKind::Private)
+  b = open(2, "b")
+  d = build([a, p, b], b)
+  expect(d.windows.size == 2, "a private window was saved: #{d.windows.size} windows")
+  expect(urls(d, 0) == ["https://gn.test/a0", "https://gn.test/a1", "https://gn.test/a2"], "the first window is #{urls(d, 0)}")
+  expect(d.active_window == 1, "the active window is #{d.active_window}")
+  text = encode(d)
+  expect(!text.includes?("private"), "the text holds the word private")
+
+  # An agent's tab is absent; one shared with an agent is a plain tab.
+  agent = a.new_tab("https://gn.test/agent-page", false)
+  agent.committed = agent.url
+  agent.opened_by = AgentTag.new(1, "Helper")
+  shared = a.new_tab("https://gn.test/shared-page", false)
+  shared.committed = shared.url
+  shared.shared_with = AgentTag.new(1, "Helper")
+  d = build([a, b])
+  expect(!urls(d, 0).includes?("https://gn.test/agent-page"), "an agent's tab was saved")
+  expect(urls(d, 0).includes?("https://gn.test/shared-page"), "a shared tab was not saved")
+  text = encode(d)
+  expect(!text.includes?("agent") && !text.includes?("Helper") && !text.includes?("shared\""), "the text names an agent or a share")
+  expect(text.includes?("shared-page"), "the shared page's address is missing")
+  puts "kinds: private windows and agent tabs are left out, a shared tab is plain"
+  a.window.close
+  p.window.close
+  b.window.close
+end
+
+def check_tabs : Nil
+  bw = open(6, "x")
+  tabs = bw.tabs.tabs
+  # Typed but never committed, a draft, the address box.
+  tabs[1].typed_url = "https://gn.test/typed-only"
+  tabs[1].draft = "secret-draft"
+  bw.address_box.text = "typed-in-the-box"
+  # Asleep and crashed are saved at their committed address and title.
+  tabs[2].title = "slept"
+  tabs[2].asleep = true
+  tabs[3].crashed = true
+  # Not plain pages.
+  tabs[4].committed = "about:blank"
+  tabs[5].committed = "data:text/html,hello"
+  d = build([bw])
+  text = encode(d)
+  expect(urls(d) == ["https://gn.test/x0", "https://gn.test/x1", "https://gn.test/x2", "https://gn.test/x3"], "the tabs are #{urls(d)}")
+  expect(!text.includes?("typed-only") && !text.includes?("secret-draft") && !text.includes?("typed-in-the-box"), "typed text was saved")
+  expect(d.windows[0].tabs[2].title == "slept", "an asleep tab lost its title")
+  expect(d.windows[0].tabs.size == 4, "a blank or data tab was saved")
+
+  # Active follows the drops: the third tab shown, an earlier one dropped.
+  bw2 = open(4, "y")
+  bw2.tabs.tabs[0].committed = "about:blank"
+  bw2.tabs.tabs[2].committed = "https://gn.test/y2"
+  bw2.activate(bw2.tabs.tabs[2].id)
+  d = build([bw2])
+  expect(d.windows[0].tabs.size == 3 && d.windows[0].active == 1, "active is #{d.windows[0].active} of #{d.windows[0].tabs.size}")
+
+  # The place and the monitor.
+  expect(d.windows[0].place == Place.new(100, 50, 1000, 700, false) && d.windows[0].monitor == "DISPLAY1@96", "place #{d.windows[0].place.inspect}, monitor #{d.windows[0].monitor.inspect}")
+  puts "tabs: committed pages only, active follows"
+  bw.window.close
+  bw2.window.close
+end
+
+def check_cleaning : Nil
+  bw = open(5, "c")
+  tabs = bw.tabs.tabs
+  tabs[0].committed = "https://a.test/cb?code=1&state=2#x"
+  tabs[1].committed = "http://u:p@a.test/"
+  tabs[2].pinned = true
+  # Pinned tabs come first in the strip; saved the same.
+  d = build([bw])
+  expect(d.windows[0].tabs[0].pinned && d.windows[0].tabs[0].url == "https://gn.test/c2", "the pinned tab is not first: #{urls(d)}")
+  expect(urls(d).includes?("https://a.test/cb") && !encode(d).includes?("u:p@"), "addresses were not cleaned: #{urls(d)}")
+  expect(!d.windows[0].tabs.all? { |t| t.pinned } && d.windows[0].tabs.count { |t| t.pinned } == 1, "pinned flags are wrong")
+
+  # A page reached by sending a form.
+  f = open(3, "f")
+  t = f.tabs.tabs[1]
+  t.history.load([HistoryEntry.new("https://gn.test/form"), HistoryEntry.new("https://gn.test/result")], 1)
+  t.committed = "https://gn.test/result"
+  t.posted = true
+  d = build([f])
+  expect(urls(d).includes?("https://gn.test/form") && !urls(d).includes?("https://gn.test/result"), "a form result was saved: #{urls(d)}")
+  expect(d.windows[0].tabs[1].history.size == 1 && d.windows[0].tabs[1].index == 0, "the result is in the saved history")
+  t.history.load([HistoryEntry.new("https://gn.test/result")], 0)
+  expect(saved_tab(t).nil?, "a form result with no earlier place was saved")
+  t.posted = false
+
+  # A closed form result is kept the same way: the address it was sent to never reaches the file.
+  with_form = ClosedTab.new("https://gn.test/result", "Result", 0, false, nil, [HistoryEntry.new("https://gn.test/form"), HistoryEntry.new("https://gn.test/result")], 1, nil, 0_i64, true)
+  kept = saved_closed([ClosedEntry.new(ClosedKind::Tab, 1_i64, with_form, nil)])
+  expect(kept.size == 1 && !encode(SessionData.new([] of SavedWindow, 0, kept, 1_i64, false)).includes?("/result"), "a closed form result was saved")
+  alone = ClosedTab.new("https://gn.test/result", "Result", 0, false, nil, [HistoryEntry.new("https://gn.test/result")], 0, nil, 0_i64, true)
+  expect(saved_closed([ClosedEntry.new(ClosedKind::Tab, 2_i64, alone, nil)]).empty?, "a closed form result with no earlier place was saved")
+
+  # A history is cleaned and keeps the page shown.
+  t.history.load([HistoryEntry.new("javascript:1"), HistoryEntry.new("https://gn.test/a#top", "A"), HistoryEntry.new("https://gn.test/result")], 2)
+  s = saved_tab(t)
+  expect(!s.nil?, "a tab with history was not saved")
+  if s
+    expect(s.history.size == 2 && s.index == 1 && s.history[0].url == "https://gn.test/a" && s.url == "https://gn.test/result", "history #{s.history.map { |e| e.url }} at #{s.index}")
+  end
+  puts "cleaning: addresses, pinned order, form results, history"
+  bw.window.close
+  f.window.close
+end
+
+# A tab with a first page under way, as the page engine's events leave it: a page asked for
+# navigation `id`, by a form with posted.
+def loading_first(t : Tab, id : Int32, url : String, posted : Bool = false) : Nil
+  t.new_page = false
+  t.committed = ""
+  t.loading = true
+  t.typed_id = id
+  t.history.nav_start(id, NavKind::NewDocument, posted)
+  t.note_nav(id, NavKind::NewDocument, true, url)
+end
+
+def check_first_page : Nil
+  bw = open(6, "l")
+  tabs = bw.tabs.tabs
+  # An address the user gave.
+  loading_first(tabs[0], 1, "https://gn.test/given?token=1&a=2#part")
+  tabs[0].typed_url = "https://gn.test/given?token=1&a=2#part"
+  # A tab a page opened, which shows no address yet.
+  loading_first(tabs[1], 2, "https://gn.test/opened")
+  tabs[1].typed_url = ""
+  tabs[1].title = "Loading gn.test"
+  # The same, by sending a form.
+  loading_first(tabs[2], 3, "https://gn.test/sent", posted: true)
+  tabs[2].typed_url = ""
+  # The navigation became a download: it ended with no page.
+  loading_first(tabs[3], 4, "https://gn.test/file.zip")
+  tabs[3].loading = false
+  # Not a web page.
+  loading_first(tabs[4], 5, "data:text/html,hello")
+  tabs[4].typed_url = "data:text/html,hello"
+  # A new tab.
+  tabs[5].committed = ""
+  tabs[5].new_page = true
+  d = build([bw])
+  expect(urls(d) == ["https://gn.test/given?a=2", "https://gn.test/opened"], "first pages under way were saved as #{urls(d)}")
+  expect(d.windows[0].tabs[1].title == "gn.test", "a tab still loading is titled #{d.windows[0].tabs[1].title}")
+  puts "first page: saved at the web address it is loading, never a form's, a download's or a blank one"
+  bw.window.close
+end
+
+def check_empty_window : Nil
+  bw = open(1, "e")
+  bw.tabs.tabs[0].committed = "about:blank"
+  d = build([bw])
+  expect(d.windows.empty? && d.active_window == 0, "a window with only a blank tab was saved: #{d.windows.size} windows")
+  # Next to a window with a page, it is left out and the active index follows the others.
+  other = open(1, "k")
+  d = build([bw, other], other)
+  expect(d.windows.size == 1 && d.active_window == 0 && d.windows[0].tabs.size == 1, "a blank window beside a kept one: #{d.windows.size} windows, active #{d.active_window}")
+  other.window.close
+  bw.window.close
+end
+
+def check_caps : Nil
+  list = [] of BrowserWindow
+  (MAX_WINDOWS + 1).times { |i| list << open(1, "w#{i}-") }
+  d = build(list, list[MAX_WINDOWS])
+  expect(d.windows.size == MAX_WINDOWS, "#{d.windows.size} windows kept")
+  expect(d.windows[d.active_window].tabs[0].url == "https://gn.test/w#{MAX_WINDOWS}-0", "the active window was not kept")
+  list.each { |w| w.window.close }
+
+  big = open(1, "z")
+  (MAX_TABS + 99).times { |i| big.new_tab("https://gn.test/z#{i + 1}", false).committed = "https://gn.test/z#{i + 1}" }
+  big.tabs.tabs[0].committed = "https://gn.test/z0"
+  last = big.tabs.tabs[MAX_TABS + 50]
+  big.activate(last.id)
+  d = build([big])
+  expect(d.windows[0].tabs.size == MAX_TABS, "#{d.windows[0].tabs.size} tabs kept")
+  expect(d.windows[0].tabs[d.windows[0].active].url == last.committed, "the active tab was not kept")
+  puts "caps: #{MAX_WINDOWS} windows with the active one, #{MAX_TABS} tabs with the active one"
+  big.window.close
+end
+
+def check_speed : Nil
+  w = [open(50, "s1-"), open(50, "s2-"), open(50, "s3-")]
+  w.each { |x| x.tabs.tabs.each { |t| t.history.load([HistoryEntry.new(t.committed), HistoryEntry.new(t.committed + "/b")], 1) } }
+  t = Time.monotonic
+  d = build(w)
+  text = encode(d)
+  ms = (Time.monotonic - t).total_milliseconds
+  puts "the snapshot of 150 tabs: built and encoded in #{ms.round(2)} ms (#{text.bytesize} bytes)"
+  expect(ms < 160.0, "150 tabs took #{ms} ms")
+  w.each { |x| x.window.close }
+end
+
+check_kinds
+check_tabs
+check_cleaning
+check_first_page
+check_empty_window
+check_caps
+check_speed
+puts "snapshot ok"

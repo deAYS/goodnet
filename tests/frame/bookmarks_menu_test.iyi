@@ -1,0 +1,419 @@
+# The app menu's Bookmarks list in a real window (pages from https://gn.test/, no real input:
+# window messages and the menus' own seams only). With 3 folders and 5 bookmarks the list
+# shows the folders first, then the bookmarks, then Recently deleted; Right on a folder opens
+# its list and Left closes it; a click on a bookmark opens it in the active tab (marked as a
+# bookmark's visit) and closes the lists, a middle click opens a new tab; a right click gives
+# Edit (or Rename) and Delete, and Delete leaves an Undo note; a folder of 50 items comes
+# back whole; Recently deleted lists newest first and a click restores into the old folder,
+# or into Bookmarks when it is gone; 300 bookmarks in one folder scroll; the list is as wide
+# as its longest title up to the cap; the three motion levels leave the loop idle; a private
+# window has the Bookmarks row as a normal one does, saying so when there are none; Recently
+# deleted stops at LIST_CAP rows with a line for the rest; the Undo of a restore puts the entry
+# back as it was.
+# Prints `bookmarks menu ok` and exits 0, or the reason and 1.
+
+@[Unsafe("sends window messages and reads window geometry through the Win32 API")]
+module tests/frame/bookmarks_menu_test
+
+import github.com/tuntii/kilim/kilim/win32::*
+import github.com/tuntii/kilim/kilim/held_keys::{HeldKeys}
+import github.com/tuntii/kilim/kilim/widget::{Widget}
+import github.com/tuntii/kilim/kilim/popup::{Popup}
+import github.com/tuntii/kilim/kilim/animation::{Motion, MotionLevel}
+import src/app/app::{GoodnetApp}
+import src/app/browser_window::{BrowserWindow}
+import src/frame/app_menu::{AppMenu}
+import src/frame/bookmarks_menu::{BookmarksMenu, MarkRow, DELETED_TITLE, IMPORT_TITLE, NOTHING_DELETED, EDIT_LABEL, RENAME_LABEL, DELETE_LABEL, FOLDER_REMOVED_NOTE, BOOKMARK_REMOVED_NOTE, NO_BOOKMARKS, LIST_CAP, ROW_W}
+import src/frame/main_menu::{menu_width, MENU_PAD, MenuHeading}
+import src/frame/rename_card::{RenameCard}
+import src/frame/bookmark_card::{BookmarkCard}
+import src/frame/restore_note::{RestoreNote}
+import src/store/bookmarks::{Bookmarks, BookmarkNode, ROOT_ID}
+import src/store/history_store::{Transition}
+import tests/support/private_rig::{Rig}
+import tests/support/record_rig::{HOST, Folders, make_app, arrived}
+
+@[Link("user32")]
+lib LibBookmarksMenu
+  fun GetWindowRect(hwnd : Void*, r : LibWin::RectI*) : Int32
+end
+
+NOW = [1_000_000_i64]
+
+def expect(ok : Bool, what : String) : Nil
+  Rig.expect(ok, what)
+end
+
+def lparam(x : Int32, y : Int32) : Int64
+  (x & 0xFFFF).to_i64 | ((y & 0xFFFF).to_i64 << 16)
+end
+
+def at_of(p : Popup, w : Widget) : Int64
+  d = p.window.density
+  b = w.bounds
+  lparam(((b.x + b.w / 2) * d).round.to_i, ((b.y + b.h / 2) * d).round.to_i)
+end
+
+def click(p : Popup, w : Widget) : Nil
+  LibWin.SendMessageW(p.window.handle, WM_LBUTTONDOWN, 1_u64, at_of(p, w))
+  LibWin.SendMessageW(p.window.handle, WM_LBUTTONUP, 0_u64, at_of(p, w))
+end
+
+def middle_click(p : Popup, w : Widget) : Nil
+  LibWin.SendMessageW(p.window.handle, WM_MBUTTONDOWN, 0_u64, at_of(p, w))
+  LibWin.SendMessageW(p.window.handle, WM_MBUTTONUP, 0_u64, at_of(p, w))
+end
+
+def right_click(p : Popup, w : Widget) : Nil
+  LibWin.SendMessageW(p.window.handle, WM_RBUTTONDOWN, 2_u64, at_of(p, w))
+  LibWin.SendMessageW(p.window.handle, WM_RBUTTONUP, 0_u64, at_of(p, w))
+end
+
+def key(bw : BrowserWindow, vk : UInt64) : Int64
+  LibWin.SendMessageW(bw.window.handle, WM_KEYDOWN, vk, 1_i64)
+end
+
+def size_of(p : Popup) : Tuple(Int32, Int32)
+  r = LibWin::RectI.new
+  LibBookmarksMenu.GetWindowRect(p.window.handle, pointerof(r))
+  {r.right - r.left, r.bottom - r.top}
+end
+
+def labels(m : BookmarksMenu) : Array(String)
+  m.rows.map { |r| r.label }
+end
+
+def shown_menu : BookmarksMenu
+  m = BookmarksMenu.shown
+  Rig.fail("no bookmarks list is up") if m.nil?
+  m.as(BookmarksMenu)
+end
+
+def row_of(m : BookmarksMenu, label : String) : MarkRow
+  r = m.row(label)
+  Rig.fail("no #{label} row in #{labels(m)}") if r.nil?
+  r.as(MarkRow)
+end
+
+def note_of : RestoreNote
+  n = RestoreNote.shown
+  Rig.fail("no note is up") if n.nil?
+  n.as(RestoreNote)
+end
+
+# Opens the app menu and the Bookmarks list by a click; the pointer never moved, so the list's
+# first row is highlighted.
+def open_list(bw : BrowserWindow) : Popup
+  bw.open_app_menu
+  p = Popup.current(bw.window)
+  Rig.fail("the app menu did not open") if p.nil?
+  menu = AppMenu.shown.as(AppMenu)
+  click(p.as(Popup), menu.row("Bookmarks").as(Widget))
+  Rig.fail("the Bookmarks row opened no list") if p.as(Popup).child.nil?
+  p.as(Popup)
+end
+
+def close_all(bw : BrowserWindow) : Nil
+  if p = Popup.current(bw.window)
+    p.close("test")
+  end
+end
+
+def under(b : Bookmarks, folder : String, n : Int32, base : String) : Nil
+  n.times { |i| b.add("https://#{base}.test/#{i}", "#{base} #{i}", folder) }
+end
+
+def main : Int32
+  Rig.name = "bookmarks_menu"
+  HeldKeys.fake = [] of Int32
+  f = Folders.new("bookmarks-menu")
+  ["a", "b", "c", "d", "e"].each { |n| f.page("#{n}.html", "<!doctype html><title>Page #{n}</title>") }
+  RestoreNote.clock = -> { NOW[0] }
+  app = make_app(f)
+  bw = app.open(HOST + "a.html")
+  t = bw.active_tab
+  Rig.pump(bw, "the first page") { !t.page.nil? && !t.loading && t.last_nav_ok == true && bw.title_bar.app_button.bounds.w > 0 }
+  b = app.bookmarks
+
+  # A private window has the Bookmarks row while there are no bookmarks; its list says so.
+  priv = app.open_private(HOST + "c.html")
+  expect(!priv.nil?, "no private window")
+  pw = priv.as(BrowserWindow)
+  Rig.pump(pw, "the private page", 30000) { pw.active_tab.title == "Page c" && !pw.active_tab.loading && pw.window.visible? }
+  Rig.pump(pw, "the private menu", 30000) do
+    pw.open_app_menu
+    !Popup.current(pw.window).nil?
+  end
+  pp = Popup.current(pw.window).as(Popup)
+  prow = AppMenu.shown.as(AppMenu).row("Bookmarks")
+  expect(!prow.nil?, "a private window with no bookmarks has no Bookmarks row")
+  click(pp, prow.as(Widget))
+  expect(!pp.child.nil?, "the Bookmarks row of the private window opened no list")
+  pm = shown_menu
+  says = pm.items.any? { |i| i.is_a?(MenuHeading) && i.as(MenuHeading).text == NO_BOOKMARKS }
+  expect(says && labels(pm) == [DELETED_TITLE], "the private list has rows #{labels(pm)}, says no bookmarks: #{says}")
+  close_all(pw)
+  puts "a private window has the Bookmarks row with no bookmarks, and the list says so"
+
+  # With no bookmarks the list says so and still ends with Recently deleted.
+  p = open_list(bw)
+  m = shown_menu
+  expect(labels(m) == [IMPORT_TITLE, DELETED_TITLE], "an empty list has rows #{labels(m)}")
+  close_all(bw)
+  puts "an empty list shows only Import and Recently deleted"
+
+  # 3 folders and 5 bookmarks: the folders first, then the bookmarks, then Recently deleted.
+  work = b.add_folder("Work", ROOT_ID).as(BookmarkNode)
+  reading = b.add_folder("Reading", ROOT_ID).as(BookmarkNode)
+  empty = b.add_folder("Empty", ROOT_ID).as(BookmarkNode)
+  b.add(HOST + "a.html", "Alpha page", ROOT_ID)
+  b.add(HOST + "b.html", "Bee page", ROOT_ID)
+  b.add(HOST + "c.html", "Gee page", work.id)
+  b.add(HOST + "d.html", "Dee page", ROOT_ID)
+  b.add(HOST + "e.html", "", ROOT_ID)
+  deep = b.add_folder("Deep", work.id).as(BookmarkNode)
+  b.add("https://deep.test/x", "Deep one", deep.id)
+  b.add(HOST + "a.html#r", "Read me", reading.id)
+  p = open_list(bw)
+  m = shown_menu
+  expect(labels(m) == ["Work", "Reading", "Empty", "Alpha page", "Bee page", "Dee page", "gn.test", IMPORT_TITLE, DELETED_TITLE], "the list is #{labels(m)}")
+  expect(m.rows[0].submenu && m.rows[1].submenu && !m.rows[3].submenu, "chevrons are on the wrong rows")
+  expect(p.child.as(Popup).highlighted == m.rows[0], "the list opened by a click highlights #{p.child.as(Popup).highlighted}")
+  puts "folders first, then bookmarks (a host for a blank title), then Import and Recently deleted"
+
+  # The list is as wide as its widest row; a long title is cut at the cap.
+  cp = p.child.as(Popup)
+  d = cp.window.density
+  want = menu_width(cp.window.canvas, m.items)
+  expect((size_of(cp)[0] / d - want).abs <= 1.5, "the list is #{size_of(cp)[0] / d} wide, rows want #{want}")
+  b.add("https://long.test/", "Very long title " * 40, ROOT_ID)
+  close_all(bw)
+  open_list(bw)
+  m = shown_menu
+  cp = Popup.current(bw.window).as(Popup).child.as(Popup)
+  w = size_of(cp)[0] / d
+  expect(w <= ROW_W + 2 * MENU_PAD + 2 + 1 && w >= ROW_W, "the list with a long title is #{w} wide, cap is #{ROW_W + 2 * MENU_PAD + 2}")
+  long = m.rows.find { |r| r.label.starts_with?("Very long") }.as(MarkRow)
+  expect(long.shown.ends_with?("…") && long.shown.size < long.label.size, "the long title is not cut: #{long.shown.size}")
+  b.remove(b.by_url("https://long.test/")[0].id, 1_i64)
+  puts "the width follows the longest title up to the cap"
+  close_all(bw)
+
+  # Keys: Right opens a folder's list, Left closes it, Left again closes the first list.
+  p = open_list(bw)
+  m = shown_menu
+  key(bw, VK_RIGHT)
+  inner = shown_menu
+  expect(inner.folder == work.id && p.child.as(Popup).child.nil? == false, "Right on Work opened #{inner.folder}")
+  expect(labels(inner) == ["Deep", "Gee page"], "Work's list is #{labels(inner)}")
+  expect(inner.popup.as(Popup).highlighted == inner.rows[0], "the first row of the folder's list is not highlighted")
+  key(bw, VK_LEFT)
+  expect(shown_menu == m && p.child.as(Popup).child.nil? && p.child.as(Popup).open?, "Left did not close only the folder's list")
+  key(bw, VK_RIGHT)
+  key(bw, VK_RIGHT)
+  expect(shown_menu.folder == deep.id, "Right on Deep opened #{shown_menu.folder}")
+  key(bw, VK_ESCAPE)
+  expect(shown_menu.folder == work.id, "Escape closed more than the innermost list")
+  key(bw, VK_LEFT)
+  key(bw, VK_LEFT)
+  expect(p.open? && p.child.nil?, "Left did not close the first list and keep the app menu")
+  key(bw, VK_LEFT)
+  expect(p.open?, "Left in the app menu closed it")
+  puts "Right opens a folder's list, Left and Escape close the innermost"
+  close_all(bw)
+
+  # A click on a bookmark opens it in the active tab, marked as a bookmark's, and closes the lists.
+  p = open_list(bw)
+  m = shown_menu
+  click(p.child.as(Popup), row_of(m, "Bee page"))
+  expect(Popup.current(bw.window).nil?, "the lists stay open after a click on a bookmark")
+  expect(t.arrived_by == Transition::Bookmark, "the visit is marked #{t.arrived_by}")
+  arrived(bw, t, HOST + "b.html", "the bookmark's page")
+  puts "a click opens the bookmark in the active tab and closes the lists"
+
+  # A middle click opens a new tab.
+  tabs = bw.tabs.size
+  p = open_list(bw)
+  middle_click(p.child.as(Popup), row_of(shown_menu, "Dee page"))
+  expect(Popup.current(bw.window).nil? && bw.tabs.size == tabs + 1, "a middle click gave #{bw.tabs.size} tabs, want #{tabs + 1}")
+  expect(bw.active_tab.arrived_by == Transition::Bookmark, "the new tab's visit is marked #{bw.active_tab.arrived_by}")
+  Rig.pump(bw, "the new tab's page") { bw.active_tab.committed == HOST + "d.html" && !bw.active_tab.loading }
+  puts "a middle click opens a new tab"
+
+  # A right click on a bookmark: Edit and Delete; Delete leaves the Undo note; Undo restores.
+  NOW[0] += 1000_i64
+  p = open_list(bw)
+  m = shown_menu
+  sibling_ids = b.children(ROOT_ID).map { |n| n.id }
+  right_click(p.child.as(Popup), row_of(m, "Alpha page"))
+  c = BookmarksMenu.choices
+  expect(!c.nil? && labels(c.as(BookmarksMenu)) == [EDIT_LABEL, DELETE_LABEL], "the choices are #{c.nil? ? "none" : labels(c.as(BookmarksMenu))}")
+  c = c.as(BookmarksMenu)
+  click(c.popup.as(Popup), row_of(c, DELETE_LABEL))
+  expect(BookmarksMenu.shown.nil? && b.by_url(HOST + "a.html").empty?, "Delete left the bookmark or the lists")
+  expect(note_of.text == BOOKMARK_REMOVED_NOTE, "the note says #{note_of.text}")
+  NOW[0] += 1000_i64
+  note_of.button.choose
+  expect(b.children(ROOT_ID).map { |n| n.id } == sibling_ids, "Undo did not put the bookmark back in its place")
+  puts "right click, Delete, the Undo note and Undo"
+
+  # Edit opens the bookmark's card.
+  open_list(bw)
+  right_click(Popup.current(bw.window).as(Popup).child.as(Popup), row_of(shown_menu, "Alpha page"))
+  c = BookmarksMenu.choices.as(BookmarksMenu)
+  click(c.popup.as(Popup), row_of(c, EDIT_LABEL))
+  expect(!BookmarkCard.shown.nil?, "Edit did not open the card")
+  expect(BookmarkCard.shown.as(BookmarkCard).name.text == "Alpha page", "the card is not the bookmark's")
+  BookmarkCard.shown.as(BookmarkCard).escape
+  puts "Edit opens the bookmark's card"
+
+  # Rename opens a card for the folder and renames it.
+  RenameCard.clock = -> { NOW[0] }
+  open_list(bw)
+  right_click(Popup.current(bw.window).as(Popup).child.as(Popup), row_of(shown_menu, "Empty"))
+  c = BookmarksMenu.choices.as(BookmarksMenu)
+  expect(labels(c) == [RENAME_LABEL, DELETE_LABEL], "a folder's choices are #{labels(c)}")
+  click(c.popup.as(Popup), row_of(c, RENAME_LABEL))
+  rc = RenameCard.shown
+  expect(!rc.nil? && rc.as(RenameCard).name.text == "Empty", "Rename opened no card for the folder")
+  rc = rc.as(RenameCard)
+  rc.text("Spare")
+  rc.key(0x0D, false, false, false)
+  expect(b.get(empty.id).as(BookmarkNode).title == "Spare" && RenameCard.shown.nil?, "the folder is #{b.get(empty.id).as(BookmarkNode).title}")
+  puts "Rename changes a folder's name"
+
+  # A folder of 50 items goes and comes back whole.
+  big = b.add_folder("Big", ROOT_ID).as(BookmarkNode)
+  under(b, big.id, 50, "big")
+  total = b.count
+  open_list(bw)
+  right_click(Popup.current(bw.window).as(Popup).child.as(Popup), row_of(shown_menu, "Big"))
+  c = BookmarksMenu.choices.as(BookmarksMenu)
+  click(c.popup.as(Popup), row_of(c, DELETE_LABEL))
+  expect(b.get(big.id).nil? && b.count == total - 51, "deleting Big left #{b.count} of #{total}")
+  expect(note_of.text == FOLDER_REMOVED_NOTE, "the note says #{note_of.text}")
+  NOW[0] += 1000_i64
+  note_of.button.choose
+  expect(b.count == total && b.children(big.id).size == 50, "Undo gave #{b.children(big.id).size} items back")
+  puts "a folder of 50 items goes and comes back whole"
+
+  # Recently deleted: newest first with the folder each came from; a click restores it into the
+  # old folder, or into Bookmarks when that folder is gone.
+  gee = b.by_url(HOST + "c.html")[0]
+  read = b.by_url(HOST + "a.html#r")[0]
+  b.remove(gee.id, 10_i64)
+  b.remove(read.id, 20_i64)
+  b.remove(reading.id, 30_i64)
+  b.remove(b.by_url(HOST + "e.html")[0].id, 40_i64)
+  b.clock = -> { 50_i64 }
+  p = open_list(bw)
+  click(p.child.as(Popup), row_of(shown_menu, DELETED_TITLE))
+  dm = shown_menu
+  expect(dm.rows.size == 5 && labels(dm)[0, 4] == ["gn.test", "Reading", "Read me", "Gee page"], "Recently deleted lists #{dm.rows.size} rows, #{labels(dm)[0, 4]}")
+  expect(row_of(dm, "Read me").note == "from Reading" && row_of(dm, "Gee page").note == "from Work", "the notes are #{dm.rows.map { |r| r.note }}")
+  NOW[0] += 1000_i64
+  click(dm.popup.as(Popup), row_of(dm, "Gee page"))
+  expect(BookmarksMenu.shown.nil? && b.get(gee.id).as(BookmarkNode).parent_id == work.id, "Gee page is not back in Work")
+  expect(note_of.text == "Restored to Work", "the note says #{note_of.text}")
+  b.remove(gee.id, 55_i64)
+  b.remove(work.id, 56_i64)
+  expect(b.get(work.id).nil?, "Work is still there")
+  p = open_list(bw)
+  click(p.child.as(Popup), row_of(shown_menu, DELETED_TITLE))
+  dm = shown_menu
+  expect(dm.rows[0].label == "Work" && dm.rows[1].label == "Gee page", "the newest are #{labels(dm)}")
+  click(dm.popup.as(Popup), row_of(dm, "Gee page"))
+  expect(b.get(gee.id).as(BookmarkNode).parent_id == ROOT_ID && note_of.text == "Restored to Bookmarks", "Gee page went to #{b.get(gee.id).as(BookmarkNode).parent_id}, note #{note_of.text}")
+  puts "Recently deleted: newest first, restores into the old folder or into Bookmarks"
+
+  # The Undo of a restore puts the entry back as it was: its time, its place in the list.
+  dp = b.deleted.size
+  first = b.deleted[0]
+  p = open_list(bw)
+  click(p.child.as(Popup), row_of(shown_menu, DELETED_TITLE))
+  dm = shown_menu
+  oldest = dm.rows.find { |r| r.id == first.node.id }
+  expect(!oldest.nil?, "the oldest entry has no row in #{labels(dm)}")
+  click(dm.popup.as(Popup), oldest.as(MarkRow))
+  expect(b.deleted.size == dp - 1 && !b.get(first.node.id).nil?, "the restore did not take the entry out")
+  NOW[0] += 1000_i64
+  note_of.button.choose
+  expect(b.get(first.node.id).nil? && b.deleted.size == dp && b.deleted[0].node.id == first.node.id && b.deleted[0].deleted_at == first.deleted_at, "Undo of the restore did not put the entry back as it was")
+  puts "the Undo of a restore puts the entry back exactly"
+
+  # Recently deleted stops at LIST_CAP rows, newest first, and says how many more.
+  b.clock = -> { 1000_i64 }
+  bulk = b.add_folder("Bulk", ROOT_ID).as(BookmarkNode)
+  (LIST_CAP + 20).times do |i|
+    n = b.add("https://bulk.test/#{i}", "bulk #{i}", bulk.id).as(BookmarkNode)
+    b.remove(n.id, 500_i64 + i)
+  end
+  p = open_list(bw)
+  click(p.child.as(Popup), row_of(shown_menu, DELETED_TITLE))
+  dm = shown_menu
+  expect(dm.rows.size == LIST_CAP, "Recently deleted lists #{dm.rows.size} rows, cap #{LIST_CAP}")
+  expect(dm.rows[0].label == "bulk #{LIST_CAP + 19}", "the newest is #{dm.rows[0].label}")
+  more = dm.items.select { |i| i.is_a?(MenuHeading) }.map { |i| i.as(MenuHeading).text }
+  rest = b.deleted.size - LIST_CAP
+  expect(more.size == 1 && more[0].starts_with?("#{rest} more"), "the line for the rest is #{more}, want #{rest} more")
+  close_all(bw)
+  puts "Recently deleted stops at the cap with a line for the rest"
+
+  # Nothing deleted: one muted line.
+  b.clock = -> { 50_i64 + 40_i64 * 86_400_000_i64 }
+  p = open_list(bw)
+  click(p.child.as(Popup), row_of(shown_menu, DELETED_TITLE))
+  expect(shown_menu.rows.empty?, "an empty Recently deleted has rows")
+  close_all(bw)
+  puts "an empty Recently deleted shows its line (#{NOTHING_DELETED})"
+
+  # 300 bookmarks in one folder scroll.
+  many = b.add_folder("Many", ROOT_ID).as(BookmarkNode)
+  under(b, many.id, 300, "many")
+  p = open_list(bw)
+  click(p.child.as(Popup), row_of(shown_menu, "Many"))
+  mp = shown_menu.popup.as(Popup)
+  expect(shown_menu.rows.size == 300, "the folder lists #{shown_menu.rows.size} rows")
+  d = mp.window.density
+  expect(size_of(mp)[1] / d < 300 * 30, "the list is #{size_of(mp)[1] / d} tall, not cut")
+  expect(mp.wheel(-3_f32), "the wheel does not scroll the list")
+  last = shown_menu.rows[299]
+  key(bw, VK_END)
+  expect(mp.highlighted == last && last.bounds.y + last.bounds.h <= size_of(mp)[1] / d + 1, "End did not scroll the last row into view")
+  puts "300 bookmarks in one folder scroll"
+  close_all(bw)
+
+  # The motion levels: the list opens, and the loop idles after.
+  [MotionLevel::Full, MotionLevel::Reduced, MotionLevel::Off].each do |lv|
+    Motion.level = lv
+    p = open_list(bw)
+    Rig.settle(bw, 400)
+    cw = p.child.as(Popup).window
+    expect(!cw.animating? && !bw.window.animating? && p.child.as(Popup).alpha == 1_f32, "#{lv}: the loop is busy or the list is not shown")
+    close_all(bw)
+    Rig.settle(bw, 200)
+    expect(!bw.window.animating?, "#{lv}: the loop is busy after the lists closed")
+  end
+  Motion.level = MotionLevel::Full
+  puts "motion: the loop idles after Full, Reduced and Off"
+
+  # A private window shows the row now that there are bookmarks.
+  Rig.pump(pw, "the private menu", 30000) do
+    pw.open_app_menu
+    !Popup.current(pw.window).nil?
+  end
+  expect(!AppMenu.shown.as(AppMenu).row("Bookmarks").nil?, "a private window with bookmarks has no Bookmarks row")
+  close_all(pw)
+  puts "a private window has the Bookmarks row once there are bookmarks"
+
+  pw.close_window
+  Rig.pump(bw, "the private window to go", 10000) { app.live.size == 1 }
+  app.quit
+  bw.window.after(10000) { Rig.fail("the window did not close"); nil }
+  app.run
+  Rig.remove(f.root)
+  puts "bookmarks menu ok"
+  0
+end
+
+exit main

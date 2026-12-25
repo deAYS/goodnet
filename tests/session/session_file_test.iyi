@@ -1,0 +1,235 @@
+# The session file on disk: the swap with a backup, a damaged file set aside, the user-only
+# access list, a write on a thread of its own, and a write that cannot work; a read deletes
+# the write copies an earlier run left, and nothing else. Everything is in a temporary
+# folder. Prints `session file ok` and exits 0, or the reason and 1.
+
+module tests/session/session_file_test
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/digest::{SHA256}
+import std/time::{Time}
+import src/app/native::{current_thread_id}
+import src/session/session_file::{SessionFile, Source}
+import src/session/session_model::{encode, decode, Problem, SESSION_MAX_BYTES}
+import tests/support/session_rig::{temp_folder, remove_folder, small}
+import tests/support/file_lock::{lock_file}
+
+def fail(why : String) : NoReturn
+  puts "session file FAIL: #{why}"
+  exit 1
+end
+
+def expect(ok : Bool, what : String) : Nil
+  fail(what) unless ok
+end
+
+def content(path : String) : String
+  text = File.read?(path)
+  text.is_a?(String) ? text : "<none>"
+end
+
+def no_tmp(dir : String, what : String) : Nil
+  Dir.children(dir).each { |n| fail("#{what} left #{n}") if n.includes?(".tmp") }
+end
+
+def check_swap : Nil
+  dir = temp_folder("session-swap")
+  path = File.join(dir, "session.json")
+  sf = SessionFile.new(path)
+  one = encode(small("https://a.test/one"))
+  two = encode(small("https://a.test/two"))
+  expect(sf.read.source == Source::None, "an empty folder read #{sf.read.source}")
+  expect(sf.write_sync(one), "the first write failed")
+  r = sf.read
+  expect(r.source == Source::Main && !r.set_aside && !r.data.nil?, "read after a write: #{r.source}")
+  expect(content(path) == one && !File.info?(path + ".bak"), "the first write did not make main alone")
+  expect(sf.write_sync(two), "the second write failed")
+  expect(content(path) == two && content(path + ".bak") == one, "the backup is not the first content")
+  no_tmp(dir, "a write")
+  expect(sf.acl_ok?, "the files are not private to the user after two writes")
+
+  # A plain file is not private (it takes the folder's list).
+  plain = File.join(dir, "plain.json")
+  File.write(plain, one)
+  expect(!SessionFile.new(plain).acl_ok?, "a plain file passed as private")
+
+  # Main damaged, backup good.
+  File.write(path, "damaged bytes")
+  r = sf.read
+  expect(r.source == Source::Backup && r.set_aside && r.problem == Problem::NoHeader, "backup read: #{r.source}, aside #{r.set_aside}, #{r.problem.inspect}")
+  expect(content(path + ".bad") == "damaged bytes" && !File.info?(path), "the damaged main was not set aside")
+  expect(decode(one).data.nil? == false && !r.data.nil?, "no data from the backup")
+  puts "swap: main, backup, a damaged main set aside, access list"
+  remove_folder(dir)
+end
+
+def check_both_damaged : Nil
+  dir = temp_folder("session-both")
+  path = File.join(dir, "session.json")
+  sf = SessionFile.new(path)
+  File.write(path, "main is bad")
+  File.write(path + ".bak", "backup is bad")
+  r = sf.read
+  expect(r.source == Source::None && r.set_aside && r.data.nil?, "both damaged: #{r.source}, aside #{r.set_aside}")
+  expect(content(path + ".bad") == "main is bad", ".bad holds #{content(path + ".bad")}")
+  r = sf.read
+  expect(r.source == Source::None && !r.set_aside && content(path + ".bad") == "main is bad" && content(path + ".bak.bad") == "backup is bad", "a second read renamed again")
+  expect(content(path + ".bak.bad") == "backup is bad" && !File.info?(path + ".bak"), "the damaged backup was not set aside: #{content(path + ".bak.bad")}")
+  puts "both damaged: set aside once"
+  remove_folder(dir)
+end
+
+def check_hostile : Nil
+  dir = temp_folder("session-hostile")
+  path = File.join(dir, "session.json")
+  sf = SessionFile.new(path)
+  good = encode(small)
+  v2 = "goodnet-session 2" + good[17, good.bytesize - 17]
+  File.write(path, v2)
+  r = sf.read
+  expect(r.source == Source::None && r.set_aside && r.problem == Problem::BadVersion, "version 2: #{r.source}, #{r.problem.inspect}")
+  File.write(path, "x" * 9_000_000)
+  r = sf.read
+  expect(r.source == Source::None && r.set_aside && r.problem == Problem::TooBig, "9 MB: #{r.source}, #{r.problem.inspect}")
+  expect(File.size(path + ".bad") == 9_000_000_i64, "the big file is not in .bad")
+  File.write(path, "goodnet-session 1 " + "0" * 64 + "\n{}")
+  r = sf.read
+  expect(r.problem == Problem::BadSum && r.set_aside, "a wrong sum: #{r.problem.inspect}")
+  puts "hostile files: named and set aside"
+  remove_folder(dir)
+end
+
+def check_failing : Nil
+  dir = temp_folder("session-failing")
+  text = encode(small)
+  missing = SessionFile.new(File.join(dir, "no-such-folder", "session.json"))
+  expect(!missing.write_sync(text), "a write into a missing folder worked")
+  w = missing.write_async(text)
+  expect(!w.nil? && w.wait(2000) && !w.ok?, "an async write into a missing folder did not fail")
+  File.write(File.join(dir, "afile"), "x")
+  under_file = SessionFile.new(File.join(dir, "afile", "session.json"))
+  expect(!under_file.write_sync(text), "a write under a file worked")
+  no_tmp(dir, "a failed write")
+  # The folder can be made when asked.
+  made = SessionFile.new(File.join([dir, "made", "deeper", "session.json"]))
+  made.make_folder = true
+  expect(made.write_sync(text), "a write that makes its folder failed")
+  expect(content(File.join([dir, "made", "deeper", "session.json"])) == text, "the folder's file is not there")
+  # No path: nothing is read or written.
+  none = SessionFile.new("")
+  expect(none.read.source == Source::None && none.write_sync(text) && !none.enabled?, "an empty path did something")
+  nw = none.write_async(text)
+  expect(!nw.nil? && nw.done? && nw.ok?, "an empty path's async write is not finished")
+  puts "failing: no .tmp left, nothing raised"
+  remove_folder(dir)
+end
+
+def check_thread : Nil
+  dir = temp_folder("session-thread")
+  path = File.join(dir, "session.json")
+  sf = SessionFile.new(path)
+  text = encode(small("https://a.test/async"))
+  w = sf.write_async(text)
+  expect(!w.nil?, "no thread")
+  w = w || fail("no thread")
+  expect(w.thread_id != 0_u32 && w.thread_id != current_thread_id, "the write runs on thread #{w.thread_id}, this is #{current_thread_id}")
+  expect(w.wait(2000) && w.done? && w.ok?, "the async write did not finish")
+  expect(content(path) == text, "the async content is not complete")
+
+  # 5 MB: the call returns at once.
+  big = "x" * 5_000_000
+  t = Time.monotonic
+  bw = sf.write_async(big)
+  took = (Time.monotonic - t).total_milliseconds
+  expect(!bw.nil?, "no thread for 5 MB")
+  bw = bw || fail("no thread")
+  puts "5 MB: the call took #{took.round(2)} ms"
+  expect(took < 50.0, "the 5 MB call took #{took} ms")
+  expect(bw.wait(5000) && bw.ok?, "the 5 MB write did not finish")
+  expect(File.size(path) == 5_000_000_i64 && SHA256.hexdigest(content(path)) == SHA256.hexdigest(big), "the 5 MB file is not complete")
+  expect(content(path + ".bak") == text, "the backup of the 5 MB write is wrong")
+  puts "thread: complete content, on its own thread"
+  remove_folder(dir)
+end
+
+# A write stuck with its copy open, a write on this thread meanwhile, and the stuck one told
+# to give up: the newer text stays.
+def check_stalled : Nil
+  dir = temp_folder("session-stalled")
+  path = File.join(dir, "session.json")
+  sf = SessionFile.new(path)
+  old = encode(small("https://a.test/old"))
+  fresh = encode(small("https://a.test/fresh", false))
+  sf.stall_ms = 700
+  w = sf.write_async(old)
+  expect(!w.nil?, "no thread")
+  w = w || fail("no thread")
+  sf.stall_ms = 0
+  sleep(150)
+  expect(!w.done?, "the stalled write ended at once")
+  expect(sf.write_sync(fresh), "a write on this thread failed while another was stuck")
+  w.cancel
+  expect(w.wait(5000) && !w.ok?, "the cancelled write did not end as given up")
+  expect(content(path) == fresh, "the stale write replaced the newer file")
+  no_tmp(dir, "a cancelled write")
+  puts "stalled: the newer write wins, the stale one gives up"
+  remove_folder(dir)
+end
+
+# Copies a run left in the middle of its writes go at the next read; other files stay.
+def check_leftovers : Nil
+  dir = temp_folder("session-leftovers")
+  path = File.join(dir, "session.json")
+  sf = SessionFile.new(path)
+  expect(sf.write_sync(encode(small("https://a.test/kept"))), "the write failed")
+  File.write(path + ".tmp1", "half")
+  File.write(path + ".tmp42", "half")
+  File.write(path + ".tmpx", "not a copy")
+  File.write(File.join(dir, "other.json.tmp3"), "not ours")
+  r = sf.read
+  expect(r.source == Source::Main && !r.data.nil?, "the read after leftovers gave #{r.source}")
+  expect(!File.info?(path + ".tmp1") && !File.info?(path + ".tmp42"), "the left copies are still there: #{Dir.children(dir)}")
+  expect(content(path + ".tmpx") == "not a copy" && content(File.join(dir, "other.json.tmp3")) == "not ours", "a file that is not a copy was deleted")
+  puts "leftovers: the copies an earlier run left are deleted, other files stay"
+  remove_folder(dir)
+end
+
+def check_locked : Nil
+  dir = temp_folder("session-locked")
+  path = File.join(dir, "session.json")
+  sf = SessionFile.new(path)
+  sf.lock_wait_ms = 50
+  one = encode(small("https://a.test/one"))
+  two = encode(small("https://a.test/two"))
+  expect(sf.write_sync(one) && sf.write_sync(two), "the writes failed")
+  # Main is there and another program has it: it is not damaged, so it is not set aside, the
+  # backup is not used in its place, and the caller is told not to write.
+  lock = lock_file(path)
+  expect(lock.held?, "the test could not hold the file")
+  r = sf.read
+  expect(r.locked && r.source == Source::None && r.data.nil? && !r.set_aside, "a held main read as #{r.source}, locked #{r.locked}, aside #{r.set_aside}")
+  expect(File.exists?(path) && content(path + ".bak") == one && !File.exists?(path + ".bad"), "a held main was moved: #{Dir.children(dir).sorted}")
+  lock.release
+  expect(content(path) == two, "main changed while it was held")
+  r = sf.read
+  expect(!r.locked && r.source == Source::Main && !r.data.nil?, "main did not read once it was let go: #{r.source}")
+  # A held backup, with main absent, is the same.
+  File.delete(path)
+  lock = lock_file(path + ".bak")
+  r = sf.read
+  expect(r.locked && r.data.nil? && File.exists?(path + ".bak"), "a held backup was passed over")
+  lock.release
+  puts "locked: a file that cannot be opened is left alone, not set aside, no backup in its place"
+  remove_folder(dir)
+end
+
+check_swap
+check_locked
+check_leftovers
+check_both_damaged
+check_hostile
+check_failing
+check_thread
+check_stalled
+puts "session file ok"
