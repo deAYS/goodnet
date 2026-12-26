@@ -268,20 +268,23 @@ try {
         # user's own programs come first.
         (Get-Process -Id $PID).PriorityClass = 'BelowNormal'
         New-RunTemp
+        # A test still running after this many seconds hangs. The longest take about 40 s on a PC with cores to spare, and
+        # twice as long and more on one with a few, with another test beside them.
+        $limit = if ([Environment]::ProcessorCount -ge 8) { 60 } else { 240 }
         if ($Only) {
-            & iyi test -p $Jobs -D goodnet_test @Only
+            & iyi test --timeout $limit -p $Jobs -D goodnet_test @Only
             $code = $LASTEXITCODE
             Stop-TestEngines
             exit $code
         }
-        & iyi test -p $Jobs -D goodnet_test tests
+        & iyi test --timeout $limit -p $Jobs -D goodnet_test tests
         $code = $LASTEXITCODE
         if ($code -eq 0) {
             # Keyboard focus is only certain with no other test's window coming and going: it
             # runs again, alone. Its real key input also needs GOODNET_REAL_INPUT, as it brings
             # the window in front of whatever is in use.
             $env:GOODNET_TEST_ALONE = '1'
-            & iyi test -D goodnet_test -v tests/app/keys_test.iyi
+            & iyi test --timeout $limit -D goodnet_test -v tests/app/keys_test.iyi
             $code = $LASTEXITCODE
         }
         Stop-TestEngines

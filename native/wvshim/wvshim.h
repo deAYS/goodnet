@@ -622,7 +622,8 @@ WV_API int32_t wv_view_watch(wv_view* view, int32_t on);
 /* The parts of pages the user has hidden (hide_script.h). A book is a list of the host's (its number is not 0) with rules by
  * site: the host of an http or https address in small letters, without "www." and port. rules is a JSON array of what the script
  * gave for a part, each with an id; NULL or "" for no rules. Pages of the site that are shown take them at once, in every view that
- * has the book; the next ones have them before they are drawn. A page of a site without rules gets no script. */
+ * has the book; the next ones have them before they are drawn, for which wv_view_navigate waits a moment. A page of a site without
+ * rules gets no script. */
 WV_API int32_t wv_hide_rules(int32_t book, const uint16_t* site, const uint16_t* rules);
 /* The book of the view; 0 for none, as at first. Not for an agent's view. */
 WV_API int32_t wv_view_hide_book(wv_view* view, int32_t book);
@@ -631,6 +632,10 @@ WV_API int32_t wv_view_hide_call(wv_view* view, int32_t id, const uint16_t* call
 #ifdef WVSHIM_TEST
 /* Test hook: whether the next documents of the view get the script (step 0), whether the one shown has a world for it (1). */
 WV_API int32_t wv_view_test_hide(wv_view* view, int32_t step);
+/* Test hook: Windows takes this many ms longer to give a picture of the page, for the colour of its top edge; 0 as at first. */
+WV_API void wv_test_top_late(int32_t ms);
+/* Test hook: the engine gets the script for a site with rules this many ms later, in every view; 0 as at first. */
+WV_API void wv_test_hide_late(int32_t ms);
 /* Test hook: whether the document shown has the script of wv_view_news_call. */
 WV_API int32_t wv_view_test_news(wv_view* view);
 #endif

@@ -2,6 +2,13 @@
 
 What changed in each version of goodnet, for people who use it.
 
+## 0.1.2
+
+- With Mica or Acrylic turned on, goodnet no longer closes at the start on some versions of Windows. Where Windows has no see-through window to give, the window stays solid.
+- What you hid on a site ("Hide this part") is not seen for a moment any more when the site opens in a new tab or a peek on a slow PC.
+- Ctrl+S, Ctrl+K and F1 are not lost when you press them just as a page opens.
+- The window stays smooth while a page loads on a slow PC: goodnet waited for a picture of the page to colour its toolbar.
+
 ## 0.1.1
 
 - goodnet no longer closes at the start on some PCs. It ended when Windows gave its icon a high number, which happens more often the longer a PC has been on ([#1](https://github.com/deAYS/goodnet/issues/1), found by [@Tuntii](https://github.com/Tuntii)).

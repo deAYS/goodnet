@@ -378,6 +378,10 @@ struct wv_view {
     bool top_guess = false, top_video = false, top_picture = false;
     UINT_PTR top_timer = 0;
     ULONGLONG top_looked = 0;
+    // A look is under way on its thread. What it brings counts only while top_turn is what it was: no other page, no new word of
+    // the script, no full screen since.
+    bool top_looking = false;
+    int top_turn = 0;
     // No look before then: something of the page was in full screen, and the page is not back on the screen yet.
     ULONGLONG top_rest = 0;
     // The looks still to come after the last change (TOP_LATE_MS).
@@ -566,6 +570,9 @@ struct wv_view {
     std::wstring hide_text, hide_script_id;
     int hide_turn = 0;
     ScriptWorld hide{0};
+    // The address that goes to the engine once it has that script (wv_view_navigate), "" for none.
+    std::wstring nav_waits;
+    UINT_PTR nav_wait_timer = 0;
     // The world of the script that tells what is new on a marked page (wv_view_news_call).
     ScriptWorld news{1};
     // Counts the documents.
@@ -620,11 +627,17 @@ void kill_timer(UINT_PTR id) {
     timers.erase(id);
 }
 
-bool post(std::function<void()> fn) {
+// From any thread, to the message loop whose poster it is. A thread that does work for a window is given the window's: it
+// has none itself.
+bool post_to(HWND to, std::function<void()> fn) {
     auto p = new std::function<void()>(std::move(fn));
-    if (PostMessageW(poster, WM_WV_CALL, 0, reinterpret_cast<LPARAM>(p))) return true;
+    if (PostMessageW(to, WM_WV_CALL, 0, reinterpret_cast<LPARAM>(p))) return true;
     delete p;
     return false;
+}
+
+bool post(std::function<void()> fn) {
+    return post_to(poster, std::move(fn));
 }
 
 HRESULT thread_setup() {
@@ -3917,8 +3930,28 @@ void hide_remove(wv_view* v, const std::wstring& id) {
     dev_fire(v, std::wstring(), L"Page.removeScriptToEvaluateOnNewDocument", params.c_str());
 }
 
-// The next documents of the view are of this address: they get the script with the site's rules, or none. The engine hears of it
-// before it goes on with the navigation, so the script is there when the document begins.
+// The longest a navigation waits for the engine to take that script: a page that hangs does not answer.
+constexpr UINT HIDE_WAIT_MS = 400;
+#ifdef WVSHIM_TEST
+// Test hook: the engine gets the script this much later.
+UINT test_hide_late = 0;
+#endif
+
+// Nothing waits any more: another navigation takes its place, or the user stops it.
+void nav_drop(wv_view* v) {
+    kill_timer(v->nav_wait_timer);
+    v->nav_wait_timer = 0;
+    v->nav_waits.clear();
+}
+
+void nav_go(wv_view* v) {
+    std::wstring to = v->nav_waits;
+    nav_drop(v);
+    if (!to.empty()) v->web->Navigate(to.c_str());
+}
+
+// The next documents of the view are of this address: they get the script with the site's rules, or none. Told as a navigation
+// starts, the engine mostly has it when the document begins; on a slow PC not always, so wv_view_navigate tells it before.
 void hide_aim(wv_view* v, const std::wstring& url) {
     const std::wstring* rules = hide_rules(v, url);
     if (rules ? v->hide_on && v->hide_text == *rules : !v->hide_on) return;
@@ -3930,13 +3963,27 @@ void hide_aim(wv_view* v, const std::wstring& url) {
     if (rules) {
         dev_fire(v, std::wstring(), L"Page.enable", L"{}");
         std::wstring params = L"{\"source\":" + json_whole(hide_source() + L"\nglobalThis.goodnetHide?.rules(" + v->hide_text + L");") + L",\"worldName\":\"" + HIDE_WORLD + L"\"}";
-        store_call(v, L"Page.addScriptToEvaluateOnNewDocument", params, [v, turn](HRESULT, const std::wstring& json) {
-            std::wstring id = json_field(json, L"identifier");
-            if (id.empty()) return;
-            // Another one is wanted by now.
-            if (turn != v->hide_turn) hide_remove(v, id);
-            else v->hide_script_id = id;
-        });
+        auto give = [v, turn, params] {
+            store_call(v, L"Page.addScriptToEvaluateOnNewDocument", params, [v, turn](HRESULT, const std::wstring& json) {
+                std::wstring id = json_field(json, L"identifier");
+                // Another one is wanted by now.
+                if (turn != v->hide_turn) {
+                    if (!id.empty()) hide_remove(v, id);
+                    return;
+                }
+                v->hide_script_id = id;
+                nav_go(v);
+            });
+        };
+#ifdef WVSHIM_TEST
+        if (test_hide_late) {
+            std::shared_ptr<bool> alive = v->alive;
+            set_timer(test_hide_late, [v, alive, give] {
+                if (*alive && !v->closing && !v->dead) give();
+            });
+        } else
+#endif
+            give();
     }
     if (!old.empty()) hide_remove(v, old);
     if (!rules && !v->dev_on && !v->store_on) dev_fire(v, std::wstring(), L"Page.disable", L"{}");
@@ -5025,20 +5072,46 @@ void tell_top(wv_view* v, uint32_t colour) {
     send_later(v, WV_EVENT_TOP, static_cast<int32_t>(colour));
 }
 
-// The colour most of the page's top edge has on the screen, as far below it as the script looks: the middle one of its row,
-// but for what stands at the two ends. NO_COLOUR while the page is not on the screen.
-uint32_t top_on_screen(wv_view* v) {
+#ifdef WVSHIM_TEST
+// Test hook: Windows takes this many ms longer to give a picture of the page.
+std::atomic<int> test_top_late{0};
+#endif
+
+// Where the page's top edge is in its frame, in pixels: n of them from `from` on in the last row of w x h.
+struct TopPlace {
+    HWND frame = nullptr;
+    int w = 0, h = 0, from = 0, n = 0;
+    bool operator==(const TopPlace& o) const { return frame == o.frame && w == o.w && h == o.h && from == o.from && n == o.n; }
+};
+
+// False while the page is not on the screen.
+bool top_place(wv_view* v, TopPlace& p) {
     BOOL shown = FALSE;
     RECT b{};
     HWND f = nullptr;
-    if (FAILED(v->controller->get_IsVisible(&shown)) || !shown || FAILED(v->controller->get_Bounds(&b)) || FAILED(v->controller->get_ParentWindow(&f))) return wv_view::NO_COLOUR;
+    if (FAILED(v->controller->get_IsVisible(&shown)) || !shown || FAILED(v->controller->get_Bounds(&b)) || FAILED(v->controller->get_ParentWindow(&f))) return false;
     DWORD cloaked = 0;
     DwmGetWindowAttribute(f, DWMWA_CLOAKED, &cloaked, sizeof cloaked);
     HWND root = GetAncestor(f, GA_ROOT);
     // A window that Windows itself hides (another desktop) has its pages drawn all the same; a page on the move is hidden by goodnet.
-    if (!IsWindowVisible(f) || IsIconic(root) || (cloaked & DWM_CLOAKED_APP)) return wv_view::NO_COLOUR;
-    int dpi = GetDpiForWindow(f), edge = MulDiv(20, dpi, 96), w = b.right, h = b.top + MulDiv(6, dpi, 96) + 1, from = b.left + edge, n = w - edge - from;
-    if (n < 40) return wv_view::NO_COLOUR;
+    if (!IsWindowVisible(f) || IsIconic(root) || (cloaked & DWM_CLOAKED_APP)) return false;
+    int dpi = GetDpiForWindow(f), edge = MulDiv(20, dpi, 96);
+    p.frame = f;
+    p.w = b.right;
+    p.h = b.top + MulDiv(6, dpi, 96) + 1;
+    p.from = b.left + edge;
+    p.n = p.w - edge - p.from;
+    return p.n >= 40;
+}
+
+// The colour most of the page's top edge has on the screen, as far below it as the script looks: the middle one of its row,
+// but for what stands at the two ends. On any thread: Windows waits here for the page's own window, and a busy engine answers
+// late, after some hundred milliseconds on a slow PC.
+uint32_t top_on_screen(const TopPlace& p) {
+#ifdef WVSHIM_TEST
+    if (int late = test_top_late) Sleep(late);
+#endif
+    int w = p.w, h = p.h, from = p.from, n = p.n;
     HDC screen = GetDC(nullptr), mem = CreateCompatibleDC(screen);
     ReleaseDC(nullptr, screen);
     BITMAPINFO bi{};
@@ -5047,7 +5120,7 @@ uint32_t top_on_screen(wv_view* v) {
     HBITMAP bm = CreateDIBSection(mem, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
     HGDIOBJ old = bm ? SelectObject(mem, bm) : nullptr;
     uint32_t colour = wv_view::NO_COLOUR;
-    if (bm && PrintWindow(f, mem, PW_RENDERFULLCONTENT)) {
+    if (bm && PrintWindow(p.frame, mem, PW_RENDERFULLCONTENT)) {
         GdiFlush();
         const uint32_t* row = static_cast<const uint32_t*>(bits) + static_cast<size_t>(h - 1) * w + from;
         std::vector<BYTE> part(n);
@@ -5065,6 +5138,7 @@ uint32_t top_on_screen(wv_view* v) {
 }
 
 void see_top(wv_view* v);
+void saw_top(wv_view* v, uint32_t seen);
 
 // The next look at the screen, no earlier than after the time given.
 void look_top(wv_view* v, UINT ms, bool soon) {
@@ -5090,8 +5164,33 @@ void see_top(wv_view* v) {
     // What fills the screen is not the page's top edge; the look comes once it is over (add_ContainsFullScreenElementChanged).
     BOOL full = FALSE;
     if (SUCCEEDED(v->web->get_ContainsFullScreenElement(&full)) && full) return;
+    if (v->top_looking) return look_top(v, TOP_AGAIN_MS, true);
     v->top_looked = GetTickCount64();
-    uint32_t seen = top_on_screen(v);
+    TopPlace place;
+    if (!top_place(v, place)) return saw_top(v, wv_view::NO_COLOUR);
+    v->top_looking = true;
+    std::shared_ptr<bool> alive = v->alive;
+    try {
+        std::thread([v, alive, place, turn = v->top_turn, home = poster] {
+            uint32_t seen = top_on_screen(place);
+            post_to(home, [v, alive, place, turn, seen] {
+                if (!*alive) return;
+                v->top_looking = false;
+                if (v->closing || !v->top_on || !v->top_told || turn != v->top_turn) return;
+                // Another tab stands in the frame by now, or the page has another size.
+                TopPlace now;
+                if (!top_place(v, now)) return saw_top(v, wv_view::NO_COLOUR);
+                if (!(now == place)) return look_top(v, TOP_AGAIN_MS, true);
+                saw_top(v, seen);
+            });
+        }).detach();
+    } catch (...) {
+        v->top_looking = false;
+        saw_top(v, wv_view::NO_COLOUR);
+    }
+}
+
+void saw_top(wv_view* v, uint32_t seen) {
     if (seen == wv_view::NO_COLOUR) {
         if (v->top_guess) tell_top(v, v->top_word);
         return;
@@ -5121,6 +5220,7 @@ void see_top(wv_view* v) {
 // Tells the host the colour at the page's top edge. A frame that covers it is known by its size.
 void send_top(wv_view* v, bool guess = false) {
     if (!v->top_on || !v->top_told) return;
+    v->top_turn++;
     uint32_t colour = over_colour(v->top, under_page(v));
     if (v->top_w > 0) {
         for (const auto& f : v->frames) {
@@ -5285,6 +5385,7 @@ void start_top(wv_view* v) {
 
 void stop_top(wv_view* v) {
     v->top_on = v->top_told = false;
+    v->top_turn++;
     v->top_sent = wv_view::NO_COLOUR;
     if (v->top_script_id.empty()) return;
     v->web->RemoveScriptToExecuteOnDocumentCreated(v->top_script_id.c_str());
@@ -6512,6 +6613,7 @@ HRESULT add_handlers(wv_view* v) {
                 v->volume_stranger = 0;
                 for (auto& h : v->frames) h->live = 0;
                 v->top_told = v->top_guess = v->top_video = false;
+                v->top_turn++;
                 v->top_w = v->top_h = 0;
                 v->top_sent = wv_view::NO_COLOUR;
                 kill_timer(v->top_timer);
@@ -6675,6 +6777,7 @@ HRESULT add_handlers(wv_view* v) {
                     return S_OK;
                 }
                 send_later(v, WV_EVENT_FULL_SCREEN, full ? 1 : 0);
+                v->top_turn++;
                 v->top_doubt = wv_view::NO_COLOUR;
                 v->top_rest = GetTickCount64() + TOP_REST_MS;
                 if (!full) look_top(v, TOP_LOOK_MS, true);
@@ -7663,29 +7766,47 @@ int32_t wv_view_create(wv_env* env, void* parent_hwnd, wv_event_fn events, void*
 int32_t wv_view_navigate(wv_view* view, const uint16_t* url) {
     if (!usable(view) || !url) return E_INVALIDARG;
     user_goes(view);
-    return view->web->Navigate(wc(url));
+    nav_drop(view);
+    // A page of a site with hidden parts begins only once the engine has the script that hides them, or they are seen first.
+    std::wstring to = wc(url);
+    if (hide_rules(view, to)) {
+        hide_aim(view, to);
+        if (view->hide_script_id.empty()) {
+            view->nav_waits = to;
+            std::shared_ptr<bool> alive = view->alive;
+            view->nav_wait_timer = set_timer(HIDE_WAIT_MS, [view, alive] {
+                if (*alive && !view->closing && !view->dead) nav_go(view);
+            });
+            return S_OK;
+        }
+    }
+    return view->web->Navigate(to.c_str());
 }
 
 int32_t wv_view_go_back(wv_view* view) {
     if (!usable(view)) return E_INVALIDARG;
     user_goes(view);
+    nav_drop(view);
     return view->web->GoBack();
 }
 
 int32_t wv_view_go_forward(wv_view* view) {
     if (!usable(view)) return E_INVALIDARG;
     user_goes(view);
+    nav_drop(view);
     return view->web->GoForward();
 }
 
 int32_t wv_view_reload(wv_view* view) {
     if (!usable(view)) return E_INVALIDARG;
     user_goes(view);
+    nav_drop(view);
     return view->web->Reload();
 }
 
 int32_t wv_view_stop(wv_view* view) {
     if (!usable(view)) return E_INVALIDARG;
+    nav_drop(view);
     return view->web->Stop();
 }
 
@@ -8140,6 +8261,14 @@ int32_t wv_view_hide_call(wv_view* view, int32_t id, const uint16_t* call) {
 }
 
 #ifdef WVSHIM_TEST
+void wv_test_top_late(int32_t ms) {
+    test_top_late = ms;
+}
+
+void wv_test_hide_late(int32_t ms) {
+    test_hide_late = ms < 0 ? 0 : static_cast<UINT>(ms);
+}
+
 int32_t wv_view_test_hide(wv_view* view, int32_t step) {
     if (!usable(view)) return -1;
     return (step == 0 ? view->hide_on : !view->hide.id.empty()) ? 1 : 0;
