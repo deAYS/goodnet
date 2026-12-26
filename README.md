@@ -88,8 +88,8 @@ What you type in the address box goes to a search engine only when you search. I
 
 ## Install
 
-1. Download `goodnet-setup-0.1.0.exe` from the [latest release](https://github.com/deAYS/goodnet/releases/latest). Your browser may say that the file is not often downloaded; choose to keep it.
-2. If you like, check that it arrived whole. In PowerShell, in the folder of the download: `Get-FileHash goodnet-setup-0.1.0.exe`. The long number must be the one on the release page, in capital letters or not.
+1. Download `goodnet-setup-0.1.1.exe` from the [latest release](https://github.com/deAYS/goodnet/releases/latest). Your browser may say that the file is not often downloaded; choose to keep it.
+2. If you like, check that it arrived whole. In PowerShell, in the folder of the download: `Get-FileHash goodnet-setup-0.1.1.exe`. The long number must be the one on the release page, in capital letters or not.
 3. Run it. Windows shows a blue box, "Windows protected your PC", because the installer has no paid certificate yet. Click "More info", then "Run anyway". If you would rather not, [build goodnet yourself](#build-from-source).
 4. goodnet is in the Start menu. Its first page lets you choose a theme and a layout, bring your bookmarks and history along, and make goodnet the default browser.
 

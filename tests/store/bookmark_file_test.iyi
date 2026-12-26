@@ -7,12 +7,14 @@
 # temporary folders; time is a fake clock the test moves. Prints `bookmark file ok` and exits
 # 0, or the reason and 1.
 
+@[Unsafe("asks ntdll for the error number of a status")]
 module tests/store/bookmark_file_test
 
 import std/dir::{Dir}
 import std/digest::{SHA256}
 import std/file::{File}
 import std/time::{Time}
+import src/app/native::{tick_ms}
 import src/session/session_file::{SessionFile}
 import src/session/session_model::{Problem}
 import src/store/bookmark_codec::{encode, decode, BOOKMARKS_MAX_BYTES}
@@ -20,6 +22,11 @@ import src/store/bookmark_keeper::{BookmarkKeeper, BookmarkSource, LoadedBookmar
 import src/store/bookmarks::{Bookmarks, BookmarkNode, ROOT_ID, MAX_DEPTH, MAX_NODES}
 import tests/support/file_lock::{lock_file}
 import tests/support/session_rig::{temp_folder, remove_folder}
+
+@[Link("ntdll")]
+lib LibNtStatus
+  fun RtlNtStatusToDosError(status : UInt32) : UInt32
+end
 
 def fail(why : String) : NoReturn
   puts "bookmark file FAIL: #{why}"
@@ -356,6 +363,30 @@ def check_writing : Nil
   r.settle
   expect(content(r.path) != before, "the write was not tried again after the disk had room")
   puts "a full disk: old file kept, one note"
+
+  # A driver between goodnet and the disk (a virus scanner's) may fail a write with a status of its own, which Windows hands
+  # on as it is: its top bit is set, and it is no number of Windows' own.
+  own = LibNtStatus.RtlNtStatusToDosError(0xE000_0123_u32)
+  expect(own == 0xE000_0123_u32, "Windows makes #{own} of a driver's own status")
+  r.file.fail_writes = own.unsafe_to_i32
+  before = content(r.path)
+  r.add("https://g.test/", "G")
+  r.settle
+  expect(content(r.path) == before, "the old file changed as a driver refused the write")
+  expect(!r.file.write_sync("x") && r.file.last_error == own.unsafe_to_i32, "the error is #{r.file.last_error}")
+  r.file.fail_writes = 0
+  300.times do
+    break if content(r.path) != before
+    r.sched.advance(5000)
+    sleep(5)
+  end
+  r.settle
+  expect(content(r.path) != before, "the write was not tried again after the driver let it")
+  puts "a driver's own error: old file kept, tried again"
+
+  # The wait for the next try is not by the PC's date, which may be set back meanwhile.
+  own_clock = BookmarkKeeper.new(r.file, Bookmarks.new, ->(_ms : Int32, _f : Proc(Nil)) { nil }).clock.call
+  expect(own_clock >= 0_i64 && (tick_ms - own_clock).abs < 60_000_i64, "the keeper's clock is at #{own_clock}, Windows has run for #{tick_ms}")
   remove_folder(dir)
 end
 

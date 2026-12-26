@@ -2,6 +2,14 @@
 
 What changed in each version of goodnet, for people who use it.
 
+## 0.1.1
+
+- goodnet no longer closes at the start on some PCs. It ended when Windows gave its icon a high number, which happens more often the longer a PC has been on ([#1](https://github.com/deAYS/goodnet/issues/1), found by [@Tuntii](https://github.com/Tuntii)).
+- goodnet can be your default browser. In 0.1.0 Windows did not offer it, as goodnet had told Windows a wrong place. If you pressed "Make goodnet the default browser" there, press it once more.
+- It also starts when the PC's clock was set back by weeks, and when an old graphics driver refuses to draw: Windows' own software drawing takes over then.
+- A page that opens its popup far off the screen no longer ends goodnet on a scaled display.
+- Agent access works when a folder's name has a rare letter or an emoji.
+
 ## 0.1.0 preview
 
 The first public version. It is an early preview: expect rough edges, and see the [limits](README.md#limits-in-this-preview).
