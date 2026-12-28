@@ -1,7 +1,5 @@
-// The update row of the About section: the version, what the updater says, the time of its last check, Check now, and
-// Restart to update once an update is ready. The row starts from the state settings.get carried, and asks again when
-// its section is chosen, a button was used, or the browser pushes a change (a check started or finished). The page
-// names no path; every line is written with textContent. A private window reads the row and draws the buttons off.
+// The update row of the About section. It asks for the state when shown, after a button, and on a push.
+// Text is set with textContent only.
 import { send, onPush } from './bridge.js';
 import { node, button } from './controls.js';
 
@@ -12,8 +10,7 @@ const FAILED = 'That did not work.';
 const NOT_READY = 'The update is not ready any more.';
 const PRIVATE_NOTE = 'Updates are the same in every window. Private windows do not check or restart.';
 
-// Draws the row into box. readOnly is true in a private window; state is the update state settings.get gave.
-// Returns refresh, which asks the state again.
+// Draws the row into box; readOnly in a private window. state: the update state of settings.get. Returns refresh.
 export function mountUpdates(box, { readOnly, state }) {
   const row = node('div', 'srow');
   const body = node('div', 'sbody');
@@ -42,7 +39,7 @@ export function mountUpdates(box, { readOnly, state }) {
     restart.hidden = !data.ready;
   }
 
-  // The browser is asked to push changes once, when the row is first drawn: a page that never shows it sends nothing more.
+  // Asks for pushes only once the row is shown.
   let watching = false;
   async function refresh() {
     if (!watching) {

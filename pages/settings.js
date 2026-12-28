@@ -1,6 +1,5 @@
-// The settings page. The rows come from the schema that settings.get answers, and every change goes
-// through settings.set. The page keeps no copy of a value beyond its controls, and nothing it types
-// in the search field is stored. Text is set with textContent only.
+// The settings page: the rows come from the schema of settings.get, and each change goes through settings.set.
+// The search text is stored nowhere. Text is set with textContent only.
 import { send } from './js/bridge.js';
 import { node, button, choice, moveFocus, toggle } from './js/controls.js';
 import { searchForm } from './js/search_form.js';
@@ -34,11 +33,11 @@ const LABELS = {
   'appearance.material': { solid: 'Solid', mica: 'Mica', acrylic: 'Acrylic' },
   'appearance.page_frames': { auto: 'Automatic', full: 'Full', half: 'Half' },
   'new_tab.background': { globe: 'Globe', plain: 'Plain', gradient: 'Gradient', dunes: 'Dunes', fjord: 'Fjord', aurora: 'Aurora', moss: 'Moss', peony: 'Peony', ink: 'Ink', picture: 'Your picture' },
+  'new_tab.cursor': { address: 'Address box', search: 'Search box' },
   'new_tab.shortcuts': { shown: 'Shown', hidden: 'Hidden' },
   'new_tab.shortcut_rows': { 1: 'One row', 2: 'Two rows' },
 };
-// The cards of a section, each a title and the settings in it, in the order they are drawn. A setting that no card
-// names goes into the section's last card. A section that is not here is one card.
+// The cards of a section and their settings, in order. A setting no card names goes into the last one.
 const CARDS = {
   Appearance: [
     ['Colours', ['theme', 'appearance.theme', 'appearance.accent', 'appearance.material', 'appearance.material_behind', 'appearance.site_toolbar']],
@@ -48,10 +47,10 @@ const CARDS = {
   ],
   Start: [
     ['', ['continue_where_left_off']],
-    ['New tab', ['new_tab.background', 'new_tab.picture', 'new_tab.fade', 'new_tab.dim', 'new_tab.blur', 'new_tab.daily', 'new_tab.shortcuts', 'new_tab.shortcut_rows']],
+    ['New tab', ['new_tab.cursor', 'new_tab.background', 'new_tab.picture', 'new_tab.fade', 'new_tab.dim', 'new_tab.blur', 'new_tab.daily', 'new_tab.shortcuts', 'new_tab.shortcut_rows']],
   ],
 };
-// The name of a setting under its card's title, where its full name would say the title again.
+// Shorter names under a card's title, where the full name would repeat it.
 const NAMES = {
   theme: 'Mode',
   'appearance.theme': 'Theme',
@@ -75,51 +74,51 @@ const NAMES = {
   'new_tab.dim': 'Dim',
   'new_tab.blur': 'Blur',
   'new_tab.daily': 'A new one every day',
+  'new_tab.cursor': 'Cursor',
   'new_tab.shortcuts': 'Shortcuts',
   'new_tab.shortcut_rows': 'Shortcut rows',
 };
-// The settings whose control says it all: their description shows only in a search, which may have found them by it.
+// Settings whose control says it all; their description shows only in a search.
 const SELF_TOLD = ['theme', 'appearance.theme', 'appearance.accent', 'layout', 'tab_style', 'tabs.roundness', 'tabs.density',
   'tabs.close_button', 'toolbar.home', 'toolbar.reload', 'toolbar.extensions', 'toolbar.bookmarks', 'font', 'ui_size', 'motion',
-  'new_tab.background', 'new_tab.fade', 'new_tab.dim', 'new_tab.blur', 'new_tab.shortcuts', 'new_tab.shortcut_rows', 'keep_history'];
-// The row whose control is the "Choose picture" button, which asks the app for the file dialog.
+  'new_tab.cursor', 'new_tab.background', 'new_tab.fade', 'new_tab.dim', 'new_tab.blur', 'new_tab.shortcuts', 'new_tab.shortcut_rows', 'keep_history'];
+// The "Choose picture" row, for which the app opens the file dialog.
 const PICTURE = 'new_tab.picture';
-// The row whose control clears what Rewind keeps.
+// The row that clears what Rewind keeps.
 const REWIND = 'rewind';
 const REWIND_CLEARED = 'Cleared. Rewind begins anew.';
 const REWIND_FAILED = 'It could not be cleared. Close goodnet and open it again, then try once more.';
-// The settings that change the colours the Appearance section draws: after one of them the colours are read again.
+// After a change of one of these the Appearance colours are read again.
 const LOOK = ['theme', 'appearance.theme', 'appearance.accent'];
-// The rows whose control is a grid of tiles or swatches, which takes the row's full width.
+// Rows with a grid of tiles or swatches, which take the full width.
 const LOOK_WIDE = ['appearance.theme', 'appearance.accent'];
-// The colours of the Appearance section from settings.get: the families (frame, surface, text for the mode the
-// windows show) and the accents (focus colour, brand colour). Set by build, and again after a change of look.
+// The colours for the Appearance section from settings.get: theme families and accents.
 let appearance = null;
-// The folder files go to now, from settings.get: its path and whether it is there.
+// The folder files go to now, and whether it is there.
 let downloads = null;
-// A line under a section's heading, for the section that holds data.
+// A line under the heading of a section that holds data.
 const SECTION_NOTES = {
   Privacy: 'Your history, bookmarks and saved passwords stay on this PC. History and bookmarks are not encrypted: anyone who can use your Windows account can read them. Microsoft Defender SmartScreen, a part of the page engine, checks the addresses you open and the files you download with Microsoft.',
 };
-// The section whose rows are drawn by js/extensions.js, not from the schema.
+// Drawn by js/extensions.js, not from the schema.
 const EXTENSIONS = 'Extensions';
-// The section that also holds the Block ads and trackers row, drawn by js/blocker.js.
+// This section also has the Block ads and trackers row (js/blocker.js).
 const PRIVACY = 'Privacy';
-// The section whose rows are drawn by js/import.js, and the section that also holds the Default browser row (js/default_browser.js).
+// Import is drawn by js/import.js; Start also has the Default browser row (js/default_browser.js).
 const IMPORT = 'Import';
 const START = 'Start';
-// The section that lists the shortcuts, drawn by js/shortcuts.js.
+// Drawn by js/shortcuts.js.
 const KEYBOARD = 'Keyboard';
-// The section whose update row is drawn by js/update.js.
+// Its update row is drawn by js/update.js.
 const ABOUT = 'About';
 const UNITS = { ui_size: ' px', default_zoom: '%', 'new_tab.dim': '%', 'new_tab.fade': '%' };
 const STEPS = { ui_size: 1, default_zoom: 10, 'new_tab.dim': 5, 'new_tab.fade': 5, 'new_tab.blur': 4 };
-// The window material: the choices other than Solid need Windows 11 (the page is told by the app).
+// Materials other than Solid need Windows 11; the app says whether they work.
 const MATERIAL = 'appearance.material';
 const BACKGROUND = 'new_tab.background';
 const FAINT = ['globe', 'gradient'];
 const NO_WALL = [...FAINT, 'plain'];
-// The rows that do something only with some values of another setting: they show with those, and in a search.
+// Rows that only matter with some values of another setting: hidden otherwise, except in a search.
 const SHOWS_WITH = {
   'new_tab.fade': [BACKGROUND, (b) => FAINT.includes(b)],
   'new_tab.dim': [BACKGROUND, (b) => !NO_WALL.includes(b)],
@@ -131,28 +130,27 @@ const SHOWS_WITH = {
 const NEXT_START = 'Applies at next start';
 const NEEDS_WIN11 = 'Needs Windows 11';
 const NO_TRANSPARENCY = 'Windows has transparency effects switched off, so Mica and Acrylic look like Solid.';
-// The custom accent's colour, which the picker under the accent swatches sets.
+// Set by the picker under the accent swatches.
 const CUSTOM_COLOUR = 'appearance.accent_custom';
 const RESTART = 'Restart goodnet to apply';
 const NOT_HERE = 'Not available here yet.';
 const NOT_SAVED = 'This change was not saved.';
-// What the buttons of the picture row and the reset row say once they are done.
+// What the picture and reset rows say when done.
 const PICTURE_ADDED = 'Added. The new tab shows it now.';
 const PICTURE_REFUSED = { busy: 'Another file dialog is open. Close it first.' };
 const PICTURE_NOT_NOW = 'A picture cannot be added now.';
 const RESET_DONE = 'The settings are back to their defaults.';
-// Pill's tabs are always capsules, so the corners setting does nothing there.
+// Pill's tabs are always capsules.
 const PILL_CORNERS = 'No effect in the Pill style.';
-// The sidebar's tabs have one look and fill its width, so these settings change nothing on them. (The Soft style still
-// draws the idle address box without a fill, in every layout.)
+// These do nothing for the tabs in a sidebar. (Soft still draws the idle address box without a fill in every layout.)
 const SIDEBAR = 'vertical';
 const NOT_IN_SIDEBAR = ['tab_style', 'tabs.width'];
 const SIDEBAR_NOTE = 'Has no effect on tabs in a sidebar.';
-// The settings that the lines of other rows depend on.
+// Settings that the notes of other rows depend on.
 const NOTED_BY = ['layout', 'tab_style'];
-// The row that puts every setting back to its default: its button asks first.
+// Puts every setting back to its default, after a question.
 const RESET = 'reset_settings';
-// The choice of the search engine, and the row drawn by js/download_folder.js, whose value is empty for the usual folder.
+// The search engine, and the folder row (js/download_folder.js), whose value is empty for the usual folder.
 const ENGINE = 'search_engine';
 const FOLDER = 'downloads_folder';
 const RESET_ASK = 'Put every setting back to its default? Your tabs, history and bookmarks stay.';
@@ -169,13 +167,13 @@ const scroller = listBox.closest('.smain');
 
 const items = [];
 const groups = [];
-// The section the address names, and the one shown when the address names none.
+// Shown when the address names no section.
 const DEFAULT_SLUG = 'appearance';
-// The address of a section that is part of another one now.
+// Sections that are part of another one now.
 const MOVED = { 'sign-in-popups': 'privacy' };
 let current = null;
 
-// The section's name in the address: lower case, spaces as dashes (Sign-in popups is sign-in-popups).
+// A section's name in the address, such as sign-in-popups.
 function slugOf(name) {
   return name.toLowerCase().replaceAll(' ', '-');
 }
@@ -189,7 +187,7 @@ function clamp(s, v) {
   return Math.min(s.max, Math.max(s.min, v));
 }
 
-// A card of a section: its title, when it has one, and the box its rows go into.
+// A card with its title, if any, and the box for its rows.
 function makeCard(box, title) {
   const card = { title: title ? node('h3', 'ctitle', title) : null, el: node('div', 'card') };
   if (card.title) box.append(card.title);
@@ -197,7 +195,7 @@ function makeCard(box, title) {
   return card;
 }
 
-// The settings of a section by the card they go into, in the cards' order.
+// A section's settings by card, in the cards' order.
 function sortedIntoCards(name, rows) {
   const plan = (CARDS[name] ?? [['', []]]).map(([title, keys]) => ({ title, rows: keys.map((k) => rows.find((s) => s.key === k)).filter(Boolean) }));
   const named = plan.flatMap((c) => c.rows);
@@ -229,7 +227,7 @@ function build(data) {
     else {
       for (const part of sortedIntoCards(name, data.schema.filter((s) => s.section === name))) {
         const card = makeCard(box, part.title);
-        // The rows that other scripts draw come first in the section.
+        // Rows drawn by other scripts come first.
         if (group.cards.length === 0) {
           if (name === PRIVACY) group.blocker = mountBlocker(card.el, { readOnly });
           if (name === START) group.browser = mountDefaultBrowser(card.el, { readOnly });
@@ -297,7 +295,7 @@ function buildControl(item, readOnly, values) {
     buildReset(item, readOnly);
   } else if (s.kind === 'choice') {
     const options = s.choices
-      // An own search engine can be chosen once it was made, in the search engine card.
+      // Custom can be chosen only once a custom search engine exists.
       .filter((c) => !(s.key === ENGINE && c === 'custom' && !values.custom_search && item.value !== 'custom'))
       .map((c) => ({ value: c, label: choiceLabel(s.key, c), off: s.key === MATERIAL && c !== 'solid' && appearance !== null && !appearance.material_supported }));
     item.choice = choice(s.name, options, (value) => commit(item, value));
@@ -342,7 +340,7 @@ function buildControl(item, readOnly, values) {
   }
 }
 
-// What the button of a row said is over once another setting is changed or a button is used again.
+// A button's message is outdated once another setting changes or a button is used.
 function forgetSaid() {
   for (const item of items) {
     if (!item.said) continue;
@@ -351,8 +349,7 @@ function forgetSaid() {
   }
 }
 
-// The new tab picture row: one button. The app opens the file dialog, copies the picture and sets the background; its
-// answer comes when the dialog is closed.
+// The new tab picture row. The app's answer comes when its file dialog is closed.
 function buildPicture(item, readOnly) {
   item.pick = button('Add a picture');
   item.pick.disabled = readOnly;
@@ -367,7 +364,7 @@ function buildPicture(item, readOnly) {
   item.ctl.append(item.pick);
 }
 
-// The Rewind row: one button, whose answer comes once the file is written anew.
+// The Rewind row. The answer comes once the file is rewritten.
 function buildRewind(item, readOnly) {
   item.pick = button('Clear');
   item.pick.disabled = readOnly;
@@ -381,8 +378,7 @@ function buildRewind(item, readOnly) {
   item.ctl.append(item.pick);
 }
 
-// The reset row: one button, which asks first. Reset puts every setting back to its default, and the values are read
-// again; Cancel changes nothing.
+// The reset row, which asks first. After a reset the values are read again.
 function buildReset(item, readOnly) {
   item.open = button('Reset settings…');
   item.open.disabled = readOnly;
@@ -424,11 +420,11 @@ function buildReset(item, readOnly) {
     }
   });
   item.ctl.append(item.open);
-  // The question sits under the row's description, as the other rows' lines do, not beside its control.
+  // The question goes under the description, not beside the control.
   item.note.after(item.ask);
 }
 
-// The colour theme row: one tile per family, drawn in the family's colours, with its name under it.
+// The colour theme row: a tile per family in its own colours.
 function buildLooks(item) {
   item.grid = node('div', 'looks');
   item.grid.setAttribute('role', 'radiogroup');
@@ -451,7 +447,7 @@ function buildLooks(item) {
   item.ctl.append(item.grid);
 }
 
-// The accent row: a round swatch per accent with its name as the accessible name and as the tooltip.
+// The accent row: a round swatch each, named for screen readers and in the tooltip.
 function buildAccents(item) {
   item.grid = node('div', 'swatches');
   item.grid.setAttribute('role', 'radiogroup');
@@ -469,7 +465,7 @@ function buildAccents(item) {
   });
   item.grid.addEventListener('keydown', (e) => moveFocus(e, item.dots.map((d) => d.button)));
   item.ctl.append(item.grid);
-  // The custom colour's picker opens under the swatches while Custom is chosen; a drag previews on the Custom swatch.
+  // The custom colour's picker, under the swatches while Custom is chosen.
   item.custom = mountCustomColour(item.ctl, {
     save: saveCustom,
     preview: (hex) => {
@@ -480,19 +476,19 @@ function buildAccents(item) {
   });
 }
 
-// The Custom swatch: its colour in a ring of every hue, so it does not look like one more ready colour.
+// A ring of every hue, so Custom does not look like another ready colour.
 function customDot(hex) {
   return `radial-gradient(circle, ${hex} 58%, transparent 61%), conic-gradient(#f00, #ff0, #0f0, #0ff, #00f, #f0f, #f00)`;
 }
 
-// Saves the custom accent's colour. The app repaints the windows, so the colours are read again.
+// Saves the custom accent. The app repaints its windows, so the colours are read again.
 async function saveCustom(hex) {
   const reply = await send('settings.set', { name: CUSTOM_COLOUR, value: hex });
   if (reply.ok) await refreshLook();
   return reply.ok;
 }
 
-// Paints the tiles and swatches from the colours. The page's own colours come from goodnet (the palette).
+// Paints the tiles and swatches. The page's own colours come from goodnet.
 function paintLook() {
   if (!appearance) return;
   for (const item of items) {
@@ -517,8 +513,7 @@ function paintLook() {
   }
 }
 
-// Reads the values again: the app may change one while the page is open (a picture chosen in its dialog sets the
-// new tab's background).
+// Reads the values again: the app can change one meanwhile, as when a picture sets the background.
 async function refreshShown() {
   const reply = await send('settings.get', {});
   if (!reply.ok) return;
@@ -533,7 +528,7 @@ async function refreshShown() {
   filter();
 }
 
-// Reads the colours again, after a change of look or of the system's mode.
+// Reads the colours again after a change of look or of the system's mode.
 async function refreshLook() {
   const reply = await send('settings.get', {});
   if (!reply.ok || !reply.data.appearance) return;
@@ -574,15 +569,14 @@ function show(item) {
   }
 }
 
-// Why a tab setting does nothing with the other tab settings as they are now, or ''. The sidebar's tabs are not
-// capsules in the Pill style, so the corners count there.
+// Why a tab setting has no effect now, or ''. Tabs in a sidebar are not capsules in Pill, so the corners count there.
 function idleNote(key) {
   const now = (k) => items.find((i) => i.s.key === k)?.value;
   if (now('layout') === SIDEBAR) return NOT_IN_SIDEBAR.includes(key) ? SIDEBAR_NOTE : '';
   return key === 'tabs.roundness' && now('tab_style') === 'pill' ? PILL_CORNERS : '';
 }
 
-// The line under a row's name: whether it applies at the next start, or that it is not here yet.
+// The note under a row's name.
 function refresh(item) {
   const s = item.s;
   let text = '';
@@ -596,7 +590,7 @@ function refresh(item) {
   if (s.key === MATERIAL && appearance && !appearance.material_supported) text = text ? `${NEEDS_WIN11}. ${text}` : NEEDS_WIN11;
   else if (s.key === MATERIAL && appearance && appearance.transparency === false) text = [text, NO_TRANSPARENCY].filter(Boolean).join(' ');
   const line = [text, idleNote(s.key)].filter(Boolean).join(' ');
-  // Written only when it changes: a line written again is read out again.
+  // Written only when it changes, as a screen reader reads it out again.
   if (item.note.textContent !== line) item.note.textContent = line;
 }
 
@@ -613,7 +607,7 @@ async function commit(item, value) {
   if (reply.ok && NOTED_BY.includes(item.s.key)) items.forEach((other) => refresh(other));
   if (reply.ok && Object.values(SHOWS_WITH).some(([key]) => key === item.s.key)) {
     filter();
-    // A background chosen here ends the daily change, so its switch is read again.
+    // A chosen background ends the daily change, so that switch is read again.
     await refreshShown();
   }
   if (reply.ok && LOOK.includes(item.s.key)) await refreshLook();
@@ -623,7 +617,7 @@ function words(text) {
   return searchForm(text).trim().split(/\s+/).filter(Boolean);
 }
 
-// Marks the words of the search in a text, with the text kept as text nodes and marks.
+// Marks the search words in a text.
 function paintText(el, text, ws) {
   el.replaceChildren();
   const lower = searchForm(text);
@@ -682,7 +676,7 @@ function filter() {
       card.el.hidden = none;
       if (card.title) card.title.hidden = none;
     }
-    // While the search holds text, every section with a match shows; otherwise only the chosen one.
+    // A search shows every section with a match, else only the chosen one shows.
     g.box.hidden = searching ? n === 0 : g !== current;
     g.button.classList.toggle('on', !searching && g === current);
     const none = searching && n === 0;
@@ -704,16 +698,14 @@ function filter() {
   }
 }
 
-// The section the address names: the name after the first slash, with one slash at the end allowed.
-// Any other path (no name, a capital, more parts) is Appearance.
+// The section in the address, one slash at the end allowed. Any other path is Appearance.
 function sectionAt(pathname) {
   const path = pathname.endsWith('/') ? pathname.slice(0, -1) : pathname;
   const slug = MOVED[path.slice(1)] ?? path.slice(1);
   return groups.find((g) => g.slug === slug) || groups.find((g) => g.slug === DEFAULT_SLUG);
 }
 
-// Shows one section and puts its name in the address. The entry is replaced, so Back leaves Settings.
-// Choosing a section ends the search, which shows the matches from every section.
+// Shows a section and ends the search. The history entry is replaced, so Back leaves Settings.
 function choose(group) {
   current = group;
   if (group.upd) group.upd.refresh();
@@ -722,23 +714,21 @@ function choose(group) {
   scroller.scrollTop = 0;
   if (group.imp) group.imp.shown();
   filter();
-  // In the narrow layout the links are a row that scrolls: the chosen one is brought into it.
+  // In the narrow layout the links scroll sideways, so the chosen one is brought into view.
   group.button.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   fadeNav();
   const ms = fadeMs();
   if (ms > 0) listBox.animate([{ opacity: 0 }, { opacity: 1 }], { duration: ms, easing: 'ease-out' });
 }
 
-// The section fade follows the animation level goodnet gives its pages: Reduced is shorter, Off is none.
+// The section's fade follows the animation level: Reduced is shorter, Off is none.
 function fadeMs() {
   const level = document.documentElement.dataset.motion;
   if (level === 'off') return 0;
   return level === 'reduced' ? 90 : 180;
 }
 
-// The section links are a row with no bar in the narrow layout. A wheel turns its vertical movement
-// sideways, a mouse drag scrolls it (a press that moves is not a click), and the edges fade while
-// there is more to see. The wide layout's column does not overflow, so none of this applies there.
+// The narrow layout's row of links has no scrollbar: a wheel or a mouse drag scrolls it, and its edges fade.
 function navOverflows() {
   return navBox.scrollWidth > navBox.clientWidth + 1;
 }
@@ -808,9 +798,9 @@ async function start() {
   build(reply.data);
   choose(sectionAt(location.pathname));
   fadeNav();
-  // The system's mode can change while the page is open, and the tiles show the mode the windows show.
+  // The tiles show the mode of the windows, which can change with the system's.
   matchMedia('(prefers-color-scheme: dark)').addEventListener('change', refreshLook);
-  // The picture dialog answers after the page has its reply: the values are read again when the page has focus.
+  // The picture dialog answers after the page has its reply, so the values are read again on focus.
   window.addEventListener('focus', refreshShown);
 }
 

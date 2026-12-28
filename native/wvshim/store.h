@@ -1,13 +1,13 @@
-// Internal to wvshim: what store.cpp and wvshim.cpp share.
+// Internal: what store.cpp and wvshim.cpp share.
 #ifndef WVSHIM_STORE_H
 #define WVSHIM_STORE_H
 
 #include <windows.h>
 
-// The message the poster window runs a posted std::function<void()> with (the lParam owns it).
+// The message that makes the poster window run a posted std::function<void()>; the lParam owns it.
 constexpr UINT WM_WV_CALL = WM_APP + 1;
 
-// Makes the poster window of the calling thread when it is not there; the window's handle.
+// Makes the calling thread's poster window when there is none, and gives its handle.
 HRESULT store_thread_setup(HWND* poster);
 
 #endif

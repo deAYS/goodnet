@@ -1,11 +1,10 @@
-// The Keyboard section: every shortcut in plain words with its keys, a card for each group. The browser sends the
-// list (src/app/key_list, the one the card of F1 shows), so the page names no key itself. Every text is written with
-// textContent.
+// The Keyboard section. The browser sends the list (src/app/key_list), so the page names no key itself.
+// Text is set with textContent only.
 import { send } from './bridge.js';
 import { node, button } from './controls.js';
 import { searchForm } from './search_form.js';
 
-// "Ctrl+Shift+T" as its keys, and "Ctrl+1 to 8" with the word between two of them; the plus of "Ctrl++" is a key.
+// "Ctrl+1 to 8" keeps the word between its keys; in "Ctrl++" the last plus is a key.
 function keysOf(text) {
   const box = node('span', 'keys');
   const parts = text === 'Ctrl++' ? ['Ctrl', '+'] : text.split(' ').flatMap((w) => w.split('+'));
@@ -13,8 +12,7 @@ function keysOf(text) {
   return box;
 }
 
-// Draws the lines into box, after the section's heading. Returns the cards, for the page to hide the empty ones, and
-// what the settings search asks: filter shows the lines with every word and says how many there are.
+// Draws the lines into box. Returns the cards, so the page can hide empty ones, and filter for the settings search.
 export function mountShortcuts(box, lines, { readOnly, head }) {
   // A private window has no practice page.
   if (!readOnly) head.append(button('Practice these', '', () => send('settings.practice', {})));

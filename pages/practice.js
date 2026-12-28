@@ -1,7 +1,5 @@
-// The practice page: eight lessons in a small drawn browser, taught by the globe, and eight more things to look at. It
-// judges the lessons itself: it asks goodnet for its state (practice.state), says which lesson is open so that its keys
-// come here (practice.hold), what is done (practice.done), and when the page is left (practice.leave). The other end is
-// src/content/practice_page.iyi.
+// The practice page: eight lessons in a small drawn browser, and eight more things to look at. It judges the lessons
+// itself. practice.hold tells goodnet whose keys come here. The other end is src/content/practice_page.iyi.
 import { send } from './js/bridge.js';
 import { makeBrowser } from './js/practice_browser.js';
 import { motion, spoken } from './js/practice_draw.js';
@@ -21,10 +19,10 @@ const LEAN = { map: 0, lesson: 5, more: -7 };
 const SPOT_R = { map: 190, done: 218, lesson: 98, more: 92 };
 const VK = { F1: 112, F9: 120, F10: 121, Menu: 93, Esc: 27 };
 const MODIFIERS = /^(Control|Shift|Alt|Meta|CapsLock|NumLock|Fn)/;
-// Keys that move about in the page or press what has the focus: never a wrong answer.
+// Keys that move in the page or press the focused thing: never a wrong answer.
 const OWN_KEYS = /^(Tab|Enter|NumpadEnter|Space|Arrow|Home|End|Page|Escape|Backspace|Delete|Insert|ContextMenu|PrintScreen|ScrollLock|Pause|Audio|Media|Launch|Browser)/;
 const TRIES_BEFORE_HELP = 3;
-// Under this width, in the page's units, the columns stand closer together.
+// Under this width, in the page's units, the columns move closer.
 const SNUG = 1180;
 
 let state = { lessons: [], layout: 'standard', labels: {} };
@@ -35,27 +33,27 @@ let keys = null;
 
 let view = '';
 let at = { size: 'wide', unit: 1, w: 1280, h: 714 };
-// The view on the page: what fits it to the window, and its parts.
+// The view on the page: its parts and what fits it to the window.
 let shown = null;
-// Counts what is played or waited for: a change of view or a key ends all that belongs to an older number.
+// Goes up with a change of view or a key, which ends everything that belongs to an older number.
 let turn = 0;
 let timer = 0;
 
-// The open lesson: its place in the list, the step to do, and the line under the steps.
+// The open lesson, its current step and the line under the steps.
 let open = 0;
 let step = 0;
 let ended = false;
 let line = ['', ''];
 let missed = 0;
 let browser = null;
-// Of the eight more: the one looked at, its picture, and whether the picture shows what its key does.
+// Of the eight more: the chosen one, its picture, and whether that shows what the key does.
 let seen = 0;
 let picture = null;
 let played = false;
 const latched = new Set();
 let held = '';
 
-// ---- goodnet's side ----
+// goodnet's side.
 
 async function refresh() {
   const reply = await send('practice.state', {});
@@ -72,7 +70,7 @@ function learn(data) {
     more = GROUPS.flatMap(([, items]) => items);
     keys = makeKeys(state.labels);
   }
-  // A private window learns nothing, so what is done here stays done until the page goes.
+  // A private window stores nothing, so what is done here counts until the page goes.
   done = lessons.map((l, i) => state.lessons.some((x) => x.name === l.id && x.done) || (state.private_window && done[i] === true));
   if (view === '') return;
   globe.smile(done.filter(Boolean).length / COUNT);
@@ -81,8 +79,8 @@ function learn(data) {
   else if (other && view === 'more') openMore(seen);
 }
 
-// The lesson whose keys goodnet lets through now: the open one, while this page has the keyboard. goodnet ends it by
-// itself when the page loses the keyboard, so it is asked for again each time the page gets it.
+// Asks goodnet to let the open lesson's keys through. It ends that when the page loses the keyboard, so ask again on
+// focus.
 function hold(again = false) {
   const want = !document.hasFocus() || document.hidden ? '' : view === 'lesson' ? lessons[open].id : view === 'more' ? more[seen].hold ?? '' : '';
   if (want === held && !again) return;
@@ -90,7 +88,7 @@ function hold(again = false) {
   send('practice.hold', { lesson: want });
 }
 
-// ---- the views ----
+// The views.
 
 const wait = (ms) => new Promise((ready) => { setTimeout(ready, motion() === 'off' ? Math.min(ms, 90) : ms); });
 
@@ -124,7 +122,7 @@ function show(name, next, focus) {
   hold();
 }
 
-// Everything takes its place for the window as it is; snap: the globe too, at once.
+// Lays everything out for the window. snap: the globe jumps too.
 function fit(snap = true) {
   at = pageSize();
   document.body.dataset.size = at.size;
@@ -133,7 +131,7 @@ function fit(snap = true) {
   document.body.classList.toggle('low', document.documentElement.scrollHeight > innerHeight + 1);
   const spot = main.querySelector('.spot');
   if (!spot) return;
-  // The box as it is laid out: the view still rises into its place.
+  // The laid out box, as the view may still be rising into its place.
   const box = spot.getBoundingClientRect();
   const all = view === 'map' && done.every(Boolean);
   const most = SPOT_R[all ? 'done' : view] * at.unit;
@@ -195,7 +193,7 @@ function openLesson(i) {
     }, motion() === 'off' ? 0 : 650);
   }
   say(`${l.body} ${spokenStep()}`);
-  // The user may have changed to another keyboard since.
+  // The user may have changed the keyboard since.
   refresh();
 }
 
@@ -215,10 +213,10 @@ function spokenStep() {
   return spoken(s.say);
 }
 
-// Whether Esc is a key of the step to do; else it leaves the page.
+// Whether Esc is a key of the current step; else it leaves the page.
 const escapes = () => view === 'lesson' && !ended && !!lessons[open].steps[step].press?.includes('Esc');
 
-// The key at Leave is not drawn while it does something else.
+// Leave shows no key while Esc does something else.
 function footer() {
   $('leave').classList.toggle('keyless', escapes());
 }
@@ -236,11 +234,11 @@ function bring(el) {
   if (document.body.classList.contains('low')) el.scrollIntoView({ block: 'nearest', behavior: motion() === 'full' ? 'smooth' : 'auto' });
 }
 
-// ---- a lesson ----
+// A lesson.
 
 const codes = (chord) => chord.map((k) => keys.codeOf(k));
 
-// The next key to press is lit.
+// Lights the next key.
 function hint() {
   if (view !== 'lesson') return;
   const s = ended ? null : lessons[open].steps[step];
@@ -294,13 +292,13 @@ function advance(value) {
 }
 
 const vkOf = (k) => VK[k] ?? k.charCodeAt(0);
-// Whether p, a key with what is held, is the chord. With Esc, Shift may still be down from the click before it.
+// Whether p is the chord. With Esc, Shift may still be down from the click before it.
 const isChord = (chord, p) => p.is(chord.at(-1)) && p.ctrl === chord.includes('Ctrl') && (p.shift === chord.includes('Shift') || chord.at(-1) === 'Esc') && !p.alt;
 const isStep = (s, p) => isChord(s.press, p) || (!!s.also && isChord(s.also, p));
-// The chord's letter with Ctrl and another count of Shift: a slip the page answers, not the engine or goodnet.
+// The right letter with Ctrl but the wrong Shift: the page answers that slip, not the engine or goodnet.
 const isNear = (chord, p) => chord.includes('Ctrl') && p.is(chord.at(-1)) && p.ctrl && !p.alt;
 
-// The keys of the open lesson, whichever step it is at: goodnet leaves them to this page, and so does the engine.
+// The keys of the open lesson at any step, which goodnet and the engine leave to this page.
 function mine(p) {
   if (view === 'more') return !!more[seen].hold && isChord(more[seen].keys, p);
   if (view !== 'lesson') return false;
@@ -377,7 +375,7 @@ async function showMe() {
     keys.button('');
     chord = [];
   };
-  // Whether a key or a press has ended it: the keys it holds come up.
+  // Whether a key or a press has ended it; then its held keys come up.
   const gone = () => {
     if (mine === turn) return false;
     letGo();
@@ -430,7 +428,7 @@ function light(code, on) {
   else if (keys.press(code)) globe.nudge(keys.where(code));
 }
 
-// ---- the eight more ----
+// The eight more.
 
 function openMore(i) {
   seen = i;
@@ -484,7 +482,7 @@ function look() {
   say(`${x.name}. ${x.text} ${x.where ? spoken(x.where) : ''}`);
 }
 
-// Its key, or Try it: the picture shows again what happens.
+// Its key or Try it: the picture shows again what happens.
 function again() {
   clearTimeout(timer);
   const x = more[seen];
@@ -509,7 +507,7 @@ async function go(place) {
   if (!reply.ok) say('Settings did not open.');
 }
 
-// ---- leaving ----
+// Leaving.
 
 async function leave() {
   if (view === 'left') return;
@@ -523,20 +521,20 @@ async function leave() {
   else if (motion() !== 'off') await wait(120);
   const reply = await send('practice.leave', {});
   if (reply.ok) await wait(2000);
-  // The page is still here: goodnet could not take it away.
+  // Still here: goodnet could not take the page away.
   document.body.classList.remove('left');
   view = from;
   location.reload();
 }
 
-// What is drawn now is on the screen: the engine tells of the page's first paint once it was shown, which is late in a
-// fresh engine, and two frames later so is all that was drawn since.
+// Resolves when what is drawn now is on the screen: after the first paint, which is late in a fresh engine, and two
+// frames.
 async function onScreen() {
   await new Promise((shown) => { new PerformanceObserver((_, o) => { o.disconnect(); shown(); }).observe({ type: 'paint', buffered: true }); });
   await new Promise((drawn) => { requestAnimationFrame(() => requestAnimationFrame(drawn)); });
 }
 
-// ---- keys and presses ----
+// Keys and presses.
 
 function pressOf(e) {
   return {
@@ -575,7 +573,7 @@ addEventListener('keydown', (e) => {
   }
   if (e.repeat) return;
   if (MODIFIERS.test(e.code)) {
-    // The key is held to click with: what to click on comes into view.
+    // The key is held for a click, so what to click on comes into view.
     if (view === 'lesson' && !ended && lessons[open].steps[step].hold) bring(browser.el);
     return;
   }
@@ -587,7 +585,7 @@ addEventListener('keydown', (e) => {
 
 addEventListener('keyup', (e) => {
   light(e.code, false);
-  // Windows tells of one Shift only when both were down.
+  // Windows reports only one Shift when both were down.
   if (e.key === 'Shift') for (const c of ['ShiftLeft', 'ShiftRight']) light(c, false);
   if (e.key === 'Control') for (const c of ['ControlLeft', 'ControlRight']) light(c, false);
 });
@@ -600,7 +598,7 @@ main.addEventListener('input', (e) => {
   drawSteps();
 });
 
-// A press on a drawn key or on the drawn mouse keeps the focus where it is. One in the small browser shows on that mouse.
+// A press on a drawn key keeps the focus where it is. One in the small browser shows on the drawn mouse.
 main.addEventListener('mousedown', (e) => {
   if (e.target.closest('.key, .bt')) e.preventDefault();
   if (view === 'lesson' && browser.el.contains(e.target)) keys.button(['left', '', 'right'][e.button] ?? '');
@@ -677,8 +675,7 @@ addEventListener('blur', () => {
 document.addEventListener('visibilitychange', () => hold(true));
 addEventListener('resize', () => fit());
 
-// goodnet sets the colours, the text size and the motion level on the page's root when they change, and once after the
-// page has loaded.
+// goodnet sets colours, text size and motion on the root when they change, and once after the load.
 let looks = '';
 new MutationObserver(() => {
   const root = document.documentElement;
@@ -690,8 +687,7 @@ new MutationObserver(() => {
 }).observe(document.documentElement, { attributes: true, attributeFilter: ['style', 'data-motion'] });
 
 if (!(await refresh())) learn(state);
-// The page may load while the new tab page still shows: it takes over with the same globe, at the same place, and goes on
-// from there. A page that is not seen draws no frame.
+// The page may load behind the new tab page: it takes over the same globe at the same place.
 if (motion() === 'full' && state.globe !== false) globe.fromHome();
 if (!document.hidden) await Promise.race([onScreen(), new Promise((late) => { setTimeout(late, 2000); })]);
 await send('practice.ready', {});

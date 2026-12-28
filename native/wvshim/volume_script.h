@@ -1,24 +1,8 @@
 #pragma once
 #include <string>
 
-// The script that gives a page another volume (wv_view_set_volume). Only the documents of a view that is not at 100 % get it:
-// from their start, or later when the user changes the volume while they are shown. It runs in the page and in its frames.
-//
-// Up to 100 % an element's own volume is turned down, and the page goes on reading and hearing of the one it set. Above that,
-// where the element's own volume is not enough, what it plays is taken from it (captureStream, which gives the samples before the
-// volume), made louder in an AudioContext of ours and held under full scale by a limiter; the element itself is as good as silent
-// then. The engine refuses that by an exception where the sound may not be read (another origin, protected media), and nothing is
-// silenced before what was taken is heard to arrive: when it ends, stops or is only zeros for a while, the element has its own
-// sound again. What a page plays through Web Audio goes through a gain in front of the end of its graph.
-//
-// The host speaks to a document through busy_script, which keeps the script's one function (wvshim.cpp, ear): the page cannot find it
-// nor stand in between. It is given `set` (the percent), `found` (objects of the page's heap: media elements and audio nodes that
-// were there before the script), `seek` or nothing, and answers with the bits of WV_VOLUME_*:
-//   1 the script is there, 2 something it knows of plays, 4 that can be louder than 100 %, 8 it cannot as it comes from another
-//   site, 16 it cannot as it is protected or goes to a device of its own, 64 it knows the page's Web Audio graph
-//
-// AS_IS is the volume an element gets instead of 0: silence, but another value for each the page sets, so that the engine tells
-// the page of every change.
+// Gives a page another volume (wv_view_set_volume): only the documents of a view that is not at 100 % get it.
+// Above 100 % the sound is taken from the element (captureStream), made louder and limited. No page can reach ear.
 inline const wchar_t VOLUME_SCRIPT[] = LR"js(((percent, early, ear) => {
 'use strict';
 const win = window, apply = Reflect.apply, own = Object.getOwnPropertyDescriptor, define = Object.defineProperty;
@@ -33,21 +17,20 @@ const contextOf = get(Node, 'context'), outputs = get(Node, 'numberOfOutputs'), 
 const live = get(Ctx, 'baseLatency'), stateOf = get(win.BaseAudioContext, 'state'), join = Node.prototype.connect, part = Node.prototype.disconnect;
 const { GainNode, DynamicsCompressorNode, WaveShaperNode, AnalyserNode, MediaStream, MediaStreamAudioSourceNode, AudioDestinationNode } = win;
 const Taken = win.MediaElementAudioSourceNode, takenFrom = get(Taken, 'mediaElement');
+// A volume of its own instead of 0: silent, but another value for each the page sets, so each change still fires an event.
 const AS_IS = 1e-6;
-// An element's volume is heard 5 to 40 ms after it was set. What is taken from it comes early in that time and goes late, so that
-// both are heard for a moment rather than neither.
+// An element's volume is heard 5 to 40 ms after it was set. COME is early and GO late, so the two overlap.
 const COME = 0.01, GO = 0.028, QUICK = 0.006;
 let k = 1, on = false, knows = !!early;
 
-// ---- What is louder than the element can be ----
+// Louder than the element can be.
 
-// Quiet sound passes as it is. From half a dB under full scale on the compressor holds it (lower down, a loud page would get
-// quieter as the user makes it louder); its own make-up gain is taken back (the standard fixes it: the gain at full scale to the
-// power of -0.6), and what still goes over KNEE, the first moment of a sudden sound, is rounded off below 1.
+// The compressor holds from half a dB under full scale; lower down a loud page would get quieter as the user turns it up.
+// BACK undoes its make-up gain (fixed by the standard, power -0.6); KNEE rounds off sudden peaks below 1.
 const EDGE = -0.5, RATIO = 20, BACK = Math.pow(10, 0.6 * (EDGE - EDGE / RATIO) / 20), KNEE = 0.93;
 const bend = new Float32Array(4097);
 for (let i = 0; i < 4097; i++) { const x = (i - 2048) / 2048 * 4, a = Math.abs(x); bend[i] = (a <= KNEE ? a : KNEE + 0.06 * Math.tanh((a - KNEE) / 0.06)) * Math.sign(x); }
-// Its first and last node. The compressor has two channels at most, so a page that plays more goes only through the bend.
+// The first and last node of a limiter. The compressor takes two channels at most, so with more only the curve is used.
 const limiter = c => {
   const soft = new WaveShaperNode(c, { curve: bend }), less = new GainNode(c, { gain: 0.25 });
   apply(join, less, [soft]);
@@ -57,13 +40,13 @@ const limiter = c => {
   apply(join, back, [less]);
   return [hold, soft];
 };
-// after: seconds until it begins; pace: until two thirds of the way are done.
+// after: seconds until it begins. pace: seconds until two thirds of the way are done.
 const slide = (param, c, to, after = 0, pace = 0.012) => { param.cancelScheduledValues(c.currentTime); param.setTargetAtTime(to, c.currentTime + after, pace); };
-// The loudest sample an ear heard: the last 43 ms for an element's, 0.7 s for a graph's, as often as the card asks.
+// The loudest sample heard: the last 43 ms for an element, 0.7 s for a graph.
 const loud = ear => { const n = ear.fftSize, b = n > 2048 ? long : short; ear.getFloatTimeDomainData(b); let p = 0; for (let i = 0; i < n; i++) { const a = Math.abs(b[i]); if (a > p) p = a; } return p; };
 const short = new Float32Array(2048), long = new Float32Array(32768);
 
-// ---- Media elements ----
+// Media elements.
 
 const recs = new WeakMap(), list = new Set();
 let room = null, entry = null, clock = 0, idle = 0;
@@ -82,7 +65,7 @@ const runs = () => !!room && apply(stateOf, room, []) === 'running';
 const put = (el, v) => { if (apply(volume.get, el, []) !== v) apply(volume.set, el, [v]); };
 const plays = el => !apply(paused, el, []) && apply(ready, el, []) >= 2;
 const wanted = r => r.own ? r.page : r.page * k;
-// The volume of the element itself, and the gain of what was taken from it.
+// Sets the volume of the element itself and the gain of what was taken from it.
 const place = r => {
   const el = r.ref.deref();
   if (!el) { drop(r); list.delete(r); return; }
@@ -110,8 +93,8 @@ const drop = (r, now) => {
   if (!l) return;
   fall(r);
   r.lift = null;
-  // Not before the element is heard again, as it would be silent for a moment; but before anything is taken from it once more, as
-  // the engine gives the sound of an element to one only.
+  // Stopped only once the element is heard again, or there would be a gap.
+  // But before it is taken again: the engine gives an element's sound to one stream only.
   const end = r.old = () => { if (r.old !== end) return; r.old = null; for (const t of l.stream.getTracks()) t.stop(); if (l.node) l.node.disconnect(); l.gain.disconnect(); };
   if (now) end(); else later(end, 150);
 };
@@ -123,9 +106,10 @@ const lift = (r, el) => {
   let s;
   const given = source && apply(source, el, []);
   try {
-    // The tracks of a stream the page gave belong to the page: only copies of them are used, and ended.
+    // The tracks of a given stream belong to the page: only copies are used and stopped.
     if (given instanceof MediaStream) s = new MediaStream(given.getAudioTracks().map(t => t.clone()));
     else s = apply(capture, el, []);
+  // The engine refuses sound of another origin (8) or protected media (16).
   } catch (e) { r.why = e.name === 'SecurityError' ? 8 : 16; return; }
   const l = { stream: s, node: null, track: null, gain: new GainNode(room, { gain: 0 }), ear: new AnalyserNode(room, { fftSize: 2048 }), on: false, came: false, zeros: 0 };
   r.lift = l;
@@ -147,7 +131,7 @@ const lift = (r, el) => {
   apply(listen, s, ['addtrack', take]);
   tick();
 };
-// While something is taken from an element: is it heard to arrive, and does it go on?
+// Whether the taken sound arrives and goes on. The element is silenced only then, and is itself again when it stops.
 const watch = () => {
   let lifts = 0;
   for (const r of list) {
@@ -162,7 +146,7 @@ const watch = () => {
     if (p > 0 || !plays(el)) l.zeros = 0;
     else if (++l.zeros > 10) fall(r);
   }
-  // A context that nothing uses any more goes.
+  // Closes a context that nothing uses any more.
   if (lifts) idle = 0;
   else if (room && ++idle > 10) { const c = room; room = entry = null; idle = 0; c.close().catch(() => {}); }
   return lifts;
@@ -183,7 +167,7 @@ const heard = e => {
   if (e.type === 'emptied') { r.why = 0; drop(r, true); }
   place(r);
 };
-// The page is not told of a volume that is, for it, the same as before.
+// Hides a volume event from the page when its own volume did not change.
 const quiet = e => {
   const r = recs.get(e.target);
   if (!r || !on) return;
@@ -211,7 +195,7 @@ const attend = root => {
   for (const n of ['loadstart', 'loadedmetadata', 'play', 'playing']) apply(listen, root, [n, met, true]);
   apply(listen, root, ['volumechange', quiet, true]);
 };
-// The elements that are there, those within open shadow roots too.
+// The elements that are there, those in open shadow roots too.
 const look = root => {
   const q = root === doc ? all : within;
   for (const el of apply(q, root, ['video,audio'])) meet(el);
@@ -219,10 +203,10 @@ const look = root => {
 };
 )js"
 LR"js(
-// ---- Web Audio ----
+// Web Audio.
 
 const buses = new WeakMap(), kept = new Set();
-// The end of a page's graph that is heard: not ours, and not one that only computes.
+// The end of a page's audible graph: not ours, and not one that only computes.
 const ends = n => {
   if (!(n instanceof AudioDestinationNode)) return null;
   const c = apply(contextOf, n, []);
@@ -230,7 +214,7 @@ const ends = n => {
   try { apply(live, c, []); } catch (e) { return null; }
   return c;
 };
-// before: it is for a node that sounds already, which goes from its own loudness to the new one.
+// before: for a node that sounds already, so it goes from its own loudness to the new one.
 const bus = (c, before) => {
   let b = buses.get(c);
   if (b) return b;
@@ -244,9 +228,8 @@ const bus = (c, before) => {
   level(b);
   return b;
 };
-// Above 100 % the sound goes through the limiter, and stays there until the page is at 100 % for a while: the limiter is some
-// milliseconds late, so each way over to it is heard a little. A new one is too quiet for a tenth of a second, and takes over
-// only after that.
+// Above 100 % the sound goes through the limiter, and stays there until the page was at 100 % for a while: it is late by ms.
+// A new limiter is too quiet for 0.1 s, so it takes over only after that.
 const level = b => {
   if (k > 1 && !b.safe) {
     const [first, last] = limiter(b.c);
@@ -280,7 +263,7 @@ const reroute = node => {
     note(b, node, o);
   }
 };
-// The page has the sound of an element in a graph of its own: the volume is that of the graph.
+// The page plays the element in a graph of its own, so the volume is set there.
 const taken = el => {
   const r = meet(el);
   r.own = true;
@@ -290,23 +273,19 @@ const taken = el => {
 
 )js"
     LR"js(
-// ---- What was there before the script ----
+// What was there before the script.
 
-// A page has no list of its audio nodes, and the engine's search through a whole heap holds the page up for as long as that is
-// large (DevTools' queryObjects: 13 ms for each MB). So what the page can reach is gone through, STEP ms at a time: from its own
-// names, its elements and their listeners on, the members of objects, lists and maps. The variables of functions are the host's to
-// read (DevTools' [[Scopes]]): each step gives it some functions (d.fns) and gets what they hold with the next one. Of functions
-// side by side, which mostly share their variables, the first few go before all others. No getter of the page is called.
+// A page has no list of its audio nodes, and queryObjects blocks it 13 ms per MB of heap. So this walks what it can reach,
+// STEP ms at a time and without calling a getter; the host reads the variables of functions (d.fns) for the next step.
 const keysOf = Reflect.ownKeys, namesOf = Object.keys, symbolsOf = Object.getOwnPropertySymbols, above = Reflect.getPrototypeOf;
 const isList = Array.isArray, isBytes = ArrayBuffer.isView, text = Function.prototype.toString;
 const now = performance.now.bind(performance), pairs = Map.prototype.entries, members = Set.prototype.values;
 const STEP = 4, MOST = 150000, BATCH = 40, FIRST = 6, DRY = 200, LONG = 200, KEYS = 4000;
 let hunt = null;
-// An object with hundreds of thousands of names is a table of the page's data, and to list them would hold the page up (170 ms
-// for a million). To list its symbols the engine only passes over them, which takes a tenth of that and tells.
+// An object with hundreds of thousands of names holds data: listing them takes 170 ms for a million, its symbols a tenth.
 const table = x => { const t = now(); symbolsOf(x); return now() - t > 1; };
 const native = f => { const t = apply(text, f, []); return t.length < 200 && t.endsWith('{ [native code] }'); };
-// Whether an object has private members (#name), which the host reads as well: its class says so. The first few of a class do.
+// Whether an object has private members (#name), which the host reads too. Tells only for the first few of a class.
 const closed = x => {
   let some = false;
   for (let p = above(x), i = 0; p && i < 5; p = above(p), i++) {
@@ -318,7 +297,7 @@ const closed = x => {
   }
   return some;
 };
-// Something the page can reach, to be looked into: soon, or after all that is near. n: how many functions came from the same place.
+// Something the page can reach: looked into soon (near) or later. n counts the functions from the same place.
 const reach = (x, near, n) => {
   if (x === ear) return;
   const kind = typeof x;
@@ -354,8 +333,8 @@ const into = x => {
   }
   reach(above(x), true, n);
 };
-// Whether the variables of a function are those of a script of goodnet's, which each have its `tag`. They are not looked into: a page
-// may have put its own functions in the place of the engine's that are called here, and would be given what is in them.
+// Whether these are variables of a goodnet script (they have its tag). They are not looked into: a page may have
+// replaced the functions called here and would see them.
 const begins = String.prototype.startsWith;
 const goodnets = list => {
   for (let i = 0; i < list.length; i++) {
@@ -369,14 +348,14 @@ const seek = d => {
   if (!hunt) {
     begin();
     hunt = { seen: new Set([win, heard, met, quiet, spoken, ...Object.keys(homes).map(k => own(homes[k], k)).flatMap(d => d ? [d.value, d.get, d.set] : [])]), near: [], far: [], first: [], rest: [], at: 0, dry: 0, classes: new Map(), listeners: d.listeners };
-    // What the engine puts there itself (its classes) cannot be enumerated.
+    // What the engine defines there itself cannot be enumerated.
     for (const k of keysOf(win).reverse()) { const p = own(win, k); if (p && p.enumerable) reach(p.value, true, { count: 0 }); }
     heardBy(win, { count: 0 });
     reach(doc, true, { count: 0 });
     let i = 0;
     for (const el of apply(all, doc, ['*'])) { if (i++ > KEYS) break; reach(el, false, { count: 0 }); }
   }
-  // The first d.n are the variables of functions, a list each; the others what those are bound to and what is closed in objects.
+  // The first d.n are lists of function variables; the others are what those are bound to and private members.
   for (let j = 0; j < d.more.length; j++) {
     const n = { count: 0 }, list = d.more[j];
     if (j >= d.n) { reach(list, true, n); continue; }
@@ -402,7 +381,7 @@ const seek = d => {
   for (const w of kept) { const b = w.deref(); if (b && b.nodes.length) d.contexts++; }
 };
 
-// ---- The page's own calls ----
+// The page's own calls.
 
 const ours = {
   get volume() { const r = recs.get(this); return r ? r.page : apply(volume.get, this, []); },
@@ -433,8 +412,7 @@ const ours = {
 const natives = { volume, play: own(Proto, 'play'), attachShadow: own(Element.prototype, 'attachShadow'), connect: own(Node.prototype, 'connect'), disconnect: own(Node.prototype, 'disconnect'), createMediaElementSource: own(Ctx.prototype, 'createMediaElementSource') };
 const homes = { volume: Proto, play: Proto, attachShadow: Element.prototype, connect: Node.prototype, disconnect: Node.prototype, createMediaElementSource: Ctx.prototype };
 const maker = own(win, 'MediaElementAudioSourceNode');
-// The page is given a Proxy of its own function, so it never reads a text of goodnet's; the traps have no prototype, where a
-// page could put one of its own.
+// The page gets a Proxy of its own function, so it never reads goodnet's source. The traps have no prototype to replace.
 const stand = (was, run) => was && new Proxy(was, { __proto__: null, apply(t, self, args) { return apply(run, self, args); } });
 for (const n in natives) {
   const was = natives[n], mine = own(ours, n);
@@ -453,8 +431,7 @@ const begin = () => {
   attend(win);
   look(doc);
 };
-// Back at 100 % for a while: the page has everything as it was. A gain of 1 stays where a node of the page can no longer be
-// asked to go back to the end.
+// Back at 100 % for a while: the page gets everything back as it was. Only a gain of 1 stays for nodes that are gone.
 const rest = () => {
   if (!on || k !== 1) return;
   // First back from the limiter.
@@ -475,7 +452,7 @@ const rest = () => {
       apply(join, n, [b.end, o, 0]);
     }
     b.nodes = [];
-    // Nothing of it goes on working: of what was put in, no more than that gain is left.
+    // Of what was put in, only that gain is left working.
     apply(part, b.first, []);
     if (b.safe) apply(part, b.safe, []);
     b.safe = null;
@@ -503,6 +480,7 @@ const found = things => {
   knows = true;
 };
 const answer = () => {
+  // WV_VOLUME_*: 1 script is there, 2 something plays, 4 can be louder, 8 another site, 16 protected, 64 knows the graph.
   let bits = 1 | (knows ? 64 : 0), stuck = 0;
   for (const r of list) {
     const el = r.ref.deref();
@@ -525,20 +503,20 @@ if (early) for (const n of ['DOMContentLoaded', 'load']) apply(listen, win, [n, 
 return spoken;
 }))js";
 
-// The function of the script in a document, as an expression: false for one without it.
+// The script's function in a document, as an expression; false for a document without it.
 inline std::wstring volume_of(const std::wstring& ear) {
     return L"(typeof " + ear + L" === 'function' && " + ear + L"('volume'))";
 }
 
-// The script for the documents of a view: ear is what busy_script is called by there, early whether it runs before anything of the
-// page does. One that is there already is only told the percent.
+// The script for the documents of a view. ear: how busy_script is called there; early: it runs before the page's scripts.
+// A document that has it already only gets the percent.
 inline std::wstring volume_script(const std::wstring& ear, int percent, bool early) {
     return L"(() => { const had = " + volume_of(ear) + L"; if (had) return had({ __proto__: null, set: " + std::to_wstring(percent) + L" }); if (had === false) return 0;"
            L" const made = " + (VOLUME_SCRIPT + (L"(" + std::to_wstring(percent) + (early ? L", true, " : L", false, ") + ear + L")")) +
            L"; return made ? " + ear + L"('volume', made)({ __proto__: null }) : 0; })()";
 }
 
-// Says something to the script in a document (the members of what it is given) and gives its answer; null for a document without it.
+// Says something to the script in a document and gives its answer; null for a document without it.
 inline std::wstring volume_word(const std::wstring& ear, const std::wstring& what) {
     return L"(() => { const v = " + volume_of(ear) + L"; return v ? v({ __proto__: null, " + what + L" }) : null; })()";
 }

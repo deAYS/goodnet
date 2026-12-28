@@ -25,8 +25,7 @@ bool ipv4_local(uint32_t a) {
     uint32_t b1 = a >> 24, b2 = (a >> 16) & 255;
     return b1 == 0 || b1 == 10 || b1 == 127 || (b1 == 172 && b2 >= 16 && b2 <= 31) ||
            (b1 == 192 && b2 == 168) || (b1 == 169 && b2 == 254) ||
-           // Addresses a provider or a private network such as Tailscale gives machines (100.64.0.0/10),
-           // and multicast, reserved and broadcast ones, which no web site has.
+           // 100.64.0.0/10 (providers, Tailscale), and multicast, reserved and broadcast: no web site has these.
            (b1 == 100 && b2 >= 64 && b2 <= 127) || b1 >= 224;
 }
 
@@ -94,8 +93,7 @@ std::mutex nets_lock;
 std::map<std::wstring, NetPtr> nets;
 
 #ifdef WVSHIM_TEST
-// What names stand for in a test, in place of a lookup: addresses apart by spaces, one with "!" before
-// it judged as a public one. And the user's proxy settings.
+// Test only: what names stand for (addresses apart by spaces, "!" before one judged as public), and the proxy settings.
 std::mutex test_lock;
 std::map<std::wstring, std::wstring> test_names;
 bool test_proxy_set = false;
@@ -193,7 +191,7 @@ bool read_target(const std::wstring& text, int port, Target* out) {
     return !out->host.empty() && out->port > 0 && out->port < 65536;
 }
 
-// ---- Judging an address ----
+// Judging an address.
 
 // Whether the address is one of this PC's own, or of a machine on the same stretch of network: a
 // provider may give every device at home a public address.
@@ -279,7 +277,7 @@ std::vector<Address> look_up(const Target& t) {
     return found;
 }
 
-// ---- The user's own proxy ----
+// The user's own proxy.
 
 enum class Way { Direct, Http, Socks4, Socks5 };
 
@@ -299,8 +297,7 @@ std::vector<std::wstring> words_of(const std::wstring& text) {
     return out;
 }
 
-// The part of a list of proxies that is for this kind of address: "host:port", or
-// "http=host:port;https=host:port;socks=host:port".
+// The proxies for this kind of address, from "host:port" or "http=host:port;https=host:port;socks=host:port".
 std::vector<Hop> read_proxies(const std::wstring& text, bool secure) {
     std::vector<Hop> mine, socks;
     for (auto& word : words_of(text)) {
@@ -352,8 +349,7 @@ std::wstring take(LPWSTR s) {
     return out;
 }
 
-// The address of the proxy script the network offers ("detect settings automatically"). Looking for
-// it takes seconds where there is none, so that is done apart and the answer is kept.
+// The proxy script the network offers. Looking for one takes seconds where there is none, so the answer is kept.
 struct OfferedScript {
     std::mutex lock;
     std::condition_variable came;
@@ -408,8 +404,7 @@ std::vector<Hop> script_says(const std::wstring& script, const std::wstring& url
     return hops;
 }
 
-// How the user's own settings send a request to the target, best first, read anew each time: they
-// can change while the agent runs. This PC is always reached directly, as a browser does.
+// How the user's settings send a request to the target, best first. Read each time, as they can change meanwhile.
 std::vector<Hop> user_ways(const Target& t, bool secure) {
     std::vector<Hop> direct(1);
     bool loopback = t.host == L"localhost" || t.host == L"[::1]" ||
@@ -449,7 +444,7 @@ std::vector<Hop> user_ways(const Target& t, bool secure) {
     return hops.empty() ? direct : hops;
 }
 
-// ---- Connecting ----
+// Connecting.
 
 void set_blocking(SOCKET s, bool on) {
     u_long flag = on ? 0 : 1;
@@ -548,7 +543,7 @@ bool ask_socks(SOCKET s, Way way, const Target& t, const std::vector<Address>& f
     return read_exact(s, rest, more + 2);
 }
 
-// ---- What the browser asks ----
+// What the browser asks.
 
 struct Head {
     bool tunnel = false;
@@ -559,8 +554,7 @@ struct Head {
     long long body = 0;
 };
 
-// Reads one request's head, up to and with its empty line. False when it is none a browser sends to
-// a proxy.
+// Reads one request's head, up to and with its empty line. False when it is none a browser sends to a proxy.
 bool read_head(const std::string& text, Head* out) {
     size_t line_end = text.find("\r\n");
     std::string line = text.substr(0, line_end);
@@ -687,7 +681,7 @@ void relay(const NetPtr& net, SOCKET browser, SOCKET server, bool local, std::st
     }
 }
 
-// ---- Who asks ----
+// Who asks.
 
 // Whether the process belongs to a page engine of goodnet's: a browser process the engine named, or one
 // started by it or by goodnet itself, straight or through another one. Called with the lock held.
@@ -710,8 +704,7 @@ bool engine_of_ours(const NetPtr& net, DWORD pid) {
     return false;
 }
 
-// Whether the other end of a connection is the engine: another program, or another user of this PC,
-// has no business here.
+// Whether the other end is the engine: another program, or another user of this PC, must not use the proxy.
 bool from_engine(const NetPtr& net, const sockaddr_in& peer) {
     ULONG size = 0;
     std::vector<char> bytes;
@@ -747,7 +740,7 @@ bool from_engine(const NetPtr& net, const sockaddr_in& peer) {
     return true;
 }
 
-// ---- One connection ----
+// One connection.
 
 void note_refused(const NetPtr& net, const Target& t) {
     ULONGLONG now = GetTickCount64();
@@ -773,8 +766,7 @@ void serve(const NetPtr& net, Socket browser, const sockaddr_in& peer) {
         return;
     }
     const Target& t = head.to;
-    // A request that leads nowhere is told by the connection's end, a tunnel by an answer, so either
-    // is a failed load and no page.
+    // A refused request ends its connection, a tunnel gets an answer: either is a failed load and shows no page.
     auto no = [&](const char* why) {
         if (head.tunnel) send_text(browser.get(), std::string("HTTP/1.1 ") + why + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
     };

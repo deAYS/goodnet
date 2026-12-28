@@ -1,10 +1,9 @@
-// The drawn keyboard and mouse. The letters are those of the user's own keyboard (practice.state's labels, by the
-// key's name in the page), so a shortcut's letter is drawn where the user finds it. A keyboard with a key between Shift
-// and Z has the tall Enter that comes with it. In a small window only the keys of the step are drawn.
+// The drawn keyboard and mouse, with the letters of the user's own keyboard (practice.state's labels).
+// A keyboard with a key between Shift and Z gets the tall Enter.
 import { node } from './controls.js';
 
 const SVG = document.querySelector('svg').namespaceURI;
-// A key is this wide and tall, and the rows this far apart, in the bench's units. A row is 15 keys wide.
+// A key's size and the gap between keys, in the bench's units. A row is 15 keys wide.
 const UNIT = 644 / 15;
 const GAP = 4;
 const TALL = 36;
@@ -39,7 +38,7 @@ function shape(name, attributes) {
   return el;
 }
 
-// The outline of the tall Enter: 1.5 keys wide over the first row, 1.25 over the second.
+// The tall Enter: 1.5 keys wide in the first row, 1.25 in the second.
 function enterShape() {
   const w = 1.5 * UNIT - GAP;
   const h = 2 * TALL + GAP;
@@ -110,7 +109,7 @@ export function makeKeys(labels) {
 
   const every = (code) => el.querySelectorAll(`.key[data-c="${CSS.escape(code)}"]`);
 
-  // The key that types the letter or has the name; its place on an American keyboard when no key shows the letter.
+  // The key that types a letter or has this name; else its place on an American keyboard.
   function codeOf(k) {
     if (FIRST[k]) return FIRST[k];
     if (k.length > 1) return k;
@@ -132,7 +131,7 @@ export function makeKeys(labels) {
     for (const k of every(code)) k.classList.remove('down');
   }
 
-  // The mouse button that is down; '' for none.
+  // The mouse button that is down, '' for none.
   function button(name) {
     for (const b of el.querySelectorAll('.bt')) b.classList.toggle('down', b.dataset.m === name);
   }
@@ -144,7 +143,7 @@ export function makeKeys(labels) {
     iso,
     where: (code) => where[code] ?? 0.5,
     lift,
-    // Whether the key was up before.
+    // Returns whether the key was up before.
     press(code) {
       const fresh = !down.has(code);
       down.add(code);
@@ -162,7 +161,7 @@ export function makeKeys(labels) {
       click = withButton;
       show();
     },
-    // The keys of the step, and the mouse when it is part of it, for a window that has no room for the whole keyboard.
+    // Only the step's keys, and the mouse if it needs one, for a window without room for the whole keyboard.
     only(codes, withMouse) {
       few.replaceChildren(...codes.map((c) => key(c, 0)));
       el.classList.toggle('mousy', withMouse);

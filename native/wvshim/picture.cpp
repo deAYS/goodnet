@@ -24,9 +24,8 @@ const wchar_t PICTURE_TEST_BUTTON[] = L"goodnet-test-back-button";
 bool picture_test_enter = false;
 #endif
 
-// The names an engine that speaks English gives the buttons of the window's top row. In any other language the place tells:
-// the row is Minimize, "Back to tab", Close, with Close in the corner, half a button from the edge (at the left end where
-// the language runs from right to left), and each button a little further than its own width from the next.
+// The buttons are Minimize, "Back to tab", Close. Their names are known in English only, so else the place tells:
+// it is the second from the corner, at either end of the row.
 bool picture_back_button(const wchar_t* name, const RECT& button, const RECT& window) {
     if (name && wcscmp(name, L"Back to tab") == 0) return true;
     if (name && (wcscmp(name, L"Close") == 0 || wcscmp(name, L"Minimize") == 0)) return false;
@@ -46,7 +45,7 @@ HWND picture_window(DWORD pid) {
         DWORD owner = 0;
         wchar_t cls[32] = {};
         GetWindowThreadProcessId(w, &owner);
-        // The engine's menus are kept on top too, but have no edge to change their size by.
+        // The engine's menus are on top too, but have no edge for resizing.
         if (owner != s->pid || !IsWindowVisible(w) || !(GetWindowLongPtrW(w, GWL_EXSTYLE) & WS_EX_TOPMOST) ||
             !(GetWindowLongPtrW(w, GWL_STYLE) & WS_THICKFRAME) || GetClassNameW(w, cls, 32) <= 0 ||
             wcscmp(cls, L"Chrome_WidgetWin_1") != 0) {
@@ -82,8 +81,7 @@ RECT picture_fit(const RECT& kept, SIZE now, const RECT& work) {
 
 namespace {
 
-// A press closes the window as the button comes up: at once, or later with the pointer still on the button. A button that
-// went down and was left again says nothing more, so a window that goes after this long was closed by something else.
+// A press closes the window as the button comes up, at once or later. A window that goes after this long had another reason.
 const DWORD PRESS_MS = 1500;
 
 struct Seen {
@@ -110,15 +108,14 @@ struct Watcher {
 
 thread_local Watcher* watcher = nullptr;
 
-// A window of the engine's that is kept on top, as only a video's picture and the engine's menus are.
+// A window of the engine's that is kept on top: only a video's picture and the menus are.
 bool may_be_picture(HWND w) {
     wchar_t cls[32] = {};
     return GetAncestor(w, GA_ROOT) == w && (GetWindowLongPtrW(w, GWL_EXSTYLE) & WS_EX_TOPMOST) &&
            GetClassNameW(w, cls, 32) > 0 && wcscmp(cls, L"Chrome_WidgetWin_1") == 0;
 }
 
-// Only the older accessibility interface is asked, and only for the button of the event. The newer one (UI Automation) knows
-// a button by its class, but the first question to it makes the engine keep an accessibility tree of every page it has open.
+// Asks only the old accessibility interface: a first question by UI Automation makes the engine keep a tree of every page.
 Seen look_at(const Heard& h) {
     Seen s;
     s.window = h.window;
@@ -154,8 +151,7 @@ bool enter_down() {
     return (GetAsyncKeyState(VK_RETURN) & 0x8000) != 0;
 }
 
-// The window is hidden now: whether its "Back to tab" button did it. A press of the pointer, of a finger or of the space
-// bar tells as it goes down; Enter works the button that has the keyboard at once, with no event of its own.
+// Whether "Back to tab" hid the window. A press of pointer, finger or space is known as it goes down; Enter has no event.
 bool went_back(const Watcher& w, HWND window, DWORD now) {
     bool pressed = w.pressed.window == window;
     bool entered = w.focused.window == window && w.focused.back && enter_down();
@@ -185,7 +181,7 @@ void CALLBACK heard(HWINEVENTHOOK, DWORD event, HWND window, LONG object, LONG c
     bool button = (event == EVENT_OBJECT_STATECHANGE || event == EVENT_OBJECT_FOCUS) && object == OBJID_CLIENT && may_be_picture(window);
     if (!gone && !button) return;
     watcher->heard.push_back({event, window, child, at});
-    // An event is told inside the wait for a message and does not end it.
+    // An event arrives inside the wait for a message and does not end it.
     PostThreadMessageW(GetCurrentThreadId(), WM_NULL, 0, 0);
 }
 
@@ -194,7 +190,7 @@ void watch_windows(std::shared_ptr<PictureWatch> watch) {
     Watcher w;
     w.watch = watch.get();
     MSG msg;
-    // The thread has a message queue before anyone is told where to post.
+    // The thread needs a message queue before anyone is told where to post.
     PeekMessageW(&msg, nullptr, 0, 0, PM_NOREMOVE);
     watch->thread = GetCurrentThreadId();
     watcher = &w;

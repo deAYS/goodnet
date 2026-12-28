@@ -1,5 +1,4 @@
-// What the downloads do with a finished file through the shell: to the Recycle Bin and back, and dragged out of a window
-// (wv_recycle_file, wv_unrecycle_file, wv_drag_file in wvshim.h). A file is never deleted for good here.
+// The shell's part in downloads: to the Recycle Bin and back, and dragged out of a window. Nothing is deleted for good.
 #define WVSHIM_BUILD
 #include "wvshim.h"
 
@@ -75,7 +74,7 @@ int32_t recycle(const std::wstring& file, std::wstring& to) {
     if (FAILED(SHCreateItemFromParsingName(file.c_str(), nullptr, IID_PPV_ARGS(&item)))) return WV_BIN_FAILED;
     auto sink = Make<BinSink>();
     if (!sink) return WV_BIN_FAILED;
-    // No window of the shell's: goodnet says in its own words how it ended.
+    // No window of the shell's: goodnet tells the outcome itself.
     op->SetOperationFlags(FOF_NO_UI | FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE | FOFX_EARLYFAILURE);
     if (FAILED(op->DeleteItem(item.Get(), sink.Get()))) return WV_BIN_FAILED;
     op->PerformOperations();
@@ -118,7 +117,7 @@ int32_t wv_recycle_file(const uint16_t* path, uint16_t* out, int32_t capacity) {
     if (!job->done) return WV_BIN_FAILED;
     job->file = file;
     try {
-        // On a thread of its own, as the shell runs a message loop meanwhile and the window's must not run in between.
+        // On a thread of its own: the shell runs a message loop meanwhile, and the window's must not run in between.
         std::thread([job] {
             // No CoUninitialize, as in wv_open_file.
             (void)CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
@@ -144,7 +143,7 @@ int32_t wv_unrecycle_file(const uint16_t* bin_path, const uint16_t* path) {
         _wcsnicmp(from.c_str() + 2, BIN_FOLDER, wcslen(BIN_FOLDER)) != 0) return WV_BIN_FAILED;
     if (!plain_file(from)) return WV_BIN_GONE;
     if (!MoveFileExW(from.c_str(), to.c_str(), 0)) return WV_BIN_FAILED;
-    // The note of where it came from, which Windows keeps beside it, would be an empty entry in the bin.
+    // Windows keeps a note beside it of where it came from, which would stay as an empty entry in the bin.
     std::wstring note = from;
     note[cut + 2] = L'I';
     DeleteFileW(note.c_str());

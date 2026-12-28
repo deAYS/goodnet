@@ -1,6 +1,5 @@
-// Guesses from the picture of a page where its parts go when the page gets wider or narrower: what stands at the right edge stays
-// there, what stands in the middle goes half the way, the rest keeps its distance from the left edge. Parts are told apart by the
-// empty ground between them, across which each row of pixels has one colour, so it can be drawn wider or narrower unseen.
+// Guesses from the picture of a page where its parts go when the page changes its width: right edge, middle or left edge.
+// Parts are told apart by the empty ground between them, which can be drawn wider or narrower unseen.
 #pragma once
 
 #include <algorithm>
@@ -12,8 +11,8 @@
 
 namespace page_parts {
 
-// The pixels x0 to x1 of the rows y0 to y1. at: how much of the page's growth it goes away from the left edge. The first `left`
-// columns and the `up` rows over it are empty ground of more than one colour, so its edge there has to be soft; 0 for a plain one.
+// Pixels x0 to x1 of rows y0 to y1. at: how much of the page's growth it moves from the left edge.
+// left, up: columns and rows of empty ground in several colours, whose edge must be soft; 0 for plain ground.
 struct Part {
     int x0, x1, y0, y1;
     double at;
@@ -29,7 +28,7 @@ inline bool near_to(uint32_t a, uint32_t b, int by) {
     return true;
 }
 
-// The runs of both, those less than `gap` apart as one.
+// The runs of both; those less than gap apart become one.
 inline Runs joined(const Runs& a, const Runs& b, int gap) {
     Runs all(a.size() + b.size()), out;
     std::merge(a.begin(), a.end(), b.begin(), b.end(), all.begin());
@@ -40,8 +39,8 @@ inline Runs joined(const Runs& a, const Runs& b, int gap) {
     return out;
 }
 
-// Where the groups of a row of runs go, on a page `end` wide that grows by `grow`; s: pixels of one CSS pixel at 100 %. The runs come
-// back as the groups.
+// Where groups of runs go on a page end wide that grows by grow. s: pixels of one CSS pixel at 100 %.
+// runs comes back as the groups.
 inline std::vector<double> places(Runs& runs, int end, int grow, bool middle, double s) {
     int most = 0;
     for (size_t i = 1; i < runs.size(); i++) most = (std::max)(most, runs[i].first - runs[i - 1].second);
@@ -61,7 +60,7 @@ inline std::vector<double> places(Runs& runs, int end, int grow, bool middle, do
     }
     int wide = runs[widest].second - runs[widest].first;
     for (int i = 0; i < n; i++) {
-        // Columns of one width share what the page gains. Else the widest part takes it all, and those on its right move over.
+        // Columns of one width share what the page gains. Else the widest takes it all, and those on its right move.
         if (least * 10 >= wide * 9) at[i] = static_cast<double>(i) / n;
         else if (i > widest) at[i] = 1;
     }
@@ -72,8 +71,8 @@ inline std::vector<double> places(Runs& runs, int end, int grow, bool middle, do
     return at;
 }
 
-// The parts of the page that do not go with its left edge (or, middle, with its middle), and those beside them in the same rows, from the left and from the top. px: `w` wide,
-// the page's own columns 0 to end.
+// The parts that do not move with the page's left edge (middle: with its middle), and their neighbours in the same rows.
+// px is w wide; the page's own columns are 0 to end.
 inline std::vector<Part> find(const uint32_t* px, int w, int h, int end, int grow, bool middle, int dpi) {
     struct Band {
         int y0, y1;
@@ -92,8 +91,8 @@ inline std::vector<Part> find(const uint32_t* px, int w, int h, int end, int gro
             if (!near_to(px[static_cast<size_t>(y) * w + x], px[static_cast<size_t>(y - 1) * w + x], 4)) return false;
         return true;
     };
-    // What lies between two rows without anything goes together, and with what is over it when both have the same gaps. A gap is the
-    // page's ground only when nothing closes it above or below: the empty inside of a box is a part of the box.
+    // Rows without an empty row between them belong together, and join the ones above when both have the same gaps.
+    // A gap closed above or below is the inside of a box, not ground.
     auto close = [&](int y) {
         if (open.empty()) return;
         Runs whole;
@@ -138,7 +137,7 @@ inline std::vector<Part> find(const uint32_t* px, int w, int h, int end, int gro
         std::vector<double> at = places(groups, end, grow, middle, s);
         if (std::all_of(at.begin(), at.end(), [&](double a) { return a == rest; })) continue;
         int y0 = i ? (bands[i - 1].y1 + bands[i].y0) / 2 : 0, y1 = i + 1 < bands.size() ? (bands[i].y1 + bands[i + 1].y0) / 2 : h, x = 0, left = 0;
-        // The ground is of one colour when the two ends of the row over all this and its middle are, and each gap by itself.
+        // Whether the ground has one colour: both ends and the middle of the row above, and each gap by itself.
         const uint32_t* over = px + static_cast<size_t>(y0) * w;
         bool plain = near_to(over[0], over[end - 1], 2) && near_to(over[0], over[end / 2], 2);
         int up = plain || i == 0 ? 0 : (std::min)(y0 - bands[i - 1].y1, static_cast<int>(24 * s));
@@ -154,7 +153,7 @@ inline std::vector<Part> find(const uint32_t* px, int w, int h, int end, int gro
                 if (!near_to(px[static_cast<size_t>(y) * w + cut - half], px[static_cast<size_t>(y) * w + cut + half - 1], 2)) left = half;
         }
     }
-    // A page in that many pieces is none this was made for.
+    // A page in more than 64 pieces is not one this was made for.
     if (parts.size() > 64) parts.clear();
     return parts;
 }

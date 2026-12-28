@@ -1,15 +1,5 @@
-/* release_sign: the signing tool of goodnet's releases (tools\release.ps1). Ed25519 is Monocypher's
- * (third_party\monocypher); the random seed and the SHA-256 of a public key come from BCrypt.
- *
- *   release_sign keygen <dir>             writes <dir>\signing.key (64 bytes: the seed, then the public key),
- *                                         readable by the current user only, and prints public_key= and key_id=
- *   release_sign info <key>               prints public_key= and key_id= of a key file
- *   release_sign sign <key> <manifest>    writes <manifest>.sig: base64 of the signature over the manifest's bytes
- *   release_sign verify <hex> <manifest>  checks <manifest>.sig against the public key (64 hex digits)
- *
- * keygen never overwrites a key and refuses a folder inside a git checkout. Exit codes: 0 done, 1 error,
- * 2 the signature does not verify.
- */
+/* The signing tool of goodnet's releases (tools\release.ps1): Ed25519 by Monocypher, random seeds and SHA-256 by BCrypt.
+   keygen never replaces a key and refuses a git checkout. Exit codes: 0 done, 1 error, 2 the signature is wrong. */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <bcrypt.h>
@@ -36,12 +26,12 @@ static int fail(const char* message) {
     return 1;
 }
 
-/* The absolute form of a path, in buffer (PATH_CHARS units). */
+/* The absolute form of a path, into buffer (PATH_CHARS units). */
 static int full_path(const wchar_t* path, wchar_t* buffer) {
     return GetFullPathNameW(path, PATH_CHARS, buffer, NULL) != 0;
 }
 
-/* Whether the folder or one of its parents holds a git entry: a secret never goes into a checkout. */
+/* Whether the folder is in a git checkout, where no secret may go. */
 static int inside_checkout(const wchar_t* absolute) {
     static wchar_t dir[PATH_CHARS];
     static wchar_t probe[PATH_CHARS];
@@ -85,8 +75,7 @@ static int read_file(const wchar_t* path, uint8_t** data, DWORD* length) {
     return 1;
 }
 
-/* Writes a file. create_new: fail when it exists; otherwise it is replaced. private_only: only the current
- * user may read or write it (a protected DACL with one entry for the user's SID). */
+/* Writes a file. create_new fails when it exists. private_only lets only the current user read or write it. */
 static int write_file(const wchar_t* path, const uint8_t* data, DWORD length, int create_new, int private_only) {
     SECURITY_ATTRIBUTES sa;
     SECURITY_ATTRIBUTES* sap = NULL;
@@ -190,7 +179,7 @@ static int keygen(const wchar_t* dir_arg) {
     crypto_ed25519_key_pair(secret, public_key, seed);
     SecureZeroMemory(seed, sizeof seed);
 
-    /* A key file already there is never replaced: the signing key of a release must not change silently. */
+    /* A key file is never replaced, as the signing key must not change silently. */
     if (!write_file(key_path, secret, 64, 1, 1)) {
         SecureZeroMemory(secret, sizeof secret);
         if (GetLastError() == ERROR_FILE_EXISTS) return fail("signing.key already exists; keygen will not replace it");

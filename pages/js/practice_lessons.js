@@ -1,7 +1,5 @@
-// The lessons: their words, and what each step does to the small browser (practice_browser.js). A step is keys to press
-// (also is another chord that does the same, click a place that would do it too), a word to type, or a place to tap with the
-// mouse while the keys of hold are down; miss is said of a tap beside it. A step with press and tap is done either way. run
-// changes the browser's state m, is told what was typed or tapped, and returns what to say when the lesson ends.
+// The lessons. A step is press (keys; also: another chord, click: a place), a word to type, or tap (a place) with hold down.
+// run changes the small browser's state m and returns what to say when the lesson ends; miss is said of a tap beside it.
 import { node } from './controls.js';
 import { PAGES, PEEKED, paper, linked, found, inTabs, isAddress } from './practice_browser.js';
 
@@ -78,7 +76,7 @@ const LESSONS = {
     name: 'Bring back a closed tab', keys: ['Ctrl', 'Shift', 'T'], title: 'Bring back a closed tab',
     body: 'The tab Trip to Rome just closed. It is not lost.',
     start(m) { m.on = 'rome'; },
-    // A moment after the lesson opens: the reader sees the tab go.
+    // A moment later, so the reader sees the tab go.
     later(m) {
       m.tabs = m.tabs.filter((t) => t !== 'rome');
       m.on = 'tea';
@@ -161,7 +159,7 @@ const LESSONS = {
   },
 };
 
-// The lessons, in the page's order, each with its name for goodnet as id.
+// The lessons in the page's order; id is their name for goodnet.
 export function allLessons() {
   return ['address', 'find', 'reopen', 'find_all', 'sidebar', 'peek', 'guests', 'keys'].map((id) => ({ id, ...LESSONS[id] }));
 }

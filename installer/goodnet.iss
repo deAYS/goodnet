@@ -1,6 +1,4 @@
-; goodnet installer (Inno Setup 6). Per-user: no administrator rights are needed.
-; Build it with: build.ps1 -Package (it runs ISCC on this file after a release build).
-; The version comes from the VERSION file at the repo root.
+; Installs goodnet for one user, without administrator rights. Built by build.ps1 -Package; the version is in VERSION.
 
 #define AppName "goodnet"
 #define AppPublisher "goodnet"
@@ -73,7 +71,7 @@ const
 var
   RemoveData: Boolean;
 
-// True when a WebView2 runtime is registered under Root (the same keys ci.yml checks, plus the per-user one).
+// Whether a WebView2 runtime is registered under Root (the keys ci.yml checks, and the per-user one).
 function WebView2At(Root: Integer; Key: String): Boolean;
 var
   Ver: String;
@@ -88,8 +86,8 @@ begin
             WebView2At(HKCU, 'SOFTWARE\' + WebView2Key);
 end;
 
-// Downloads Microsoft's Evergreen bootstrapper, checks its Authenticode signature, and runs it.
-// Microsoft installs the runtime for all users, so Windows may ask for an administrator.
+// Runs Microsoft's Evergreen bootstrapper after checking its Authenticode signature.
+// It installs for all users, so Windows may ask for an administrator.
 procedure InstallWebView2();
 var
   Script: String;
@@ -121,7 +119,7 @@ begin
     InstallWebView2();
 end;
 
-// True when goodnet started this setup for Restart to update, with /RELAUNCH=1.
+// Whether goodnet started this setup for Restart to update (/RELAUNCH=1).
 function RelaunchRequested(): Boolean;
 begin
   Result := ExpandConstant('{param:RELAUNCH|0}') = '1';
@@ -132,8 +130,7 @@ begin
   Result := CheckForMutexes(RunningMutex);
 end;
 
-// goodnet must be closed before its files can be removed. The question defaults to No: in a silent
-// uninstall that stops the uninstall instead of closing a browser with open tabs.
+// goodnet must be closed first. The question defaults to No, so a silent uninstall never closes open tabs.
 function InitializeUninstall(): Boolean;
 var
   Code: Integer;
@@ -164,7 +161,7 @@ var
   Code: Integer;
 begin
   if CurUninstallStep = usUninstall then begin
-    // goodnet.exe removes exactly the HKCU keys it wrote for default-browser registration, then exits.
+    // goodnet.exe removes exactly the HKCU keys it wrote.
     if not (Exec(ExpandConstant('{app}\goodnet.exe'), '--unregister-default', '', SW_HIDE,
         ewWaitUntilTerminated, Code) and (Code = 0)) then
       SuppressibleMsgBox('goodnet could not remove its default-browser entries from Windows. ' +

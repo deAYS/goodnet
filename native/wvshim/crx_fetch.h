@@ -1,7 +1,4 @@
-// Internal to wvshim: the download of a Chrome Web Store package (crx_fetch.cpp), behind
-// wv_crx_fetch. It makes its own WinHTTP requests, with no cookies and no WebView2 object, so it
-// may run on any thread. The scripted transport of the test build (wv_test_fetch_answer) takes the
-// place of WinHTTP there and opens no socket.
+// Internal: the download of a Chrome Web Store package. Its own WinHTTP requests without cookies; any thread may run it.
 #ifndef WVSHIM_CRX_FETCH_H
 #define WVSHIM_CRX_FETCH_H
 

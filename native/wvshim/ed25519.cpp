@@ -1,6 +1,4 @@
-// Ed25519 verification for the updater's signed manifest (RFC 8032), over Monocypher's optional
-// Ed25519 (third_party/monocypher). The check reads the bytes it is given and touches no object, so it
-// may run on any thread.
+// The Ed25519 check (RFC 8032) of the updater's signed manifest, over Monocypher. Any thread may run it.
 #define WVSHIM_BUILD
 #include "wvshim.h"
 

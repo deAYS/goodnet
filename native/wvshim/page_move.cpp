@@ -1,8 +1,5 @@
-// The page on the move (wvshim.h, wv_move_*): while its place changes, the page's frame is shown by DirectComposition over the
-// window, as a live picture, together with a picture of how it looked before. Windows itself moves both, at the display's rate,
-// whatever this thread does; the site is laid out once, unseen, under the old picture. A video plays on over that picture and
-// grows or shrinks on the way to the place the new layout has for it. The old picture takes a while to come and to be looked
-// through: it can be asked for on another thread before the move is (wv_move_ready), as a key goes down.
+// The page on the move (wv_move_*): DirectComposition moves a picture of the old page and the live page over the window.
+// The site is laid out once, unseen under the old picture, so a slow page cannot hold up the move.
 #define WVSHIM_BUILD
 #include "wvshim.h"
 #include "page_parts.h"
@@ -35,18 +32,18 @@ struct Place {
     int x = 0, y = 0, w = 0, h = 0, r = 0;
     // The upper corners, which may be square (WV_SQUARE_*).
     int left = 0, right = 0;
-    // How wide the card's edge round it is.
+    // The width of the edge round the card.
     int edge = 1;
     static Place read(const int32_t* p) {
         int r = p[4] & 0xFFF;
         return {p[0], p[1], p[2], p[3], r, p[4] & WV_SQUARE_LEFT ? 0 : r, p[4] & WV_SQUARE_RIGHT ? 0 : r};
     }
-    // How far the card's edge stands round it.
+    // How far that edge reaches out.
     int rim() const { return r > 0 ? edge : 0; }
 };
 
-// What the pages that move in one window are shown by: Windows gives a window one picture over its children, so two pages on
-// their way at once hang in the same one, and what is said of both comes on the screen together.
+// What all moves in one window share: Windows allows a window one such picture, so two pages on the move hang in the
+// same one.
 struct Scene {
     HWND top = nullptr;
     ComPtr<ID3D11Device> d3d;
@@ -77,15 +74,15 @@ HRESULT scene_of(HWND top, IUnknown* device, std::shared_ptr<Scene>& out) {
     return S_OK;
 }
 
-// The toolbar the card hangs from, in one colour with it (wv_move_begin): its colour, from where to where along the card's top
-// it goes now and at the end, how far it reaches down to the card, and the curve left of the card, with where that is cut.
+// The toolbar the card hangs from (wv_move_begin): its colour, its range along the card's top now and at the end,
+// how far it reaches down, and the curve left of the card with its cut.
 struct Cap {
     bool there = false;
     uint32_t rgb = 0;
     int left0 = 0, right0 = 0, left1 = 0, right1 = 0, room = 0, foot = 0, bar = 0;
 };
 
-// How far the move is after the share t of its time: cubic-bezier(.2, .2, .2, 1), as the bars go (Ease::Soft).
+// The progress after the share t of the time: cubic-bezier(.2, .2, .2, 1), the same as the bars (Ease::Soft).
 const double X1 = 0.2, Y1 = 0.2, X2 = 0.2, Y2 = 1.0;
 double bez(double a, double b, double s) { return ((1 + 3 * a - 3 * b) * s + (3 * b - 6 * a)) * s * s + 3 * a * s; }
 double slope(double a, double b, double s) { return (3 * (1 + 3 * a - 3 * b) * s + 2 * (3 * b - 6 * a)) * s + 3 * a; }
@@ -127,16 +124,15 @@ bool like(uint32_t a, uint32_t b, int by) {
     return true;
 }
 
-// What goes on beside a page whose picture ends at an edge, for each of its rows: the page's ground; the row's own colour where a
-// header, or another part of the page in one colour, reaches the edge; or a picture, where one does. A line of text or a thin
-// line that is cut off there ends, on the ground.
+// What to draw beside the page's edge, row by row: the page's ground, the colour of a part that reaches the edge,
+// or a mirrored picture. Text that is cut off there ends on the ground.
 class Beside {
 public:
     uint32_t ground = 0;
 
-    // The picture is w wide, its columns 0 to end; left: beside its left edge.
+    // px is w wide, the page's columns are 0 to end. left: beside its left edge.
     Beside(const uint32_t* px, int w, int h, int end, bool left, int dpi) : px_(px), w_(w), end_(end), left_(left), colour_(h), picture_(h) {
-        // A row is calm when its outermost pixels are of one colour. The one most calm rows have is the ground.
+        // A row is calm when its outermost pixels have one colour. The most common one is the ground.
         std::vector<bool> calm(h), other(h);
         std::unordered_map<uint32_t, int> many;
         int deep = (std::min)(MulDiv(12, dpi, 96), end), most = 0;
@@ -160,8 +156,8 @@ public:
         }
     }
 
-    // `wide` pixels of it. A picture goes on in a mirror and is soon only its colours there; clear: without the mirror, which
-    // is then to be under this.
+    // wide pixels of that band. A picture is mirrored and fades into its colours. clear: without the mirror, for use
+    // over one.
     std::vector<uint32_t> band(int wide, bool clear) const {
         int h = static_cast<int>(colour_.size());
         std::vector<uint32_t> b(static_cast<size_t>(wide) * h);
@@ -187,8 +183,8 @@ private:
 
     uint32_t at(int y, int d) const { return px_[static_cast<size_t>(y) * w_ + (left_ ? d : end_ - 1 - d)]; }
 
-    // The rows y0 to y1 of the band: the mirror, and over it, stronger with every pixel away from the edge, the averages of its
-    // squares, each going over into the next.
+    // Blends the mirror in rows y0 to y1 into the average colours of its squares, more with each pixel away from the
+    // edge.
     void soften(std::vector<uint32_t>& b, int wide, int y0, int y1, bool clear) const {
         const int side = 32, sharp = 48;
         int cols = wide / side + 2, rows = (y1 - y0) / side + 2;
@@ -218,7 +214,7 @@ private:
             }
     }
 
-    // Whether the rows y0 to y1 are a part of the page in one colour: much of what is between its two edges has it.
+    // Whether rows y0 to y1 are one part of the page: much of the space between its two edges has that colour.
     bool own(int y0, int y1, int least) const {
         int64_t same = 0, all = 0;
         for (int y = y0; y < y1; y += (std::max)(1, (y1 - y0) / 16))
@@ -227,7 +223,7 @@ private:
     }
 };
 
-// Whether a scrollbar s wide stands there that has no ground of its own: a long thumb of one colour with the page's on both sides.
+// Whether a scrollbar s wide has no ground of its own: a long thumb with the page's colour on both sides.
 bool bare_scrollbar(const uint32_t* px, int w, int h, int s) {
     int run = 0;
     for (int y = 0; y < h && run <= 2 * s; y++) {
@@ -238,14 +234,14 @@ bool bare_scrollbar(const uint32_t* px, int w, int h, int s) {
     return run > 2 * s;
 }
 
-// A window as Windows shows it now, or its part from the upper left corner to w, h: into px, which goes when this does.
+// A window as Windows shows it now, or its upper left w x h pixels. px goes with this object.
 struct Print {
     HDC mem = nullptr;
     HBITMAP bm = nullptr;
     HGDIOBJ old = nullptr;
     uint32_t* px = nullptr;
     HRESULT hr = E_PENDING;
-    // How long it took Windows: some 10 ms.
+    // How long Windows took, usually some 10 ms.
     double took = 0;
 
     Print() = default;
@@ -278,20 +274,19 @@ struct Print {
     }
 };
 
-// The page as it looks now, what was found in it, and what goes on beside it (Beside) where the wider place would show nothing. All
-// this is work for the processor and a wait for Windows, and nothing here belongs to a thread.
+// The page as it looks now and what was found in it. Bound to no thread, as making it takes time and waits for Windows.
 struct Picture {
     HWND frame = nullptr;
     Place from, to;
     int dpi = 96;
-    // When it was taken, how long that took Windows, and what came of it.
+    // When it was taken, how long that took, and its result.
     double at = 0, took = 0;
     HRESULT hr = E_PENDING;
     int w = 0, h = 0;
     uint32_t* px = nullptr;
     int middle = 0, bar_w = 0, pad_left = 0, pad_right = 0, pad_bottom = 0;
     std::vector<page_parts::Part> parts;
-    // The bands left and right of it, their see-through kind for a page that gets narrower, and the colour of the ground.
+    // The bands left and right of it, the see-through ones for a page that gets narrower, and the ground's colours.
     std::vector<uint32_t> lb, rb, bb, left_clear, right_clear;
     uint32_t left_ground = 0, right_ground = 0;
 
@@ -299,7 +294,7 @@ struct Picture {
     Picture(const Picture&) = delete;
     Picture& operator=(const Picture&) = delete;
 
-    // Whether it is of the page as it is now, for this move.
+    // Whether it shows this page for this move.
     bool fits(HWND f, const Place& a, const Place& b, int d) const {
         return f == frame && a.w == from.w && a.h == from.h && a.r == from.r && a.left == from.left && a.right == from.right && b.w == to.w && b.h == to.h && d == dpi;
     }
@@ -313,8 +308,7 @@ struct Picture {
         hr = print.hr;
     }
 
-    // What goes on below the page between the columns x0 and x1: the colour most of its last rows have there. The page's ground
-    // may be another higher up, as beside a video that shines on it.
+    // The colour below the page between columns x0 and x1: the most common one in its last rows, as the ground can vary.
     uint32_t foot(int x0, int x1) const {
         std::unordered_map<uint32_t, int> many;
         uint32_t rgb = 0;
@@ -366,8 +360,8 @@ private:
     }
 };
 
-// Finds the scrollbar and whether the page's content stands in its middle: rows all over the page begin and end with the same
-// ground, as wide on the left as on the right.
+// Finds the scrollbar, and whether the content is centred: rows with the same ground, as wide on the left as on the
+// right.
 void Picture::look() {
     middle = 0;
     bar_w = 0;
@@ -383,7 +377,7 @@ void Picture::look() {
     }
     if ((same > rows * 8 / 10 && other > rows / 2) || bare_scrollbar(px, w, h, s)) bar_w = s;
     int end = w - bar_w;
-    // How much ground each row has on its left and on its right; none for one with other ground at its two ends.
+    // The ground left and right of each row; none for a row with different colours at its ends.
     std::vector<std::pair<int, int>> ground;
     for (int i = 0; i < rows; i++) {
         const uint32_t* p = px + static_cast<size_t>(h * (2 * i + 1) / (2 * rows)) * w;
@@ -399,8 +393,7 @@ void Picture::look() {
     }
     if (ground.size() < static_cast<size_t>(rows / 6)) return;
     std::sort(ground.begin(), ground.end());
-    // The column begins where most rows do, but for a few that go across the page (a header). It ends where the longest of the
-    // others does: lines of text end anywhere.
+    // The column begins where most rows do, except wide ones such as a header. It ends where its longest row does.
     int l = ground[ground.size() / 5].first, r = w;
     for (auto& g : ground)
         if (g.first >= l - 2) r = (std::min)(r, g.second);
@@ -408,18 +401,18 @@ void Picture::look() {
     middle = (std::min)(l, r) >= least && std::abs(l - r) <= MulDiv(40, dpi, 96) + l / 10 ? 1 : 0;
 }
 
-// A picture asked for ahead of the move (wv_move_ready). Its thread keeps it by itself: whoever asked may be gone when it is done.
+// A picture asked for ahead of the move. Its thread shares it, as whoever asked may be gone when it is done.
 struct Ready {
     std::shared_ptr<Picture> picture;
     HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     ~Ready() { CloseHandle(done); }
 };
-// The last two of each page: while the newer is still being taken, the older one will do.
+// The last two of each page: while the newer one is being taken the older one will do.
 std::vector<std::shared_ptr<Ready>> ready;
-// One that is older shows the page as it was, not as it is.
+// After this time a picture may no longer show the page as it is.
 const double READY_S = 0.6;
 
-// The newest one that is of this page and this move; waits only when there is none but one under way. Else a new one.
+// The newest picture that fits this move, waiting for one under way if there is no other. Else takes a new one.
 std::shared_ptr<Picture> picture_of(HWND frame, const Place& from, const Place& to, int dpi) {
     std::vector<std::shared_ptr<Ready>> asked;
     for (auto& r : ready)
@@ -439,46 +432,42 @@ std::shared_ptr<Picture> picture_of(HWND frame, const Place& from, const Place& 
 
 struct wv_move {
     HWND top = nullptr, frame = nullptr;
-    // The one of the window, with its device.
+    // Shared with the window's other moves, and its device.
     std::shared_ptr<Scene> scene;
     ComPtr<ID3D11Device> d3d;
     ComPtr<ID3D11DeviceContext> ctx;
     ComPtr<IDCompositionDevice> dc;
-    // body holds the page's round corners; page, in it, is what moves: the old picture (paper, opaque, under everything, and still,
-    // which fades), and the live page between the two. The scrollbar stays at the right edge, in side: bar is the picture's,
-    // live_bar the live page's own. A page that gets narrower is too narrow on the way: left_ground and right_ground (Beside), and
-    // where they are clear, as a picture reaches the edge, the live page in a mirror (left_end, right_end) fill what is missing.
+    // body clips the round corners and holds page: paper (old picture, opaque), the live page, still (old picture, fading).
+    // side holds the scrollbars at the right edge. The grounds and mirrored ends fill gaps while the page is too narrow.
     ComPtr<IDCompositionVisual> root, ring, body, page, paper, left_end, right_end, left_ground, right_ground, live, still, side, bar, live_bar;
     ComPtr<IDCompositionRectangleClip> ring_clip, body_clip;
-    // The toolbar's part over the card's edge and behind its upper corners (cap_plain, in cap), and the curve (joint).
+    // The toolbar over the card's edge (cap), its plain part behind the upper corners, and the curve (joint).
     ComPtr<IDCompositionVisual> cap, cap_plain, joint_box, joint;
     ComPtr<IDCompositionRectangleClip> cap_clip;
     Cap top_end;
     ComPtr<IDCompositionEffectGroup> still_fade;
-    // The parts of the page that go another way than the page itself (page_parts.h), from the left: each is that part of the old
-    // picture again, over it, and that part of the live page, over it, where it is looked for in the new layout. Where the next
-    // part goes away from it, its last column is drawn out (more) up to there: the old picture's as the page gets wider, the
-    // live one's as it gets narrower.
+    // A part of the page that moves by itself (page_parts.h): that part of the old picture, and over it the same part of
+    // the live page. Where a gap to the next part opens, the last column is stretched over it (more).
     struct Piece {
         page_parts::Part part;
         ComPtr<IDCompositionVisual> old_box, old, old_more, new_box, now, now_more;
-        // The soft edges of the old picture's part, over the ground beside and above it, where that is not of one colour.
+        // Soft edges of the old picture's part where the ground beside or above it has several colours.
         ComPtr<IDCompositionVisual> left, up;
-        // How far it goes from the page's left edge; beside: on the right of the video, which it goes with.
+        // How far it moves from the page's left edge. beside: it stands right of the video and moves with it.
         int by = 0;
         bool beside = false;
-        // Then it goes with the video's run, from b0 to b1.
+        // beside only: the way it goes with the video's run.
         double b0 = 0, b1 = 0;
     };
     std::vector<Piece> pieces;
 
     Place from, to;
-    // Where the content of a wider page stands: 0 at the same distance from its left edge, 1 in its middle.
+    // The content of a wider page: 0 keeps its distance from the left edge, 1 stays centred.
     int middle = 0;
-    // The bands beside and under the old picture, and the width of its scrollbar, which stays at the right edge.
+    // The bands beside and under the old picture, and the width of its scrollbar.
     int pad_left = 0, pad_right = 0, pad_bottom = 0, bar_w = 0;
-    // The move goes from q0 to q1 (0: from, 1: to) since `began`, for ms. Until then it goes from p0, where it was when it was told
-    // (said), to q0: it goes on as it did, for the moment the host's window takes to follow. The old picture's opacity likewise.
+    // From q0 to q1 (0: from, 1: to) since began, for ms. Before that from p0 at said to q0, so a move that was turned
+    // goes on while the host's window follows. The same for the old picture's opacity.
     struct Run {
         double p0 = 0, q0 = 0, q1 = 0, said = 0, began = 0, ms = 0;
         double at(double t) const {
@@ -487,30 +476,29 @@ struct wv_move {
         }
         double q() const { return at(clock_s()); }
     } run;
-    // The video (wv_move_video): the live page's part `seen`, drawn as large as the place it has on the way from v0 to v1. That is
-    // a run of its own, once the site has told another end. In the old picture its place is plain ground (hole), and what
-    // stood under it, in the same column, goes down or up with its foot (below).
+    // The video (wv_move_video): the part seen of the live page, scaled on its way from v0 to v1, with a run of its own.
+    // In the old picture its place is a plain hole, and the column under it moves with its foot (below).
     struct Box {
         double x = 0, y = 0, w = 0, h = 0;
     };
     ComPtr<IDCompositionVisual> video, video_old, hole, below_ground, below;
-    // A copy of it, over it while the page is drawn anew (wv_move_video_hold), and the print that is being taken for that.
+    // A copy over the video while the page is drawn anew (wv_move_video_hold), and the print being taken for it.
     ComPtr<IDCompositionVisual> held;
     std::shared_ptr<Print> taking;
-    // Whoever comes back from another thread looks at this first: the move may be over.
+    // Calls from other threads check this first: the move may be over.
     std::shared_ptr<bool> alive = std::make_shared<bool>(true);
-    // How far the part of the page it stands in goes from the page's left edge.
+    // How far the part that holds the video moves from the page's left edge.
     int video_by = 0;
     ComPtr<IDCompositionScaleTransform> video_size;
     bool has_video = false;
     Box seen, home, v0, v1;
     Run video_run;
     double o0 = 1, o1 = 1, faded = 0, fade_ms = 0;
-    // Whether the frame is shown as part of the picture, and no longer itself.
+    // layered: the frame is shown as part of the picture. cloaked: it is hidden itself.
     bool layered = false, cloaked = false;
-    // Whether the live page is laid out for its place at the end already.
+    // Whether the live page has the layout of its end place.
     bool laid = true;
-    // How wide the live page is laid out while it is pulled (wv_move_pull), 0 otherwise.
+    // The live page's width while it is pulled (wv_move_pull), else 0.
     int pulled_w = 0;
 
     double opacity() const {
@@ -518,23 +506,22 @@ struct wv_move {
         return t >= 1 ? o1 : o1 + (o0 - o1) * (1 - t) * (1 - t) * (1 - t);
     }
 
-    // A value going from a to b (their places at q 0 and 1) with the move, or with another run.
+    // Animates a value from a (at q 0) to b (at q 1) with the move, or with another run.
     template <typename Set>
     HRESULT go(double a, double b, Set set) { return go(run, a, b, set); }
     template <typename Set>
     HRESULT go(const Run& with, double a, double b, Set set) {
         double va = a + (b - a) * with.q0, vb = a + (b - a) * with.q1, ms = with.ms;
         if (ms <= 0 || va == vb || clock_s() >= with.began + ms / 1000) {
-            // Another value first: Windows takes the one a property had before its animation for no change, and the animation stays.
+            // A different value first: Windows ignores one equal to that before the animation, and the animation would
+            // stay.
             set(nullptr, static_cast<float>(vb + 1));
             return set(nullptr, static_cast<float>(vb));
         }
         ComPtr<IDCompositionAnimation> an;
         HRESULT hr = dc->CreateAnimation(&an);
-        // All that moves has one beginning on the clock, so what is changed on the way goes on where it is. It has the way up to the
-        // beginning of the move too: before an animation begins Windows shows what the property was without it. The same for each
-        // property, whenever it is said: Windows rounds the times of an animation's parts, and what stands side by side has to be
-        // rounded alike, or one is a pixel or two ahead of the other for a while.
+        // Every animation begins at said and has the way up to began in it, or Windows shows the value without it until
+        // then. All use the same time parts, as Windows rounds them and neighbours would drift apart by a pixel.
         double wait = with.began - with.said;
         if (SUCCEEDED(hr)) hr = an->SetAbsoluteBeginTime(ticks(with.said));
         if (SUCCEEDED(hr) && wait > 0) {
@@ -558,7 +545,7 @@ struct wv_move {
         return FAILED(hr) ? hr : set(an.Get(), 0.0f);
     }
 
-    // The clip of the card (rim false), or of its edge round it, with their corners.
+    // The rounded clip of the card, or of the edge round it (rim).
     HRESULT edges(IDCompositionRectangleClip* c, bool rim) {
         int rim0 = rim ? from.rim() : 0, rim1 = rim ? to.rim() : 0;
         using R = IDCompositionRectangleClip;
@@ -588,7 +575,7 @@ struct wv_move {
         return go(y0, y1, [&](IDCompositionAnimation* an, float to_v) { return an ? v->SetOffsetY(an) : v->SetOffsetY(to_v); });
     }
 
-    // Every part where the move takes it.
+    // Puts every part where the move takes it.
     HRESULT place_all() {
         HRESULT hr = edges(ring_clip.Get(), true);
         if (SUCCEEDED(hr)) hr = edges(body_clip.Get(), false);
@@ -604,13 +591,13 @@ struct wv_move {
         return hr;
     }
 
-    // Where the video stands now, in the page's own pixels.
+    // Where the video is now, in the page's pixels.
     Box video_now() const {
         double q = video_run.q();
         return {v0.x + (v1.x - v0.x) * q, v0.y + (v1.y - v0.y) * q, v0.w + (v1.w - v0.w) * q, v0.h + (v1.h - v0.h) * q};
     }
 
-    // The video and what goes with it on their way.
+    // Moves the video and what goes with it.
     HRESULT place_video() {
         double sx = 1 / seen.w, sy = 1 / seen.h;
         video->SetClip(D2D1_RECT_F{static_cast<float>(seen.x), static_cast<float>(seen.y), static_cast<float>(seen.x + seen.w), static_cast<float>(seen.y + seen.h)});
@@ -644,13 +631,13 @@ struct wv_move {
         return hr;
     }
 
-    // The cap in its colour.
+    // Paints the cap.
     HRESULT paint_cap() {
         ComPtr<IDCompositionSurface> one, curve;
         HRESULT hr = surface(1, 1, &one, {{RECT{0, 0, 1, 1}, &top_end.rgb, 1}});
         if (SUCCEEDED(hr)) hr = cap_plain->SetContent(one.Get());
         if (FAILED(hr) || !joint) return hr;
-        // The square but for a quarter of a circle round its lower left corner, each pixel by how much of it is outside.
+        // A square without the quarter circle round its lower left corner, each pixel by how much of it is outside.
         int n = top_end.foot;
         std::vector<uint32_t> px(static_cast<size_t>(n) * n);
         for (int y = 0; y < n; y++)
@@ -668,7 +655,7 @@ struct wv_move {
         return FAILED(hr) ? hr : joint->SetContent(curve.Get());
     }
 
-    // A visual on whole pixels, so nothing is soft on the way.
+    // A visual on whole pixels, so nothing is blurred on the way.
     HRESULT visual(ComPtr<IDCompositionVisual>& v) {
         HRESULT hr = dc->CreateVisual(&v);
         if (SUCCEEDED(hr)) hr = v->SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
@@ -676,10 +663,10 @@ struct wv_move {
         return hr;
     }
 
-    // How much further from the left edge the content stands in the last layout than in the old one.
+    // How much further from the left edge the content is in the last layout than in the old one.
     int shift() const { return middle ? (to.w - from.w) / 2 : 0; }
 
-    // The content of the live page stays over the one of the old picture.
+    // Keeps the live page's content over that of the old picture.
     HRESULT inner() {
         for (IDCompositionVisual* v : {paper.Get(), still.Get()}) v->SetOffsetX(static_cast<float>(-pad_left));
         if (side) {
@@ -702,7 +689,7 @@ struct wv_move {
         return live->SetOffsetX(static_cast<float>(laid ? -shift() : 0));
     }
 
-    // The columns x0 to x1 of the live page in a mirror that stands at `at`: its left edge if x0 is 0, else its right one, x1.
+    // Mirrors columns x0 to x1 of the live page and puts them at at: its left edge if x0 is 0, else its right one.
     void mirror(IDCompositionVisual* v, int x0, int x1, int at) {
         D2D_MATRIX_3X2_F m{};
         m._11 = -1;
@@ -747,7 +734,7 @@ struct wv_move {
     ComPtr<IUnknown> live_px;
 };
 
-// Without a print that is ready it is the video of the old picture.
+// Without a finished print the video of the old picture is used.
 HRESULT wv_move::hold(const Print* p) {
     bool now = p && SUCCEEDED(p->hr);
     const Box& b = now ? seen : home;
@@ -765,7 +752,7 @@ HRESULT wv_move::hold(const Print* p) {
     m._31 = static_cast<float>(seen.x);
     m._32 = static_cast<float>(seen.y);
     held->SetTransform(m);
-    // In it, so it goes and grows with it.
+    // A child of the video, so it moves and scales with it.
     video->AddVisual(held.Get(), TRUE, nullptr);
     return dc->Commit();
 }
@@ -796,8 +783,7 @@ HRESULT wv_move::cut_pieces(IDCompositionSurface* px) {
     return S_OK;
 }
 
-// The soft edges of a piece: the ground at its left, for a piece that goes over the one before it, and the ground above it, which
-// go from nothing to what `pixel` gives for them.
+// The soft edges of a piece: the ground left of it and above it, faded in from nothing. pixel gives the colours.
 template <typename Pixel>
 HRESULT wv_move::soften(Piece& p, Pixel pixel) {
     int grow = to.w - from.w, core = from.w - bar_w;
@@ -821,7 +807,7 @@ HRESULT wv_move::soften(Piece& p, Pixel pixel) {
         if (SUCCEEDED(hr)) hr = visual(v);
         if (SUCCEEDED(hr)) hr = v->SetContent(s.Get());
         if (FAILED(hr)) return hr;
-        // still stands pad_left to the left of the page.
+        // still begins pad_left before the page.
         v->SetOffsetX(static_cast<float>(left + pad_left));
         v->SetOffsetY(static_cast<float>(top));
         return p.old_box->AddVisual(v.Get(), TRUE, p.old_more.Get());
@@ -833,7 +819,7 @@ HRESULT wv_move::soften(Piece& p, Pixel pixel) {
 // What each piece shows of the old picture, whose own columns begin at pad_left, and of the live page.
 void wv_move::place_pieces() {
     int grow = to.w - from.w, wide = std::abs(grow) + 1;
-    // The columns x0 to x1, down to the foot of a page that gets taller; and the last of them, `wide` times.
+    // Shows columns x0 to x1 down to the foot of the taller page, and with drawn_out stretches the last one wide times.
     auto cut = [&](Piece& p, IDCompositionVisual* v, IDCompositionVisual* more, int x0, int x1, bool drawn_out) {
         float y0 = static_cast<float>(p.part.y0), y1 = static_cast<float>(p.part.y1 < from.h ? p.part.y1 : (std::max)(from.h, to.h)), last = static_cast<float>(x1 - 1);
         v->SetClip(D2D1_RECT_F{static_cast<float>(x0), y0, static_cast<float>(x1), y1});
@@ -910,10 +896,10 @@ uint32_t wv_move::ground_of(const Box& b) const {
     return left >= 0 ? p.px[static_cast<size_t>(y) * p.w + left] : 0;
 }
 
-// The video stands at `now` in the old picture and will at `end` in the last layout; an end without a size is guessed: a video that
-// is as wide as its column gets what the page gains, in its own shape.
+// The video is at now in the old picture and will be at end. Without a size end is guessed: a video as wide as its
+// column gets the width the page gains.
 HRESULT wv_move::add_video(const Box& now, Box end) {
-    // The part it stands in, and the next one on its right.
+    // The part it is in, and the next one on its right.
     Piece *in = nullptr, *next = nullptr;
     for (Piece& p : pieces) {
         if (now.y + now.h <= p.part.y0 || now.y >= p.part.y1) continue;
@@ -931,7 +917,7 @@ HRESULT wv_move::add_video(const Box& now, Box end) {
     home = seen = v0 = now;
     v1 = end;
     v1.x -= shift();
-    // What stands on its right, down to the page's foot, goes as far as the video's own right edge.
+    // What is right of it moves as far as its right edge.
     if (next) {
         int with = next->by, from_x = next->part.x0, by = static_cast<int>(std::round(end.x + end.w - now.x - now.w));
         for (Piece& p : pieces) {
@@ -977,7 +963,7 @@ HRESULT wv_move::add_video(const Box& now, Box end) {
     video_old->AddVisual(hole.Get(), FALSE, nullptr);
     video_old->AddVisual(below_ground.Get(), TRUE, hole.Get());
     video_old->AddVisual(below.Get(), TRUE, below_ground.Get());
-    // Over all other parts of the old picture but those on its right, which may go over it.
+    // Over the other parts of the old picture, except those on its right, which may move over it.
     still->AddVisual(video_old.Get(), FALSE, nullptr);
     IDCompositionVisual* under = video_old.Get();
     for (Piece& p : pieces) {
@@ -999,7 +985,7 @@ HRESULT build(wv_move* m, IUnknown* device, uint32_t ring_rgb) {
     m->d3d = m->scene->d3d;
     m->ctx = m->scene->ctx;
     m->dc = m->scene->dc;
-    // The clip of the card's edge is in its visual's own units, so its plain hangs in a visual that carries it.
+    // A clip is in the units of its own visual, so the scaled pixel hangs in a visual that carries the clip.
     ComPtr<IDCompositionVisual> edge;
     for (auto v : {std::ref(m->root), std::ref(edge), std::ref(m->ring), std::ref(m->body), std::ref(m->page), std::ref(m->paper), std::ref(m->live), std::ref(m->still)})
         if (SUCCEEDED(hr)) hr = m->visual(v.get());
@@ -1007,7 +993,7 @@ HRESULT build(wv_move* m, IUnknown* device, uint32_t ring_rgb) {
     if (SUCCEEDED(hr)) hr = m->dc->CreateRectangleClip(&m->body_clip);
     if (SUCCEEDED(hr)) hr = m->dc->CreateEffectGroup(&m->still_fade);
     if (SUCCEEDED(hr)) hr = m->lay_still();
-    // The card's edge is one pixel of its colour, drawn as wide as the window, that shows one pixel round the page.
+    // One pixel of the edge's colour, scaled over the window, of which the clip leaves only the edge.
     ComPtr<IDCompositionSurface> one;
     if (SUCCEEDED(hr)) hr = m->surface(1, 1, &one, {{RECT{0, 0, 1, 1}, &ring_rgb, 1}});
     if (SUCCEEDED(hr)) hr = m->ring->SetContent(one.Get());
@@ -1053,7 +1039,7 @@ HRESULT build(wv_move* m, IUnknown* device, uint32_t ring_rgb) {
     m->page->AddVisual(m->still.Get(), TRUE, m->live.Get());
     for (IDCompositionVisual* v : {m->left_ground.Get(), m->right_ground.Get()})
         if (v) m->page->AddVisual(v, TRUE, m->live.Get());
-    // Over all of the live page and what goes on beside it, in their order.
+    // Over the live page and the bands beside it, in their order.
     for (auto& p : m->pieces) m->page->AddVisual(p.new_box.Get(), FALSE, m->still.Get());
     m->still_fade->SetOpacity(1.0f);
     m->still->SetEffect(m->still_fade.Get());
@@ -1080,14 +1066,14 @@ void layer(HWND h, bool on) {
     SetWindowLongPtrW(h, GWL_EXSTYLE, on ? ex | WS_EX_LAYERED : ex & ~static_cast<LONG_PTR>(WS_EX_LAYERED));
 }
 
-// The frame goes into the picture that moves, under the old one, and is hidden itself. (Between the layer and what is said of it
-// Windows does not show a window at all, so the old picture has to be there.)
+// Puts the live frame under the old picture and hides the frame itself. The old picture must be there already,
+// as Windows shows nothing between making the window layered and its first attributes.
 HRESULT go_live(wv_move* m) {
     HRESULT hr = m->dc->WaitForCommitCompletion();
     if (FAILED(hr)) return hr;
     layer(m->frame, true);
     m->layered = true;
-    // Windows gives a child window layers only to a program whose manifest names Windows 8 or later.
+    // Windows makes child windows layered only for a program whose manifest names Windows 8 or later.
     if (!SetLayeredWindowAttributes(m->frame, 0, 255, LWA_ALPHA)) return HRESULT_FROM_WIN32(GetLastError());
     ComPtr<IUnknown>& page = m->live_px;
     hr = m->dc->CreateSurfaceFromHwnd(m->frame, &page);
@@ -1115,7 +1101,7 @@ void wv_move_ready(void* top, void* frame, const int32_t* places) {
         ready.erase(std::remove_if(ready.begin(), ready.end(), of_it), ready.end());
         return;
     }
-    // One of this page is under way: another at the same time would only slow both down.
+    // A picture of this page is under way; a second one would only slow both down.
     auto last = std::find_if(ready.rbegin(), ready.rend(), of_it);
     if (last != ready.rend() && WaitForSingleObject((*last)->done, 0) != WAIT_OBJECT_0) return;
     auto r = std::make_shared<Ready>();
@@ -1204,7 +1190,7 @@ int32_t wv_move_still(wv_move* m, int32_t shown, int32_t ms) {
     HRESULT hr = m->dc->CreateAnimation(&an);
     if (FAILED(hr)) return hr;
     double s = m->fade_ms / 1000;
-    // Most of it at once, so what is not where it was is hardly seen twice.
+    // Fades most of it at once, so what has moved is hardly seen twice.
     double by = m->o1 - m->o0;
     an->AddCubic(0, static_cast<float>(m->o0), static_cast<float>(3 * by / s), static_cast<float>(-3 * by / (s * s)), static_cast<float>(by / (s * s * s)));
     an->End(s, static_cast<float>(m->o1));
@@ -1216,7 +1202,7 @@ int32_t wv_move_laid(wv_move* m, int32_t there) {
     if (!m) return E_INVALIDARG;
     m->laid = there != 0;
     HRESULT hr = m->inner();
-    // The old picture lies over them until the move is as good as over.
+    // The old picture covers them until the move is almost over.
     for (auto& p : m->pieces) p.new_box->SetOffsetX(static_cast<float>(there ? -m->shift() : 0));
     return FAILED(hr) ? hr : m->dc->Commit();
 }
@@ -1225,11 +1211,11 @@ int32_t wv_move_video(wv_move* m, const int32_t* now, const int32_t* end) {
     if (!m || !m->live_px || !now || now[2] <= 0 || now[3] <= 0) return E_INVALIDARG;
     auto box = [](const int32_t* p) { return p ? wv_move::Box{double(p[0]), double(p[1]), double(p[2]), double(p[3])} : wv_move::Box{}; };
     if (m->has_video) return E_UNEXPECTED;
-    // A smaller page does not show the whole of it until the site has laid itself out anew: that one stays as it is in the old picture.
+    // A smaller page would cut it off until the site has a new layout, so it stays in the old picture.
     if (now[0] + now[2] > m->to.w - m->bar_w || now[1] + now[3] > m->to.h) return E_INVALIDARG;
     HRESULT hr = m->add_video(box(now), box(end));
     if (FAILED(hr) || m->run.began <= 0) return hr;
-    // It comes in on the way.
+    // It joins while the move is under way.
     m->video_run = m->run;
     hr = m->place_all();
     return FAILED(hr) ? hr : m->dc->Commit();
@@ -1248,20 +1234,20 @@ int32_t wv_move_video_hold(wv_move* m, double until) {
     try {
         auto tell = [p, m, to, there = std::weak_ptr<bool>(m->alive)](bool taken) {
             auto fn = new std::function<void()>([p, m, there, taken] {
-                // Not when the other one was first, or the page has said meanwhile where the video is now.
+                // Unless the other one was first, or the page has said meanwhile where the video is.
                 if (there.expired() || m->taking != p) return;
                 m->hold(taken ? p.get() : nullptr);
                 m->taking.reset();
             });
             if (!PostMessageW(to, WM_WV_CALL, 0, reinterpret_cast<LPARAM>(fn))) delete fn;
         };
-        // One that is there only later may show the page as it is by then.
+        // A print that comes too late may show the page as it is by then.
         std::thread([p, tell, w, h, until, frame = m->frame] {
             p->take(frame, w, h);
             tell(unix_ms() <= until);
         }).detach();
         std::thread([tell, until] {
-            // Sleep would take up to 15 ms longer.
+            // A plain Sleep would take up to 15 ms longer.
             HANDLE clock = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
             LARGE_INTEGER after;
             after.QuadPart = -static_cast<LONGLONG>((std::clamp)(until - unix_ms(), 0.0, 100.0) * 10000);
@@ -1281,7 +1267,7 @@ int32_t wv_move_video_seen(wv_move* m, const int32_t* now) {
     if (!m || !m->has_video || (now && (now[2] <= 0 || now[3] <= 0))) return E_INVALIDARG;
     m->release();
     if (!now) {
-        // The old picture has a hole there: it is the caller's to let it go now.
+        // The old picture has a hole there, so the caller should release that picture now.
         m->has_video = false;
         m->page->RemoveVisual(m->video.Get());
         return m->dc->Commit();
@@ -1293,7 +1279,7 @@ int32_t wv_move_video_seen(wv_move* m, const int32_t* now) {
 
 int32_t wv_move_video_end(wv_move* m, const int32_t* end, int32_t ms) {
     if (!m || !end || !m->has_video || end[2] <= 0 || end[3] <= 0) return E_INVALIDARG;
-    // As long as the move goes on, at least.
+    // At least as long as the move goes on.
     double left = m->run.ms - (clock_s() - m->run.began) * 1000, q = m->video_run.q();
     wv_move::Box now = m->video_now();
     m->v1 = {double(end[0]) - m->shift(), double(end[1]), double(end[2]), double(end[3])};
@@ -1321,7 +1307,7 @@ int32_t wv_move_land(wv_move* m) {
 int32_t wv_frame_mouse(void* frame, uint32_t msg, uint64_t wp, int64_t lp) {
     HWND f = static_cast<HWND>(frame);
     if (!IsWindow(f)) return 0;
-    // The wheel comes with the place on the screen, a press with the one in the window.
+    // A wheel message has screen coordinates, a press those of the window.
     bool wheel = msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL;
     POINT at{static_cast<short>(lp & 0xFFFF), static_cast<short>(lp >> 16 & 0xFFFF)}, in = at;
     if (!wheel) ClientToScreen(GetAncestor(f, GA_PARENT), &at);
@@ -1335,7 +1321,7 @@ int32_t wv_frame_mouse(void* frame, uint32_t msg, uint64_t wp, int64_t lp) {
         w = c;
     }
     if (w == f) return 0;
-    // First: the engine asks Windows which window a wheel is over, and a hidden one is not found.
+    // Shown first: the engine asks Windows which window a wheel is over, and a hidden one is not found.
     cloak(f, false);
     return PostMessageW(w, msg, static_cast<WPARAM>(wp), wheel ? static_cast<LPARAM>(lp) : MAKELPARAM(in.x, in.y)) ? 1 : 0;
 }
@@ -1344,7 +1330,7 @@ void wv_move_free(wv_move* m) {
     if (!m) return;
     if (m->cloaked) cloak(m->frame, false);
     if (m->scene) {
-        // The last one takes the picture itself away.
+        // The last move takes the picture itself away.
         if (m->scene.use_count() == 1) m->scene->target->SetRoot(nullptr);
         else if (m->root) m->scene->root->RemoveVisual(m->root.Get());
         m->dc->Commit();

@@ -1,5 +1,4 @@
-// The words Windows' own spell checker offers for a misspelled one (wv_spelling). Nothing leaves the PC and
-// nothing is written: the checker only looks the word up.
+// Suggestions of Windows' own spell checker (wv_spelling). The word stays on this PC and is stored nowhere.
 #define WVSHIM_BUILD
 #include "wvshim.h"
 
@@ -23,7 +22,7 @@ void add_language(std::vector<std::wstring>& all, const std::wstring& name) {
     all.push_back(name);
 }
 
-// The languages the user writes: the display languages of Windows in their order, then the keyboards'.
+// The user's languages: Windows' display languages in their order, then the keyboards'.
 std::vector<std::wstring> languages() {
     std::vector<std::wstring> all;
     wchar_t names[512] = {};
@@ -41,8 +40,7 @@ std::vector<std::wstring> languages() {
     return all;
 }
 
-// The spell checkers of those languages, made at the first call and kept, as making one reads its dictionary.
-// The calling thread is always the window's.
+// The spell checkers of those languages, made once, as each reads its dictionary. Only on the window's thread.
 const std::vector<ComPtr<ISpellChecker>>& checkers() {
     static std::vector<ComPtr<ISpellChecker>> all;
     static bool made = false;
@@ -59,7 +57,7 @@ const std::vector<ComPtr<ISpellChecker>>& checkers() {
     return all;
 }
 
-// The words a checker offers for the word, best first; none when the word is right in its language.
+// The suggestions of one checker, best first; none when the word is right in its language.
 std::vector<std::wstring> offers(ISpellChecker* checker, const std::wstring& word) {
     std::vector<std::wstring> found;
     ComPtr<IEnumSpellingError> errors;
@@ -81,7 +79,7 @@ std::wstring lower(std::wstring s) {
     return s;
 }
 
-// How many letters are added, left out, changed or swapped with the next between two words.
+// The edit distance of two words: letters added, left out, changed or swapped.
 size_t distance(const std::wstring& a, const std::wstring& b) {
     std::vector<std::vector<size_t>> d(a.size() + 1, std::vector<size_t>(b.size() + 1));
     for (size_t i = 0; i <= a.size(); i++) d[i][0] = i;
@@ -125,7 +123,7 @@ int32_t wv_spelling(const uint16_t* word, int32_t most, uint16_t* out, int32_t c
         first = false;
     }
     std::stable_sort(all.begin(), all.end(), [](const Offer& a, const Offer& b) { return a.far_off < b.far_off; });
-    // Another language's word is only a guess at what was meant, so it has to be as near as the nearest.
+    // A word of another language is only a guess, so it must be as near as the nearest.
     size_t nearest = all.empty() ? 0 : all[0].far_off;
     all.erase(std::remove_if(all.begin(), all.end(), [nearest](const Offer& o) { return !o.first_language && o.far_off > nearest; }), all.end());
     if (all.size() > static_cast<size_t>(most)) all.resize(static_cast<size_t>(most));

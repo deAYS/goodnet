@@ -71,9 +71,8 @@ struct ProfileHold {
     ComPtr<ICoreWebView2Profile> profile;
     // The view the profile was taken from, null for the hidden one: every call on it fails once that view has closed.
     wv_view* from = nullptr;
-    // A hidden view, made when no view gave a profile that works, or when the last view closes
-    // and the browser is to go on (stays). It then goes with the next view there is, unless something
-    // else used it meanwhile (for_stay). priv: it is InPrivate, or it is not made.
+    // A hidden view, made when no view gave a usable profile or to keep the browser alive (stays). It goes with the next
+    // view, unless something else used it (for_stay).
     ComPtr<ICoreWebView2Controller> controller;
     bool priv = false;
     bool stays = false, for_stay = false;
@@ -97,7 +96,7 @@ struct wv_env {
     // the engine writes in its folder is deleted.
     bool priv = false;
     bool extensions = false;
-    // The way out of an agent's browser; null for any other environment.
+    // The proxy of an agent's browser; null for any other environment.
     std::shared_ptr<NetHold> net;
     std::wstring folder;
     // False once the environment is released: an answer in flight is dropped.
@@ -123,8 +122,7 @@ struct HeldDialog {
 
 struct FrameHook;
 
-// A permission request the host answers; the page waits until it does. frame is the frame whose
-// document asked, null for the page's own.
+// A permission request the host answers. frame: the frame that asked, null for the page itself.
 // args and deferral are null for a question of goodnet's own (more_downloads).
 struct HeldPermission {
     ComPtr<ICoreWebView2PermissionRequestedEventArgs> args;
@@ -155,22 +153,20 @@ struct FrameHook {
     // What goes on in it that ends (BUSY_ENDS).
     int32_t live = 0;
     bool picture = false;
-    // Its size and the colour at its top edge (0xRRGGBBAA), as its script said (top_reported).
+    // Its size and the colour at its top edge (0xRRGGBBAA), as its script said.
     int top_w = 0, top_h = 0;
     uint32_t top = 0;
-    // Its number in what is told of the fields for a name (WV_EVENT_NAMES), 0 as long as it told nothing.
+    // Its number in WV_EVENT_NAMES, 0 until it told of a field.
     int32_t names_id = 0;
 };
 
-// What a download's file is in: the controller of the view it started in. A view that is
-// closed while a download of it goes on is kept (parked) until the download ends, since the
-// engine stops a download whose controller is closed.
+// The controller of the view a download started in. The engine stops a download whose controller is closed,
+// so a closed view is kept (parked) until its downloads end.
 struct Origin {
     ComPtr<ICoreWebView2Controller> controller;
     // False once the environment is released.
     std::shared_ptr<bool> env_alive;
-    // The downloads of this origin that go on (in progress, paused, or interrupted but able to
-    // resume).
+    // The downloads of this origin that go on (in progress, paused, or interrupted but able to resume).
     int32_t live = 0;
     bool parked = false;
     std::vector<HeldDialog> orphans;
@@ -191,27 +187,25 @@ struct DlRec {
     wv_view* v = nullptr;
     std::shared_ptr<Origin> origin;
     bool priv = false, agent = false;
-    // The view the download started in, or the view that opened it when that was a popup
-    // (as a number to compare, never to call through); 0 for the hidden view of a retry.
+    // The view it started in, or the one that opened that popup; a number to compare, never to call through. 0 for a
+    // retry.
     uint64_t from_view = 0;
     // The browser's own check (SmartScreen) decides on this file and shows its own window.
     bool held = false;
     // Held at its full size for 2 s: waiting for that check.
     bool review = false;
     bool mark_failed = false;
-    // Cancelled because it sat at its full size with nothing to wait for; and a held file whose
-    // browser window had no view to show on.
+    // stalled: it sat at its full size with nothing to wait for. no_view: no view for the engine's window.
     bool stalled = false, no_view = false, lost = false;
     // Cut off, given up on by the engine, and able to go on: it waits for the user's Resume.
     bool broken = false;
-    // The most bytes it had when the engine started it again, and how many starts since came no further: a
-    // server that sends the whole file anew each time never gets past the same place.
+    // The most bytes it had when the engine started it again, and how many starts since got no further:
+    // a server that sends the whole file anew each time never gets past the same place.
     int64_t furthest = 0;
     int32_t no_further = 0;
     // Resume was called on an operation the engine had ended: the start it reports next is blind.
     bool same_op = false;
-    // The engine goes on with the file and says nothing more about it (see dl_look): its size on the
-    // disk tells how far it is.
+    // The engine goes on with the file but reports nothing more: its size on the disk tells how far it is (dl_look).
     bool blind = false;
     bool blind_paused = false;
     int64_t on_disk = 0;
@@ -221,16 +215,16 @@ struct DlRec {
     bool review_wanted = false;
     bool live = false, ended = false;
     int32_t state = DL_IN_PROGRESS;
-    // The name the file has until it is whole, which is where the engine writes it; empty once it has its own (path).
+    // The name the engine writes to until the file is whole; empty once it has its own (path).
     std::wstring part;
-    // The user chose a file that is there already: the new one takes its place once it is whole.
+    // The user chose an existing file: the new one replaces it once it is whole.
     bool replace = false;
-    // Whole since then (GetTickCount64), and still without its own name (see dl_name).
+    // Since when it is whole (GetTickCount64) but still without its own name (dl_name).
     ULONGLONG whole_at = 0;
     UINT_PTR name_timer = 0;
-    // Windows refused the name to the end: the file keeps the other one. Or: it is beside the file it was to replace.
+    // kept: Windows refused its name, so it has the other one. beside: it is next to the file it was to replace.
     bool kept = false, beside = false;
-    // Why the engine stopped, as it numbers its reasons.
+    // The engine's number for why it stopped.
     int32_t why = 0;
     std::wstring url, referrer, path, mime;
     int64_t start_ms = 0, end_ms = 0, total = 0, received = 0;
@@ -262,8 +256,8 @@ struct DevSub {
     EventRegistrationToken token{};
 };
 
-// A script of goodnet's that stands in a world of its own in a document (page_worlds): the world there, "" for none, and the calls
-// that wait for it. turn counts the times it was taken out.
+// A script of goodnet's in a world of its own in a document (page_worlds): the world's id, "" for none, and the calls
+// that wait for it. turn counts how often it was taken out.
 struct ScriptWorld {
     const int kind;
     std::wstring id;
@@ -289,26 +283,23 @@ struct wv_view {
     // Alt went down with nothing else held, and no other key has gone down since.
     bool alt_alone = false;
     EventRegistrationToken new_window{}, close_requested{}, message{}, cert_error{};
-    // The hold of goodnet's own user gesture (wv_devtools_call, GESTURE_HOLD_MS): until this time
-    // (GetTickCount64, ms) the view's new windows are refused and its fullscreen is left. A press
-    // of the user's own in the page ends it (busy_reported, 'g').
+    // Until this time (GetTickCount64) new windows are refused and fullscreen is left, after goodnet's own user gesture.
+    // A press of the user's in the page ends it.
     ULONGLONG gesture_until = 0;
-    // The presses an agent sent (wv_devtools_call) that the page has not told of yet, and when the
-    // last was sent: a press the page tells of beyond those is the user's own. tell_press: the host
-    // waits for the next of those (wv_view_tell_press).
+    // Presses an agent sent that the page has not reported yet, and when the last was sent: any more are the user's own.
+    // tell_press: the host waits for one of those.
     int32_t agent_presses = 0;
     ULONGLONG agent_press_at = 0;
     bool tell_press = false;
     // The last press the page told of was an agent's.
     bool agent_pressed = false;
-    // The fields for a name (names_script.h): whether the script of the pages has that part, whether the host hears of them, the
-    // number the last frame got, whether goodnet's list is up (1) with a row lit (2) and for which frame, and the key that was taken for it and is down.
+    // Fields for a name (names_script.h): is the script part there, does the host listen, the last frame's number,
+    // whether goodnet's list is up (1) with a row lit (2) and for which frame, and the key taken for it that is down.
     bool names = false, names_on = false;
     int32_t names_frames = 0, names_list = 0, names_frame = 0;
     UINT names_down = 0;
-    // goodnet's button on the Chrome Web Store (store_button.h): whether the host asked for it, whether the next documents
-    // get its script and that script's id, what it says (JSON), and the script's world in the document shown (its DevTools
-    // context, "" for none) with a count that ends what an older document still answers.
+    // goodnet's button on the Chrome Web Store (store_button.h): asked for, in the next documents, its script id, what
+    // it says, its world in the shown document, and a count that drops answers of older documents.
     bool store_wanted = false, store_on = false;
     std::wstring store_script_id, store_face, store_world;
     int store_doc = 0;
@@ -327,25 +318,21 @@ struct wv_view {
     bool has_context_menu = false;
     std::map<int32_t, HeldMenu> menus;
     int32_t last_menu = 0;
-    // The dialogs of documents that are gone (a frame that ended, a page a commit replaced):
-    // never completed while the view lives, since completing one after its document is gone
-    // ends the browser process. They are answered once the view is closed.
+    // Dialogs of documents that are gone. Completing one while the view lives ends the browser process, so they are
+    // answered once the view is closed.
     std::vector<HeldDialog> orphans;
     EventRegistrationToken frame_created{};
     bool has_frame_created = false;
     std::vector<std::shared_ptr<FrameHook>> frames;
-    // A navigation started and its new document has not loaded: dialogs of the old page
-    // are cancelled at once (see dialog_opening). Cleared at ContentLoading,
-    // NavigationCompleted or the download it became; never by a timer, since a held dialog answered
-    // after the commit would end the browser process.
+    // A navigation started and its document has not loaded: dialogs of the old page are cancelled at once.
+    // Never cleared by a timer, as a dialog answered after the commit ends the browser process.
     bool nav_open = false;
     // wv_view_ask_leave is waiting to see whether the page lets go.
     bool probing = false;
     // The cancelled probe's navigation: its NavigationCompleted is not reported.
     UINT64 probe_nav = 0;
-    // The user chose to stay on the page (wv_view_kept) and has done nothing since: the page's
-    // next tries to leave by itself fail without a question. Ends with a press in the page
-    // (busy_reported, 'g'), a navigation of goodnet's own, and the page.
+    // The user chose to stay (wv_view_kept): the page's tries to leave fail without a question until a press in the page
+    // or a navigation of goodnet's own.
     bool kept = false;
     // The page's last trusted click, as its script reported it; click_at 0 before any.
     ULONGLONG click_at = 0;
@@ -354,61 +341,53 @@ struct wv_view {
     // A random token the click-report script carries out of the page's reach; a
     // report without it is the page's own message.
     std::wstring nonce;
-    // What the host calls busy_script by in a document, to say something to it: a name of the global scope that is no property of
-    // the window, so that the page can neither find it nor put something in its place. A message of chrome.webview it would
-    // overhear: the engine makes the event of one with the page's own Event.
+    // The name the host calls busy_script by in a document. It is no property of the window, so the page cannot find it;
+    // a chrome.webview message it would overhear.
     std::wstring ear;
     // The colour set for where the page paints nothing (wv_view_set_background), and whether the
     // document shown has text there (paper_script).
     uint32_t base = 0xFF000000;
     bool paper = false;
-    // The colour at the page's top edge (wv_watch_top): whether the view may tell it and does, the script's token and its
-    // id, the last colour told of the document shown (0xRRGGBBAA), whether there is one, and the size of the frame it
-    // stands in for (0 for none).
+    // The colour at the page's top edge (wv_watch_top): may it and does it tell, the script's token and id, the last
+    // colour of this document (0xRRGGBBAA), whether there is one, and the size of a frame that covers it (0: none).
     bool top_ok = false, top_on = false, top_told = false;
     std::wstring top_nonce, top_script_id;
     uint32_t top = 0;
     int top_w = 0, top_h = 0;
-    // What the host was told last, and what the screen shows instead of the script's word until it does so twice (0xRRGGBB;
-    // NO_COLOUR for none). Whether the script's word only stands in for a picture (top_script.h, c) and was not told yet;
-    // whether a video plays; the timer of the next look at the screen, and when the last one was.
+    // What the host was told, and what the screen shows until the script's word comes twice (0xRRGGBB, NO_COLOUR for none).
+    // Then: is the word only a stand-in for a picture, does a video play, the next look's timer, the last look's time.
     static constexpr uint32_t NO_COLOUR = 0xFFFFFFFF;
     uint32_t top_sent = NO_COLOUR, top_doubt = NO_COLOUR, top_word = NO_COLOUR;
-    // top_picture: the word is one of a picture, told or not.
+    // top_picture: the script's word is about a picture, told to the host or not.
     bool top_guess = false, top_video = false, top_picture = false;
     UINT_PTR top_timer = 0;
     ULONGLONG top_looked = 0;
-    // A look is under way on its thread. What it brings counts only while top_turn is what it was: no other page, no new word of
-    // the script, no full screen since.
+    // A look runs on its thread. Its result counts only while top_turn is unchanged: same page, same word, no full
+    // screen.
     bool top_looking = false;
     int top_turn = 0;
-    // No look before then: something of the page was in full screen, and the page is not back on the screen yet.
+    // No look before this time: after a full screen the page is not drawn in its place yet.
     ULONGLONG top_rest = 0;
     // The looks still to come after the last change (TOP_LATE_MS).
     int top_more = 0;
-    // The key script's own token: a letter of that script is only accepted with it, so a
-    // token that leaked from one script says nothing for the others.
+    // The key script has a token of its own, so one that leaked from another script is of no use here.
     std::wstring key_nonce;
-    // Ctrl+K pressed in the page: its id, whether the page's one letter (key_script) is still
-    // awaited, when the press was seen (QueryPerformanceCounter), how long the last verdict
-    // took in microseconds, and the verdicts seen in the current second. The letter names no
-    // press: it answers the one that is pending when it arrives (see key_reported). Fail
-    // open: where no letter can come (a frame with no script, a viewer, a page that is
-    // busy or gone) the host opens the bar at its deadline. A focused frame of another site
-    // answers for the page, by design: it is the one that had the key.
+    // A key the page may use first: its id, whether the page's letter is awaited, when it was pressed, the last
+    // verdict's time. Without a letter (a viewer, a busy page) the host acts at its deadline.
     int32_t key_press = 0;
     bool key_pending = false;
-    // It was Ctrl+S, for which a page that saves may take longer (SAVE_WAIT_MS).
+    // It was Ctrl+S, for which a page may take longer (SAVE_WAIT_MS).
     bool key_save = false;
+    // The document is a PDF, whose viewer would open its Save as window with Ctrl+S. The shim keeps these keys from it.
+    bool pdf = false;
     LONGLONG key_press_at = 0;
     int64_t key_us = 0;
     ULONGLONG key_second = 0;
     int32_t key_count = 0;
-    // The id of the key script as the engine knows it, so that it can be taken off and put back
-    // behind another script (add_top), or by a test (wv_view_test_key).
+    // The key script's id, so it can be moved behind another script (add_top), or taken off by a test.
     std::wstring key_script_id;
-    // The host's own script for the documents of the view (wv_view_watch): whether it is wanted, whether it stands before
-    // the key script, and its id.
+    // The host's own script for the documents (wv_view_watch): is it wanted, does it stand before the key script, its
+    // id.
     bool watch_on = false, watch_early = false;
     std::wstring watch_script_id;
 #ifdef WVSHIM_TEST
@@ -421,13 +400,8 @@ struct wv_view {
     // The top document's part of the bits that end (FrameHook::live has a frame's).
     int32_t live_top = 0;
     int32_t downloads = 0;
-    // A picture in picture the top document asked for with a click: when its script said so
-    // (0 for none), whether that request is still unanswered, the engine windows of browser
-    // process pip_before_pid then open, the about:blank requests that came since (only the
-    // first is let through as the picture's; a second makes it unclear which one is), and
-    // whether one was let through. pip_windows are the windows it opened for the view (of
-    // browser process pip_pid). pip_top: the top document has a picture out (a frame's
-    // document says so on its FrameHook).
+    // A picture in picture window the page asked for with a click, when it said so, and the engine's windows open then.
+    // Only the first about:blank request after it is let through; with a second it is unclear which one is the picture.
     ULONGLONG pip_armed_at = 0;
     bool pip_before_valid = false;
     std::vector<HWND> pip_before, pip_windows;
@@ -435,8 +409,8 @@ struct wv_view {
     int32_t pip_matches = 0;
     bool pip_passed = false;
     bool pip_top = false;
-    // A video of the page is in the engine's picture window (only one per browser process can be), and when the last one
-    // left it (0 for never): see pictures.
+    // A video of the page is in the engine's picture window, of which a browser process has one; and when the last one
+    // left.
     bool picture_out = false;
     ULONGLONG picture_left_at = 0;
     // Tests only: this process stands in for the view's browser process.
@@ -451,18 +425,17 @@ struct wv_view {
     // Where this view's downloads are saved, without asking and without the browser's own
     // download UI; empty leaves them to the browser's default.
     std::wstring download_dir;
-    // The downloads the view's pages started since the user's last click in one of them: that click
-    // (click_at), and how many. A page that loads itself again goes on with the count (see more_downloads).
+    // The user's last click in the page and how many downloads its pages started since. A reload does not reset it.
     ULONGLONG auto_gesture = 0;
     int32_t auto_count = 0;
-    // The user's say about more of them, asked for once a page. It holds until another document commits.
+    // The user's say about more downloads, asked once a page; it holds until another document commits.
     enum class AutoSay { None, Asked, Yes, No };
     AutoSay auto_say = AutoSay::None;
     std::vector<HeldDownload> auto_held;
-    // The last address read was a long one, and the timer that reads the next (see SourceChanged).
+    // The last address was a long one, and the timer that reads the next (SourceChanged).
     bool source_long = false;
     UINT_PTR source_timer = 0;
-    // When the title was last told, and the timer that tells the next (see tell_title).
+    // When the title was last told, and the timer for the next (tell_title).
     ULONGLONG title_at = 0;
     UINT_PTR title_timer = 0;
     // When the document shown committed.
@@ -480,7 +453,7 @@ struct wv_view {
     int32_t favicon_seq = 0;
     int32_t favicon_size = 0;
     std::vector<uint32_t> favicon_pixels;
-    // The same for the icon wv_view_load_icon loads.
+    // The same for wv_view_load_icon.
     int32_t site_icon_seq = 0;
     int32_t site_icon_size = 0;
     std::vector<uint32_t> site_icon_pixels;
@@ -488,7 +461,7 @@ struct wv_view {
     // checked here, in the handler, and a refused one is cancelled.
     bool agent_filter = false;
     bool agent_local = false;
-    // The proxy its connections go through, the address its page goes to and since when.
+    // The proxy its connections go through, the address its page goes to, and since when.
     std::shared_ptr<NetHold> net;
     std::wstring agent_nav;
     ULONGLONG agent_nav_at = 0;
@@ -498,12 +471,10 @@ struct wv_view {
     // reading the clipboard, anything) is denied at once, whatever the page says.
     EventRegistrationToken permission{};
     bool has_permission = false;
-    // The cancelled navigation whose end is not reported (one the host never heard of).
+    // The cancelled navigation whose end is not reported, as the host never heard of it.
     UINT64 refused_nav = 0;
-    // The goodnet:// scheme (content_pages.h): the address the host allowed for the next
-    // navigation (wv_view_allow_internal), and the address of the top-level navigation it let
-    // start (internal_nav, its NavigationId), whose document request is answered for it. The
-    // environment answers the requests.
+    // The goodnet:// address the host allowed for the next navigation, and the top-level navigation it let start,
+    // whose document request the environment answers.
     std::wstring internal_allow, internal_open;
     UINT64 internal_nav = 0;
     // The chrome-extension:// address the host allowed for the next navigation (wv_view_allow_extension).
@@ -512,15 +483,12 @@ struct wv_view {
     // The root of an extension's popup (chrome-extension://<id>/, wv_view_set_popup_filter). When it is
     // set, a navigation of the page or of a frame that is not under it is cancelled.
     std::wstring popup_prefix;
-    // Whether the page the view shows is a goodnet page: set when a goodnet document is served or
-    // its navigation completes, cleared when any navigation starts. A goodnet page's own requests
-    // are served by it.
+    // Whether the shown page is a goodnet page, so its own requests are served. Cleared when any navigation starts.
     bool goodnet_committed = false;
-    // The token of the latest goodnet:// document (32 hex digits, made when the document is
-    // answered, see stamp_token; empty when none could be made).
+    // The token of the last goodnet:// document: 32 hex digits, "" when none could be made.
     std::wstring content_token;
     ComPtr<ICoreWebView2Environment> env;
-    // That of its environment; null for an agent's.
+    // The one of its environment; null for an agent's.
     std::shared_ptr<ProfileHold> hold;
     EventRegistrationToken content_request{};
     int32_t content_served = 0, content_refused = 0;
@@ -538,39 +506,38 @@ struct wv_view {
     std::string dev_sessions_json;
     // The microseconds the last accessibility tree took to trim (for tests).
     int32_t dev_trim_us = 0;
-    // The page's volume (wv_view_set_volume), in percent: of the document shown, of the next ones, and the one their script has
-    // (100: they get none), with that script's id and whether one is on its way to the engine. volume_used: the view had
-    // another volume once. volume_here: a document shown may have the script.
+    // The volume in percent of the shown document, of the next ones, and the one their script has (100: none). Then the
+    // script's id, whether it is on its way, whether another volume was ever set, and whether a document may have it.
     int volume = 100, volume_next = 100, volume_script_for = 100;
     std::wstring volume_script_id;
     bool volume_used = false;
     bool volume_adding = false, volume_here = false;
-    // Counts: what the documents were asked last, the commits, and the searches of this document for sound the script does not
-    // know of (volume_look), with whether one goes on and what it was told of: Web Audio contexts, and the nodes of media elements.
+    // Counts the last question to the documents, the commits, and this document's searches for sound the script does not
+    // know (volume_look); then whether one runs, and the audio contexts and media nodes it was told of.
     int volume_turn = 0, volume_doc = 0, volume_looks = 0, volume_contexts = 0;
     std::vector<int> volume_media;
     bool volume_looking = false;
-    // The document was searched. Since when it is heard while all the script knows of is silent (0: it is not), how often it was
-    // found so, and that this went on for so long that the sound is one that cannot be reached.
+    // Whether the document was searched, since when it is heard while all known sound is silent, how often that was so,
+    // and that it went on for so long that the sound cannot be reached.
     bool volume_looked = false, volume_lost = false;
     ULONGLONG volume_strange = 0;
     int volume_stranger = 0;
     UINT_PTR volume_timer = 0;
     // Muted by the host, and by a volume of 0 %.
     bool muted = false, volume_muted = false;
-    // The script was taken from the next documents when a navigation was under way already: its document may have it still.
+    // The script was taken from the next documents while a navigation was under way, so its document may still have it.
     bool volume_late = false;
     std::map<std::wstring, DevSub> volume_subs;
     // Tests only: the page counts as one that is heard.
     bool volume_test_heard = false;
-    // The parts the user has hidden (wv_view_hide_book): the view's book, the rules its next documents get with the script and the
-    // script's id ("" on its way), and the script's world in the document shown. hide_turn counts what was given to the engine.
+    // The parts the user has hidden: the view's book, the rules of its next documents, the script's id ("" on its way)
+    // and its world in the shown document. hide_turn counts what was given to the engine.
     int32_t hide_book = 0;
     bool hide_on = false;
     std::wstring hide_text, hide_script_id;
     int hide_turn = 0;
     ScriptWorld hide{0};
-    // The address that goes to the engine once it has that script (wv_view_navigate), "" for none.
+    // An address that waits until the engine has that script (wv_view_navigate), "" for none.
     std::wstring nav_waits;
     UINT_PTR nav_wait_timer = 0;
     // The world of the script that tells what is new on a marked page (wv_view_news_call).
@@ -583,9 +550,8 @@ namespace {
 
 const wchar_t POSTER_CLASS[] = L"wvshim-poster";
 
-// A message-only window per UI thread. Ready callbacks and WV_EVENT_RELEASED are
-// posted to it, so they run from the message loop and never inside a wv_ call
-// (WebView2 may complete environment creation before its call returns).
+// A message-only window per UI thread. Callbacks and RELEASED are posted to it, so they never run inside a wv_ call,
+// as WebView2 may complete a call before it returns.
 thread_local HWND poster = nullptr;
 thread_local bool ole_ready = false;
 // One-shot timers of the poster window, run from the message loop.
@@ -627,8 +593,7 @@ void kill_timer(UINT_PTR id) {
     timers.erase(id);
 }
 
-// From any thread, to the message loop whose poster it is. A thread that does work for a window is given the window's: it
-// has none itself.
+// From any thread, to the message loop of that poster. A thread that works for a window has none itself.
 bool post_to(HWND to, std::function<void()> fn) {
     auto p = new std::function<void()>(std::move(fn));
     if (PostMessageW(to, WM_WV_CALL, 0, reinterpret_cast<LPARAM>(p))) return true;
@@ -675,19 +640,16 @@ void send_later(wv_view* v, int32_t kind, int32_t value) {
     post([v, kind, value] { send(v, kind, value, nullptr); });
 }
 
-// Like send_later, with a text; the events of one view then arrive in the order they
-// were raised.
+// Like send_later, with a text; the events of one view then arrive in the order they were raised.
 bool send_later_text(wv_view* v, int32_t kind, int32_t value, const wchar_t* text) {
     std::wstring copy = text ? text : L"";
     return post([v, kind, value, copy] { send(v, kind, value, copy.c_str()); });
 }
 
-// A message longer than CONTENT_MESSAGE_UNITS (in UTF-16 units) is dropped before it is copied.
+// A longer message is dropped before it is copied, in UTF-16 units.
 const size_t CONTENT_MESSAGE_UNITS = 16384;
 
-// A message of a goodnet:// page goes to the host as WV_EVENT_CONTENT_MESSAGE, with its source and
-// the navigation's token. Nothing else is forwarded: not a web page's message, and none before the
-// page has committed.
+// Sends a goodnet:// page's message to the host. A web page's message, or one before the commit, is never sent.
 void content_reported(wv_view* v, ICoreWebView2WebMessageReceivedEventArgs* args, bool main) {
     if (v->closing || !v->goodnet_committed || v->content_token.empty()) return;
     LPWSTR source = nullptr, s = nullptr;
@@ -731,9 +693,7 @@ void remove_frame_handlers(wv_view* v) {
     v->frames.clear();
 }
 
-// A download that waits for the host to say where it is saved (wv_downloads_set_ask). Its
-// DownloadStarting event is deferred until wv_download_answer; the view may close meanwhile, and
-// then the download goes on as one started with no view.
+// A download whose DownloadStarting is deferred until wv_download_answer. If the view closes meanwhile it goes on alone.
 struct AskRec {
     int32_t id = 0;
     ComPtr<ICoreWebView2DownloadStartingEventArgs> args;
@@ -814,8 +774,8 @@ void remove_handlers(wv_view* v) {
     v->controller->remove_MoveFocusRequested(v->move_focus);
     v->controller->remove_ZoomFactorChanged(v->zoom);
     v->web->remove_NewWindowRequested(v->new_window);
-    // The page may still ask for one until it is gone, and closing can wait (close_view, park_view). A request nobody hears gets a
-    // window of the engine's own, which no one closes.
+    // Closing can wait, and the page may ask for a window until it is gone. A request nobody answers gets a window of
+    // the engine's own that nobody closes.
     EventRegistrationToken last{};
     v->web->add_NewWindowRequested(
         Callback<ICoreWebView2NewWindowRequestedEventHandler>(
@@ -860,9 +820,8 @@ void block_windows(wv_view* v) {
     v->windows.clear();
 }
 
-// Answers every dialog the view still holds as a cancel. Completing one after its page
-// navigated to a new document would end the browser process, so this runs
-// inside NavigationStarting, before the new document commits.
+// Answers every held dialog as a cancel. Must run inside NavigationStarting: completing one after the new document
+// commits ends the browser process.
 void cancel_dialogs(wv_view* v) {
     for (auto& held : v->dialogs) held.second.deferral->Complete();
     v->dialogs.clear();
@@ -878,7 +837,7 @@ void orphan_dialogs(wv_view* v) {
     v->dialogs.clear();
 }
 
-// An address longer than this is read at most every LONG_SOURCE_MS while the page changes it.
+// A longer address is read at most every LONG_SOURCE_MS while the page changes it.
 const size_t LONG_SOURCE = 8192;
 const UINT LONG_SOURCE_MS = 500;
 
@@ -891,7 +850,7 @@ void tell_source(wv_view* v, int32_t kind) {
     CoTaskMemFree(s);
 }
 
-// A page's title is told at most this often: one that changes it without end would keep the window busy with it.
+// A title is told at most this often, or a page that changes it without end keeps the window busy.
 const ULONGLONG TITLE_MS = 100;
 
 void tell_title(wv_view* v) {
@@ -909,9 +868,8 @@ void deny_unasked(ICoreWebView2PermissionRequestedEventArgs* args) {
     args->put_State(COREWEBVIEW2_PERMISSION_STATE_DENY);
 }
 
-// Holds a permission request for the host's card. The page waits for the answer, so a request
-// the host cannot take (the view is closing, or the event cannot be sent) is denied here, as is
-// one made while a navigation is open: the document it belongs to is on its way out.
+// Holds a permission request for the host's card. Denied at once when the host cannot take it, or while a navigation is
+// open, as the page that asks is about to go.
 void hold_permission(wv_view* v, ICoreWebView2PermissionRequestedEventArgs* args, COREWEBVIEW2_PERMISSION_KIND kind,
                      FrameHook* frame) {
     ComPtr<ICoreWebView2Deferral> deferral;
@@ -946,9 +904,7 @@ void cancel_held_downloads(wv_view* v) {
     }
 }
 
-// Denies every held permission request of the view and completes it. Runs when a navigation
-// starts, when one commits, when the page's process is gone and before the view closes, so no
-// card outlives the page that asked.
+// Denies every held permission request, so no card outlives the page that asked.
 void cancel_permissions(wv_view* v) {
     if (v->auto_say == wv_view::AutoSay::Asked) v->auto_say = wv_view::AutoSay::No;
     for (auto& held : v->permissions) {
@@ -989,8 +945,7 @@ std::wstring without_fragment(const std::wstring& url) {
     return i == std::wstring::npos ? url : url.substr(0, i);
 }
 
-// The held dialogs that a frame other than the page's own raised, judged by the URL they
-// report; a leave check is the page's.
+// The held dialogs of frames other than the page's own, judged by their URL; a leave check is the page's.
 std::vector<int32_t> frame_dialogs(wv_view* v) {
     LPWSTR s = nullptr;
     std::wstring top;
@@ -1003,11 +958,8 @@ std::vector<int32_t> frame_dialogs(wv_view* v) {
     return ids;
 }
 
-// A frame starts a navigation: what the frames hold is answered as a cancel inside the
-// handler, before the new document commits (a later answer ends the browser process;
-// a frame replaced by about:blank commits at once). Held new-window requests
-// of a frame are safe either way: completing them after the frame navigated,
-// went cross-site or was removed, and the browser lived.
+// A frame navigates: its dialogs are cancelled inside the handler, as a later answer ends the browser process.
+// Its new-window requests are safe to complete at any time.
 void frame_navigating(wv_view* v) {
     for (int32_t id : frame_dialogs(v)) {
         v->dialogs[id].deferral->Complete();
@@ -1016,8 +968,7 @@ void frame_navigating(wv_view* v) {
     }
 }
 
-// A frame is gone with dialogs held: they cannot be completed, in the handler or later
-// so they are kept unanswered until the view closes.
+// A frame ended with dialogs held: completing them ends the browser process, so they are kept until the view closes.
 void frame_gone(wv_view* v) {
     for (int32_t id : frame_dialogs(v)) {
         v->orphans.push_back(v->dialogs[id]);
@@ -1031,7 +982,7 @@ void frame_gone(wv_view* v) {
 const int32_t BUSY_HID = 1, BUSY_USB = 2, BUSY_SERIAL = 4, BUSY_BLUETOOTH = 8, BUSY_MEDIA = 16,
               BUSY_RTC = 32, BUSY_EDITED = 64, BUSY_DOWNLOAD = 128, BUSY_PIP = 256, BUSY_FRAME_EDITED = 512, BUSY_FILES = 1024,
               BUSY_CAMERA = 2048, BUSY_MICROPHONE = 4096;
-// What ends while the document stays.
+// What can end while the document stays.
 const int32_t BUSY_ENDS = BUSY_MEDIA | BUSY_RTC | BUSY_CAMERA | BUSY_MICROPHONE;
 const wchar_t BUSY_PREFIX[] = L"goodnet-busy:";
 // What the host says to the script of a document that uses them (ear_call).
@@ -1050,8 +1001,7 @@ DWORD engine_pid(wv_view* v) {
     return pid;
 }
 
-// The visible top-level windows of browser process pid that are the engine's own (a
-// picture in picture window is one); none for pid 0.
+// The engine's own visible top-level windows of process pid, such as a picture in picture window; none for pid 0.
 std::vector<HWND> engine_windows(DWORD pid) {
     struct Scan {
         DWORD pid;
@@ -1073,14 +1023,12 @@ std::vector<HWND> engine_windows(DWORD pid) {
     return scan.found;
 }
 
-// How long after its script said the page asked for a picture in picture window the
-// request for that window is taken as the picture's.
+// How long after the page asked for a picture in picture window a window request counts as that one.
 const ULONGLONG PIP_ARM_MS = 3000;
-// A window let through that turned out not to be the picture's may appear after the answer:
-// it is looked for again this long after it.
+// A window let through by mistake may appear after the answer, so it is looked for again after these times.
 const UINT PIP_LOOK_AGAIN_MS[] = {300, 1500};
 
-// The windows views have taken as their pictures; one is never taken for two views.
+// Windows taken by a view as its picture; never by two.
 std::vector<HWND> pip_claimed;
 // The views with a request let through as a picture's and not answered yet.
 std::vector<wv_view*> pip_waiting;
@@ -1093,8 +1041,7 @@ bool pip_claimed_by_any(HWND w) {
     return std::find(pip_claimed.begin(), pip_claimed.end(), w) != pip_claimed.end();
 }
 
-// Whether w may still be the picture of a request let through and not answered yet: a
-// window of that view's browser process that was not there when its page asked.
+// Whether w may be the picture of an unanswered request: new since the page asked, and of that view's browser process.
 bool pip_awaited(HWND w, DWORD pid) {
     for (wv_view* o : pip_waiting) {
         if (o->pip_before_pid == pid && std::find(o->pip_before.begin(), o->pip_before.end(), w) == o->pip_before.end()) return true;
@@ -1106,8 +1053,7 @@ void pip_unwait(wv_view* v) {
     pip_waiting.erase(std::remove(pip_waiting.begin(), pip_waiting.end(), v), pip_waiting.end());
 }
 
-// Whether w is a window of the engine's process pid that could be a picture: it is there,
-// is the engine's own class, and is not the developer tools'.
+// Whether w is a window of the engine's that can be a picture: its class fits, and it is not the developer tools.
 bool pip_window_fits(HWND w, DWORD pid) {
     DWORD owner = 0;
     wchar_t cls[32] = {}, title[16] = {};
@@ -1124,10 +1070,8 @@ void pip_forget(wv_view* v) {
     v->pip_windows.clear();
 }
 
-// Closes the engine windows of process pid that appeared since `before` and that no view
-// has taken or may still take as its picture: a window was let through as a picture's that
-// was not one (a page's own about:blank window), with no frame and outside every limit. A
-// window kept on top is a video's picture, which never goes through a request.
+// Closes the engine windows of process pid that are new since before and that no view may claim: a page's own
+// about:blank window that was let through as a picture. A topmost window is a video's picture.
 void pip_close_strays(const std::vector<HWND>& before, DWORD pid) {
     for (HWND w : engine_windows(pid)) {
         if (std::find(before.begin(), before.end(), w) != before.end() || pip_claimed_by_any(w) || pip_awaited(w, pid) ||
@@ -1138,20 +1082,15 @@ void pip_close_strays(const std::vector<HWND>& before, DWORD pid) {
     }
 }
 
-// The same now and again a little later, for a window that appears after the answer. The
-// later looks hold no view: they also run after the view is closed.
+// The same now and a little later, for a window that appears after the answer. Holds no view, as it may be closed then.
 void pip_close_strays_soon(const std::vector<HWND>& before, DWORD pid) {
     if (pid == 0) return;
     pip_close_strays(before, pid);
     for (UINT ms : PIP_LOOK_AGAIN_MS) set_timer(ms, [before, pid] { pip_close_strays(before, pid); });
 }
 
-// The page's request for the picture in picture window was answered: opened, or refused. The
-// request no longer counts. When it opened and one window was let through as the picture's,
-// the engine windows that appeared since the page's script asked, and that no view has
-// taken, are the picture's, so that closing the view can close them. When it was refused,
-// or two windows could have been the picture's, a window let through is not taken as one
-// and is closed.
+// The request for a picture in picture window was answered. When it opened, and only one window was let through,
+// the new engine windows are the picture's and close with the view. Else a window let through is closed.
 void pip_settled(wv_view* v, bool opened) {
     v->pip_armed_at = 0;
     if (!v->pip_before_valid) return;
@@ -1176,9 +1115,7 @@ void pip_settled(wv_view* v, bool opened) {
     v->pip_pid = pid;
 }
 
-// Closes the picture in picture windows the view opened that are still the same kind of
-// window of the same process: the engine leaves a document's window open after the view is
-// closed.
+// Closes the view's picture in picture windows, which the engine leaves open after the view is closed.
 void pip_close_windows(wv_view* v) {
     for (HWND w : v->pip_windows) {
         if (pip_window_fits(w, v->pip_pid)) PostMessageW(w, WM_CLOSE, 0, 0);
@@ -1186,16 +1123,15 @@ void pip_close_windows(wv_view* v) {
     pip_forget(v);
 }
 
-// "Back to tab" is told by two who do not wait for each other: the watch of the browser process hears the button and the
-// window going, and the page says that its picture left. The two belong together when they come this close.
+// "Back to tab" is heard twice, from the window watch and from the page, in any order. Within this time they are one.
 const ULONGLONG PICTURE_PAIR_MS = 1000;
 
-// A browser process with a video's picture out, or one that left a moment ago.
+// A browser process with a video's picture out, or with one that left a moment ago.
 struct PictureHost {
     DWORD pid = 0;
     std::shared_ptr<PictureWatch> watch;
     std::vector<wv_view*> views;
-    // When the button was heard and no page had said yet that its picture left; 0 for none.
+    // When the button was heard while no page had said yet that its picture left; 0 for none.
     ULONGLONG back_at = 0;
     // The window of the picture that is out, and where it was at first.
     HWND window = nullptr;
@@ -1203,11 +1139,11 @@ struct PictureHost {
 };
 std::vector<PictureHost> pictures;
 
-// Where the user last put a picture. The engine keeps that for one page only: the next video's goes to its corner.
+// Where the user last put a picture. The engine remembers that for one page only.
 RECT picture_place{};
 bool picture_placed = false;
 
-// The picture goes: where the user has it is kept. Its window is hidden by now, or about to be, and still has its place.
+// Keeps the place of a picture that goes. Its window may be hidden by now but still has its place.
 void picture_keep_place(PictureHost& h) {
     RECT now{};
     if (h.window && IsWindow(h.window) && !IsIconic(h.window) && GetWindowRect(h.window, &now) && picture_moved(h.first, now)) {
@@ -1217,7 +1153,7 @@ void picture_keep_place(PictureHost& h) {
     h.window = nullptr;
 }
 
-// A new picture goes where the user had the last one, if that display is still there.
+// Puts a new picture where the user had the last one, if that display is still there.
 void picture_put(PictureHost& h) {
     h.window = picture_window(h.pid);
     if (!h.window || !GetWindowRect(h.window, &h.first)) return;
@@ -1226,14 +1162,14 @@ void picture_put(PictureHost& h) {
     info.cbSize = sizeof info;
     if (!on || !GetMonitorInfoW(on, &info)) return;
     RECT to = picture_fit(picture_place, {h.first.right - h.first.left, h.first.bottom - h.first.top}, info.rcWork);
-    // A window that comes to a display of another scale takes a new size there by itself; the second time it stays.
+    // A window that comes to a display of another scale resizes itself; the second time it stays.
     for (int i = 0; i < 2; i++) {
         SetWindowPos(h.window, nullptr, to.left, to.top, to.right - to.left, to.bottom - to.top, SWP_NOZORDER | SWP_NOACTIVATE);
     }
     GetWindowRect(h.window, &h.first);
 }
 
-// Views that have no picture out need no watch, and a browser process with no such view has none.
+// Without a picture the view needs no watch, and a browser process without such a view gets none.
 void picture_drop(wv_view* v) {
     bool was_out = v->picture_out;
     v->picture_out = false;
@@ -1253,7 +1189,7 @@ void picture_back(wv_view* v) {
     send_later(v, WV_EVENT_PICTURE_BACK, 0);
 }
 
-// The button was heard. The picture still out is the one it closed; else the one that left last.
+// The button was pressed: for the picture still out, else for the one that left last.
 void picture_button(DWORD pid) {
     auto it = std::find_if(pictures.begin(), pictures.end(), [pid](const PictureHost& h) { return h.pid == pid; });
     if (it == pictures.end()) return;
@@ -1286,7 +1222,7 @@ void picture_entered(wv_view* v) {
         if (!host.watch) return;
         it = pictures.insert(pictures.end(), std::move(host));
     }
-    // A press heard from now on is one on this picture.
+    // Only a press from now on is about this picture.
     it->back_at = 0;
     for (wv_view* o : it->views) o->picture_left_at = 0;
     picture_keep_place(*it);
@@ -1294,7 +1230,7 @@ void picture_entered(wv_view* v) {
     if (std::find(it->views.begin(), it->views.end(), v) == it->views.end()) it->views.push_back(v);
 }
 
-// The page says that its picture left. The watch stays for as long as its word may still come.
+// The page says that its picture left. The watch stays while a press may still be told.
 void picture_left(wv_view* v) {
     if (!v->picture_out) return;
     v->picture_out = false;
@@ -1317,7 +1253,7 @@ void picture_left(wv_view* v) {
     });
 }
 
-// Everything the view knew of a picture is out of date: its document is gone, or the view.
+// Forgets all about the view's picture, as its document or the view is gone.
 // A window let through for a request that was never answered is closed.
 void pip_reset(wv_view* v) {
     bool passed = v->pip_before_valid && v->pip_passed;
@@ -1336,8 +1272,7 @@ void pip_reset(wv_view* v) {
     if (passed) pip_close_strays_soon(before, pid);
 }
 
-// A picture closed, or the document that had it is gone: the bit stays while another
-// document of the view still has one.
+// A picture closed or its document is gone. The bit stays while another document of the view has one.
 void pip_gone(wv_view* v) {
     if (v->pip_top) return;
     for (auto& h : v->frames) {
@@ -1349,7 +1284,7 @@ void pip_gone(wv_view* v) {
     send_busy(v);
 }
 
-// A camera, a microphone, a screen or a connection is in use while one document of the view uses it.
+// The bit is on while any document of the view uses it.
 void live_changed(wv_view* v, FrameHook* from, int32_t bit, bool on) {
     int32_t& has = from ? from->live : v->live_top;
     has = on ? has | bit : has & ~bit;
@@ -1361,7 +1296,7 @@ void live_changed(wv_view* v, FrameHook* from, int32_t bit, bool on) {
     send_busy(v);
 }
 
-// A frame's document is gone (the frame went or committed another): what it used and its picture with it.
+// A frame's document is gone, and with it what it used and its picture.
 void frame_pip_gone(wv_view* v, FrameHook* h) {
     if (h->live) live_changed(v, h, BUSY_ENDS, false);
     if (h->picture) picture_drop(v);
@@ -1371,12 +1306,11 @@ void frame_pip_gone(wv_view* v, FrameHook* h) {
     pip_gone(v);
 }
 
-// A press of an agent's that the page has not told of for this long (a busy page) never came to it.
+// An agent's press the page has not told of for this long, as when it is busy, never reached it.
 const ULONGLONG AGENT_PRESS_MS = 6000;
 
-// A report "goodnet-busy:<nonce>:<letter>": the view's nonce, one letter of the fixed set
-// and nothing after it. Any other message is not ours, nor is one without the nonce
-// (the page's own). from is the frame that posted it, null for the top document.
+// A report "goodnet-busy:<nonce>:<letter>". Anything else, or without the view's nonce, is the page's own message.
+// from: the frame that posted it, null for the page.
 void busy_reported(wv_view* v, const wchar_t* s, FrameHook* from) {
     size_t n = wcslen(BUSY_PREFIX);
     if (v->nonce.empty() || wcsncmp(s, BUSY_PREFIX, n) != 0) return;
@@ -1394,9 +1328,9 @@ void busy_reported(wv_view* v, const wchar_t* s, FrameHook* from) {
         case L'r': case L'R': live_changed(v, from, BUSY_RTC, r[0] == L'r'); return;
         case L'c': case L'C': live_changed(v, from, BUSY_CAMERA, r[0] == L'c'); return;
         case L'a': case L'A': live_changed(v, from, BUSY_MICROPHONE, r[0] == L'a'); return;
-        // Told for each time the user has chosen what the page may share of the screen.
+        // Told each time the user has chosen something to share.
         case L'z': send_later(v, WV_EVENT_SCREEN_SHARED, 0); return;
-        // Told for every file: the host notes when the last one was given.
+        // Told for each file; the host notes when the last one was given.
         case L'f':
             v->busy_bits |= BUSY_FILES;
             send_busy(v);
@@ -1407,8 +1341,8 @@ void busy_reported(wv_view* v, const wchar_t* s, FrameHook* from) {
             else v->pip_top = true;
             bit = BUSY_PIP;
             break;
-        // A video went into the engine's picture window ('v') or left it ('w'). 'p' and 'q' are for that and for a
-        // document's own window.
+        // A video went into the engine's picture window (v) or left it (w). p and q mean that or a document's own
+        // window.
         case L'v':
             if (from) from->picture = true;
             picture_entered(v);
@@ -1417,11 +1351,8 @@ void busy_reported(wv_view* v, const wchar_t* s, FrameHook* from) {
             if (from) from->picture = false;
             picture_left(v);
             return;
-        // The top document asked for a picture in picture window, with a click; its request
-        // for the window follows, and its answer ('x' it opened, 'y' it was refused) ends the
-        // request. A frame's request is never let through: it takes the route of any window.
-        // A second request while one is unanswered adds to it, unless that one is older than
-        // a request can be; then it counts as refused.
+        // The page asked for a picture in picture window with a click; its request follows, then 'x' (opened) or 'y'
+        // (refused). A second request joins an open one, unless that is too old. A frame's request is never let through.
         case L'd':
             if (from) return;
             if (v->pip_before_valid && GetTickCount64() - v->pip_armed_at <= PIP_ARM_MS) return;
@@ -1439,8 +1370,7 @@ void busy_reported(wv_view* v, const wchar_t* s, FrameHook* from) {
         case L'y':
             if (!from) pip_settled(v, false);
             return;
-        // The user pressed the mouse, the screen or a key in the page or a frame: the activation
-        // the page has now is the user's.
+        // The user pressed something in the page, so its activation is the user's now.
         case L'g':
             v->gesture_until = 0;
             v->kept = false;
@@ -1465,7 +1395,7 @@ void busy_reported(wv_view* v, const wchar_t* s, FrameHook* from) {
 }
 
 #ifdef WVSHIM_TEST
-// Where the mouse is for a press in a frame, in pixels of the view, in place of the real one (wv_view_test_names).
+// Test hook: where the mouse is for a press in a frame, in pixels of the view.
 bool g_names_mouse_set = false;
 POINT g_names_mouse{};
 #endif
@@ -1483,8 +1413,8 @@ POINT mouse_in_view(wv_view* v) {
     return POINT{at.x - b.left, at.y - b.top};
 }
 
-// A word of the part for names (names_script.h): the host gets the frame it came from, the address of the document, where the mouse
-// is and the word as it is. Of a press an agent sent the host hears nothing.
+// A word of names_script.h: the host gets the frame, the document's address, where the mouse is, and the word.
+// Nothing is told for a press an agent sent.
 void names_reported(wv_view* v, const wchar_t* s, FrameHook* from, ICoreWebView2WebMessageReceivedEventArgs* args) {
     size_t n = wcslen(BUSY_PREFIX), m = v->nonce.size();
     if (!v->names || !v->names_on || m == 0 || wcsncmp(s, BUSY_PREFIX, n) != 0) return;
@@ -1503,7 +1433,7 @@ void names_reported(wv_view* v, const wchar_t* s, FrameHook* from, ICoreWebView2
 
 std::wstring json_whole(const std::wstring& s);
 
-// A script that says a word to busy_script in the document it runs in.
+// A script that says a word to busy_script in its document.
 std::wstring ear_call(wv_view* v, const std::wstring& word) {
     return L"typeof " + v->ear + L" === 'function' && " + v->ear + L"(" + json_whole(word) + L")";
 }
@@ -1522,13 +1452,13 @@ HRESULT names_say(wv_view* v, int32_t frame, const wchar_t* text) {
     return hr;
 }
 
-// A row of the list is lit or not. Enter does not come here: the engine gives it to the page alone, whose script keeps it.
+// Whether a row of the list is lit. Enter does not come here: the engine gives it to the page, whose script keeps it.
 void names_lit(wv_view* v, bool lit) {
     v->names_list = lit ? 2 : 1;
     names_say(v, v->names_frame, lit ? L"u1" : L"u0");
 }
 
-// A key while goodnet's list of names is up: true for one the list has, which the page then does not see, down or up.
+// A key while goodnet's list of names is up; true for one the list takes, which the page then does not see.
 bool names_key(wv_view* v, UINT vk, bool down, int32_t mods, bool win) {
     if (!down) {
         if (v->names_down != vk) return false;
@@ -1538,7 +1468,7 @@ bool names_key(wv_view* v, UINT vk, bool down, int32_t mods, bool win) {
     if (v->names_list == 0 || win) return false;
     bool lit = v->names_list == 2, plain = mods == 0;
     if (!(plain && (vk == VK_UP || vk == VK_DOWN || vk == VK_ESCAPE)) && !(lit && mods == WV_MOD_SHIFT && vk == VK_DELETE)) return false;
-    // At once: the next key may come before the host has lit a row.
+    // Set at once, as the next key may come before the host has lit a row.
     if ((vk == VK_UP || vk == VK_DOWN) && !lit) names_lit(v, true);
     if (vk == VK_ESCAPE) v->names_list = 0;
     v->names_down = vk;
@@ -1546,10 +1476,8 @@ bool names_key(wv_view* v, UINT vk, bool down, int32_t mods, bool win) {
     return true;
 }
 
-// A file name that is only a name: no path, no characters Windows refuses, no reserved
-// device name, no trailing dots or spaces.
-// A character that shows nothing or reorders what is shown round it: bidirectional controls
-// (a name that reads "txt.exe" backwards), zero-width and other format characters.
+// Characters that show nothing or reorder the text round them, such as bidi controls (a name that reads "txt.exe"
+// backwards) and zero-width ones.
 bool format_char(wchar_t c) {
     return c == 0x00AD || c == 0x061C || c == 0x180E || (c >= 0x200B && c <= 0x200F) || (c >= 0x2028 && c <= 0x202E) ||
            (c >= 0x2060 && c <= 0x206F) || c == 0xFEFF || (c >= 0xFFF9 && c <= 0xFFFB) || (c >= 0x0080 && c <= 0x009F);
@@ -1560,8 +1488,7 @@ bool name_ends_with(const std::wstring& s, const wchar_t* suffix) {
     return s.size() >= n && s.compare(s.size() - n, n, suffix) == 0;
 }
 
-// Names the shell acts on when a folder shows them, or opens like a program: they are saved
-// under another name.
+// Names that the shell acts on in a folder or opens like a program: they are saved under another name.
 bool shell_name(const std::wstring& name) {
     std::wstring low;
     for (wchar_t ch : name) low.push_back(static_cast<wchar_t>(towlower(ch)));
@@ -1571,9 +1498,8 @@ bool shell_name(const std::wstring& name) {
     return false;
 }
 
-// The types that can run programs on the PC. This is the one list: the engine's own security
-// window is left to every download of one of them (see dl_route), the host's warnings read it
-// back through wv_download_risky_types, and the tests hold it to a table of the same text.
+// The types that can run programs. The only list: the host reads it by wv_download_risky_types, and the engine's own
+// security window handles these downloads (dl_route).
 const wchar_t* const RISKY_TYPES[] = {
     L".exe", L".com", L".scr", L".pif", L".msi", L".msix", L".msixbundle", L".appx", L".appxbundle", L".appinstaller",
     L".application", L".bat", L".cmd", L".ps1", L".psm1", L".vbs", L".vbe", L".js", L".jse", L".wsf", L".wsh", L".hta",
@@ -1584,14 +1510,12 @@ const wchar_t* const RISKY_TYPES[] = {
     L".sct", L".shb", L".shs", L".gadget", L".msh", L".msh1", L".msh2", L".mshxml", L".ps2", L".psc2", L".psm2",
     L".ade", L".adp", L".mde", L".accde", L".mdb", L".hlp", L".jnlp", L".xbap", L".slk", L".iqy", L".xla", L".xlam",
     L".xltm", L".dotm", L".potm", L".ppam", L".ppsm", L".sldm",
-    // The same kinds of file under another name: a site link, a search that reaches a server, a settings link, Python in
-    // an archive, an update package, a sandbox with commands of its own, a theme with files of another computer.
+    // The same kinds under other names: site and search links, settings, Python archives, updates, sandboxes, themes.
     L".website", L".search-ms", L".searchconnector-ms", L".appcontent-ms", L".pyz", L".pyzw", L".msu", L".wsb",
     L".theme", L".themepack", L".deskthemepack", L".xlsb", L".wll"
 };
 
-// The last extension of a name, in lower case, with the trailing dots and spaces left out;
-// empty when there is none (a name that only starts with a dot has none).
+// The last extension of a name in lower case, without trailing dots and spaces; "" when there is none.
 std::wstring name_extension(const std::wstring& name) {
     size_t n = name.size();
     while (n > 0 && (name[n - 1] == L'.' || name[n - 1] == L' ')) n--;
@@ -1638,17 +1562,16 @@ std::wstring plain_file_name(const std::wstring& full) {
     return name;
 }
 
-// The engine may connect for a navigation before it tells that the navigation starts.
+// The engine may connect for a navigation this long before it reports the start.
 const ULONGLONG AGENT_EARLY_MS = 3000;
 bool agent_url_ok(const std::wstring& url, bool allow_local, bool frame);
 std::wstring net_target(const std::wstring& url);
 const std::shared_ptr<AgentNet>& net_of(wv_view* v);
 
-// What is added to the name of a file until all of it is there. The engine would write under the file's own name from the
-// first byte on, and what a crash leaves would look like the whole.
+// Added to a file's name until it is whole, or what a crash leaves would look like the whole file.
 const std::wstring PART_END = L".crdownload";
 
-// The other types the engine may look into before it lets a file go, besides RISKY_TYPES.
+// Other types the engine may check, besides RISKY_TYPES.
 const wchar_t* const CHECKED_TYPES[] = {
     L".zip", L".zipx", L".rar", L".7z", L".tar", L".gz", L".tgz", L".bz2", L".tbz2", L".xz", L".txz", L".z", L".lzh", L".lha", L".lzma",
     L".arj", L".ace", L".cab", L".wim", L".vmdk", L".apk", L".crx", L".xpi", L".dmg", L".pkg", L".deb", L".rpm", L".sh", L".pl", L".rb",
@@ -1663,7 +1586,7 @@ bool file_there(const std::wstring& path) {
     return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
-// Whether a file or folder is there, or a download that is to have that name is under way, here or in another browser.
+// Whether a file or folder has this name, or a download under way will get it, here or in another browser.
 bool name_taken(const std::wstring& path) {
     return file_there(path) || file_there(part_name(path)) || file_there(path + PART_END) || name_awaited(path);
 }
@@ -1671,11 +1594,8 @@ bool name_taken(const std::wstring& path) {
 // The most names tried for one download before it is cancelled.
 const int NAME_TRIES = 999;
 
-// Sends a download of a view with a download folder there: the file keeps its suggested name
-// (made plain, and numbered when it exists), and the browser shows nothing about it. Where
-// the name cannot be had the download is cancelled rather than left to the default folder.
-// held is set for a name of a risky type, which is left to the browser's own window like any
-// other page's. False when it was cancelled.
+// Saves a download in the view's download folder under a plain name, numbered when it exists; cancelled when it has
+// none. held: a risky type, left to the engine's own window. False when it was cancelled.
 bool route_download(wv_view* v, ICoreWebView2DownloadStartingEventArgs* args, std::wstring& target, bool& held) {
     LPWSTR path = nullptr;
     if (FAILED(args->get_ResultFilePath(&path)) || !path) {
@@ -1731,8 +1651,7 @@ bool read_mark(const std::wstring& file, std::string& out) {
     return ok;
 }
 
-// Whether a mark's text puts the file in the internet zone: a line that is exactly ZoneId=3
-// (the key without regard to case), not a longer number or the words inside another line.
+// Whether a mark means the internet zone: a line that is exactly ZoneId=3, in any case of the key.
 bool mark_zone3(const std::string& text) {
     size_t at = text.compare(0, 3, "\xEF\xBB\xBF") == 0 ? 3 : 0;
     while (at <= text.size()) {
@@ -1768,9 +1687,7 @@ bool write_mark(const std::wstring& file, const std::string& text) {
     return ok;
 }
 
-// The Mark of the Web of a finished file: the stream the shell reads to know the file came
-// from the internet. The browser writes it before it says a download is done; if it is not
-// there or says less than the internet zone, it is written here, with the addresses given.
+// Checks the Mark of the Web of a finished file and writes it when it is missing or weaker than the internet zone.
 // False when the file carries none.
 bool ensure_mark(const std::wstring& file, const std::wstring& host, const std::wstring& referrer) {
     std::string now;
@@ -1781,9 +1698,8 @@ bool ensure_mark(const std::wstring& file, const std::wstring& host, const std::
     return write_mark(file, text);
 }
 
-// The mark of a private download: the zone and nothing about where the file came from.
-// When it cannot be written the browser's own mark is put back, and the answer is whether the
-// file carries the internet zone now.
+// A private download's mark: the zone, but not where the file came from. If that fails the engine's mark is put back.
+// Returns whether the file carries the internet zone now.
 bool private_mark(const std::wstring& file) {
     std::string old;
     bool had = read_mark(file, old);
@@ -1793,8 +1709,7 @@ bool private_mark(const std::wstring& file) {
     return read_mark(file, now) && mark_zone3(now);
 }
 
-// An address without the user name and password it may carry (scheme://user:pass@host/...):
-// they are never kept in a row or a mark.
+// The address without a user name and password, which are never kept in a row or a mark.
 std::wstring strip_userinfo(const std::wstring& url) {
     size_t s = url.find(L"://");
     if (s == std::wstring::npos) return url;
@@ -1806,14 +1721,12 @@ std::wstring strip_userinfo(const std::wstring& url) {
     return url.substr(0, from) + url.substr(at + 1);
 }
 
-// An address as a navigation and the download it became are compared: without a user name or
-// a fragment.
+// A navigation and the download it became are compared without user name and fragment.
 std::wstring nav_address(const std::wstring& url) {
     return strip_userinfo(without_fragment(url));
 }
 
-// A path goodnet opens or shows: a drive letter, a separator, no other colon (which would
-// name a stream) and no character a path cannot hold.
+// A path goodnet may open or show: a drive letter, no other colon (it would name a stream), no forbidden character.
 bool drive_path(const std::wstring& p) {
     if (p.size() < 4 || p.size() > 32767) return false;
     wchar_t d = p[0];
@@ -1833,8 +1746,7 @@ bool regular_file(const std::wstring& p) {
 
 std::wstring download_folder_set;
 
-// Where files are saved: the folder the host chose, else the user's Downloads folder as
-// Windows knows it.
+// Where files are saved: the folder the host chose, else the user's Downloads folder.
 std::wstring dl_folder() {
     std::wstring f = download_folder_set;
     if (f.empty()) {
@@ -1856,8 +1768,7 @@ std::wstring cut_units(const std::wstring& s, size_t n) {
 const size_t DL_PATH_UNITS = 259;
 const size_t DL_NAME_UNITS = 128;
 
-// The most units of a name that fit in dir with the whole path within 259 and the name
-// within 128; 0 when the folder leaves no room.
+// How many units a name may have in dir, for a path of 259 and a name of 128 at most; 0 when there is no room.
 size_t name_room(const std::wstring& dir) {
     size_t room = dir.size() + 1;
     if (room + 8 > DL_PATH_UNITS) return 0;
@@ -1903,9 +1814,8 @@ std::wstring folder_part(const std::wstring& path) {
     return f;
 }
 
-// The path a file is written to until it is whole: "a.mp4.crdownload", or "setup.crdownload.exe" for a type the engine
-// checks. It tells the type by the name it writes to, and would let any program pass under another ending. A long name
-// is cut for it; empty when the folder leaves no room.
+// The path a file has until it is whole: "a.mp4.crdownload", but "setup.crdownload.exe" for a type the engine checks,
+// as it checks by the name it writes to. "" when the folder leaves no room.
 std::wstring part_name(const std::wstring& path, int n) {
     std::wstring ext = name_extension(path);
     bool checked = risky_name(path);
@@ -1917,7 +1827,7 @@ std::wstring part_name(const std::wstring& path, int n) {
     return path.substr(0, from) + cut_units(path.substr(from, dot - from), DL_PATH_UNITS - from - end.size()) + end;
 }
 
-// The free one of these; empty when there is none, and then the engine writes under the file's own name.
+// The first free part name; "" when there is none, and the engine then writes under the file's own name.
 std::wstring part_of(const std::wstring& path) {
     for (int n = 0; n <= NAME_TRIES; n++) {
         std::wstring part = part_name(path, n);
@@ -1927,15 +1837,14 @@ std::wstring part_of(const std::wstring& path) {
     return std::wstring();
 }
 
-// The name the engine numbered as a file of that name is there: "a.txt" for its "a (1).txt" while a.txt is there or on
-// its way; else the name itself. It does not know the names downloads here still wait for, and its next number may be
-// one of them.
+// The name without the engine's number when the plain file is there or on its way: the engine does not know which names
+// goodnet's waiting downloads will take.
 std::wstring unnumbered(const std::wstring& dir, const std::wstring& name) {
     size_t dot = name.find_last_of(L'.');
     std::wstring ext = dot == std::wstring::npos || dot == 0 ? std::wstring() : name.substr(dot);
     std::wstring stem = name.substr(0, name.size() - ext.size());
     size_t from = stem.rfind(L" (");
-    // Two digits at most: a year in a name is no number of the engine's.
+    // Two digits at most, as a year in a name is not the engine's number.
     size_t digits = from == std::wstring::npos ? 0 : stem.size() - from - 3;
     if (digits < 1 || digits > 2 || from == 0 || stem.back() != L')' || stem[from + 2] == L'0') return name;
     for (size_t i = from + 2; i < from + 2 + digits; i++) {
@@ -1945,8 +1854,8 @@ std::wstring unnumbered(const std::wstring& dir, const std::wstring& name) {
     return name_taken(dir + L"\\" + plain) ? plain : name;
 }
 
-// The path a download that follows an answer is saved to: its own name in the answer's folder,
-// numbered when taken. False when there is no room for it there.
+// Where a download that follows an answer is saved: its own name in that folder, numbered when taken.
+// False when there is no room for it.
 bool follow_target(const std::wstring& folder, const std::wstring& name, std::wstring& target) {
     std::wstring fit = fit_name(folder, name);
     return !fit.empty() && unique_target(folder, fit, target);
@@ -1978,18 +1887,16 @@ int64_t unix_ms() {
 
 const ULONGLONG DL_PROGRESS_MS = 250;
 const UINT DL_REVIEW_MS = 2000;
-// The most downloads a page may start for one click of the user without asking, and how many of the
-// rest wait for the answer.
+// How many downloads a page may start for one click without asking, and how many more may wait for the answer.
 const int32_t AUTO_DOWNLOADS = 5;
 const size_t HELD_DOWNLOADS = 200;
-// A download that is not held and sits at its full size this long is cancelled.
+// A download that is not held and sits at its full size for this long is cancelled.
 const UINT DL_STALL_MS = 30000;
-// A download that lost its connection is started again by the engine at once, a few times. One it has not started again
-// for this long is over.
+// The engine restarts a download that lost its connection at once. One it has not restarted for this long is over.
 const UINT DL_LOST_MS = 5000;
-// So many starts in a row that came no further mean that there is nothing to go on from.
+// After this many starts that got no further there is nothing to go on from.
 const int32_t DL_NO_FURTHER = 2;
-// How often the file of a download the engine says nothing about is looked at (dl_look).
+// How often the file is looked at when the engine reports nothing about it (dl_look).
 const UINT DL_LOOK_MS = 500;
 
 // The downloads going on, by handle.
@@ -2003,17 +1910,17 @@ void forget_profile(wv_view* view);
 HWND park_window = nullptr;
 wv_download_fn download_fn = nullptr;
 void* download_user = nullptr;
-// The host is asked where each download is saved while download_asking is on (wv_downloads_asking).
+// While download_asking is on, the host is asked where each download is saved.
 wv_ask_fn download_ask_fn = nullptr;
 void* download_ask_user = nullptr;
 bool download_asking = false;
 
-// How long Windows is asked for a finished file's own name, and how often: a virus scanner holds a fresh file for a
-// moment. The file the user chose to replace is more likely open in a program, which takes longer than anyone waits.
+// How long and how often a finished file's own name is tried, as a virus scanner holds a fresh file for a moment.
+// Shorter for a file to replace, which is more likely open in a program.
 const ULONGLONG DL_NAME_MS = 10000, DL_REPLACE_MS = 2000;
 const UINT DL_NAME_TRY_MS = 100;
 
-// Whether a download under way is to have this name, or has it until it is whole.
+// Whether a download under way will get this name, or has it now.
 bool name_awaited(const std::wstring& path) {
     for (auto& kv : downloads_live) {
         if (_wcsicmp(kv.second->path.c_str(), path.c_str()) == 0 || _wcsicmp(kv.second->part.c_str(), path.c_str()) == 0) return true;
@@ -2026,7 +1933,7 @@ const std::wstring& dl_disk(const DlRec& d) {
     return d.part.empty() ? d.path : d.part;
 }
 
-// The row the host is told: see wvshim.h (DOWNLOAD).
+// Packs the row of wv_download_fn (wvshim.h).
 void dl_pack(const DlRec& d, std::vector<uint8_t>& out) {
     auto put64 = [&](int64_t x) {
         const uint8_t* b = reinterpret_cast<const uint8_t*>(&x);
@@ -2054,8 +1961,7 @@ void dl_pack(const DlRec& d, std::vector<uint8_t>& out) {
     out.push_back(static_cast<uint8_t>((d.kept ? 1 : 0) | (d.beside ? 2 : 0)));
 }
 
-// Tells the host about the download, from the message loop; what it reads is the download as
-// it is by then.
+// Tells the host about the download from the message loop, as it is by then.
 void dl_send(const std::shared_ptr<DlRec>& d) {
     d->sent_at = GetTickCount64();
     post([d] {
@@ -2097,8 +2003,7 @@ void dl_unhook(const std::shared_ptr<DlRec>& d) {
     d->has_state = d->has_bytes = false;
 }
 
-// The download is over, whichever way: its handlers go, its last row is sent, and a view
-// kept for it is let go.
+// Ends the download: its handlers go, its last row is sent, and a view kept for it is let go.
 void dl_end(const std::shared_ptr<DlRec>& d) {
     d->ended = true;
     d->end_ms = unix_ms();
@@ -2118,19 +2023,19 @@ void dl_end(const std::shared_ptr<DlRec>& d) {
         ops.erase(std::remove(ops.begin(), ops.end(), d), ops.end());
     }
     dl_send(d);
-    // The operation is let go of once its own event is over.
+    // The operation is released once its own event is over.
     post([d] {});
     auto o = d->origin;
     if (o && o->parked && o->live <= 0) post([o] { close_origin(o); });
 }
 
-// A finished file: where it ended, and its mark, which goes with it when it gets its name.
+// A finished file: its final path and its mark, which stays with it when it is renamed.
 void dl_finished(DlRec& d) {
     LPWSTR p = nullptr;
     if (SUCCEEDED(d.op->get_ResultFilePath(&p)) && p && file_there(p)) (d.part.empty() ? d.path : d.part) = p;
     CoTaskMemFree(p);
     std::wstring file = dl_disk(d);
-    // A file that is not there has nothing to mark, and writing the stream would make one.
+    // Writing the mark of a missing file would create one.
     if (file.empty() || !regular_file(file)) {
         d.mark_failed = false;
         return;
@@ -2151,12 +2056,12 @@ bool held_open(const std::wstring& path) {
     return false;
 }
 
-// Gives the whole file its own name, or the next free one like it when that was taken meanwhile. False when Windows
-// refuses it and may not a moment later; with last, or once that has gone on for too long, the file keeps the name it has.
+// Gives a whole file its own name, or the next free one. False when Windows refuses for now; with last, or after too
+// long, it keeps the name it has.
 bool dl_take_name(DlRec& d, bool last) {
     if (d.part.empty()) return true;
     if (!regular_file(d.part)) {
-        // Taken away meanwhile, as by a virus scanner that found something.
+        // Gone meanwhile, as when a virus scanner found something.
         d.part.clear();
         return true;
     }
@@ -2173,7 +2078,7 @@ bool dl_take_name(DlRec& d, bool last) {
             if (!last && waited < (held_open(to) ? DL_REPLACE_MS : DL_NAME_MS / 2)) return false;
             d.beside = true;
         }
-        // The names of the parts are out of the way here: this download's own would stand in it.
+        // Its own part would count as a taken name, so it is set aside here.
         std::wstring part = d.part, path = d.path;
         d.path.clear();
         d.part.clear();
@@ -2190,7 +2095,7 @@ bool dl_take_name(DlRec& d, bool last) {
     return true;
 }
 
-// Whether the download goes on; the view is told when its count passes between none and some.
+// Whether the download goes on. The view is told when its count passes between none and some.
 void dl_set_live(const std::shared_ptr<DlRec>& d, bool live) {
     if (live == d->live) return;
     d->live = live;
@@ -2202,8 +2107,7 @@ void dl_set_live(const std::shared_ptr<DlRec>& d, bool live) {
     if (d->origin) d->origin->live += live ? 1 : -1;
 }
 
-// A whole file gets its own name, and then the download is complete. While Windows refuses the name the row still goes on,
-// at its full size.
+// Gives a whole file its name and completes the download. While Windows refuses, the row stays at its full size.
 void dl_name(const std::shared_ptr<DlRec>& d, bool last) {
     kill_timer(d->name_timer);
     d->name_timer = 0;
@@ -2246,8 +2150,7 @@ void dl_fail(const std::shared_ptr<DlRec>& d) {
     dl_end(d);
 }
 
-// The download is cancelled and ends as Failed with a reason the row shows: stalled (it sat at
-// its full size with nothing to wait for), or no view for the browser's own window to show in.
+// Cancels the download, which ends as Failed: stalled at its full size, or no view for the engine's window.
 void dl_stop(const std::shared_ptr<DlRec>& d, bool stalled) {
     if (d->ended) return;
     d->stalled = stalled;
@@ -2256,8 +2159,7 @@ void dl_stop(const std::shared_ptr<DlRec>& d, bool stalled) {
     dl_fail(d);
 }
 
-// Whether the operation was cut off: the engine gives the reason and still calls it in progress, as it starts the
-// download again under another operation, and goes on doing so once it has given up.
+// Whether the operation was cut off. The engine still calls it in progress, also once it has given up.
 bool dl_cut_off(ICoreWebView2DownloadOperation* op) {
     COREWEBVIEW2_DOWNLOAD_STATE s = COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED;
     COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON r = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NONE;
@@ -2267,14 +2169,12 @@ bool dl_cut_off(ICoreWebView2DownloadOperation* op) {
 
 void dl_update(const std::shared_ptr<DlRec>& d);
 
-// Whether the user may resume a download the engine ended: not one whose end could not be told from its file
-// (see dl_look), nor an agent's, which has nobody to press Resume.
+// Whether the user may resume it: not an agent's, nor one whose end the file could not tell (dl_look).
 bool dl_resumable(const DlRec& d) {
     return !d.agent && !d.held && d.total > 0 && d.no_further < DL_NO_FURTHER;
 }
 
-// Waits from the last news of a download that was cut off for the engine to start it again. When it does not, the row
-// waits for the user's Resume, or ends as Failed when there is nothing to go on from.
+// Waits for the engine to restart a download that was cut off. Without that the row waits for Resume, or ends as Failed.
 void dl_watch_lost(const std::shared_ptr<DlRec>& d) {
     kill_timer(d->lost_timer);
     d->lost_timer = 0;
@@ -2285,8 +2185,7 @@ void dl_watch_lost(const std::shared_ptr<DlRec>& d) {
         if (!s) return;
         s->lost_timer = 0;
         if (s->ended || !s->op || !dl_cut_off(s->op.Get())) return;
-        // The engine says it cannot be resumed, yet takes Resume and asks for the rest. An agent has
-        // nobody to press it.
+        // The engine takes Resume although it says it cannot. An agent has nobody to press it.
         if (s->no_further < DL_NO_FURTHER && s->received > 0 && !s->agent) {
             s->broken = true;
             dl_update(s);
@@ -2298,8 +2197,7 @@ void dl_watch_lost(const std::shared_ptr<DlRec>& d) {
     });
 }
 
-// A view of the download's own profile (its engine) that the user can see: the browser's window
-// shows there. Not the view the download started in, which may be parked or a popup that closed.
+// A view of the download's profile that the user can see, for the engine's window. The view it started in may be gone.
 wv_view* visible_view_for(const DlRec& d) {
     if (!d.origin || !d.origin->env_alive) return nullptr;
     for (wv_view* v : all_views) {
@@ -2310,8 +2208,7 @@ wv_view* visible_view_for(const DlRec& d) {
     return nullptr;
 }
 
-// Opens the browser's own window on a visible view of the download's profile. False when there
-// is none or it would not open.
+// Opens the engine's own window on a visible view of the profile. False when there is none or it does not open.
 bool dl_open_review(const std::shared_ptr<DlRec>& d) {
     wv_view* v = visible_view_for(*d);
     if (!v) return false;
@@ -2330,9 +2227,7 @@ void dl_review_pending() {
     }
 }
 
-// The engine said something about the download: its state and its bytes are read again, the
-// view told when its count of downloads passes between none and some, and the host told, at
-// most 4 times a second while only the bytes change.
+// Reads the download's state and bytes again and tells the host, at most 4 times a second while only the bytes change.
 void dl_update(const std::shared_ptr<DlRec>& d) {
     if (d->ended || !d->op || d->whole_at) return;
     INT64 got = 0, total = 0;
@@ -2366,9 +2261,8 @@ void dl_update(const std::shared_ptr<DlRec>& d) {
         return;
     }
     dl_watch_lost(d);
-    // All its bytes are in and it is not done. A held file waits for the browser's own check,
-    // and the row offers Review after 2 s; any other has nothing to wait for, and one that sits
-    // there is cancelled after 30 s rather than left at 100 % for good.
+    // All bytes are in but it is not done. A held file waits for the engine's check, with Review offered after 2 s;
+    // any other is cancelled after 30 s, or it would stay at 100 % for good.
     if (d->state == DL_IN_PROGRESS && d->total > 0 && d->received >= d->total && !d->review && !d->review_timer) {
         std::weak_ptr<DlRec> w = d;
         d->review_timer = set_timer(d->held ? DL_REVIEW_MS : DL_STALL_MS, [w] {
@@ -2381,8 +2275,8 @@ void dl_update(const std::shared_ptr<DlRec>& d) {
                 return;
             }
             s->review = true;
-            // An agent's file has nobody to press Review: the window opens by itself where a
-            // user can see it, and the download fails where none can.
+            // An agent's file has nobody to press Review: the window opens by itself, or the download fails without a
+            // visible view.
             if (s->agent && !dl_open_review(s)) {
                 dl_stop(s, false);
                 return;
@@ -2401,8 +2295,8 @@ bool file_free(const std::wstring& path) {
     return true;
 }
 
-// Deletes a part nobody needs any more. An engine that is just ending, or a virus scanner, may hold it for a moment, so it is
-// tried again until then. A download that has the name by now keeps its file.
+// Deletes a part nobody needs. An engine that is ending or a virus scanner may hold it for a moment, so it is tried
+// again until then. A download that has the name by now keeps its file.
 void drop_left(const std::wstring& file, ULONGLONG until) {
     if (file_free(file) && (DeleteFileW(file.c_str()) || GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND)) return;
     if (GetTickCount64() >= until) return;
@@ -2411,7 +2305,7 @@ void drop_left(const std::wstring& file, ULONGLONG until) {
     });
 }
 
-// The part of a download the engine had given up on and the user then cancelled: the engine keeps it, so it goes here.
+// Deletes the part of a cancelled download the engine had given up on, as the engine keeps it.
 void dl_drop_part(const DlRec& d) {
     WIN32_FILE_ATTRIBUTE_DATA a{};
     const std::wstring& file = dl_disk(d);
@@ -2421,9 +2315,8 @@ void dl_drop_part(const DlRec& d) {
     drop_left(file, GetTickCount64() + DL_NAME_MS);
 }
 
-// Follows a download by its file: one the engine had ended and that was resumed goes on, but none of its
-// operations hears of it again. The engine holds the file open until it is done with it: then the file is
-// whole, or the connection broke once more and the row waits for Resume (which the engine reports).
+// Follows a resumed download by its file, as no operation of the engine's reports it any more.
+// The engine keeps the file open until it is whole or the connection broke again.
 void dl_look(const std::shared_ptr<DlRec>& d) {
     std::weak_ptr<DlRec> w = d;
     kill_timer(d->look_timer);
@@ -2473,8 +2366,7 @@ bool dl_hook(const std::shared_ptr<DlRec>& d) {
     return d->has_state;
 }
 
-// A download that lost its connection starts again under a new operation, with the same
-// address; it is still this row.
+// A download that lost its connection starts again as a new operation with the same address; it is still this row.
 std::shared_ptr<DlRec> dl_find_resumed(const std::wstring& uri, bool priv) {
     for (auto& kv : downloads_live) {
         auto& d = kv.second;
@@ -2493,8 +2385,7 @@ bool view_private(ICoreWebView2* web) {
            SUCCEEDED(profile->get_IsInPrivateModeEnabled(&on)) && on;
 }
 
-// The profile saves its downloads in the downloads folder, so the name the browser suggests is
-// already there and already unique.
+// Saves the profile's downloads in the downloads folder, so the suggested name is already unique there.
 void set_profile_folder(ICoreWebView2* web) {
     ComPtr<ICoreWebView2_13> web13;
     ComPtr<ICoreWebView2Profile> profile;
@@ -2504,9 +2395,8 @@ void set_profile_folder(ICoreWebView2* web) {
     }
 }
 
-// A download goodnet keeps (a normal or private page's): the file goes to the downloads
-// folder under a name made safe, the browser's own window stays closed, and a type its own check
-// holds back is left to that check. target is the path chosen. False when it was cancelled.
+// A download of a normal or private page: saved in the downloads folder under a safe name, without the engine's window
+// unless its type is held for a check. target gets the path. False when it was cancelled.
 bool dl_route(ICoreWebView2DownloadStartingEventArgs* args, std::wstring& target, bool& held) {
     LPWSTR raw = nullptr;
     if (FAILED(args->get_ResultFilePath(&raw)) || !raw) {
@@ -2550,13 +2440,8 @@ std::wstring download_address(ICoreWebView2DownloadStartingEventArgs* args) {
 
 void answer_ask(int32_t id, const std::wstring* chosen);
 
-// Asks the host where a download is saved: the engine's suggested name goes with the question, and
-// the window the view sits in is where the dialog opens. The browser's own window stays shut
-// (Handled), and the download waits, its event deferred, until the answer. The question is shown
-// from the message loop, as the download rows are. An automatic download is the origin's ask (see
-// auto_asks), unless leader is set: then it waits for that ask's answer instead, and is not shown.
-// waits is the deferral of a download that waited already (see HeldDownload): the engine gives only one, so
-// it is taken from there.
+// Asks the host where a download is saved; it stays deferred until the answer. leader: it follows that ask's answer
+// instead. waits: the deferral it has already, as the engine gives only one.
 void ask_download(wv_view* v, ICoreWebView2* web, ICoreWebView2DownloadStartingEventArgs* args,
                   const std::shared_ptr<Origin>& hidden, bool priv, bool automatic, const std::wstring& origin,
                   int32_t leader = 0, ComPtr<ICoreWebView2Deferral>* waits = nullptr) {
@@ -2607,13 +2492,13 @@ void ask_download(wv_view* v, ICoreWebView2* web, ICoreWebView2DownloadStartingE
             download_ask_fn(download_ask_user, id, reinterpret_cast<const uint16_t*>(name.c_str()), owner);
             return;
         }
-        // Turned off before the question came up: the file is saved as the browser would save it.
+        // Turned off before the question came up: saved as the browser would.
         std::wstring keep;
         answer_ask(id, &keep);
     });
 }
 
-// The page's last click, 0 when the document shown has had none.
+// The time of the last click in the shown document, 0 for none.
 ULONGLONG page_click(const wv_view* v) {
     return v->click_at >= v->committed_at ? v->click_at : 0;
 }
@@ -2624,21 +2509,19 @@ void count_downloads_anew(wv_view* v) {
     v->auto_count = 0;
 }
 
-// The user goes to a page by goodnet's own means (an address, Reload, Back).
+// The user goes to a page by goodnet's own means: an address, Reload, Back.
 void user_goes(wv_view* v) {
     count_downloads_anew(v);
     v->kept = false;
 }
 
-// Whether a download the page starts is one more than it may start for one click. Then it is dealt with
-// here: it waits, its event deferred, for the user's say about more downloads (asked as a permission
-// of the page, once), and is refused after a no. The engine itself asks only before the second download
-// of a page, and lets every other through once it had a yes.
+// Whether this is one more download than a click may start: then it waits for the user's say about more downloads.
+// The engine itself asks only once, before the second one.
 bool more_downloads(wv_view* v, ICoreWebView2* web, ICoreWebView2DownloadStartingEventArgs* args) {
     if (v->agent_filter || v->auto_say == wv_view::AutoSay::Yes) return false;
-    // One that comes back after a lost connection is not another one.
+    // One that comes back after a lost connection is not a new one.
     if (dl_find_resumed(strip_userinfo(download_address(args)), view_private(web) || !v->crash_dir.empty())) return false;
-    // Only a click counts anew, never a new document: a page can load itself again as often as it likes.
+    // Only a click counts anew, never a new document, as a page can reload itself without end.
     if (v->auto_gesture != v->click_at) count_downloads_anew(v);
     if (++v->auto_count <= AUTO_DOWNLOADS) return false;
     HeldDownload h;
@@ -2663,9 +2546,8 @@ bool more_downloads(wv_view* v, ICoreWebView2* web, ICoreWebView2DownloadStartin
     return true;
 }
 
-// The ID of the extension that the button of a Chrome Web Store page has the engine download; "" for any other download.
-// The engine asks its update service for the package, by an address Edge's makers have taken out of it
-// ("permanently-removed.invalid"), so that download can only fail.
+// The ID of the extension a Chrome Web Store button has the engine download, else "". That download can only fail:
+// Edge replaced the address of its update service with an invalid one.
 std::wstring store_package(const std::wstring& page, const std::wstring& url) {
     if (page.rfind(L"https://chromewebstore.google.com/", 0) != 0 && page.rfind(L"https://chrome.google.com/webstore", 0) != 0) return std::wstring();
     std::wstring rest = url.substr(origin_part(url).size());
@@ -2678,11 +2560,8 @@ std::wstring store_package(const std::wstring& page, const std::wstring& url) {
     return id;
 }
 
-// The download of a page starts. v is the view it started in, null for the hidden one that
-// retries (see wv_downloads_retry), whose origin is given. A download goodnet cannot follow is
-// cancelled here, so nothing runs that goodnet does not know of. asked: the host answered where
-// the file goes (chosen; empty for the browser's own choice), see answer_ask; asked_priv is whether
-// it was private when it was asked. waits: its deferral, when it waited already; taken when it waits on.
+// A download starts. v is null for the hidden view that retries. One that goodnet cannot follow is cancelled.
+// asked: the host said where it goes (chosen). asked_priv: it was private then. waits: the deferral it has already.
 void download_started(wv_view* v, ICoreWebView2* web, ICoreWebView2DownloadStartingEventArgs* args,
                       const std::shared_ptr<Origin>& hidden = nullptr, bool asked = false,
                       const std::wstring& chosen = std::wstring(), bool asked_priv = false,
@@ -2698,8 +2577,7 @@ void download_started(wv_view* v, ICoreWebView2* web, ICoreWebView2DownloadStart
     CoTaskMemFree(raw);
     raw = nullptr;
     bool agent = v && v->agent_filter;
-    // An agent's download starts from an address its rules allow (a document's own blob: and
-    // data: addresses are the page's, as in a frame).
+    // An agent's download must start from an address its rules allow; blob: and data: are the page's own.
     if (agent && (uri.empty() || !agent_url_ok(uri, v->agent_local, true))) {
         args->put_Cancel(TRUE);
         return;
@@ -2707,13 +2585,12 @@ void download_started(wv_view* v, ICoreWebView2* web, ICoreWebView2DownloadStart
     // What is kept of the address has no user name or password.
     std::wstring clean = strip_userinfo(uri);
     std::wstring origin = origin_part(clean);
-    // A download that was asked about keeps what was read when it was asked.
+    // A download that was asked about keeps what was read then.
     bool priv = asked ? asked_priv : (!agent && (view_private(web) || (v && !v->crash_dir.empty())));
     std::shared_ptr<DlRec> resumed = agent ? nullptr : dl_find_resumed(clean, priv);
     std::wstring pick = chosen;
-    // Not an agent's, not one that comes back, and the user is asked where it goes: it waits. The
-    // hidden view that retries never asks. A download no click started asks once per origin a
-    // minute; the ones that come meanwhile follow that answer's folder.
+    // The user is asked where it goes. A download without a click asks once per origin a minute; the ones that come
+    // meanwhile follow that answer.
     if (!asked && v && !agent && !resumed && download_asking && download_ask_fn) {
         bool user = v->click_at && GetTickCount64() - v->click_at <= USER_DOWNLOAD_MS;
         if (user) {
@@ -2827,11 +2704,8 @@ void download_started(wv_view* v, ICoreWebView2* web, ICoreWebView2DownloadStart
     dl_update(d);
 }
 
-// The host's answer to an ask: chosen is the file the download is saved to, empty for the
-// browser's own choice, and null to cancel. The download then starts (or ends), and its
-// event is let go.
-// A download that followed an ask (see ask_download) takes that ask's answer: the folder of the file
-// chosen under its own name, the browser's own choice, or a cancel.
+// Starts a download that followed another's ask: in the folder of the file chosen there, as the browser would, or
+// cancels it.
 void answer_follower(int32_t id, const std::wstring* chosen) {
     auto it = download_asks.find(id);
     if (it == download_asks.end()) return;
@@ -2887,8 +2761,7 @@ void park_view(wv_view* v) {
     parked_views.push_back(o);
 }
 
-// The browser of the environment is gone, or the environment is released: its downloads are
-// over, and the views kept for them go.
+// The environment's browser is gone or released: its downloads are over, and the views kept for them go.
 void drop_env_downloads(const std::shared_ptr<bool>& alive) {
     std::vector<std::shared_ptr<DlRec>> mine;
     for (auto& kv : downloads_live) {
@@ -2896,7 +2769,7 @@ void drop_env_downloads(const std::shared_ptr<bool>& alive) {
     }
     for (auto& d : mine) {
         dl_fail(d);
-        // Nobody else takes away what the engine had of it.
+        // Nobody else deletes the part the engine left.
         if (d->state == DL_FAILED && !d->part.empty()) drop_left(d->part, GetTickCount64() + DL_NAME_MS);
     }
     std::vector<std::shared_ptr<Origin>> views = parked_views;
@@ -2905,8 +2778,7 @@ void drop_env_downloads(const std::shared_ptr<bool>& alive) {
     }
 }
 
-// The browser's own download window opened: it stays shut, unless a file waits in it for the
-// browser's own check, which is answered there.
+// The engine's download window stays shut unless a file waits there for the engine's check.
 bool dl_window_wanted() {
     for (auto& kv : downloads_live) {
         if (kv.second->held && kv.second->review) return true;
@@ -2931,15 +2803,8 @@ const ULONGLONG SAVE_WAIT_MS = 1500;
 // More letters than this in a second are not the script's.
 const int32_t KEY_PER_SECOND = 20;
 
-// A report "goodnet-key:<key nonce>:<letter>": the key script's own nonce (not the click
-// and device scripts') and one of U, H, S, nothing else. It counts only while a Ctrl+K press
-// seen in the accelerator handler is unanswered, once per press; a page's own message (no
-// nonce) or a letter with no press is dropped. The letter carries no press id: it attaches
-// to the single press pending when it arrives, and the first letter ends that press. A
-// late letter of an older press (a page busy through two presses of the user) could answer
-// the newer one, and then only decides whether the bar opens for that one press; one that
-// comes after the deadline or more than KEY_WAIT_MS after its press finds nothing pending
-// or is dropped, and a navigation ends the press too.
+// A report "goodnet-key:<nonce>:<letter>", U, H or S, with the key script's own nonce. It counts once per press and only
+// while one is pending; without a press id a late letter could answer the next press, which decides that one press only.
 void key_reported(wv_view* v, const wchar_t* s) {
     size_t n = wcslen(KEY_PREFIX);
     if (v->key_nonce.empty() || wcsncmp(s, KEY_PREFIX, n) != 0) return;
@@ -2947,6 +2812,7 @@ void key_reported(wv_view* v, const wchar_t* s) {
     if (wcsncmp(s, v->key_nonce.c_str(), v->key_nonce.size()) != 0 || s[v->key_nonce.size()] != L':') return;
     const wchar_t* r = s + v->key_nonce.size() + 1;
     if (!r[0] || r[1]) return;
+    if (r[0] == L'P') v->pdf = true;
     if (r[0] != L'U' && r[0] != L'H' && r[0] != L'S') return;
     ULONGLONG now = GetTickCount64();
     if (now - v->key_second >= 1000) {
@@ -2968,22 +2834,17 @@ void key_reported(wv_view* v, const wchar_t* s) {
     send_later(v, WV_EVENT_KEY_VERDICT, (v->key_press << 8) | static_cast<int32_t>(r[0]));
 }
 
-// Ctrl alone with K or S, or F1 alone, first press: the key goes on to the page, which answers in
-// key_script. The host hears of the press at once, with whether the view has a document to
-// ask. That is nav_open (false from the navigation's end to the next one's start), not a
-// "hello" the script would post for each document: while a navigation is open there is no
-// document to answer, as with a hello, and no extra message goes through the page's reach
-// (the letter stays the only one). A document that has no script (a viewer, an error page)
-// counts as a document too, so its press waits the full deadline instead of opening at once.
+// Ctrl+K, Ctrl+S or F1 went down: the page gets it and answers in key_script. The host hears at once whether the view
+// has a document to ask. One without the script (a viewer, an error page) waits the full deadline.
 void key_pressed(wv_view* v, UINT vk) {
     v->key_press = (v->key_press + 1) & 0x7FFFFF;
-    v->key_pending = true;
+    v->key_pending = !v->pdf;
     v->key_save = vk == 'S';
     v->key_us = 0;
     LARGE_INTEGER t;
     QueryPerformanceCounter(&t);
     v->key_press_at = t.QuadPart;
-    send_later(v, WV_EVENT_KEY_PRESS, (vk == VK_F1 ? WV_KEY_F1 : vk == 'S' ? WV_KEY_S : 0) | (v->key_press << 1) | (v->nav_open ? 0 : 1));
+    send_later(v, WV_EVENT_KEY_PRESS, (vk == VK_F1 ? WV_KEY_F1 : vk == 'S' ? WV_KEY_S : 0) | (v->key_press << 1) | (v->nav_open || v->pdf ? 0 : 1));
 }
 
 void top_reported(wv_view* v, const wchar_t* s, FrameHook* from);
@@ -3020,8 +2881,7 @@ void hook_frame(wv_view* v, ICoreWebView2Frame* frame) {
                     return S_OK;
                 }).Get(),
             &hook->message));
-        // The frame's next document commits: a picture of the one before is gone with it, and
-        // so are its permission requests.
+        // The frame's next document commits: the picture and the permission requests of the last one are gone.
         hook->has_content = SUCCEEDED(frame2->add_ContentLoading(
             Callback<ICoreWebView2FrameContentLoadingEventHandler>(
                 [v, h](ICoreWebView2Frame*, ICoreWebView2ContentLoadingEventArgs*) -> HRESULT {
@@ -3034,7 +2894,7 @@ void hook_frame(wv_view* v, ICoreWebView2Frame* frame) {
                 }).Get(),
             &hook->content));
     }
-    // The view's own event follows this one for the same request, and holds it.
+    // The view's own event follows for the same request and holds it.
     ComPtr<ICoreWebView2Frame3> frame3;
     if (SUCCEEDED(hook->frame.As(&frame3))) {
         hook->has_permission = SUCCEEDED(frame3->add_PermissionRequested(
@@ -3055,7 +2915,7 @@ void hook_frame(wv_view* v, ICoreWebView2Frame* frame) {
                 for (size_t i = 0; i < v->frames.size(); i++) {
                     if (v->frames[i].get() == h) {
                         frame_pip_gone(v, h);
-                        // Let go of the frame once its own event is over.
+                        // The frame is released once its own event is over.
                         std::shared_ptr<FrameHook> keep = v->frames[i];
                         v->frames.erase(v->frames.begin() + i);
                         post([keep] {});
@@ -3079,7 +2939,7 @@ void hook_frame(wv_view* v, ICoreWebView2Frame* frame) {
     v->frames.push_back(hook);
 }
 
-// ---- Agent mode: the address rules of an agent's pages ----
+// The address rules of an agent's pages.
 
 bool all_digits(const std::wstring& s) {
     if (s.empty()) return false;
@@ -3119,8 +2979,7 @@ bool ipv4_part(const std::wstring& s, uint64_t* out) {
     return true;
 }
 
-// Reads a host that ends in a number as an IPv4 address the way a browser does ("127.1",
-// "0x7f.1", "2130706433").
+// Reads a host that ends in a number as an IPv4 address the way a browser does ("127.1", "0x7f.1", "2130706433").
 HostKind ipv4_kind(const std::wstring& host) {
     std::vector<std::wstring> parts;
     size_t from = 0;
@@ -3160,8 +3019,7 @@ bool numeric_tail(const std::wstring& host) {
     return last.size() >= 2 && last[0] == L'0' && (last[1] == L'x' || last[1] == L'X');
 }
 
-// An IPv6 literal (without brackets): loopback, unspecified, unique-local, link-local, and
-// IPv4 addresses carried in it are local when the IPv4 address is.
+// An IPv6 literal without brackets. An IPv4 address carried in it is judged as itself.
 HostKind ipv6_kind(const std::wstring& host) {
     std::vector<uint16_t> head, tail;
     std::vector<uint16_t>* cur = &head;
@@ -3274,9 +3132,7 @@ HostKind host_kind(const std::wstring& raw_host) {
     std::wstring bare = host;
     while (!bare.empty() && bare.back() == L'.') bare.pop_back();
     if (bare.empty()) return HostKind::Invalid;
-    // A name with no dot is one of the user's own network (a printer, a router, a machine
-    // by its short name); so are the names routers and networks give their own: .local,
-    // .lan, .home.arpa, .internal and .localhost.
+    // A name without a dot is a machine of the user's own network, and so are the names routers give.
     if (bare.find(L'.') == std::wstring::npos) return HostKind::Local;
     if (ends_with(bare, L".localhost") || ends_with(bare, L".local") || ends_with(bare, L".lan") ||
         ends_with(bare, L".home.arpa") || ends_with(bare, L".internal")) return HostKind::Local;
@@ -3285,11 +3141,8 @@ HostKind host_kind(const std::wstring& raw_host) {
 
 namespace {
 
-// Whether an agent's page may go to this address: http and https (and about:blank for a
-// page), a host that is not on this machine or its network unless allow_local. Judged on
-// the text alone; what a name stands for is judged where the connection is made (agent_net.cpp).
-// In a frame, the pages a document carries itself (about:,
-// blob: and data:) pass too: they reach nothing.
+// Whether an agent's page may go there: http, https or about:blank, and no local host unless allow_local.
+// By the text only; agent_net.cpp judges what a name stands for. In a frame about:, blob: and data: reach nothing.
 bool agent_url_ok(const std::wstring& url, bool allow_local, bool frame) {
     if (url == L"about:blank") return true;
     size_t colon = url.find(L':');
@@ -3334,11 +3187,10 @@ std::wstring net_target(const std::wstring& url) {
     return at;
 }
 
-// ---- Trimming an accessibility tree before it reaches the host ----
+// Trimming an accessibility tree before it reaches the host.
 
-// A full tree is 0.7 MB for a medium page, and parsing it on the host's thread took 23 ms.
-// What a snapshot needs is a fraction of it, so the shim keeps only that, in one pass over
-// the bytes, without building a tree of its own.
+// A full tree is 0.7 MB for a medium page and took the host 23 ms to parse, so only what a snapshot needs is kept,
+// in one pass without building a tree.
 bool json_ws(const char*& p, const char* e) {
     while (p < e && (*p == ' ' || *p == '\n' || *p == '\t' || *p == '\r')) p++;
     return p < e;
@@ -3378,8 +3230,8 @@ const char* json_skip_value(const char* p, const char* e) {
     return p;
 }
 
-// Reads the next member of the object p is inside of (after "{" or ","): its key, and the
-// start and end of its value. False at the end of the object (p is after "}") or on a fault.
+// Reads the next member of the object p is in: its key and where its value begins and ends.
+// False at the end of the object (p is after "}") or on a fault.
 struct JsonMember {
     const char* key;
     size_t key_len;
@@ -3538,14 +3390,11 @@ bool trim_ax_node(const char* start, const char* end, std::string* out) {
     return !fault;
 }
 
-// The most nodes of a tree that are kept: a page with more has the rest left out, so one
-// snapshot never costs the host's thread a tree of hundreds of thousands of nodes.
+// The most nodes of a tree that are kept, so one snapshot cannot hold up the host's thread.
 const int AX_NODE_CAP = 5000;
 
-// {"nodes":[..]} -> the same with each node cut down to role, name, value (each as its plain
-// value, not the {"type","value","sources"} object), backendDOMNodeId, childIds, nodeId,
-// frameId, the ignored flag and the focusable, checked and disabled properties (name and plain
-// value). False (and the text unchanged) when it is not that shape.
+// Cuts each node down to nodeId, ignored, role, name, value, backendDOMNodeId, childIds, frameId and the focusable,
+// checked and disabled properties, as plain values. False, and the text unchanged, for another shape.
 bool trim_ax_tree(std::string* json) {
     const char* p = json->data();
     const char* e = p + json->size();
@@ -3586,7 +3435,7 @@ bool trim_ax_tree(std::string* json) {
     return false;
 }
 
-// ---- DevTools: calls, events and the sessions of cross-site frames ----
+// DevTools: calls, events and the sessions of cross-site frames.
 
 std::string to_utf8(const wchar_t* s) {
     if (!s || !*s) return std::string();
@@ -3687,7 +3536,7 @@ void dev_unsubscribe_all(std::map<std::wstring, DevSub>& subs) {
     subs.clear();
 }
 
-// The first use of DevTools on a view: its frames' sessions are tracked from here.
+// The first use of DevTools on a view: from here its frames' sessions are tracked.
 void dev_enable(wv_view* v) {
     if (v->dev_on) return;
     v->dev_on = true;
@@ -3703,7 +3552,7 @@ void dev_enable(wv_view* v) {
         s.url = json_field(j, L"url", info == std::wstring::npos ? 0 : info);
         s.parent = parent;
         if (s.id.empty()) return;
-        // The frames of that frame get sessions too.
+        // The frames inside it get sessions too.
         dev_fire(v, s.id, L"Target.setAutoAttach", AUTO_ATTACH_ON);
         v->dev_sessions.push_back(s);
         dev_sessions_changed(v);
@@ -3750,8 +3599,7 @@ std::wstring json_whole(const std::wstring& s) {
 
 using DevAnswer = std::function<void(HRESULT, const std::wstring&)>;
 
-// A DevTools call for the store's button, which is no use of DevTools by the host (dev_touch). The answer of a view that is
-// gone is dropped.
+// A DevTools call for the store's button. It does not count as a use by the host (dev_touch).
 void store_call(wv_view* v, const wchar_t* method, const std::wstring& params, DevAnswer then) {
     std::shared_ptr<bool> alive = v->alive;
     v->web->CallDevToolsProtocolMethod(method, params.c_str(),
@@ -3761,7 +3609,7 @@ void store_call(wv_view* v, const wchar_t* method, const std::wstring& params, D
         }).Get());
 }
 
-// The next documents of the view get the store's script from their start.
+// Gives the view's next documents the store's script.
 void store_watch(wv_view* v) {
     if (v->store_on || !v->store_wanted) return;
     v->store_on = true;
@@ -3773,7 +3621,7 @@ void store_watch(wv_view* v) {
     });
 }
 
-// The view shows another site: its documents get no script of the store any more.
+// The view shows another site: its documents get the store's script no more.
 void store_leave(wv_view* v) {
     v->store_doc++;
     v->store_world.clear();
@@ -3786,7 +3634,7 @@ void store_leave(wv_view* v) {
     if (!v->dev_on && !v->hide_on) dev_fire(v, std::wstring(), L"Page.disable", L"{}");
 }
 
-// What the script told: "found:<ID>", "missing:<ID>", "press:<ID>" or "unclear:<ID>". A press an agent sent is not the user's.
+// What the script told: found, missing, press or unclear, a colon and the ID. An agent's press is not the user's.
 void store_told(wv_view* v, const std::wstring& what) {
     size_t at = what.find(L':');
     if (at == std::wstring::npos || what.size() != at + 33) return;
@@ -3822,7 +3670,7 @@ void store_show(wv_view* v) {
     dev_fire(v, std::wstring(), L"Runtime.evaluate", params.c_str());
 }
 
-// Finds the script's world in the document shown, and runs the script there if the document began without it.
+// Finds the script's world in the shown document, or runs the script there if it began without it.
 void store_connect(wv_view* v) {
     int doc = ++v->store_doc;
     v->store_world.clear();
@@ -3844,13 +3692,13 @@ void store_connect(wv_view* v) {
     });
 }
 
-// ---- The parts of pages the user has hidden (wv_hide_rules; the script: hide_script.h) ----
+// The parts of pages the user has hidden (wv_hide_rules, hide_script.h).
 
 const wchar_t HIDE_WORLD[] = L"goodnet hide";
 const wchar_t NEWS_WORLD[] = L"goodnet news";
 std::map<int32_t, std::map<std::wstring, std::wstring>> hide_books;
 
-// The site of an address as the host names it (hide_site in src/store/hidden_parts.iyi); "" for one that has none.
+// The site of an address, by the same rule as hide_site in src/store/hidden_parts.iyi; "" for none.
 std::wstring hide_site(const std::wstring& url) {
     if (_wcsnicmp(url.c_str(), L"http://", 7) != 0 && _wcsnicmp(url.c_str(), L"https://", 8) != 0) return L"";
     size_t at = url.find(L"://") + 3;
@@ -3890,8 +3738,8 @@ std::wstring news_source() {
     return joined(NEWS_SCRIPT);
 }
 
-// What a script in a world of its own is: the name of the world, what its functions are called by, its text, and the events that
-// what it tells and what it answers go to the host as.
+// A script in a world of its own: the world's name, what its functions are called by, its text, and the events for
+// what it tells and what it answers.
 struct WorldKind {
     const wchar_t* name;
     const wchar_t* global;
@@ -3903,7 +3751,7 @@ const WorldKind page_worlds[] = {
     {NEWS_WORLD, L"goodnetNews.", news_source, WV_EVENT_NEWS_TOLD, WV_EVENT_NEWS_SAID},
 };
 
-// The text a Runtime.evaluate returned, with every escape in it read (json_field knows only quotes and backslashes); "" for none.
+// The text a Runtime.evaluate returned, with all escapes read (json_field knows only quotes and backslashes).
 std::wstring world_said(const std::wstring& json) {
     const std::wstring key = L"\"value\":\"";
     size_t at = json.find(key);
@@ -3930,14 +3778,14 @@ void hide_remove(wv_view* v, const std::wstring& id) {
     dev_fire(v, std::wstring(), L"Page.removeScriptToEvaluateOnNewDocument", params.c_str());
 }
 
-// The longest a navigation waits for the engine to take that script: a page that hangs does not answer.
+// The longest a navigation waits for the engine to take the script, as a page that hangs does not answer.
 constexpr UINT HIDE_WAIT_MS = 400;
 #ifdef WVSHIM_TEST
 // Test hook: the engine gets the script this much later.
 UINT test_hide_late = 0;
 #endif
 
-// Nothing waits any more: another navigation takes its place, or the user stops it.
+// Nothing waits any more: another navigation came, or the user stopped it.
 void nav_drop(wv_view* v) {
     kill_timer(v->nav_wait_timer);
     v->nav_wait_timer = 0;
@@ -3950,8 +3798,8 @@ void nav_go(wv_view* v) {
     if (!to.empty()) v->web->Navigate(to.c_str());
 }
 
-// The next documents of the view are of this address: they get the script with the site's rules, or none. Told as a navigation
-// starts, the engine mostly has it when the document begins; on a slow PC not always, so wv_view_navigate tells it before.
+// Gives the next documents the script with the rules of this address, or none. When told only as the navigation starts,
+// a slow PC may be too late, so wv_view_navigate tells it before.
 void hide_aim(wv_view* v, const std::wstring& url) {
     const std::wstring* rules = hide_rules(v, url);
     if (rules ? v->hide_on && v->hide_text == *rules : !v->hide_on) return;
@@ -3966,7 +3814,7 @@ void hide_aim(wv_view* v, const std::wstring& url) {
         auto give = [v, turn, params] {
             store_call(v, L"Page.addScriptToEvaluateOnNewDocument", params, [v, turn](HRESULT, const std::wstring& json) {
                 std::wstring id = json_field(json, L"identifier");
-                // Another one is wanted by now.
+                // Another script is wanted by now.
                 if (turn != v->hide_turn) {
                     if (!id.empty()) hide_remove(v, id);
                     return;
@@ -4014,7 +3862,7 @@ void world_run(wv_view* v, ScriptWorld* w, int32_t id, const std::wstring& call)
     });
 }
 
-// The calls that waited, once there is a world for them or there will be none.
+// Runs the calls that waited, once there is a world for them or it is clear there will be none.
 void world_flush(wv_view* v, ScriptWorld* w) {
     w->joining = false;
     std::vector<std::pair<int32_t, std::wstring>> calls = std::move(w->calls);
@@ -4025,12 +3873,12 @@ void world_flush(wv_view* v, ScriptWorld* w) {
     }
 }
 
-// Finds the script's world in the document shown, and runs the script there when the document began without it.
+// Finds the script's world in the shown document, or runs the script there if it began without it.
 void world_join(wv_view* v, ScriptWorld* w) {
     if (w->joining || !w->id.empty()) return;
     w->joining = true;
     int doc = v->world_doc, turn = w->turn;
-    // Taken out on the way: another one is made if it was asked for again.
+    // Taken out meanwhile: made again if it was asked for again.
     auto late = [v, w, turn] {
         if (turn == w->turn) return false;
         w->joining = false;
@@ -4077,7 +3925,7 @@ void hide_call(wv_view* v, int32_t id, const std::wstring& call) {
     world_call(v, &v->hide, id, call);
 }
 
-// A document is there. One of a site with rules has the script already, or gets it now (a way to it that was not told before).
+// A document is there. If its site has rules and it came without the script, it gets it now.
 void hide_commit(wv_view* v, const std::wstring& url) {
     world_leave(v);
     hide_aim(v, url);
@@ -4097,7 +3945,7 @@ void dev_disable(wv_view* v) {
     if (!v->dev_on) return;
     v->dev_on = false;
     bool hides = v->hide_on;
-    // Page.disable does not take every script with it, and one that is given again would stand there twice.
+    // Page.disable does not remove every script, and one given again would then run twice.
     if (hides && !v->hide_script_id.empty()) hide_remove(v, v->hide_script_id);
     v->hide_script_id.clear();
     v->hide_on = false;
@@ -4121,7 +3969,7 @@ void dev_disable(wv_view* v) {
     if (hides) hide_aim(v, v->nav_url.empty() ? hide_here(v) : v->nav_url);
 }
 
-// A use of DevTools: it is on, and it is released after dev_idle_ms without another.
+// DevTools was used: it stays on for dev_idle_ms.
 void dev_touch(wv_view* v) {
     dev_enable(v);
     kill_timer(v->dev_idle_timer);
@@ -4138,7 +3986,7 @@ void dev_touch(wv_view* v) {
     });
 }
 
-// Everything DevTools holds goes with the view.
+// Lets go of all that DevTools holds, with the view.
 void dev_release(wv_view* v) {
     kill_timer(v->dev_idle_timer);
     v->dev_idle_timer = 0;
@@ -4156,7 +4004,7 @@ void dev_release(wv_view* v) {
     v->dev_sessions.clear();
 }
 
-// ---- The volume of a page (wv_view_set_volume; the script and its answers: volume_script.h) ----
+// The volume of a page (wv_view_set_volume, volume_script.h).
 
 // The script knows the page's Web Audio graph. The other bits are WV_VOLUME_*.
 const int32_t VOLUME_KNOWS = 64;
@@ -4181,7 +4029,7 @@ void volume_sync(wv_view* v) {
                 if (!*alive || v->closing || v->dead) return S_OK;
                 v->volume_adding = false;
                 if (FAILED(hr) || !id) return S_OK;
-                // The new one is there first: no document gets none.
+                // Added before the old one goes, so no document is without it.
                 if (!old.empty()) v->web->RemoveScriptToExecuteOnDocumentCreated(old.c_str());
                 v->volume_script_id = id;
                 v->volume_script_for = want;
@@ -4192,7 +4040,7 @@ void volume_sync(wv_view* v) {
 
 using ScriptAnswer = std::function<void(const std::wstring& json)>;
 
-// Runs a script in the page (no frame) or in a frame of it. The answer is "" when it could not run; it is dropped with the view.
+// Runs a script in the page (no frame) or in a frame. The answer is "" when it could not run.
 void run_in(wv_view* v, const std::shared_ptr<FrameHook>& frame, const std::wstring& js, ScriptAnswer then) {
     std::shared_ptr<bool> alive = v->alive;
     auto done = Callback<ICoreWebView2ExecuteScriptCompletedHandler>([v, alive, then](HRESULT hr, LPCWSTR json) -> HRESULT {
@@ -4217,8 +4065,7 @@ bool volume_heard(wv_view* v) {
     return SUCCEEDED(v->web.As(&web8)) && SUCCEEDED(web8->get_IsDocumentPlayingAudio(&on)) && on;
 }
 
-// Whether the page is heard while nothing the script knows of is, for long enough: the engine goes on saying that a page is heard
-// for some two seconds after its last sound.
+// How long unknown sound must last: the engine calls a page heard for some 2 s after its last sound.
 const ULONGLONG VOLUME_STRANGE_MS = 2600;
 
 bool volume_is_lost(wv_view* v, int32_t bits) {
@@ -4239,8 +4086,7 @@ HRESULT put_muted(wv_view* v) {
     return FAILED(hr) ? hr : web8->put_IsMuted(v->muted || v->volume_muted ? TRUE : FALSE);
 }
 
-// At 0 % the engine mutes the page too, which holds for sound the script does not know of. It comes after the script has let the
-// rest fade, and goes before that comes back.
+// At 0 % the engine mutes the page too, for sound the script does not know. On after the script's fade, off before it.
 void volume_mute(wv_view* v, bool on) {
     if (v->volume_muted == on) return;
     if (!on) {
@@ -4264,18 +4110,18 @@ struct VolumeRound {
     bool late = false;
 };
 
-// Says something to the script in every document of the view (what: the members of the event's detail), gives those without one
-// the script, and tells the host what they answered together. look: what the script does not know of is searched then, if need be.
+// Says something to the script in every document, gives it to those without, and tells the host the joined answer.
+// look: also search for sound the script does not know.
 void volume_ask(wv_view* v, const std::wstring& what, bool look) {
     int turn = ++v->volume_turn;
     auto round = std::make_shared<VolumeRound>();
     auto end = [v, round, turn, look] {
         if (--round->open > 0 || turn != v->volume_turn) return;
-        // No document has the script after all: it is not spoken to again.
+        // No document has the script after all, so it is not asked again.
         if (!round->bits && v->volume == 100) v->volume_here = false;
         int32_t lost = v->volume != 100 && v->volume != 0 && volume_is_lost(v, round->bits) ? WV_VOLUME_RELOAD : 0;
         send_later(v, WV_EVENT_VOLUME, (round->bits & ~VOLUME_KNOWS) | lost);
-        // Something is heard and nothing the script knows of plays: an element that is nowhere in the page.
+        // Sound, but nothing the script knows plays: an element that is nowhere in the page.
         bool unknown = !(round->bits & WV_VOLUME_PLAYS) && volume_heard(v) && v->volume_looks < 3;
         if (look && round->bits && (round->late || unknown)) volume_look(v, unknown);
     };
@@ -4298,23 +4144,20 @@ void volume_ask(wv_view* v, const std::wstring& what, bool look) {
     end();
 }
 
-// A search for the media elements and the Web Audio graphs a page had before it got the script. DevTools names every element with
-// a player, also one that is nowhere in the page, and says how many Web Audio contexts there are. Their nodes it does not name:
-// the script goes through what the page can reach, in steps of some milliseconds (seek), and the engine's own search, which holds
-// the page up for 13 ms for each MB of its heap, is only for a page so small that nobody notices.
-// unknown: there is sound of which the script knows nothing.
+// Finds media elements and Web Audio graphs that are older than the script. DevTools names the elements but not the
+// nodes; its heap search blocks the page 13 ms per MB, so it is only used on small pages.
 struct VolumeLook {
     int doc = 0;
     bool unknown = false;
-    // The second time through the frames, with the engine's search; when the steps have to end; and the page's own functions'
-    // variables and bound things for the next step, as DevTools' arguments.
+    // whole: the second time round, by the engine's search. until: when the steps must end.
+    // The variables and bound things of the page's functions for the next step, as DevTools arguments.
     bool whole = false;
     ULONGLONG until = 0;
     std::wstring anchor, ears;
     std::vector<std::wstring> scopes, things;
     int reading = 0;
-    // The DevTools sessions to look through ("" is the page's own; the others are frames of other sites) and the frames of the
-    // one at hand, with the contexts it told of and those found so far.
+    // The DevTools sessions to look through ("" is the page's own) and the frames of the current one, with the contexts
+    // it told of and those found so far.
     std::vector<std::wstring> sessions, frames;
     size_t session = 0, frame = 0;
     int contexts = 0, held = 0;
@@ -4324,7 +4167,7 @@ using Look = std::shared_ptr<VolumeLook>;
 void volume_call(wv_view* v, const Look& look, const wchar_t* method, const std::wstring& params, ScriptAnswer then) {
     std::shared_ptr<bool> alive = v->alive;
     auto done = Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>([v, alive, look, then](HRESULT hr, LPCWSTR json) -> HRESULT {
-        // Another document came: the look for the old one is over, and volume_looking belongs to the new one.
+        // Another document came, and volume_looking belongs to that one now.
         if (*alive && !v->closing && !v->dead && look->doc == v->volume_doc) then(SUCCEEDED(hr) && json ? json : L"");
         return S_OK;
     });
@@ -4346,7 +4189,7 @@ const wchar_t VOLUME_GROUP[] = L",\"objectGroup\":\"goodnet volume\"";
 void volume_next_session(wv_view* v, const Look& look);
 void volume_next_frame(wv_view* v, const Look& look);
 
-// Walks through what a document holds, by the prototype all its elements and audio nodes have, and gives the script what it needs.
+// Finds what a document holds by the prototypes of its elements and audio nodes, and gives the script what it needs.
 void volume_walk(wv_view* v, const Look& look, const std::wstring& proto) {
     auto next = [v, look](const std::wstring& json) {
         int said = volume_number(json, L"\"value\":");
@@ -4360,7 +4203,7 @@ void volume_walk(wv_view* v, const Look& look, const std::wstring& proto) {
     volume_call(v, look, L"Runtime.queryObjects", L"{\"prototypeObjectId\":" + json_whole(proto) + VOLUME_GROUP + L"}", [v, look, next](const std::wstring& json) {
         std::wstring all = json_field(json, L"objectId");
         if (all.empty()) return next(L"");
-        // The prototypes are among them, and throw when they are asked for anything.
+        // The prototypes themselves are among them and throw when asked.
         std::wstring js = L"function () { const found = [], live = new Set(); for (const x of this) try {"
                           L" if (x instanceof HTMLMediaElement) { x.paused; found.push(x); }"
                           L" else if (x instanceof AudioNode) { const c = x.context; found.push(x); if (c instanceof AudioContext) live.add(c); } } catch (e) {}"
@@ -4369,15 +4212,14 @@ void volume_walk(wv_view* v, const Look& look, const std::wstring& proto) {
     });
 }
 
-// The most memory a page's own objects may take for the engine's search: some 45 ms. With no more than the second there may be
-// garbage in it, which is taken out first: 0.4 ms for each MB.
+// The most heap for the engine's search, some 45 ms. Up to the second size garbage is collected first, 0.4 ms per MB.
 const int VOLUME_SMALL = 3500000, VOLUME_SWEPT = 60000000;
-// How long the search in steps may go on, all steps and frames together.
+// How long the search in steps may take over all frames.
 const ULONGLONG VOLUME_SEEK_MS = 6000;
 
 void volume_step(wv_view* v, const Look& look);
 
-// A list of an answer of Runtime.getProperties, by its key: "" without one. The order of the lists is not fixed.
+// A list in an answer of Runtime.getProperties by its key, "" without one. The order of the lists is not fixed.
 std::wstring volume_part(const std::wstring& json, const wchar_t* key) {
     std::wstring pat = std::wstring(L"\"") + key + L"\":[";
     size_t from = json.find(pat);
@@ -4401,7 +4243,7 @@ std::wstring volume_part(const std::wstring& json, const wchar_t* key) {
     return std::wstring();
 }
 
-// The ids of the objects in such a list. A quote within a text has a backslash before it, so no text of the page looks like one.
+// The object ids in such a list. A quote inside a text is escaped, so no text of the page looks like one.
 std::vector<std::wstring> volume_ids(const std::wstring& part) {
     std::vector<std::wstring> ids;
     const std::wstring key = L"\"objectId\":\"";
@@ -4409,7 +4251,7 @@ std::vector<std::wstring> volume_ids(const std::wstring& part) {
     return ids;
 }
 
-// One function (or an object with private members) was read: its variables, what it is bound to, and those members.
+// Takes what one function or object holds: its variables, what it is bound to, its private members.
 void volume_read(const Look& look, const std::wstring& json) {
     std::wstring own = volume_part(json, L"internalProperties");
     for (const wchar_t* k : {L"[[Scopes]]", L"[[TargetFunction]]", L"[[BoundThis]]", L"[[BoundArgs]]"}) {
@@ -4421,7 +4263,7 @@ void volume_read(const Look& look, const std::wstring& json) {
     for (auto& id : volume_ids(volume_part(json, L"privateProperties"))) look->things.push_back(id);
 }
 
-// A step of the search in a frame gave functions to read: all at once, then the next step.
+// Reads the functions a step gave, all at once, then takes the next step.
 void volume_open(wv_view* v, const Look& look, const std::wstring& list) {
     std::vector<std::wstring> ids = volume_ids(volume_part(list, L"result"));
     look->reading = static_cast<int>(ids.size());
@@ -4458,7 +4300,7 @@ void volume_step(wv_view* v, const Look& look) {
     });
 }
 
-// Begins the search in steps in the frame whose object this is. DevTools has a function that tells the listeners of something.
+// Begins the search in steps in that frame. DevTools has a function that names an object's listeners.
 void volume_seek(wv_view* v, const Look& look, const std::wstring& anchor) {
     look->anchor = anchor;
     look->scopes.clear();
@@ -4479,7 +4321,7 @@ void volume_seek(wv_view* v, const Look& look, const std::wstring& anchor) {
 void volume_next_frame(wv_view* v, const Look& look) {
     if (look->frame >= look->frames.size() || (look->whole && look->held >= look->contexts)) {
         if (!look->whole && look->held < look->contexts) {
-            // Not all contexts were found by what the page can reach.
+            // Not all contexts could be reached from the page.
             auto size = [](const std::wstring& json) { return json.empty() ? INT_MAX : volume_number(json, L"\"usedSize\":"); };
             auto go = [v, look](bool little) {
                 look->frame = little ? 0 : look->frames.size();
@@ -4502,7 +4344,7 @@ void volume_next_frame(wv_view* v, const Look& look) {
         look->whole ? volume_walk(v, look, anchor) : volume_seek(v, look, anchor);
     };
     if (look->frame == 0) return volume_call(v, look, L"Runtime.evaluate", std::wstring(L"{\"expression\":\"EventTarget.prototype\"") + VOLUME_GROUP + L"}", walk);
-    // The main world of a frame in the same process is reached through its document.
+    // A frame of the same process is reached through its document.
     volume_call(v, look, L"DOM.getFrameOwner", L"{\"frameId\":" + json_whole(look->frames[look->frame]) + L"}", [v, look, walk](const std::wstring& json) {
         int owner = volume_number(json, L"\"backendNodeId\":");
         volume_call(v, look, L"DOM.describeNode", L"{\"depth\":0,\"pierce\":true,\"backendNodeId\":" + std::to_wstring(owner) + L"}", [v, look, walk](const std::wstring& json) {
@@ -4517,7 +4359,7 @@ void volume_next_frame(wv_view* v, const Look& look) {
     });
 }
 
-// Asks the page again some times after a search: only that shows whether something is heard that was not found.
+// Asks the page again some times after a search, as only that shows whether unknown sound goes on.
 void volume_listen(wv_view* v, int times) {
     kill_timer(v->volume_timer);
     v->volume_timer = 0;
@@ -4558,7 +4400,7 @@ void volume_next_session(wv_view* v, const Look& look) {
     look->frames.clear();
     v->volume_contexts = 0;
     v->volume_media.clear();
-    // Turned on, they tell of every player and every context there is.
+    // Once on, they report every player and context there is.
     volume_call(v, look, L"Media.enable", L"{}", [](const std::wstring&) {});
     volume_call(v, look, L"Media.disable", L"{}", [](const std::wstring&) {});
     volume_call(v, look, L"WebAudio.enable", L"{}", [v, look](const std::wstring&) {
@@ -4595,7 +4437,7 @@ void volume_look(wv_view* v, bool unknown) {
     look->until = GetTickCount64() + VOLUME_SEEK_MS;
     look->sessions.push_back(L"");
     if (v->frames.empty()) return volume_next_session(v, look);
-    // Frames of other sites have sessions of their own, told of a moment after DevTools is on.
+    // Frames of other sites have sessions of their own, reported a moment after DevTools is on.
     dev_touch(v);
     std::shared_ptr<bool> alive = v->alive;
     set_timer(150, [v, alive, look] {
@@ -4605,7 +4447,7 @@ void volume_look(wv_view* v, bool unknown) {
     });
 }
 
-// A dialog's message is cut here, in UTF-16 units; the host cuts it further to what it shows.
+// The most units of a dialog's message; the host cuts it further.
 const size_t DIALOG_TEXT_MAX = 2000;
 
 std::wstring cut_text(const wchar_t* s) {
@@ -4618,10 +4460,8 @@ std::wstring cut_text(const wchar_t* s) {
     return t;
 }
 
-// Holds the dialog by its deferral and posts it; the host answers from the message loop.
-// A dialog raised while a navigation is starting is cancelled here, never held: the
-// document it belongs to is on its way out, and answering it after the new one commits
-// would end the browser process.
+// Holds the dialog for the host. While a navigation starts it is cancelled instead: answering it after the new
+// document commits ends the browser process.
 void dialog_opening(wv_view* v, ICoreWebView2ScriptDialogOpeningEventArgs* args) {
     if (v->closing || v->nav_open) return;
     HeldDialog d;
@@ -4630,7 +4470,7 @@ void dialog_opening(wv_view* v, ICoreWebView2ScriptDialogOpeningEventArgs* args)
     LPWSTR uri = nullptr, message = nullptr, text = nullptr;
     bool ok = SUCCEEDED(args->get_Kind(&kind)) && SUCCEEDED(args->get_Uri(&uri)) &&
               SUCCEEDED(args->get_Message(&message)) && SUCCEEDED(args->get_DefaultText(&text));
-    // The user kept the page and did nothing since: not accepted, so it stays, and nobody is asked again.
+    // The user kept the page and did nothing since: it stays, and nobody is asked again.
     bool nagging = ok && kind == COREWEBVIEW2_SCRIPT_DIALOG_KIND_BEFOREUNLOAD && v->kept && !v->probing;
     ok = ok && !nagging && SUCCEEDED(args->GetDeferral(&d.deferral));
     if (ok) {
@@ -4639,7 +4479,7 @@ void dialog_opening(wv_view* v, ICoreWebView2ScriptDialogOpeningEventArgs* args)
         d.default_text = cut_text(text);
         int32_t id = ++v->last_dialog;
         v->dialogs.emplace(id, d);
-        // Not posted, the host would never answer it and the page would wait for good.
+        // If it cannot be posted the host never answers, and the page would wait for ever.
         if (!send_later_text(v, WV_EVENT_DIALOG, id, cut_text(message).c_str())) {
             v->dialogs.erase(id);
             d.deferral->Complete();
@@ -4652,11 +4492,8 @@ void dialog_opening(wv_view* v, ICoreWebView2ScriptDialogOpeningEventArgs* args)
     CoTaskMemFree(text);
 }
 
-// Posts every trusted click and auxclick of the top document, with its button and
-// modifiers, before the page's own listeners run. The nonce stays in the closure, which
-// is strict, so no function.caller reaches it. The getters and the instanceof check are
-// taken from the engine before any script of the page runs: a page that redefines
-// MouseEvent.prototype.button, a getter or Symbol.hasInstance later changes nothing.
+// Reports every trusted click of the page before its own listeners run. The nonce stays in a strict closure, and the
+// getters are taken before a script of the page runs, so a page can change nothing here.
 std::wstring click_script(const std::wstring& nonce) {
     return L"(() => {"
            L" 'use strict';"
@@ -4678,23 +4515,8 @@ std::wstring click_script(const std::wstring& nonce) {
            L"})();";
 }
 
-// Posts which devices and connections the page uses, as the page's own calls show them:
-// the engine does not say. A letter is posted the first time its kind is seen. The
-// functions, the nonce and the sent letters stay in the closure, which is strict; every
-// method keeps its result, error and `this`, since the wrapper only notes the call and
-// then runs the original. The requests for a device or port are noted when called (a
-// chooser may be open); the lists of devices already allowed, when they are not empty.
-// Every lookup is guarded: an API may not exist. What stands in for a method is a Proxy of it, so the page never sees a
-// text of goodnet's; its traps have no prototype, where a page could put one of its own.
-// A camera, a microphone, a shared screen and a connection end: 'm' and 'r' while one is in use, 'M' and 'R' after it, looked at every 2 s while there is one. 'f' for each
-// file the user chooses, drops or pastes there (its input may be outside the document, where only its own listener
-// hears of it): whether the page still uploads it, nobody tells. 'c' and 'a' while a track of the camera or of the
-// microphone that getUserMedia gave, or a clone of one, is live, 'C' and 'A' once none is: when the page stops the last
-// one or the engine ends it, at once. Asking for one is no use of it yet. The host's word (ear) STOP_CAMERA or
-// STOP_MICROPHONE stops them, and the page is told by the event it gets when a device goes. 'g' for each press of the user
-// that gives the page an activation of its own (the mouse, a touch, a key but Escape), as it goes
-// down: a page may act on the press, before there is a click. A script cannot make these trusted.
-// names: with the part that knows the fields for a name (names_script.h).
+// Reports which devices and connections the page uses, as the engine does not say. A letter each, when first seen.
+// Each method is a Proxy that notes the call and runs the original, so the page never sees goodnet's source.
 #ifdef WVSHIM_TEST
 bool made_up_screen = false;
 const wchar_t MADE_UP_SCREEN[] = L"if (globalThis.MediaDevices) { window.madeUp = 1; MediaDevices.prototype.getDisplayMedia = function (o) {"
@@ -4717,7 +4539,7 @@ std::wstring busy_script(const std::wstring& nonce, const std::wstring& ear, boo
            L" const tag = 'goodnet-busy:" + nonce + L":';"
            L" const bits = { h: 1, u: 2, s: 4, b: 8, e: 64 };"
            L" let seen = 0, names = null, told = null, taken = null;"
-           // Puts one at the end of a list. By its index the page would get it, when its lists have a setter of the page's for that.
+           // Appends to a list without its index setter, which a page could have replaced.
            L" const add = (l, x) => { define(l, l.length, { __proto__: null, value: x, writable: true, enumerable: true, configurable: true }); };"
            L" const flag = k => {"
            L"  try { const b = bits[k]; if (seen & b) return; seen |= b; post(tag + k); } catch (e) {}"
@@ -4741,6 +4563,7 @@ std::wstring busy_script(const std::wstring& nonce, const std::wstring& ear, boo
            L"   define(proto, name, { value: f, writable: d.writable, enumerable: d.enumerable, configurable: d.configurable });"
            L"  } catch (e) {}"
            L" };"
+           // Device requests count when called, as a chooser may be open; lists of allowed devices only when not empty.
            L" const calls = ["
            L"  ['HID', 'requestDevice', 'h', 0], ['HID', 'getDevices', 'h', 1],"
            L"  ['HIDDevice', 'open', 'h', 0], ['HIDDevice', 'sendReport', 'h', 0],"
@@ -4755,6 +4578,7 @@ std::wstring busy_script(const std::wstring& nonce, const std::wstring& ear, boo
            L" const trackOf = globalThis.MediaStream && MediaStream.prototype.getTracks, trackState = getter('MediaStreamTrack', 'readyState');"
            L" const peerState = getter('RTCPeerConnection', 'connectionState');"
            L" const trackKind = getter('MediaStreamTrack', 'kind'), trackProto = globalThis.MediaStreamTrack && MediaStreamTrack.prototype, stopOne = trackProto && trackProto.stop, send = EventTarget.prototype.dispatchEvent, Ev = Event;"
+           // m/M a stream, r/R a connection, c/C the camera, a/A the microphone, in use or no longer.
            L" let streams = [], links = [], mine = [], asking = 0, waits = false, media = false, call = false, cam = false, mic = false;"
            L" const lives = t => { try { return apply(trackState, t, []) === 'live'; } catch (e) { return false; } };"
            L" const kind = t => apply(trackKind, t, []);"
@@ -4779,6 +4603,7 @@ std::wstring busy_script(const std::wstring& nonce, const std::wstring& ear, boo
            L"  tellLive();"
            L" };"
            L" const look = () => { waits = false; sift(); again(); };"
+           // Nothing tells of the end of a stream or a connection, so they are looked at every 2 s while there are any.
            L" const again = () => { if (!waits && streams.length + links.length + mine.length > 0) { waits = true; later(look, 2000); } };"
            L" const keep = t => { if (holds(t) || !lives(t)) return; add(mine, t); try { apply(listen, t, ['ended', sift]); } catch (e) {} };"
            L" const keepAll = (s, want) => { try { const t = apply(trackOf, s, []); for (let i = 0; i < t.length; i++) if (want(t[i])) keep(t[i]); } catch (e) {} };"
@@ -4797,6 +4622,7 @@ std::wstring busy_script(const std::wstring& nonce, const std::wstring& ear, boo
            L"  for (let i = 0; i < t.length; i++) if (holds(t[i])) kinds[kind(t[i])] = true;"
            L"  keepAll(r, x => kinds[kind(x)] === true); tellLive();"
            L" });"
+           // Stops the camera or the microphone for the host. The page gets the event of a device that went.
            L" const quit = k => {"
            L"  const t = mine;"
            L"  for (let i = 0; i < t.length; i++) { try { if (lives(t[i]) && kind(t[i]) === k) { apply(stopOne, t[i], []); apply(send, t[i], [new Ev('ended')]); } } catch (e) {} }"
@@ -4899,29 +4725,14 @@ std::wstring busy_script(const std::wstring& nonce, const std::wstring& ear, boo
            L"  addEventListener('keydown', e => { try { if (taken && e.isTrusted && taken(e)) return; } catch (x) {} onKey(e); }, true);"
            L" } catch (e) {}"
            + (names ? NAMES_SCRIPT : L"") +
-           // The function of the script for the volume (volume_script.h) is kept here: the first that is given.
+           // Keeps the function of the volume script (volume_script.h); the first one given counts.
            L" let volume = null;"
            L" return (s, f) => { if (s === 'volume') return volume = volume || f || null; if (s === '" + std::wstring(STOP_CAMERA) + L"') quit('video'); else if (s === '" + std::wstring(STOP_MICROPHONE) + L"') quit('audio'); else if (told) told(s); };"
            L"})();";
 }
 
-// Tells whether the page used Ctrl+K, Ctrl+S or F1: one keydown function, on window in the capture phase
-// (first in the path, so a page's stopPropagation cannot hide the key) and again in the
-// bubble phase, where it only notes that the key got there. Once the page's own handlers
-// have run (setTimeout 0) it posts H (default prevented), U (reached the end, not
-// prevented) or S (stopped on its way, not prevented): one letter, nothing else, and only for a trusted
-// Ctrl+K, Ctrl+S or F1. It runs in every frame; the key goes to the focused one. Nothing runs between
-// keys. Every function and getter it calls is taken when the script starts, which is
-// before any script of the document (also in a child frame, about:blank ones included:
-// the engine makes the document and runs the script before the parent can reach it), and
-// is called through that Reflect.apply, never through a method looked up later such as
-// bind, call or toLowerCase; a page that changes a prototype afterwards changes nothing
-// here. The nonce stays in the closure and goes only to the engine's own postMessage.
-// It is the last of the scripts, so it also takes chrome.webview away from a web page, and the postMessage in it: a page
-// that calls it without end would hold up every window of goodnet, whose thread gets each message, and Edge has no such
-// name, so a page would know that it is not in Edge. A window without it (a document that replaced the first, empty one of
-// a frame, in the same window) is left alone by every script, so none starts on top of what a page did to the window.
-// KEY_SCRIPT_RUNS of browser_window.iyi knows by the same that the script has the keys.
+// Reports whether the page used Ctrl+K, Ctrl+S or F1: H it prevented it, U the key reached the end, S it was stopped. P: a PDF.
+// Everything it calls is taken before a script of the page runs and called by that Reflect.apply only.
 std::wstring key_script(const std::wstring& nonce) {
     return L"(() => {"
            L" 'use strict';"
@@ -4929,6 +4740,8 @@ std::wstring key_script(const std::wstring& nonce) {
            L" if (!w) return;"
            L" const apply = Reflect.apply;"
            L" const post = w.postMessage;"
+           // A page could flood the host's thread with messages, and Edge has no chrome.webview, so a web page loses it.
+           // This must be the last script. KEY_SCRIPT_RUNS in browser_window.iyi relies on it.
            L" if (location.protocol !== 'goodnet:') {"
            L"  for (let o = w; o && o !== Object.prototype; o = Object.getPrototypeOf(o)) {"
            L"   for (const k of ['postMessage', 'postMessageWithAdditionalObjects']) {"
@@ -4944,6 +4757,7 @@ std::wstring key_script(const std::wstring& nonce) {
            L" const ctrl = get(Key, 'ctrlKey'), shift = get(Key, 'shiftKey'), alt = get(Key, 'altKey'), meta = get(Key, 'metaKey');"
            L" const repeat = get(Key, 'repeat'), name = get(Key, 'key'), prevented = get(Event, 'defaultPrevented');"
            L" const tag = 'goodnet-key:" + nonce + L":';"
+           L" if (window === window.top && document.contentType === 'application/pdf') apply(post, w, [tag + 'P']);"
            L" let current = null, reached = false;"
            L" const note = e => {"
            L"  if (e === current) { reached = true; return; }"
@@ -4960,6 +4774,8 @@ std::wstring key_script(const std::wstring& nonce) {
            L"   }, 0]);"
            L"  } catch (x) {}"
            L" };"
+           // On window in the capture phase first, so a page's stopPropagation cannot hide the key; then again as it
+           // bubbles.
            L" addEventListener('keydown', note, true);"
            L" addEventListener('keydown', note, false);"
            L"})();";
@@ -4981,10 +4797,8 @@ std::wstring make_nonce() {
     return s;
 }
 
-// A click report "goodnet-click:<nonce>:<button>:<ctrl><shift>": the middle button or
-// Ctrl, without Shift, asks for a background tab, and the left one (or Enter) with Shift
-// alone for a look at the link. Any other message is not ours, nor is a report without
-// the view's nonce (the page's own).
+// A report "goodnet-click:<nonce>:<button>:<ctrl><shift>": the middle button or Ctrl asks for a background tab,
+// Shift alone for a look at the link. Without the nonce it is the page's own message.
 void click_reported(wv_view* v, const wchar_t* s) {
     size_t n = wcslen(CLICK_PREFIX);
     if (v->nonce.empty() || wcsncmp(s, CLICK_PREFIX, n) != 0) return;
@@ -5000,10 +4814,8 @@ void click_reported(wv_view* v, const wchar_t* s) {
     v->click_shift = r[0] == L'0' && shift && !ctrl;
 }
 
-// Tells of a page that has something to read and paints no background: it counts on the browser's
-// white under its black text. Asked once the document is parsed, once it is loaded, a moment after
-// that for what its scripts add, and when it comes back from the engine's own cache. Every function and
-// getter it calls is taken before a script of the page can put its own there, so the page does not notice.
+// Tells of a page with text but no background, which counts on the browser's white. Asked again after the load, as
+// scripts may add one. Every getter is taken before a script of the page runs.
 std::wstring paper_script(const std::wstring& nonce) {
     return L"(() => {"
            L" 'use strict';"
@@ -5032,8 +4844,7 @@ std::wstring paper_script(const std::wstring& nonce) {
            L"})();";
 }
 
-// The colour under the page, 0xRRGGBB: the one set, and white under a page that was told of
-// by paper_script when the one set is dark.
+// The colour under the page, 0xRRGGBB: the one set, or white when that is dark and paper_script told of the page.
 uint32_t under_page(const wv_view* v) {
     BYTE r = static_cast<BYTE>(v->base >> 16), g = static_cast<BYTE>(v->base >> 8), b = static_cast<BYTE>(v->base);
     return v->paper && r * 299 + g * 587 + b * 114 < 128000 ? 0xFFFFFF : v->base & 0xFFFFFF;
@@ -5049,13 +4860,13 @@ uint32_t over_colour(uint32_t top, uint32_t under) {
     return out;
 }
 
-// A look at the screen after a change, once the page is on it; the least time between two looks; between two that have to
-// agree; and while a video plays, whose light may fall on the page's top.
+// When the screen is looked at after a change, the least time between two looks, between two that must agree, and while
+// a video plays, whose light may fall on the page's top.
 const UINT TOP_LOOK_MS = 60, TOP_GAP_MS = 1000, TOP_AGAIN_MS = 150, TOP_VIDEO_MS = 2500, TOP_FILM_MS = 1000;
-// How long after a full screen the page is given to be drawn in its place again.
+// How long a page gets after a full screen to be drawn in its place again.
 const UINT TOP_REST_MS = 600;
-// A picture may be drawn long after the script has told of the change, and then nothing tells of it: so the screen is looked at
-// again, the last of these first; after a change without a picture only once.
+// A picture may be drawn long after the change, and nothing tells of it, so the screen is looked at again.
+// The last of these comes first, and is the only one without a picture.
 const UINT TOP_LATE_MS[] = {1200, 350};
 
 bool like_colour(uint32_t a, uint32_t b, int by) {
@@ -5077,7 +4888,7 @@ void tell_top(wv_view* v, uint32_t colour) {
 std::atomic<int> test_top_late{0};
 #endif
 
-// Where the page's top edge is in its frame, in pixels: n of them from `from` on in the last row of w x h.
+// Where the page's top edge is in its frame, in pixels: n from from on, in the last row of w x h.
 struct TopPlace {
     HWND frame = nullptr;
     int w = 0, h = 0, from = 0, n = 0;
@@ -5093,7 +4904,7 @@ bool top_place(wv_view* v, TopPlace& p) {
     DWORD cloaked = 0;
     DwmGetWindowAttribute(f, DWMWA_CLOAKED, &cloaked, sizeof cloaked);
     HWND root = GetAncestor(f, GA_ROOT);
-    // A window that Windows itself hides (another desktop) has its pages drawn all the same; a page on the move is hidden by goodnet.
+    // A window hidden by Windows (another desktop) is still drawn; a page on the move is hidden by goodnet.
     if (!IsWindowVisible(f) || IsIconic(root) || (cloaked & DWM_CLOAKED_APP)) return false;
     int dpi = GetDpiForWindow(f), edge = MulDiv(20, dpi, 96);
     p.frame = f;
@@ -5104,9 +4915,8 @@ bool top_place(wv_view* v, TopPlace& p) {
     return p.n >= 40;
 }
 
-// The colour most of the page's top edge has on the screen, as far below it as the script looks: the middle one of its row,
-// but for what stands at the two ends. On any thread: Windows waits here for the page's own window, and a busy engine answers
-// late, after some hundred milliseconds on a slow PC.
+// The usual colour of the page's top row on the screen, without its two ends. On a thread of its own: Windows waits
+// for the page's window, which takes some hundred ms on a slow PC.
 uint32_t top_on_screen(const TopPlace& p) {
 #ifdef WVSHIM_TEST
     if (int late = test_top_late) Sleep(late);
@@ -5157,11 +4967,11 @@ void look_top(wv_view* v, UINT ms, bool soon) {
     });
 }
 
-// What a person sees there comes before what the script says of it: a picture, light that a page lets fall on its header, a
-// layer that takes no mouse are seen by no script. It counts once two looks agree on it, but where the script only guessed.
+// What the screen shows goes before the script's word, as no script sees pictures, light or layers without the mouse.
+// It counts once two looks agree, or at once when the script only guessed.
 void see_top(wv_view* v) {
     if (v->closing || !v->top_on || !v->top_told) return;
-    // What fills the screen is not the page's top edge; the look comes once it is over (add_ContainsFullScreenElementChanged).
+    // What fills the screen is not the page's top edge; the look comes when that is over.
     BOOL full = FALSE;
     if (SUCCEEDED(v->web->get_ContainsFullScreenElement(&full)) && full) return;
     if (v->top_looking) return look_top(v, TOP_AGAIN_MS, true);
@@ -5177,7 +4987,7 @@ void see_top(wv_view* v) {
                 if (!*alive) return;
                 v->top_looking = false;
                 if (v->closing || !v->top_on || !v->top_told || turn != v->top_turn) return;
-                // Another tab stands in the frame by now, or the page has another size.
+                // Another tab is in the frame by now, or the page has another size.
                 TopPlace now;
                 if (!top_place(v, now)) return saw_top(v, wv_view::NO_COLOUR);
                 if (!(now == place)) return look_top(v, TOP_AGAIN_MS, true);
@@ -5196,7 +5006,7 @@ void saw_top(wv_view* v, uint32_t seen) {
         return;
     }
     if (like_colour(seen, v->top_word, 12)) seen = v->top_word;
-    // A film right at the top, with its cuts: the toolbar goes halfway to each picture, and does not jump with them.
+    // A film right at the top with its cuts: the toolbar goes only halfway to each picture.
     bool film = v->top_video && v->top_picture;
     if (film && !v->top_guess && v->top_sent != wv_view::NO_COLOUR) {
         uint32_t half = 0;
@@ -5246,7 +5056,7 @@ HRESULT put_base(wv_view* v) {
     return controller2->put_DefaultBackgroundColor(COREWEBVIEW2_COLOR{255, static_cast<BYTE>(c >> 16), static_cast<BYTE>(c >> 8), static_cast<BYTE>(c)});
 }
 
-// What the script of the page's top edge says (top_script.h), or that of a frame, without prefix and token.
+// Takes what the top edge script of the page or a frame says (top_script.h), without prefix and token.
 void top_said(wv_view* v, const wchar_t* s, FrameHook* from) {
     wchar_t kind = *s;
     if (!kind) return;
@@ -5313,7 +5123,7 @@ HRESULT add_watch(wv_view* v) {
 
 HRESULT add_key_script(wv_view* v);
 
-// The key script must come after the watch script, as after add_top. While its id is not known yet, its answer does this.
+// Puts the key script behind the watch script. While its id is not known yet, its answer does this.
 void put_watch_first(wv_view* v) {
     if (!v->watch_on || v->watch_early || v->key_script_id.empty() || FAILED(add_watch(v))) return;
     v->web->RemoveScriptToExecuteOnDocumentCreated(v->key_script_id.c_str());
@@ -5343,8 +5153,8 @@ HRESULT add_key_script(wv_view* v) {
 // Whether the views tell the colour at the top edge of their pages (wv_watch_top).
 bool top_wanted = false;
 
-// Gives the next documents of the view the script of the top edge. The key script must come after it, as that one takes
-// the way to the host away from the page and from every script after it.
+// Gives the next documents the top edge script, before the key script, which takes the way to the host from all after
+// it.
 HRESULT add_top(wv_view* v) {
     if (v->top_nonce.empty()) v->top_nonce = make_nonce();
     if (v->top_nonce.empty()) return E_FAIL;
@@ -5361,8 +5171,7 @@ HRESULT add_top(wv_view* v) {
             }).Get());
 }
 
-// The views' pages begin to tell the colour at their top edge while they are there already. They cannot post any more:
-// the document shown is asked once.
+// Pages that are already there cannot post any more, so the shown document is asked once.
 void start_top(wv_view* v) {
     if (!v->top_ok || v->top_on || FAILED(add_top(v))) return;
     if (!v->key_script_id.empty()) {
@@ -5399,8 +5208,7 @@ void paper_reported(wv_view* v, const wchar_t* s) {
     put_base(v);
 }
 
-// Whether a request now asks for a background tab (see wv_new_window). The live keys
-// are read only while the view's window is in front: otherwise they belong to another app.
+// Whether a request asks for a background tab. The live keys count only while the view's window is in front.
 int32_t background_request(wv_view* v) {
     if (v->click_at && GetTickCount64() - v->click_at <= 1000) return v->click_background ? 1 : 0;
     HWND parent = nullptr;
@@ -5410,8 +5218,8 @@ int32_t background_request(wv_view* v) {
     return GetKeyState(VK_CONTROL) < 0 && GetKeyState(VK_SHIFT) >= 0 ? 1 : 0;
 }
 
-// Whether the user asks for a look at the link (wv_new_window, shift): by the page's last click, else, as for one in a
-// frame, by the live keys. An agent's press is no wish of the user's.
+// Whether the user asks for a look at the link: by the page's last click, else by the live keys, as in a frame.
+// Never for an agent's press.
 int32_t shift_request(wv_view* v) {
     ULONGLONG now = GetTickCount64();
     if (v->agent_pressed || (v->agent_presses > 0 && now - v->agent_press_at < AGENT_PRESS_MS)) return 0;
@@ -5423,19 +5231,16 @@ int32_t shift_request(wv_view* v) {
     return GetKeyState(VK_SHIFT) < 0 && GetKeyState(VK_CONTROL) >= 0 ? 1 : 0;
 }
 
-// The page's activation from goodnet's own user gesture lasts this long, in milliseconds: in that
-// time a page timer could open a window or ask for fullscreen, so both are refused (see
-// wv_devtools_call and gesture_held). It ends early when the user presses something in the page.
+// How long the activation of goodnet's own user gesture lasts, in ms. A page could open a window or go fullscreen by it,
+// so both are refused meanwhile.
 const ULONGLONG GESTURE_HOLD_MS = 5000;
 
-// Whether the view is in that hold: goodnet's gesture was sent to its page less than
-// GESTURE_HOLD_MS ago, and the user has pressed nothing in the page since.
+// Whether goodnet's gesture was sent less than GESTURE_HOLD_MS ago and the user pressed nothing since.
 bool gesture_held(const wv_view* v) {
     return GetTickCount64() < v->gesture_until;
 }
 
-// The text that follows key in a DevTools answer, up to the next quote, comma or brace; "" when key
-// is not there.
+// The text that follows key in a DevTools answer, up to the next quote, comma or brace; "" when key is not there.
 std::string devtools_field(const std::string& json, const std::string& key) {
     size_t at = json.find(key);
     if (at == std::string::npos) return "";
@@ -5445,8 +5250,7 @@ std::string devtools_field(const std::string& json, const std::string& key) {
     return json.substr(at, end - at);
 }
 
-// Leaves the fullscreen a page entered within a hold. The exit runs in an isolated world of the
-// page's main frame, so a page that wraps document.exitFullscreen in its own world does not see it.
+// Leaves a fullscreen a page entered within a hold, from an isolated world the page's own exitFullscreen cannot see.
 void leave_fullscreen(wv_view* v) {
     std::shared_ptr<bool> alive = v->alive;
     auto frame = Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
@@ -5476,8 +5280,7 @@ void leave_fullscreen(wv_view* v) {
 
 // Holds the request by its deferral and posts it; the host answers from the message loop.
 void window_requested(wv_view* v, ICoreWebView2NewWindowRequestedEventArgs* args) {
-    // A navigation is starting: the page that asks is on its way out, and answering the
-    // request after the new document commits could end the browser process.
+    // A navigation is starting: answering the request after its commit could end the browser process.
     if (v->nav_open) {
         args->put_Handled(TRUE);
         return;
@@ -5518,11 +5321,8 @@ void window_requested(wv_view* v, ICoreWebView2NewWindowRequestedEventArgs* args
     }
     info.background = background_request(v);
     info.shift = shift_request(v);
-    // A picture in picture window of the document, which arrives as a plain about:blank
-    // window with no features (nothing in the request tells it from a page's own
-    // window.open('about:blank')); the page's script said it asked for it. Only the first
-    // such request is let through; with a second it is unclear which one was the picture's,
-    // so the rest take the route of any window and the answer closes the one let through.
+    // A document's picture in picture window arrives as a plain about:blank window, so only the page's script can tell.
+    // Only the first such request is let through; with a second it is unclear which one was meant.
     info.pip = 0;
     if (v->pip_armed_at && v->pip_before_valid && GetTickCount64() - v->pip_armed_at <= PIP_ARM_MS && info.user_initiated &&
         !info.has_size && !info.has_position && !info.popup && wcscmp(uri, L"about:blank") == 0 && ++v->pip_matches == 1) {
@@ -5532,7 +5332,7 @@ void window_requested(wv_view* v, ICoreWebView2NewWindowRequestedEventArgs* args
     }
     int32_t id = ++v->last_window;
     v->windows.emplace(id, w);
-    // Not posted, the host would never answer it and the page would wait for good.
+    // If it cannot be posted the host never answers, and the page would wait for ever.
     if (!send_later_text(v, WV_EVENT_NEW_WINDOW, id, uri)) {
         block_window(v->windows[id]);
         v->windows.erase(id);
@@ -5540,12 +5340,12 @@ void window_requested(wv_view* v, ICoreWebView2NewWindowRequestedEventArgs* args
     CoTaskMemFree(uri);
 }
 
-// An icon is used only up to these sizes; a bigger one is ignored.
+// Larger icons than this are ignored.
 const UINT FAVICON_MAX_SIDE = 256;
 const size_t FAVICON_MAX_BYTES = 1024 * 1024;
-// An icon a site declares for home screens may be this large.
+// A home screen icon may be this large.
 const UINT SITE_ICON_MAX_SIDE = 512;
-// An SVG icon is a few KB; one over this is not drawn.
+// A larger SVG icon is not drawn.
 const size_t SVG_MAX_BYTES = 256 * 1024;
 
 // Reads the stream whole, up to FAVICON_MAX_BYTES; false when it holds more.
@@ -5562,20 +5362,16 @@ bool read_stream(IStream* stream, std::vector<BYTE>& bytes) {
     }
 }
 
-// Whether a file begins as one of the kinds of image a site's icon is. Windows would take any kind it has a decoder
-// for (TIFF, camera files and what other programs added), and these bytes are a web site's own, read in goodnet's
-// process and not in the engine's sandbox.
+// Only these kinds of image: the bytes are a web site's and are read in goodnet's own process, not in the sandbox,
+// and Windows would take any kind it has a decoder for.
 bool icon_kind(const std::vector<BYTE>& b) {
     auto at = [&b](size_t from, const char* text, size_t n) { return b.size() >= from + n && memcmp(b.data() + from, text, n) == 0; };
     return at(0, "\x89PNG\r\n\x1a\n", 8) || at(0, "\0\0\1\0", 4) || at(0, "GIF8", 4) || at(0, "\xFF\xD8\xFF", 3) || at(0, "BM", 2) ||
            (at(0, "RIFF", 4) && at(8, "WEBP", 4));
 }
 
-// Decodes an image into premultiplied BGRA, fitted inside a square and centred, the rest transparent. The square's
-// side is the image's longer one, at most most: a small image is never enlarged here, as that only blurs it.
-// Of a file with several images (an .ico) the one of just that size is taken, else the smallest of twice it or more, else
-// the largest, as shrinking by a little blurs; one with a side over cap is not used. Returns the side, 0 for no image at
-// all, -1 for one that cannot be used.
+// Decodes an image to premultiplied BGRA, centred in a square of at most most pixels, never enlarged.
+// From an .ico it takes the exact size, else twice that or more, else the largest. The side, 0 no image, -1 not usable.
 int32_t decode_favicon(IStream* stream, int32_t most, std::vector<uint32_t>& out, UINT cap = FAVICON_MAX_SIDE) {
     if (!stream) return 0;
     std::vector<BYTE> bytes;
@@ -5684,9 +5480,8 @@ HRESULT encode_image_file(IWICImagingFactory* factory, const std::wstring& tmp, 
     return hr;
 }
 
-// Writes the pixels as an image file at path: a copy beside it first, which then replaces path. The
-// copy's name is unique to the write, so two writes of one path never share it. The replacement is not
-// forced to the disk (a wait of several ms a file): these pictures can be made again, and a reader checks them.
+// Writes an image to a copy with a name of its own, which then replaces path. Not flushed to the disk, as that takes
+// several ms and these pictures can be made again.
 HRESULT write_image_file(const std::wstring& path, const uint32_t* px, UINT w, UINT h, int32_t format) {
     if (!px || w == 0 || h == 0 || w > 4096 || h > 4096) return E_INVALIDARG;
     ComPtr<IWICImagingFactory> factory;
@@ -5695,8 +5490,7 @@ HRESULT write_image_file(const std::wstring& path, const uint32_t* px, UINT w, U
     static std::atomic<unsigned long long> writes{0};
     std::wstring tmp = path + L"." + std::to_wstring(GetCurrentProcessId()) + L"." + std::to_wstring(++writes) + L".tmp";
     hr = encode_image_file(factory.Get(), tmp, px, w, h, format);
-    // A virus scanner opens a file as soon as it is written, and the move fails for that moment: it is tried
-    // again after short waits, 200 ms in all.
+    // A virus scanner opens a fresh file and the move fails for that moment, so it is tried again for 200 ms.
     for (DWORD wait : {10, 20, 40, 60, 70, 0}) {
         if (FAILED(hr) || MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) break;
         DWORD error = GetLastError();
@@ -5711,8 +5505,7 @@ HRESULT write_image_file(const std::wstring& path, const uint32_t* px, UINT w, U
     return hr;
 }
 
-// Decodes the image file at path as premultiplied BGRA into out; w and h are its size. False when it
-// is not an image, or holds more than capacity pixels.
+// Reads the image file at path as premultiplied BGRA. False when it is no image or has more than capacity pixels.
 bool read_image_file(const std::wstring& path, std::vector<uint32_t>& out, UINT& w, UINT& h, size_t capacity) {
     ComPtr<IWICImagingFactory> factory;
     if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)))) return false;
@@ -5759,14 +5552,13 @@ int32_t find_key(const wv_view* v, UINT vk, int32_t mods) {
 }
 
 #ifdef WVSHIM_TEST
-// What plus_key hears of the layout in place of Windows' answers: whether it has a + key, and what types + and =.
+// Test hook: what plus_key hears of the layout: has it a + key, and what types + and =.
 bool g_layout_set = false;
 bool g_layout_plus = true;
 SHORT g_layout_keys[2] = {-1, -1};
 #endif
 
-// Some layouts (Turkish) have no key of their own for + and =, which is VK_OEM_PLUS on the others: there the key that
-// types one of them, with the Shift it takes, stands for it. Any other key is itself.
+// A layout without a key for + and = (Turkish) has no VK_OEM_PLUS: there the key that types one of them stands for it.
 UINT plus_key(UINT vk, int32_t mods) {
     if ((mods & ~WV_MOD_SHIFT) != WV_MOD_CTRL) return vk;
     HKL layout = GetKeyboardLayout(GetWindowThreadProcessId(GetFocus(), nullptr));
@@ -5785,7 +5577,7 @@ UINT plus_key(UINT vk, int32_t mods) {
     return vk;
 }
 
-// Alt going down or up. Returns the table entry for a lone Alt on its release, or 0.
+// Alt going down or up. The table entry for a lone Alt on its release, else 0.
 int32_t alt_key(wv_view* v, bool down, bool was_down, int32_t mods) {
     if (down) {
         if (!was_down) v->alt_alone = (mods & ~WV_MOD_ALT) == 0;
@@ -5796,14 +5588,12 @@ int32_t alt_key(wv_view* v, bool down, bool was_down, int32_t mods) {
     return alone ? find_key(v, VK_MENU, 0) : 0;
 }
 
-// The page gained or lost the focus: an Alt pressed before is not a lone Alt any more
-// (Alt+Tab back to the page would otherwise open the menu on the release).
+// After a change of focus an Alt is no lone Alt any more, or Alt+Tab back to the page would open the menu.
 void focus_changed(wv_view* v) {
     v->alt_alone = false;
 }
 
-// What one key event of the page means: true when the shim keeps it from the page. Ctrl+K,
-// Ctrl+S and F1 alone, not repeated, go to the page, which says whether it used them (key_script).
+// Whether the shim keeps a key from the page. Ctrl+K, Ctrl+S and F1 alone go to the page first (key_script), not to a PDF.
 bool accelerator_step(wv_view* v, UINT vk, bool down, bool was_down, int32_t mods, bool win) {
     if (names_key(v, vk, down, mods, win)) return true;
     if (vk == VK_MENU) {
@@ -5817,15 +5607,15 @@ bool accelerator_step(wv_view* v, UINT vk, bool down, bool was_down, int32_t mod
     int32_t e = find_key(v, vk, mods);
     if (!e) e = find_key(v, plus_key(vk, mods), mods);
     if (!e) {
-        if (!win && !was_down && (((vk == 'K' || vk == 'S') && mods == WV_MOD_CTRL) || (vk == VK_F1 && mods == 0))) key_pressed(v, vk);
-        return false;
+        bool asked = !win && (((vk == 'K' || vk == 'S') && mods == WV_MOD_CTRL) || (vk == VK_F1 && mods == 0));
+        if (asked && !was_down) key_pressed(v, vk);
+        return asked && v->pdf;
     }
     if (!was_down || ((e >> 16) & WV_MOD_REPEAT)) send_later(v, WV_EVENT_ACCELERATOR, (e >> 24) & 0x7F);
     return true;
 }
 
-// Runs synchronously inside WebView2's key handling: it only decides whether the page
-// keeps the key, and posts the command.
+// Runs inside WebView2's key handling, so it only decides about the key and posts the command.
 void accelerator_key(wv_view* v, ICoreWebView2AcceleratorKeyPressedEventArgs* args) {
     COREWEBVIEW2_KEY_EVENT_KIND kind;
     UINT vk = 0;
@@ -5843,10 +5633,8 @@ void accelerator_key(wv_view* v, ICoreWebView2AcceleratorKeyPressedEventArgs* ar
 #endif
 }
 
-// Deletes the files in a private environment's crash report folder. The engine can write
-// the report a little after it tells of the failure, so a thread of its own looks every
-// 50 ms for 5 s. It makes only file calls. One thread runs per folder; a new failure while
-// it runs starts its 5 s again.
+// Deletes a private environment's crash reports, every 50 ms for 5 s, as the engine may write one after it reports
+// the failure. One thread per folder; a new failure starts its 5 s again.
 std::mutex g_scrub_lock;
 std::map<std::wstring, ULONGLONG> g_scrub_until;
 
@@ -5888,17 +5676,15 @@ void scrub_reports(const std::wstring& dir) {
     }
 }
 
-// A process of the view failed (see PROCESS_FAILED). With the browser gone, what is held
-// is dropped without a call into the dead view; with only the page's process gone, it is
-// answered as a cancel, as a navigation does, before anything new loads.
+// A process of the view failed. With the browser gone, what is held is dropped without a call into the dead view;
+// with only the page's process gone it is answered as a cancel.
 void process_failed(wv_view* v, ICoreWebView2ProcessFailedEventArgs* args) {
     COREWEBVIEW2_PROCESS_FAILED_KIND raw;
     if (FAILED(args->get_ProcessFailedKind(&raw))) return;
     int32_t kind = raw == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED ? 0
                  : raw == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED ? 1
                  : raw == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE ? 2 : 3;
-    // A private view's crash reports go on every failure but a plain unresponsive page,
-    // even while the view is closing.
+    // A private view's crash reports go on every failure but a hanging page, even while the view closes.
     if (!v->crash_dir.empty() && kind != 2) {
         std::wstring dir = v->crash_dir;
         post([dir] { scrub_reports(dir); });
@@ -5977,10 +5763,7 @@ HRESULT add_controller_handlers(wv_view* v) {
         &v->move_focus);
 }
 
-// What a navigation is, for the host's own list of places: one letter for its kind (n a
-// new document, b back or forward, r reload), then p when the request carries a
-// Content-Type (a form sent by POST), u when a user gesture started it, d when it is a
-// redirect, a space and the address asked for (cut at 8192 units).
+// The text of NAV_START: the kind (n, b, r), p with a Content-Type, u by the user, d a redirect, a space, the address.
 std::wstring nav_kind_text(ICoreWebView2NavigationStartingEventArgs* args) {
     std::wstring text = L"n";
     ComPtr<ICoreWebView2NavigationStartingEventArgs3> args3;
@@ -6010,8 +5793,7 @@ std::wstring nav_kind_text(ICoreWebView2NavigationStartingEventArgs* args) {
     return text;
 }
 
-// The goodnet:// scheme (content_pages.h). The registration is the same for every environment; the
-// rules that decide a navigation or an answer are made here, in the handler that sees it.
+// Registers the goodnet:// scheme, the same for every environment. Each handler applies the rules itself.
 HRESULT register_content_scheme(ICoreWebView2EnvironmentOptions4* options) {
     auto scheme = Microsoft::WRL::Make<CoreWebView2CustomSchemeRegistration>(L"goodnet");
     if (!scheme) return E_OUTOFMEMORY;
@@ -6021,9 +5803,7 @@ HRESULT register_content_scheme(ICoreWebView2EnvironmentOptions4* options) {
     return options->SetCustomSchemeRegistrations(1, list);
 }
 
-// The addresses a page does not open: another browser's own pages (edge:, chrome:, devtools:) and
-// the about: addresses other than about:blank and about:srcdoc, which WebView2 would turn into a
-// blank page (about:blank#blocked).
+// Addresses a page must not open: edge:, chrome:, devtools:, and about: ones that WebView2 would show as a blank page.
 bool browser_address(const wchar_t* uri) {
     auto starts = [uri](const wchar_t* prefix) { return _wcsnicmp(uri, prefix, wcslen(prefix)) == 0; };
     if (starts(L"edge:") || starts(L"chrome:") || starts(L"devtools:")) return true;
@@ -6031,8 +5811,7 @@ bool browser_address(const wchar_t* uri) {
     return false;
 }
 
-// A new window for a goodnet:// address is refused unless the page that asks is a goodnet page; so
-// is one for an address browser_address refuses.
+// A new window for a goodnet:// address is refused unless a goodnet page asks, and any that browser_address refuses.
 bool content_window_refused(wv_view* v, ICoreWebView2NewWindowRequestedEventArgs* args) {
     LPWSTR uri = nullptr;
     bool refused = SUCCEEDED(args->get_Uri(&uri)) && uri && ((content_is_goodnet(uri) && !v->goodnet_committed) || browser_address(uri));
@@ -6040,9 +5819,7 @@ bool content_window_refused(wv_view* v, ICoreWebView2NewWindowRequestedEventArgs
     return refused;
 }
 
-// Sets the response of a request: the status and header block of reply, and its body when
-// there is one. False when WebView2 cannot make the response.
-// The context menu's texts are cut to this many units, and its items to this many, at each level.
+// The most units of a menu's text, items at each level, and levels.
 const size_t MENU_TEXT_UNITS = 2048;
 const size_t MENU_ITEMS = 200;
 const int MENU_DEPTH = 2;
@@ -6073,14 +5850,13 @@ std::wstring json_text(std::wstring s) {
     return out + L"\"";
 }
 
-// A text the menu's target may have, as JSON: null when there is none (an empty text is none).
+// A text of the menu's target as JSON: null when it is empty.
 std::wstring json_maybe(const std::wstring& s) {
     return s.empty() ? L"null" : json_text(s);
 }
 
-// What the target has of one of its optional texts: 0 the link's address, 1 the link's text, 2 an image's
-// address, 3 the selected text. Empty when it has none. The text is read whatever the engine's Has flag says:
-// for an image it reports no source while it gives one.
+// 0 the link's address, 1 its text, 2 an image's address, 3 the selection; "" for none.
+// Read whatever the engine's Has flag says, as for an image that can be wrong.
 std::wstring target_text(ICoreWebView2ContextMenuTarget* target, int which) {
     LPWSTR s = nullptr;
     switch (which) {
@@ -6092,9 +5868,7 @@ std::wstring target_text(ICoreWebView2ContextMenuTarget* target, int which) {
     return take_text(s);
 }
 
-// The items of a context menu as a JSON array: the name WebView2 knows an item by, its label and
-// shortcut, its command id, whether it is enabled and checked, its kind (COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND)
-// and its children.
+// The items of a context menu as a JSON array, with their children.
 std::wstring json_items(ICoreWebView2ContextMenuItemCollection* items, int depth) {
     std::wstring out = L"[";
     UINT32 n = 0;
@@ -6135,10 +5909,8 @@ std::wstring json_items(ICoreWebView2ContextMenuItemCollection* items, int depth
     return out + L"]";
 }
 
-// A page asks for a context menu. The request is held until the host answers it (wv_context_menu_answer),
-// and the host gets the target, the location (physical pixels from the view's corner), whether the
-// keyboard asked (the menu key or Shift+F10) and WebView2's default items as JSON (WV_EVENT_CONTEXT_MENU).
-// A request the host cannot hold is left to WebView2, which shows its own menu.
+// Holds a context menu for the host and sends it the target, the place in physical pixels, and the default items as
+// JSON. One the host cannot hold is left to WebView2's own menu.
 void context_menu_requested(wv_view* v, ICoreWebView2ContextMenuRequestedEventArgs* args) {
     if (v->closing || v->dead) return;
     ComPtr<ICoreWebView2ContextMenuTarget> target;
@@ -6185,8 +5957,8 @@ bool set_response(ICoreWebView2Environment* env, ICoreWebView2WebResourceRequest
     return SUCCEEDED(hr) && response && SUCCEEDED(args->put_Response(response.Get()));
 }
 
-// The page with the navigation's token in a meta tag, after its html start tag: the page reads it
-// before its own scripts run. Empty when the page has no html start tag.
+// Puts the navigation's token in a meta tag right after the html start tag, so the page reads it before its scripts run.
+// Empty when there is no such tag.
 std::vector<unsigned char> stamp_token(const ContentReply& reply, const std::wstring& token) {
     std::string text(reply.body, reply.body + reply.size);
     size_t at = text.find("<html");
@@ -6197,11 +5969,8 @@ std::vector<unsigned char> stamp_token(const ContentReply& reply, const std::wst
     return std::vector<unsigned char>(text.begin(), text.end());
 }
 
-// Answers a request for goodnet:// with content_reply, in this callback. The document an
-// allowance started is answered for its own request, which carries Sec-Fetch-Site none; any
-// other request that cannot be read is refused. An answer is always set: when the page's
-// response cannot be made, an empty 404 with the policy header goes out instead, so WebView2's
-// own handling never serves the request.
+// Answers a goodnet:// request. There is always an answer, an empty 404 with the policy if need be, so WebView2's own
+// handling never serves one.
 void answer_content(wv_view* v, ICoreWebView2WebResourceRequestedEventArgs* args) {
     ComPtr<ICoreWebView2WebResourceRequest> request;
     LPWSTR uri = nullptr;
@@ -6210,11 +5979,8 @@ void answer_content(wv_view* v, ICoreWebView2WebResourceRequestedEventArgs* args
     CoTaskMemFree(uri);
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_OTHER;
     args->get_ResourceContext(&context);
-    // WebView2 does not show a custom scheme's request the Sec-Fetch-Site header, so
-    // a request is trusted by where it comes from: the document of the top-level navigation an
-    // allowance started, while that navigation is still the one in progress; or a subresource of
-    // a view whose committed page is a goodnet page. A web page's request is neither. A frame's
-    // document request is never the allowance's: a frame that asks for goodnet withdraws it.
+    // Sec-Fetch-Site is missing for a custom scheme, so a request is trusted by where it comes from: the document of an
+    // allowed top-level navigation, or a subresource of a committed goodnet page. Never a frame's document.
     bool document = context == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT;
     bool trusted = false;
     if (document) {
@@ -6226,8 +5992,7 @@ void answer_content(wv_view* v, ICoreWebView2WebResourceRequestedEventArgs* args
         trusted = v->goodnet_committed;
     }
     ContentReply reply = content_reply(url, trusted);
-    // The document gets its token here, before any of its scripts runs. A script registered by
-    // the navigation's start would race the document's creation, so the token goes in the page.
+    // The document gets its token here: a script registered as the navigation starts would race the document.
     std::vector<unsigned char> stamped;
     if (document && trusted && reply.status == 200) {
         v->content_token = make_nonce();
@@ -6236,8 +6001,8 @@ void answer_content(wv_view* v, ICoreWebView2WebResourceRequestedEventArgs* args
             v->content_token.clear();
             reply = content_reply(url, false);
         } else {
-            // The page's own scripts and styles are requested while it loads, before its
-            // navigation completes, so the page is trusted from the moment it is served.
+            // The page asks for its scripts before its navigation completes, so it is trusted from the moment it is
+            // served.
             v->goodnet_committed = true;
             reply.body = stamped.data();
             reply.size = stamped.size();
@@ -6245,15 +6010,13 @@ void answer_content(wv_view* v, ICoreWebView2WebResourceRequestedEventArgs* args
     }
     if (reply.status == 200) v->content_served++;
     else v->content_refused++;
-    // The view's environment is set before the view is handed out, and no navigation runs before
-    // that, so a null one is not expected; with none, no response can be made at all.
+    // The environment is set before any navigation; without one no response could be made.
     ComPtr<ICoreWebView2Environment> env = v->env;
     if (!env) return;
     ComPtr<IStream> body;
     body.Attach(SHCreateMemStream(reply.body, static_cast<UINT>(reply.size)));
     if (body && set_response(env.Get(), args, reply, body.Get())) return;
-    // The empty 404 needs no stream. WebResourceRequested has no cancel, so if this fails too,
-    // no further answer is possible and the request is left as WebView2 handles it.
+    // The empty 404 needs no stream. If this fails too the request is left to WebView2, as it cannot be cancelled.
     set_response(env.Get(), args, content_reply(url, false), nullptr);
 }
 
@@ -6277,8 +6040,8 @@ HRESULT add_handlers(wv_view* v) {
                     kill_timer(v->source_timer);
                     v->source_timer = 0;
                 } else if (v->source_long && !v->closing) {
-                    // The page's last address was a long one: a page that changes such an address all
-                    // the time would keep the window busy with reading it, so the next is read later.
+                    // The last address was a long one, so the next is read later: a page that keeps changing it would
+                    // keep the window busy.
                     if (!v->source_timer) {
                         std::shared_ptr<bool> alive = v->alive;
                         v->source_timer = set_timer(LONG_SOURCE_MS, [v, alive] {
@@ -6297,7 +6060,7 @@ HRESULT add_handlers(wv_view* v) {
     hr = v->web->add_DocumentTitleChanged(
         Callback<ICoreWebView2DocumentTitleChangedEventHandler>(
             [v](ICoreWebView2*, IUnknown*) -> HRESULT {
-                // A title that follows another closely is read later, once for all that come meanwhile.
+                // A title soon after another is read later, once for all that come meanwhile.
                 if (v->title_timer) return S_OK;
                 ULONGLONG gone = GetTickCount64() - v->title_at;
                 if (gone < TITLE_MS && !v->closing) {
@@ -6319,8 +6082,8 @@ HRESULT add_handlers(wv_view* v) {
             [v](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* args) -> HRESULT {
                 UINT64 id = 0;
                 args->get_NavigationId(&id);
-                // Any navigation uses up the allowance and the trust of the page it leaves, so
-                // both are taken before anything below can refuse the navigation.
+                // Any navigation uses up the allowance and the trust of the last page, so both go before it can be
+                // refused.
                 bool from_goodnet = v->goodnet_committed;
                 v->goodnet_committed = false;
                 v->content_token.clear();
@@ -6330,8 +6093,8 @@ HRESULT add_handlers(wv_view* v) {
                 v->internal_nav = 0;
                 std::wstring extension_allowed;
                 extension_allowed.swap(v->extension_allow);
-                // An agent's page: what its rules refuse never starts. The host is told, and
-                // hears no more of a navigation it never heard of (a redirect it did).
+                // What an agent's rules refuse never starts. The host is told, and hears no more of a navigation it
+                // never heard of.
                 if (v->agent_filter) {
                     LPWSTR uri = nullptr;
                     bool ok = SUCCEEDED(args->get_Uri(&uri)) && uri && agent_url_ok(uri, v->agent_local, false);
@@ -6355,8 +6118,7 @@ HRESULT add_handlers(wv_view* v) {
                     if (nav_id(id) != v->last_nav) v->refused_nav = id;
                     return S_OK;
                 }
-                // An extension popup stays on its own extension's pages: any other address it starts is
-                // cancelled and reported.
+                // An extension popup stays on its extension's pages; anything else is cancelled and reported.
                 if (!v->popup_prefix.empty()) {
                     LPWSTR popup_uri = nullptr;
                     bool popup_ok = SUCCEEDED(args->get_Uri(&popup_uri)) && under_prefix(v->popup_prefix, popup_uri);
@@ -6369,8 +6131,7 @@ HRESULT add_handlers(wv_view* v) {
                     }
                     CoTaskMemFree(popup_uri);
                 }
-                // A page does not open another browser's pages or an about: address other than
-                // about:blank; the navigation is cancelled as a refused one, with no NAV_START.
+                // Another browser's pages and other about: addresses are cancelled without a NAV_START.
                 LPWSTR browser_uri = nullptr;
                 bool browser_refused = SUCCEEDED(args->get_Uri(&browser_uri)) && browser_uri && browser_address(browser_uri);
                 CoTaskMemFree(browser_uri);
@@ -6379,12 +6140,8 @@ HRESULT add_handlers(wv_view* v) {
                     if (nav_id(id) != v->last_nav) v->refused_nav = id;
                     return S_OK;
                 }
-                // A goodnet:// address starts only from a goodnet page or as the one address the
-                // host allowed, never as a redirect.
-                // The allowance names a table page: the address must be the one the host allowed, a
-                // trailing slash aside (WebView2 may add one). The settings page is one page for every
-                // section, so another section is a different address. An address that names no page
-                // is the same only as itself, and is answered 404.
+                // A goodnet:// page starts only from a goodnet page or as exactly the address the host allowed, never by
+                // a redirect. WebView2 may add a trailing slash. Another section of the settings is another address.
                 LPWSTR target = nullptr;
                 if (SUCCEEDED(args->get_Uri(&target)) && target && content_is_goodnet(target)) {
                     BOOL redirected = FALSE;
@@ -6407,8 +6164,7 @@ HRESULT add_handlers(wv_view* v) {
                 LPWSTR store = nullptr;
                 if (SUCCEEDED(args->get_Uri(&store)) && store_address(store)) store_watch(v);
                 CoTaskMemFree(store);
-                // The probe is only asked about: nothing stopped the page from leaving,
-                // and it stays as it is.
+                // The probe only asks: nothing kept the page from leaving, and it stays as it is.
                 if (v->probing) {
                     LPWSTR uri = nullptr;
                     bool blank = SUCCEEDED(args->get_Uri(&uri)) && uri && wcscmp(uri, L"about:blank") == 0;
@@ -6435,7 +6191,7 @@ HRESULT add_handlers(wv_view* v) {
                 v->key_pending = false;
                 v->volume_late = false;
                 if (v->volume_next != 100) {
-                    // Another site has a volume of its own, which the host says as soon as it hears of this: until then none.
+                    // Another site has a volume of its own, which the host sets when it hears of this; until then none.
                     LPWSTR here = nullptr;
                     v->web->get_Source(&here);
                     if (here && origin_part(here) != origin_part(v->nav_url)) {
@@ -6473,8 +6229,8 @@ HRESULT add_handlers(wv_view* v) {
                 bool internal = SUCCEEDED(args->get_Uri(&target)) && target && content_is_goodnet(target);
                 CoTaskMemFree(target);
                 if (internal) {
-                    // A frame that asks for a goodnet page withdraws the allowance: no frame's
-                    // document is the one a top-level navigation was allowed.
+                    // A frame that asks for a goodnet page withdraws the allowance, which is for the top-level
+                    // navigation only.
                     v->internal_open.clear();
                     v->internal_nav = 0;
                     args->put_Cancel(TRUE);
@@ -6498,9 +6254,7 @@ HRESULT add_handlers(wv_view* v) {
         &v->frame_nav_start);
     if (FAILED(hr)) return hr;
     v->has_frame_nav_start = true;
-    // An agent's page gets no permission it asks for: nobody is there to be asked, and a page
-    // must not be able to reach the camera, the microphone, the position, notifications or
-    // the clipboard through a request. The answer is set here, at once, as the rule is fixed.
+    // An agent's page gets no permission: nobody is there to be asked.
     hr = v->web->add_PermissionRequested(
         Callback<ICoreWebView2PermissionRequestedEventHandler>(
             [v](ICoreWebView2*, ICoreWebView2PermissionRequestedEventArgs* args) -> HRESULT {
@@ -6510,12 +6264,8 @@ HRESULT add_handlers(wv_view* v) {
                     args->put_State(COREWEBVIEW2_PERMISSION_STATE_DENY);
                     return S_OK;
                 }
-                // A second download the page starts needs a say. One that follows a click in the
-                // page (a page that saves many files does it over time, so the engine's own word,
-                // IsUserInitiated, may say no) is let through for the click's sake only, never kept
-                // in the profile; those past the first few of a click wait for a say (more_downloads).
-                // For any other the user is asked, once a page: the answer counts as long as the
-                // page is there, and until it comes nothing more is saved.
+                // A second download needs a say. After a click it is let through for that click only (more_downloads
+                // counts them) and never kept in the profile; else the user is asked once a page.
                 COREWEBVIEW2_PERMISSION_KIND kind = COREWEBVIEW2_PERMISSION_KIND_UNKNOWN_PERMISSION;
                 BOOL user = FALSE;
                 bool known = SUCCEEDED(args->get_PermissionKind(&kind));
@@ -6557,12 +6307,11 @@ HRESULT add_handlers(wv_view* v) {
                     v->refused_nav = 0;
                     return S_OK;
                 }
-                // An earlier navigation that ends late (a page still loading when the next one starts)
-                // does not end the one in progress, nor trust its page.
+                // An earlier navigation that ends late neither ends the current one nor makes its page trusted.
                 bool current = nav_id(id) == v->last_nav;
                 if (current) v->nav_open = false;
                 args->get_IsSuccess(&ok);
-                // What its address stands for was refused: told like one refused by its text.
+                // What a name stands for was refused by the proxy: told like an address refused by its text.
                 if (!ok && current && v->net && agent_net_refused(net_of(v), net_target(v->agent_nav), v->agent_nav_at - (std::min)(v->agent_nav_at, AGENT_EARLY_MS))) {
                     send_later_text(v, WV_EVENT_NAV_REFUSED, v->last_nav, v->agent_nav.c_str());
                 }
@@ -6589,8 +6338,7 @@ HRESULT add_handlers(wv_view* v) {
                 args->get_NavigationId(&id);
                 LPWSTR s = nullptr;
                 HRESULT hr = web->get_Source(&s);
-                // A request still held belongs to the page that is gone: answered after
-                // this commit it could end the browser process.
+                // A request still held is the old page's: answered after this commit it could end the browser process.
                 block_windows(v);
                 orphan_dialogs(v);
                 cancel_permissions(v);
@@ -6600,6 +6348,7 @@ HRESULT add_handlers(wv_view* v) {
                 v->title_timer = 0;
                 v->committed_at = GetTickCount64();
                 v->nav_open = false;
+                v->pdf = false;
                 v->nav_url.clear();
                 v->busy_bits = 0;
                 v->live_top = 0;
@@ -6633,24 +6382,18 @@ HRESULT add_handlers(wv_view* v) {
                 BOOL error = FALSE;
                 args->get_IsErrorPage(&error);
                 send_later_text(v, WV_EVENT_COMMIT, error ? -nav_id(id) : nav_id(id), SUCCEEDED(hr) ? s : nullptr);
-                // The new document's first title is told at once, after its commit.
+                // The new document's first title is told at once after its commit.
                 if (title_waits) tell_title(v);
                 v->title_at = 0;
-                // The host forgets what the old document showed at its commit; the
-                // downloads go on.
+                // The commit made the host forget what the old document showed, but downloads go on.
                 if (v->downloads > 0) send_busy(v);
                 CoTaskMemFree(s);
                 return S_OK;
             }).Get(),
         &v->content);
     if (FAILED(hr)) return hr;
-    // The download a navigation became comes from the address it asked for last, usually after
-    // its NavigationCompleted (a failure): the host hears of it as an end with success at the
-    // page's current URL, as nothing was committed. Any other download (a link's, a frame's)
-    // leaves the navigation that is open alone: its page is still on its way out. One that
-    // comes from that address while the navigation is still open may be either, so the
-    // navigation is stopped: ended in any case, and not only said to be. The download itself
-    // goes on as WebView2 does it.
+    // The navigation that became a download ends with success at the page's current address, as nothing was committed.
+    // A download from that address while it is still open may be either, so the navigation is stopped.
     ComPtr<ICoreWebView2_4> web4;
     if (SUCCEEDED(v->web.As(&web4))) {
         hr = web4->add_DownloadStarting(
@@ -6676,7 +6419,7 @@ HRESULT add_handlers(wv_view* v) {
                         if (!id.empty()) {
                             args->put_Handled(TRUE);
                             args->put_Cancel(TRUE);
-                            // A page can start this download by itself; its button is one the user pressed.
+                            // A page can start this download by itself, so it counts only after a click of the user's.
                             if (page_click(v) && GetTickCount64() - page_click(v) <= USER_DOWNLOAD_MS) send_later_text(v, WV_EVENT_STORE_ADD, 0, id.c_str());
                             return S_OK;
                         }
@@ -6688,8 +6431,7 @@ HRESULT add_handlers(wv_view* v) {
             &v->download);
         if (FAILED(hr)) return hr;
     }
-    // The browser's own download window is kept shut; a download from a popup that closed
-    // itself opens it on the opener all the same.
+    // The engine's download window stays shut; a download of a closed popup would open it on the opener.
     ComPtr<ICoreWebView2_9> web9;
     if (SUCCEEDED(v->web.As(&web9))) {
         hr = web9->add_IsDefaultDownloadDialogOpenChanged(
@@ -6706,8 +6448,7 @@ HRESULT add_handlers(wv_view* v) {
             &v->dl_dialog);
         v->has_dl_dialog = SUCCEEDED(hr);
     }
-    // A certificate error is only reported: the action is left alone, so WebView2 does
-    // what it does without a handler (its error page for a navigation).
+    // Certificate errors are only reported; WebView2 handles them as usual, by its error page.
     ComPtr<ICoreWebView2_14> web14;
     if (SUCCEEDED(v->web.As(&web14))) {
         hr = web14->add_ServerCertificateErrorDetected(
@@ -6748,8 +6489,7 @@ HRESULT add_handlers(wv_view* v) {
             }).Get(),
         &v->new_window);
     if (FAILED(hr)) return hr;
-    // The page's context menu is held for the host (context_menu_requested); a view without a host
-    // answer keeps WebView2's own menu.
+    // Holds the page's context menu for the host; without an answer WebView2 shows its own.
     ComPtr<ICoreWebView2_11> web11;
     if (SUCCEEDED(v->web.As(&web11))) {
         hr = web11->add_ContextMenuRequested(
@@ -6767,8 +6507,8 @@ HRESULT add_handlers(wv_view* v) {
             [v](ICoreWebView2* web, IUnknown*) -> HRESULT {
                 BOOL full = FALSE;
                 if (SUCCEEDED(web->get_ContainsFullScreenElement(&full)) && full && gesture_held(v)) {
-                    // goodnet does not resize its window for it. WebView2 has no call that leaves
-                    // fullscreen, so the page's document is asked to leave it (see leave_fullscreen).
+                    // goodnet does not resize for it. WebView2 has no call to leave fullscreen, so the document is asked
+                    // (leave_fullscreen).
                     OutputDebugStringA("wvshim: fullscreen asked for within goodnet's gesture hold was left\n");
                     std::shared_ptr<bool> alive = v->alive;
                     post([v, alive] {
@@ -6822,8 +6562,7 @@ HRESULT add_handlers(wv_view* v) {
             }).Get(),
         &v->content_request);
     if (FAILED(hr)) return hr;
-    // The filter is a glob over the normalized URI (the scheme is lower case there), so goodnet:*
-    // reaches every goodnet address, goodnet:settings and goodnet:/x included.
+    // The filter is a glob over the normalized address, so goodnet:* gets goodnet:settings and goodnet:/x too.
     hr = v->web->AddWebResourceRequestedFilter(L"goodnet:*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
     if (FAILED(hr)) return hr;
     hr = v->web->add_ScriptDialogOpening(
@@ -6918,8 +6657,7 @@ HRESULT make_view(ICoreWebView2Controller* controller, wv_event_fn events, void*
 #ifdef WVSHIM_TEST
     keep_off_displays(engine_pid(v.get()));
 #endif
-    // The browser's own dialogs are off: ScriptDialogOpening is raised only then, and the
-    // host draws them.
+    // ScriptDialogOpening is raised only while the browser's own dialogs are off; the host draws them.
     if (SUCCEEDED(hr)) {
         ComPtr<ICoreWebView2Settings> settings;
         hr = v->web->get_Settings(&settings);
@@ -6936,8 +6674,7 @@ HRESULT make_view(ICoreWebView2Controller* controller, wv_event_fn events, void*
     return S_OK;
 }
 
-// Each creation reports once: by its posted completion, or by the failure its
-// call returns, whichever comes first.
+// Reports a creation once: by its posted completion or by the failure its call returns, whichever is first.
 struct Once {
     bool done = false;
 };
@@ -6951,8 +6688,7 @@ HRESULT started(HRESULT hr, Once& once) {
 
 bool usable(wv_view* v) { return v && !v->closing && !v->dead; }
 
-// The page frame's window: extra slot 0 holds the background colour, slot 1 the size and
-// radius its region was built for (0 when it has none).
+// The page frame's window. Extra slot 0: the background colour, 1: the size and radius of its region (0 for none).
 const wchar_t FRAME_CLASS[] = L"GoodnetPageFrame";
 
 // What the host draws over a page frame, kept out of its region (wv_frame_cut).
@@ -6973,8 +6709,8 @@ LRESULT CALLBACK frame_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         DeleteObject(b);
         return 1;
     }
-    // The engine hid the page that had the keyboard, and Windows gave it to what is behind the page, where every key would
-    // end. The window itself decides who has it next.
+    // The engine hid the page that had the focus, and Windows gave it to the frame, where keys would be lost.
+    // The window decides who has it next.
     if (msg == WM_SETFOCUS && GetActiveWindow() == GetAncestor(h, GA_ROOT)) {
         SetFocus(GetParent(h));
         return 0;
@@ -6985,8 +6721,7 @@ LRESULT CALLBACK frame_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 
 COLORREF colorref(uint32_t rgb) { return RGB((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF); }
 
-// A region of w x h whose corners hold exactly the pixels whose centres are inside the
-// circle of radius r: one rectangle per corner row and one for the middle. square: WV_SQUARE_*.
+// A region of w x h with rounded corners: each pixel whose centre is inside the circle of radius r.
 HRGN round_region(int w, int h, int r, int square = 0) {
     std::vector<RECT> rows;
     rows.reserve(2 * r + 1);
@@ -7077,7 +6812,7 @@ void forget_profile(wv_view* view) {
     hold->profile.Reset();
 }
 
-// Whether there is a profile that works: the one kept, or that of a view which is there still.
+// Whether there is a usable profile: the kept one, or that of a living view.
 bool have_profile(const std::shared_ptr<ProfileHold>& hold) {
     for (wv_view* o : all_views) {
         if (hold->profile) break;
@@ -7110,8 +6845,7 @@ void drop_hold(ProfileHold& hold) {
 }
 
 
-// The hidden view only fetches what a retry asks for: no script runs in it, no window it asks
-// for opens, nothing it asks permission for is given and no dialog is answered.
+// The hidden view only fetches what a retry asks for: no script, no window, no permission, no dialog.
 void lock_retry_view(ICoreWebView2* web) {
     ComPtr<ICoreWebView2Settings> settings;
     if (SUCCEEDED(web->get_Settings(&settings))) {
@@ -7133,8 +6867,7 @@ void lock_retry_view(ICoreWebView2* web) {
                 return S_OK;
             }).Get(),
         &token);
-    // With the browser's own dialogs off a dialog is only raised here, and left unanswered it is
-    // refused.
+    // A dialog that is left unanswered here is refused.
     web->add_ScriptDialogOpening(
         Callback<ICoreWebView2ScriptDialogOpeningEventHandler>(
             [](ICoreWebView2*, ICoreWebView2ScriptDialogOpeningEventArgs*) -> HRESULT { return S_OK; }).Get(),
@@ -7148,7 +6881,7 @@ bool has_view(const std::shared_ptr<ProfileHold>& hold, wv_view* but) {
     return std::any_of(all_views.begin(), all_views.end(), [&](wv_view* o) { return o != but && o->hold == hold && !o->dead; });
 }
 
-// The last view of an environment whose browser is to go on is about to close: a hidden one is made in its place.
+// The last view of an environment whose browser is to go on closes: a hidden one is made in its place.
 void stay_on(wv_view* view) {
     auto hold = view->hold;
     if (!hold || !hold->stays || hold->controller || hold->making || has_view(hold, view)) return;
@@ -7157,8 +6890,8 @@ void stay_on(wv_view* view) {
     make_hidden(hold);
 }
 
-// Closes a view. While the hidden view that is to keep its browser going is being made, that comes first: a
-// profile forgets its sign-ins as soon as no view is in it. Its own window may go before that.
+// Closes a view, but after the hidden view that keeps its browser alive is made: a profile without a view forgets its
+// sign-ins. The view's window may go before that.
 void close_view(wv_view* view) {
     auto hold = view->hold;
     if (!hold || !hold->making) {
@@ -7170,8 +6903,7 @@ void close_view(wv_view* view) {
     hold->waiting.push_back([c = view->controller](bool) { c->Close(); });
 }
 
-// Whether the engine saves passwords and what is typed into forms, for the profile of the page. The engine itself has the
-// first off and the second on.
+// Whether the engine saves passwords and form entries. Its own defaults are no and yes.
 HRESULT put_filling(ICoreWebView2* web, bool passwords, bool forms) {
     ComPtr<ICoreWebView2_13> web13;
     ComPtr<ICoreWebView2Profile> profile;
@@ -7186,7 +6918,7 @@ HRESULT put_filling(ICoreWebView2* web, bool passwords, bool forms) {
     return FAILED(hr) ? hr : second;
 }
 
-// Makes the hidden view whose profile the waiting clears use, once; they are all told how it went.
+// Makes the hidden view for the clears that wait, once, and tells them all how it went.
 void make_hidden(const std::shared_ptr<ProfileHold>& hold) {
     if (hold->making || !hold->env) return;
     auto fail_all = [hold] {
@@ -7215,7 +6947,7 @@ void make_hidden(const std::shared_ptr<ProfileHold>& hold) {
                 if (SUCCEEDED(result) && c) {
                     hold->controller = c;
                     c->put_IsVisible(FALSE);
-                    // What its downloads are in: they end with the environment.
+                    // Its downloads end with the environment.
                     hold->origin = std::make_shared<Origin>();
                     hold->origin->controller = c;
                     hold->origin->env_alive = hold->alive;
@@ -7245,7 +6977,7 @@ void make_hidden(const std::shared_ptr<ProfileHold>& hold) {
                 auto waiting = std::move(hold->waiting);
                 hold->waiting.clear();
                 for (auto& w : waiting) w(have);
-                // The browser is to end after all, or there is a view again.
+                // The browser may end after all, or there is a view again.
                 post([hold] {
                     if (hold->for_stay && !hold->making && (!hold->stays || has_view(hold, nullptr))) drop_hidden(*hold);
                 });
@@ -7268,8 +7000,7 @@ void make_hidden(const std::shared_ptr<ProfileHold>& hold) {
     }
 }
 
-// Clears through the profile the hold has. A profile that came from a view may be dead (its view
-// closed): then the hidden view's profile is used instead, once. finish gets the end.
+// Clears through the kept profile. One whose view closed is dead: then the hidden view's is used, once.
 void clear_with(const std::shared_ptr<ProfileHold>& hold, int32_t bits, int64_t from_ms, int64_t to_ms,
                 const std::function<void(bool)>& finish, bool may_retry) {
     auto failed = [hold, bits, from_ms, to_ms, finish, may_retry] {
@@ -7331,8 +7062,8 @@ void post_later(std::function<void()> fn) {
     post(std::move(fn));
 }
 
-// How long the proxy of an agent's browser stays once nothing holds it: the browser may be made again
-// for the same folder while the one before it is still going, and must be told the same port.
+// How long an agent's proxy stays once nothing holds it: its browser may be made again for the same folder while the old
+// one still runs, and must get the same port.
 const UINT NET_KEPT_MS = 30000;
 
 // An environment's hold on the proxy of its folder.
@@ -7354,8 +7085,7 @@ const std::shared_ptr<AgentNet>& net_of(wv_view* v) { return v->net->net; }
 // What every environment's browser is started with besides its own arguments (wv_env_arguments).
 std::wstring engine_arguments;
 
-// Both lists of arguments in one. Of a switch given twice the engine takes the last only, so the lists of features to
-// switch on, and of those to switch off, are joined.
+// Joins two lists of arguments. The engine takes only the last of a switch given twice, so the feature lists are merged.
 std::wstring join_arguments(const std::wstring& a, const std::wstring& b) {
     std::wstring out, features[2];
     const wchar_t* names[2] = {L"--enable-features=", L"--disable-features="};
@@ -7412,18 +7142,18 @@ int32_t wv_env_create(const uint16_t* data_dir, int32_t extensions_enabled, wv_e
     ComPtr<ICoreWebView2EnvironmentOptions6> options6;
     hr = options.As(&options6);
     if (FAILED(hr)) return hr;
-    // The same scheme for the normal, private and agent environments: one function, before any branch.
+    // The same scheme for all environments, set before any branch.
     ComPtr<ICoreWebView2EnvironmentOptions4> options4;
     hr = options.As(&options4);
     if (FAILED(hr)) return hr;
     hr = register_content_scheme(options4.Get());
     if (FAILED(hr)) return hr;
-    // The reports of the engine's own crashes stay on this PC in every environment: the runtime does not hand them on.
+    // The engine's crash reports stay on this PC.
     ComPtr<ICoreWebView2EnvironmentOptions3> options3;
     hr = options.As(&options3);
     if (SUCCEEDED(hr)) hr = options3->put_IsCustomCrashReportingEnabled(TRUE);
     if (FAILED(hr)) return hr;
-    // Only a normal environment runs extensions: a private or an agent one has the engine's switch off.
+    // Only a normal environment runs extensions.
     bool priv = (extensions_enabled & 4) != 0;
     bool agent = (extensions_enabled & 2) != 0 && !priv;
     bool extensions = (extensions_enabled & 1) && !priv && !agent;
@@ -7432,16 +7162,11 @@ int32_t wv_env_create(const uint16_t* data_dir, int32_t extensions_enabled, wv_e
     hr = options6->put_AreBrowserExtensionsEnabled(extensions ? TRUE : FALSE);
     if (FAILED(hr)) return hr;
     if (priv) {
-        // A private environment: no extensions. Nothing here stops a crash report being written; it is deleted
-        // (see scrub_reports).
+        // A private environment. A crash report can still be written, and is then deleted (scrub_reports).
         arguments = L"--disable-logging --log-level=3";
     } else if (agent) {
-        // An agent's environment: its pages sit in a window nobody sees, which the engine
-        // would count as covered and stop painting (see wv_stage_create). They have no file pickers of scripts
-        // (showOpenFilePicker and its kin): an agent chooses no files, and one that came up for its click would
-        // stand on the user's screen.
-        // Every connection goes through goodnet's own proxy (agent_net.cpp), those to this PC too, which a
-        // browser would else make itself; and none that a proxy cannot carry is made (WebRTC's).
+        // An agent's pages paint in a window nobody sees and have no script file pickers, which would open on the user's
+        // screen. All connections go by goodnet's proxy (agent_net.cpp), this PC's too, and WebRTC past it is off.
         std::shared_ptr<AgentNet> joined = agent_net_join(wc(data_dir));
         if (!joined) return HRESULT_FROM_WIN32(ERROR_NETWORK_UNREACHABLE);
         net = std::make_shared<NetHold>(joined);
@@ -7451,8 +7176,7 @@ int32_t wv_env_create(const uint16_t* data_dir, int32_t extensions_enabled, wv_e
     }
     arguments = join_arguments(engine_arguments, arguments);
 #ifdef WVSHIM_TEST
-    // The engine takes no arguments from the environment of a program that runs as administrator: a test's page would
-    // be heard, and stop painting once something covers its window.
+    // In a program run as administrator the engine ignores this variable, so a test's page would be heard.
     wchar_t given[1024];
     DWORD given_n = GetEnvironmentVariableW(L"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", given, 1024);
     if (given_n > 0 && given_n < 1024) arguments = join_arguments(arguments, given);
@@ -7536,10 +7260,7 @@ int32_t wv_env_process_infos(wv_env* env, wv_process_infos_fn cb, void* user) {
             [cb, user, alive, once](HRESULT result, ICoreWebView2ProcessExtendedInfoCollection* list) -> HRESULT {
                 if (once->done) return S_OK;
                 once->done = true;
-                // The collections (processes, their frames) are COM objects of the engine's
-                // that belong to this handler call. They are copied into plain ints here, and
-                // only the ints are posted: the callback runs later on the host's loop, where
-                // a COM pointer could be used after the call ended or from the wrong place.
+                // These are COM objects of this call only, so their values are copied and just the numbers are posted.
                 std::vector<int32_t> flat;
                 HRESULT hr = result;
                 if (SUCCEEDED(hr) && !list) hr = E_POINTER;
@@ -7608,7 +7329,7 @@ int32_t wv_env_fill(wv_env* env, int32_t passwords, int32_t forms) {
     auto hold = env->hold;
     hold->passwords = passwords != 0;
     hold->forms = forms != 0;
-    // The views of a profile share it: the first that takes it has set it for all.
+    // The views of a profile share it, so the first one sets it for all.
     HRESULT hr = S_OK;
     for (wv_view* o : all_views) {
         if (o->hold != hold || o->dead || o->closing) continue;
@@ -7631,7 +7352,7 @@ int32_t wv_env_clear(wv_env* env, int32_t kinds, int64_t from_ms, int64_t to_ms,
     hold->for_stay = false;
     hold->env = env->env;
     hold->alive = alive;
-    // The answer always goes through the message loop, and not after the release.
+    // The answer always comes from the message loop, and not after the release.
     std::function<void(bool)> finish = [cb, user, alive](bool ok) {
         post([cb, user, alive, ok] {
             if (*alive) cb(user, ok ? 1 : 0);
@@ -7641,7 +7362,7 @@ int32_t wv_env_clear(wv_env* env, int32_t kinds, int64_t from_ms, int64_t to_ms,
         clear_with(hold, bits, from_ms, to_ms, finish, true);
         return S_OK;
     }
-    // No view gave a profile: a hidden one does.
+    // No view gave a profile, so a hidden one does.
     hold->waiting.push_back([hold, bits, from_ms, to_ms, finish](bool have) {
         if (have) clear_with(hold, bits, from_ms, to_ms, finish, false);
         else finish(false);
@@ -7661,16 +7382,15 @@ int32_t wv_view_frame_id(wv_view* view, uint32_t* id) {
     return hr;
 }
 
-// A browser that still ends (goodnet was started again at once) and was started with other arguments lets no view be
-// made in its folder. Asking it again would keep it running, so its lock on the folder is watched every AGAIN_MS, for
-// about 20 s, and the view is asked for again once that is gone.
+// A browser that is still ending lets no view be made in its folder, and asking again would keep it alive.
+// So its lock on the folder is watched for about 20 s, and the view is asked for once that is gone.
 const HRESULT BROWSER_ENDS = HRESULT_FROM_WIN32(ERROR_INVALID_STATE);
 const UINT AGAIN_MS = 50;
 struct Again {
     std::function<void()> create;
     std::wstring lock;
     int tries = 400;
-    // The answer clears create, which may come inside the call.
+    // Clears create first, as the answer may come inside the call.
     void run() {
         std::function<void()> once = create;
         if (once) once();
@@ -7706,7 +7426,7 @@ int32_t wv_view_create(wv_env* env, void* parent_hwnd, wv_event_fn events, void*
             if (once->done) return S_OK;
             if (result == BROWSER_ENDS && *env_alive && IsWindow(parent) && wait_for_browser(again)) return S_OK;
             once->done = true;
-            // It holds this handler.
+            // Breaks the cycle: create holds this handler.
             again->create = nullptr;
             ComPtr<ICoreWebView2Controller> keep(c);
             post([events, events_user, cb, user, result, keep, crash_dir, hold, stay, env_alive, agent_env, top_ok, view_env, net] {
@@ -7721,20 +7441,20 @@ int32_t wv_view_create(wv_env* env, void* parent_hwnd, wv_event_fn events, void*
                 if (v) v->origin->env_alive = env_alive;
                 if (v && !agent_env) set_profile_folder(v->web.Get());
                 if (v) v->hold = stay;
-                // hold is null for a private and an agent's page, which keep nothing and are offered nothing.
+                // hold is null for a private or agent's page, which keep nothing.
                 if (v) put_filling(v->web.Get(), hold && hold->passwords, hold && hold->forms);
-                // The browser goes on by this view now.
+                // This view keeps the browser alive now.
                 if (v && stay && stay->for_stay && !stay->making) drop_hidden(*stay);
                 if (v && hold) keep_profile(*hold, v->web.Get(), v);
                 cb(user, v, hr);
-                // A file that waits for its security window may have had no view to show it in.
+                // A file may wait for a view to show its security window in.
                 if (v) dl_review_pending();
             });
             return S_OK;
         });
     HRESULT hr = E_NOINTERFACE;
     if (env->priv) {
-        // A private page is InPrivate or it is not made: there is no other way to make it.
+        // A private page is InPrivate or it is not made.
         ComPtr<ICoreWebView2Environment10> env10;
         ComPtr<ICoreWebView2ControllerOptions> opts;
         if (!test_fail_private_options && SUCCEEDED(env->env.As(&env10)) && SUCCEEDED(env10->CreateCoreWebView2ControllerOptions(&opts)) &&
@@ -7767,7 +7487,7 @@ int32_t wv_view_navigate(wv_view* view, const uint16_t* url) {
     if (!usable(view) || !url) return E_INVALIDARG;
     user_goes(view);
     nav_drop(view);
-    // A page of a site with hidden parts begins only once the engine has the script that hides them, or they are seen first.
+    // A page with hidden parts waits until the engine has the script, or the parts would be seen first.
     std::wstring to = wc(url);
     if (hide_rules(view, to)) {
         hide_aim(view, to);
@@ -7878,7 +7598,7 @@ int32_t wv_view_set_muted(wv_view* view, int32_t muted) {
 
 int32_t wv_view_set_volume(wv_view* view, int32_t percent, int32_t next) {
     if (!usable(view) || view->agent_filter || percent < 0 || percent > WV_VOLUME_MOST) return E_INVALIDARG;
-    // A view that never had another volume has nothing to take back.
+    // A view that never had another volume has nothing to undo.
     if (percent == 100 && !view->volume_used) return S_OK;
     view->volume_used = true;
     view->volume_next = percent;
@@ -8107,7 +7827,7 @@ int32_t wv_profile_set_color_scheme(wv_view* view, int32_t scheme) {
     return profile->put_PreferredColorScheme(static_cast<COREWEBVIEW2_PREFERRED_COLOR_SCHEME>(scheme));
 }
 
-// The view's profile as the permission calls need it: its profile, as ICoreWebView2Profile4.
+// The view's profile with the permission calls.
 static HRESULT view_profile4(wv_view* view, ComPtr<ICoreWebView2Profile4>& profile4) {
     ComPtr<ICoreWebView2_13> web13;
     HRESULT hr = view->web.As(&web13);
@@ -8118,8 +7838,7 @@ static HRESULT view_profile4(wv_view* view, ComPtr<ICoreWebView2Profile4>& profi
     return profile.As(&profile4);
 }
 
-// An origin without its trailing slashes: the engine names one "https://example.com/", a caller
-// gives "https://example.com".
+// The engine names an origin "https://example.com/", a caller "https://example.com".
 std::wstring without_slashes(std::wstring s) {
     while (!s.empty() && s.back() == L'/') s.pop_back();
     return s;
@@ -8130,8 +7849,7 @@ int32_t wv_view_permissions(wv_view* view, const uint16_t* origin, wv_permission
     ComPtr<ICoreWebView2Profile4> profile4;
     HRESULT hr = view_profile4(view, profile4);
     if (FAILED(hr)) return hr;
-    // The engine's list holds every origin of the profile: the ones of origin are copied into
-    // plain ints here, and only those are posted.
+    // The list holds every origin of the profile. Only plain ints of the wanted one are posted.
     std::wstring want = without_slashes(reinterpret_cast<const wchar_t*>(origin));
     auto alive = view->alive;
     auto once = std::make_shared<Once>();
@@ -8317,11 +8035,11 @@ int32_t wv_view_find_ui(wv_view* view, int32_t show) {
     if (SUCCEEDED(hr)) hr = web2->get_Environment(&env);
     if (SUCCEEDED(hr)) hr = env.As(&env15);
     if (SUCCEEDED(hr)) hr = env15->CreateFindOptions(&options);
-    // With no word to look for the bar only shows.
+    // Without a word to look for the bar only shows.
     if (SUCCEEDED(hr)) hr = options->put_FindTerm(L"");
     if (SUCCEEDED(hr)) hr = web28->get_Find(&find);
     if (FAILED(hr)) return hr;
-    // A session that is there already would only go on to its next match, with the keyboard left where it is.
+    // A session that is there would only go on to its next match and leave the focus where it is.
     hr = find->Stop();
     if (!show) return hr;
     return find->Start(options.Get(), Callback<ICoreWebView2FindStartCompletedHandler>([](HRESULT) -> HRESULT { return S_OK; }).Get());
@@ -8354,7 +8072,7 @@ void wv_watch_top(int32_t on) {
 }
 
 int32_t wv_online(void) {
-    // NL_NETWORK_CONNECTIVITY_HINT begins with its level: 1 none, 2 local only. Windows 10 before 2004 does not have it.
+    // Begins with the level: 1 none, 2 local only. Missing before Windows 10 2004.
     using Ask = DWORD(WINAPI*)(void*);
     static Ask ask = reinterpret_cast<Ask>(reinterpret_cast<void*>(GetProcAddress(LoadLibraryW(L"iphlpapi.dll"), "GetNetworkConnectivityHint")));
     int32_t hint[16] = {};
@@ -8397,8 +8115,7 @@ int32_t wv_view_test_key(wv_view* view, int32_t step, int32_t arg) {
     }
     case 2: return static_cast<int32_t>(view->key_us);
     case 3: {
-        // The same letter with the click and device scripts' nonce, which a page that got hold of
-        // one of those reports would have: refused.
+        // The same letter with the other scripts' nonce, as a page that got hold of one could send it: refused.
         if (arg != L'U' && arg != L'H' && arg != L'S') return E_INVALIDARG;
         std::wstring s = std::wstring(KEY_PREFIX) + view->nonce + L":" + static_cast<wchar_t>(arg);
         key_reported(view, s.c_str());
@@ -8454,10 +8171,10 @@ int32_t wv_view_test_accelerator(wv_view* view, int32_t vk, int32_t mods, int32_
     return (e >> 24) & 0x7F;
 }
 
-// The child id of "Back to tab" in the window that stands in for the picture's.
+// The child id of "Back to tab" in the stand-in for the picture window.
 static const LONG PICTURE_TEST_BACK = 36;
 
-// A window of the engine's class, off-screen and never active, in this process.
+// A window of the engine's class, off-screen and never active.
 static HWND wv_test_stand_in(DWORD more) {
     HINSTANCE inst = reinterpret_cast<HINSTANCE>(&__ImageBase);
     WNDCLASSEXW wc{};
@@ -8536,7 +8253,7 @@ int32_t wv_test_engine_list(wv_view* view, int32_t x, int32_t y, int32_t w, int3
     SetWindowLongPtrW(made, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(GetAncestor(parent, GA_ROOT)));
     POINT at{x, y};
     ClientToScreen(parent, &at);
-    // Only where the test's own window is: off every display.
+    // Only when it is off every display.
     if (MonitorFromPoint(at, MONITOR_DEFAULTTONULL)) return E_FAIL;
     SetWindowPos(made, nullptr, at.x, at.y, w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
     return S_OK;
@@ -8631,7 +8348,7 @@ int32_t wv_dialog_answer(wv_view* view, int32_t request, int32_t accept, const u
         if (d.kind == 2) d.args->put_ResultText(text ? wc(text) : d.default_text.c_str());
         d.args->Accept();
     } else if (d.kind == 3 && view->probing) {
-        // A page that kept its visitor: no navigation follows.
+        // The page kept its visitor, so no navigation follows.
         view->probing = false;
         send_later(view, WV_EVENT_LEAVE, 0);
     }
@@ -8651,7 +8368,7 @@ int32_t wv_permission_answer(wv_view* view, int32_t request, int32_t allow, int3
     if (it == view->permissions.end()) return E_INVALIDARG;
     HeldPermission h = it->second;
     view->permissions.erase(it);
-    // The answer about more downloads is the page's, never the site's. Those that wait for it go on.
+    // The answer about more downloads is for this page, never for its site. The waiting ones go on.
     if (h.kind == COREWEBVIEW2_PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS) {
         view->auto_say = allow ? wv_view::AutoSay::Yes : wv_view::AutoSay::No;
         save = 0;
@@ -8664,7 +8381,7 @@ int32_t wv_permission_answer(wv_view* view, int32_t request, int32_t allow, int3
         cancel_held_downloads(view);
         if (!h.args) return S_OK;
     }
-    // A private window's answer, or a dismissal, is not stored: the engine is told before the state is set.
+    // A private window's answer, or a dismissal, is not stored; this must be set before the state.
     if (!save) {
         ComPtr<ICoreWebView2PermissionRequestedEventArgs3> args3;
         if (SUCCEEDED(h.args->QueryInterface(IID_PPV_ARGS(&args3)))) args3->put_SavesInProfile(FALSE);
@@ -8683,7 +8400,7 @@ int32_t wv_context_menu_answer(wv_view* view, int32_t request, int32_t command) 
     if (command < 0) {
         h.args->put_Handled(FALSE);
     } else {
-        // Command 0 is no command: the menu closes and nothing runs.
+        // Command 0 closes the menu and runs nothing.
         h.args->put_SelectedCommandId(static_cast<UINT32>(command));
         h.args->put_Handled(TRUE);
     }
@@ -8718,8 +8435,7 @@ int32_t wv_view_request_favicon(wv_view* view, int32_t size) {
     if (FAILED(hr)) return hr;
     int32_t seq = ++view->favicon_seq;
     std::shared_ptr<bool> alive = view->alive;
-    // A page without an icon gets the browser's stand-in image from GetFavicon: its
-    // address is empty, and that is no icon.
+    // A page without an icon gets a stand-in image from GetFavicon, but with an empty address.
     LPWSTR uri = nullptr;
     bool has_icon = SUCCEEDED(web15->get_FaviconUri(&uri)) && uri && uri[0];
     CoTaskMemFree(uri);
@@ -8735,7 +8451,7 @@ int32_t wv_view_request_favicon(wv_view* view, int32_t size) {
         COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG,
         Callback<ICoreWebView2GetFaviconCompletedHandler>(
             [view, seq, size, alive](HRESULT result, IStream* stream) -> HRESULT {
-                // Only posted from here; the stream is read and decoded from the message loop.
+                // The stream is read and decoded from the message loop.
                 ComPtr<IStream> keep(stream);
                 post([view, seq, size, alive, result, keep] {
                     if (!*alive || view->closing || seq != view->favicon_seq) return;
@@ -8747,7 +8463,7 @@ int32_t wv_view_request_favicon(wv_view* view, int32_t size) {
             }).Get());
 }
 
-// Adds the bytes of base64 text to out; false when it is not base64 or out would hold more than FAVICON_MAX_BYTES.
+// Appends decoded base64 to out; false when it is none or out would exceed FAVICON_MAX_BYTES.
 static bool add_base64(const std::string& text, std::vector<BYTE>& out) {
     uint32_t bits = 0;
     int held = 0;
@@ -8771,7 +8487,7 @@ static bool add_base64(const std::string& text, std::vector<BYTE>& out) {
     return true;
 }
 
-// Adds the text of the answer's "data" to out as UTF-8; false when it is cut off, or out would hold too much.
+// Appends the answer's "data" to out as UTF-8; false when it is cut off or too much.
 static bool add_json_text(const std::string& json, std::vector<BYTE>& out) {
     size_t at = json.find("\"data\":\"");
     if (at == std::string::npos) return false;
@@ -8799,7 +8515,7 @@ static bool add_json_text(const std::string& json, std::vector<BYTE>& out) {
         if (c == 'u') {
             if (at + 4 >= json.size()) return false;
             wchar_t unit = static_cast<wchar_t>(strtoul(json.substr(at + 1, 4).c_str(), nullptr, 16));
-            // Two halves of one character are put together before they are written; a zero would end the text.
+            // Joins surrogate halves before writing; a zero would end the text.
             if (unit) text += unit;
             at += 4;
             continue;
@@ -8811,8 +8527,8 @@ static bool add_json_text(const std::string& json, std::vector<BYTE>& out) {
     return false;
 }
 
-// Calls a DevTools method of the page for the icon being loaded and gives its answer ("" when it failed) to next,
-// unless the view is gone or another icon was asked for since. No domain is turned on, so the page sees nothing.
+// A DevTools call for the icon being loaded; next gets the answer, "" when it failed, unless the view or the request is
+// outdated. No domain is turned on, so the page sees nothing.
 static HRESULT icon_call(wv_view* v, int32_t seq, const wchar_t* method, const std::wstring& params,
                          std::function<void(const std::string&)> next) {
     std::shared_ptr<bool> alive = v->alive;
@@ -8830,7 +8546,7 @@ static void icon_loaded(wv_view* v, int32_t answer) {
     send_later(v, WV_EVENT_SITE_ICON, answer);
 }
 
-// Whether a file is an SVG: text whose first element, after what may stand before it, is svg.
+// Whether a file is an SVG: text whose first element is svg.
 static bool svg_file(const std::vector<BYTE>& bytes) {
     std::string head(bytes.begin(), bytes.begin() + std::min<size_t>(bytes.size(), 4096));
     size_t at = head.rfind("\xEF\xBB\xBF", 0) == 0 ? 3 : 0;
@@ -8860,8 +8576,8 @@ static std::wstring base64_text(const std::vector<BYTE>& bytes) {
     return out;
 }
 
-// Has the engine draw an SVG icon as size x size pixels, in the sandbox of the page it belongs to and in a world of its
-// own, where the page's script sees nothing of it. As a picture the SVG runs no script and loads nothing.
+// Has the engine draw an SVG icon in the page's sandbox, in a world the page cannot see. As an image it runs no script
+// and loads nothing.
 static void icon_draw_svg(wv_view* v, int32_t seq, int32_t size, const std::wstring& frame, const std::vector<BYTE>& bytes) {
     std::wstring n = std::to_wstring(size);
     std::wstring code = L"(async () => { const i = new Image(); i.src = 'data:image/svg+xml;base64," + base64_text(bytes) +
@@ -8892,7 +8608,7 @@ static void icon_draw_svg(wv_view* v, int32_t seq, int32_t size, const std::wstr
 static void icon_read(wv_view* v, int32_t seq, int32_t size, const std::wstring& frame, const std::wstring& handle, std::shared_ptr<std::vector<BYTE>> bytes) {
     std::wstring params = L"{\"handle\":" + handle + L"}";
     HRESULT hr = icon_call(v, seq, L"IO.read", params, [v, seq, size, frame, handle, params, bytes](const std::string& json) {
-        // A file of text comes as it is, with JSON's escapes, unless the engine was not sure of its bytes.
+        // A text file comes as JSON text, unless the engine was not sure of its bytes.
         std::string data = devtools_field(json, "\"data\":\"");
         bool ok = json.find("\"base64Encoded\":true") != std::string::npos ? add_base64(data, *bytes) : add_json_text(json, *bytes);
         bool more = ok && json.find("\"eof\":true") == std::string::npos;
@@ -8944,8 +8660,7 @@ int32_t wv_view_site_icon_pixels(wv_view* view, uint32_t* out, int32_t capacity)
     return n;
 }
 
-// Sets COM up on the calling thread for as long as the scope lasts, when it is not set up there yet, so the
-// image functions run on any thread (the import's worker as well as the message loop's).
+// Sets COM up on this thread for the scope if needed, so the image functions run on any thread.
 class ComScope {
 public:
     ComScope() : owned_(SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) {}
@@ -9068,9 +8783,8 @@ int32_t wv_view_devtools(wv_view* view, const uint16_t* method, const uint16_t* 
             [](HRESULT, LPCWSTR) -> HRESULT { return S_OK; }).Get());
 }
 
-// The page's own list of places from the engine's answer: its current index, then one
-// address per line, each cut to 8192 characters; an address over that is posted as an
-// empty line, not cut. An answer that cannot be read is "".
+// The engine's list of places: the current index, then an address a line. One over 8192 characters is an empty line,
+// not cut, as a cut address would be another one.
 static void history_text(const std::wstring& json, std::wstring& out) {
     size_t at = json.find(L"\"currentIndex\":");
     size_t list = json.find(L"\"entries\":[");
@@ -9119,7 +8833,7 @@ int32_t wv_history_read(wv_view* view, int32_t id) {
                 return S_OK;
             }).Get());
     if (FAILED(hr)) return hr;
-    // An answer that never comes is told as one the engine could not give.
+    // Without an answer in time it is told as one the engine could not give.
     *timer = set_timer(3000, [v, id, alive, open, timer] {
         if (!*alive || !*open) return;
         *open = false;
@@ -9180,7 +8894,7 @@ int32_t wv_download_control(int32_t handle, int32_t action) {
     if (it == downloads_live.end() || action < 0 || action > 2) return E_INVALIDARG;
     auto d = it->second;
     if (!d->op) return E_INVALIDARG;
-    // The whole file waits for its name only: there is nothing to pause, and a cancel leaves it as it is.
+    // A whole file only waits for its name: nothing to pause, and a cancel leaves it as it is.
     if (d->whole_at) {
         if (action == 2) dl_name(d, true);
         return action == 2 ? S_OK : E_INVALIDARG;
@@ -9208,8 +8922,7 @@ int32_t wv_download_control(int32_t handle, int32_t action) {
         }
         return hr;
     }
-    // The engine has nothing going on for an interrupted download, takes no cancel of it and says
-    // nothing about it again (its folder or its drive may be gone): the row ends here.
+    // The engine takes no cancel for an interrupted download and reports nothing more, so the row ends here.
     bool stuck = d->state == DL_INTERRUPTED || dl_cut_off(d->op.Get());
     HRESULT hr = d->op->Cancel();
     if (!stuck || d->ended) return hr;
@@ -9228,13 +8941,13 @@ int32_t wv_download_settle(const uint16_t* path, int64_t start_ms, uint16_t* out
     d.part = part_name(d.path);
     WIN32_FILE_ATTRIBUTE_DATA a{};
     if (d.part.empty() || name_awaited(d.part) || !regular_file(d.part) || !GetFileAttributesExW(d.part.c_str(), GetFileExInfoStandard, &a)) return 0;
-    // One made long after the download began is another browser's, which uses the same ending.
+    // A file made long after the download began is another browser's, which uses the same ending.
     ULARGE_INTEGER made;
     made.LowPart = a.ftCreationTime.dwLowDateTime;
     made.HighPart = a.ftCreationTime.dwHighDateTime;
     int64_t late = static_cast<int64_t>((made.QuadPart - 116444736000000000ULL) / 10000ULL) - start_ms;
     if (late > 120000 || late < -86400000 || !file_free(d.part)) return 0;
-    // The engine marks a file once it has all of it. One it had still to check is not taken for good.
+    // The engine marks a file once it has all of it. One it still had to check is not trusted.
     std::string mark;
     if (risky_name(d.path) || !read_mark(d.part, mark) || !mark_zone3(mark)) return DeleteFileW(d.part.c_str()) ? 1 : 0;
     dl_take_name(d, true);
@@ -9247,8 +8960,7 @@ int32_t wv_download_review(int32_t handle) {
     auto it = downloads_live.find(handle);
     if (it == downloads_live.end()) return E_INVALIDARG;
     auto d = it->second;
-    // The window opens on a view of the same profile that the user can see, never on a hidden
-    // or parked one or a popup that closed. With none it opens as soon as one is.
+    // Opens on a view the user can see, or as soon as there is one.
     if (dl_open_review(d)) {
         d->review_wanted = false;
         return S_OK;
@@ -9257,8 +8969,7 @@ int32_t wv_download_review(int32_t handle) {
     return S_OK;
 }
 
-// Whether the text is an http or https address, which is all a retry takes (a data: or blob:
-// address belongs to the page that made it and cannot be fetched again).
+// Whether it is an http or https address: a data: or blob: one cannot be fetched again.
 bool web_address(const std::wstring& u) {
     if (u.empty() || u.size() > 8192) return false;
     for (wchar_t c : u) {
@@ -9291,8 +9002,7 @@ int32_t wv_downloads_retry(wv_env* env, const uint16_t* url, const uint16_t* ref
                    SUCCEEDED(web2->NavigateWithWebResourceRequest(request.Get()));
         }
         if (!sent) web->Navigate(target.c_str());
-        // A page that was no download is not kept in the hidden view. Each retry has its own
-        // timer, which only blanks the page that retry made.
+        // Blanks a page that was no download. The timer only blanks the page of its own retry.
         uint32_t gen = ++hold->nav_gen;
         std::weak_ptr<ProfileHold> w = hold;
         set_timer(10000, [w, gen] {
@@ -9312,10 +9022,8 @@ int32_t wv_downloads_retry(wv_env* env, const uint16_t* url, const uint16_t* ref
     return S_OK;
 }
 
-// Opens a file as a double click does, and returns once it is on its way: the shell's Security
-// Warning waits for an answer, which must not hold up the window. Only a file that is there as
-// a plain file on a drive, whose own mark says internet zone (a file with no mark is never
-// opened from here), and of a risky type only when the user chose to run it anyway.
+// Opens a file as a double click does, without waiting for the shell's Security Warning. Only a plain file on a drive
+// whose own mark says internet zone, and a risky type only when the user chose to run it.
 int32_t wv_open_file(const uint16_t* path, int32_t anyway) {
     if (!path) return E_INVALIDARG;
     std::wstring file = wc(path);
@@ -9325,8 +9033,8 @@ int32_t wv_open_file(const uint16_t* path, int32_t anyway) {
     if (!anyway && risky_name(file)) return E_ACCESSDENIED;
     try {
         std::thread([file] {
-            // No CoUninitialize: it takes the shell's DLLs out of memory while the shell's own threads may still
-            // read in them, and the process dies of a memory fault (see file_picker.iyi). What stays is small.
+            // No CoUninitialize: it unloads the shell's DLLs while its own threads may still read in them, which is a
+            // memory fault (see file_picker.iyi).
             (void)CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
             SHELLEXECUTEINFOW info{};
             info.cbSize = sizeof info;
@@ -9358,8 +9066,7 @@ int32_t wv_download_risky_type(const uint16_t* name) {
     return name && risky_name(wc(name)) ? 1 : 0;
 }
 
-// The risky types as one text, separated by spaces: its length in units, or the room needed
-// (negated) when capacity is too small.
+// The risky types separated by spaces: the length in units, or minus the room needed when capacity is too small.
 int32_t wv_download_risky_types(uint16_t* out, int32_t capacity) {
     std::wstring all;
     for (auto t : RISKY_TYPES) {
@@ -9432,7 +9139,7 @@ int32_t wv_folder_state(const uint16_t* dir) {
 int32_t wv_folder_check(const uint16_t* dir) {
     if (!dir) return E_INVALIDARG;
     std::wstring path = wc(dir);
-    // First, as Windows says that a folder this deep is not there.
+    // Checked first, as Windows says that a folder this deep does not exist.
     if (name_room(path) == 0) return 3;
     DWORD a = GetFileAttributesW(path.c_str());
     if (a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_DIRECTORY)) return 1;
@@ -9442,7 +9149,7 @@ int32_t wv_folder_check(const uint16_t* dir) {
         CloseHandle(h);
         return 0;
     }
-    // Any other failure is a file system that does not take the question, which says nothing of its files.
+    // Any other failure is a file system that cannot be asked, which says nothing about its files.
     DWORD e = GetLastError();
     return e == ERROR_ACCESS_DENIED || e == ERROR_WRITE_PROTECT ? 2 : 0;
 }
@@ -9520,7 +9227,7 @@ int32_t wv_view_allow_extension(wv_view* view, const uint16_t* url) {
 
 int32_t wv_view_set_popup_filter(wv_view* view, const uint16_t* url) {
     if (!usable(view) || !url || !extension_address(reinterpret_cast<const wchar_t*>(url))) return E_INVALIDARG;
-    // The root is the address up to and including the slash that ends the extension's ID.
+    // The root ends with the slash after the extension's ID.
     std::wstring full = wc(url);
     size_t end_of_id = full.find(L'/', 19);
     if (end_of_id == std::wstring::npos) return E_INVALIDARG;
@@ -9544,14 +9251,13 @@ int32_t wv_devtools_call(wv_view* view, const uint16_t* session, const uint16_t*
     std::shared_ptr<bool> alive = view->alive;
     wv_view* v = view;
     std::wstring name = wc(method);
-    // It would take the scripts of the store's button and of hidden parts from the next documents too.
+    // Page.disable would also take the scripts of the store's button and of hidden parts.
     if (name == L"Page.disable" && !(session && *session) && (view->hide_on || view->store_on)) name = L"Page.enable";
-    // goodnet's picture in picture start is a Runtime.evaluate with a user gesture: the page has the
-    // activation it makes, so its windows and fullscreen are held back for GESTURE_HOLD_MS.
+    // goodnet's own user gesture gives the page an activation, so its windows and fullscreen are held back for a while.
     if (name == L"Runtime.evaluate" && std::wstring(wc(params_json)).find(L"\"userGesture\":true") != std::wstring::npos) {
         v->gesture_until = GetTickCount64() + GESTURE_HOLD_MS;
     }
-    // The page tells of an agent's press as of any other (busy_script, 'g'), but not of Escape.
+    // The page tells of an agent's press as of any other, but not of Escape.
     std::wstring_view params = wc(params_json);
     auto says = [&params](const wchar_t* s) { return params.find(s) != std::wstring_view::npos; };
     if ((name == L"Input.dispatchMouseEvent" && says(L"\"mousePressed\"")) ||
@@ -9732,12 +9438,11 @@ void wv_view_close(wv_view* view) {
     dev_release(view);
     if (!view->dead) stay_on(view);
     if (view->dead) {
-        // Only Close works on a view whose browser exited; the handlers go all the same.
+        // On a view whose browser exited only Close works; the handlers go all the same.
         remove_handlers(view);
         view->controller->Close();
     } else if (view->origin && view->origin->live > 0) {
-        // A download of the view goes on, and the engine stops it with the view's controller:
-        // the view is kept, empty and out of sight, until the download ends.
+        // The engine stops a download with its view's controller, so the view is kept hidden and empty until it ends.
         remove_handlers(view);
         block_windows(view);
         cancel_dialogs(view);
@@ -9746,8 +9451,7 @@ void wv_view_close(wv_view* view) {
         remove_handlers(view);
         block_windows(view);
         close_view(view);
-        // Answered after the close; so are the dialogs of frames
-        // that ended earlier.
+        // Answered after the close, like those of frames that ended earlier.
         cancel_dialogs(view);
         for (auto& held : view->orphans) held.deferral->Complete();
         view->orphans.clear();
@@ -9786,8 +9490,7 @@ int32_t wv_frame_place(void* frame, int32_t x, int32_t y, int32_t w, int32_t h, 
     if (radius > w / 2) radius = w / 2;
     if (radius > h / 2) radius = h / 2;
     if (radius > 0) radius |= square;
-    // The position and size are set first, then the region, in one step; the pixels of
-    // that one step are all a page can show cut off by the old shape.
+    // Size and region are set in one step, so the page is hardly seen cut off by the old shape.
     if (!SetWindowPos(f, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE)) return HRESULT_FROM_WIN32(GetLastError());
     LONG_PTR key = (static_cast<LONG_PTR>(w) << 40) | (static_cast<LONG_PTR>(h) << 16) | static_cast<LONG_PTR>(radius + 1);
     if (GetWindowLongPtrW(f, sizeof(LONG_PTR)) == key) return S_OK;
@@ -9839,7 +9542,7 @@ int32_t wv_frame_pixels(void* frame, uint32_t* out, int32_t capacity, int32_t* w
     bool taken = bm && PrintWindow(f, mem, PW_RENDERFULLCONTENT);
     GdiFlush();
     if (taken) {
-        // Only what the frame's region has of it; see-through beside that.
+        // Only what is in the frame's region; the rest is transparent.
         std::vector<RECT> parts{r};
         HRGN shape = CreateRectRgn(0, 0, 0, 0);
         if (GetWindowRgn(f, shape) != ERROR) {
@@ -9897,8 +9600,7 @@ void* wv_stage_create(int32_t w, int32_t h) {
     if (!RegisterClassExW(&k) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return nullptr;
     if (w < 1) w = 1;
     if (h < 1) h = 1;
-    // Far off every screen, never activated, not in the task bar or Alt+Tab. It is shown (so
-    // the engine paints what is in it) without being activated or brought forward.
+    // Off every screen, never activated, not in the task bar or Alt+Tab, but shown, so the engine paints its views.
     HWND s = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, STAGE_CLASS, L"", WS_POPUP | WS_CLIPCHILDREN,
                              -32000, -32000, w, h, nullptr, nullptr, inst, nullptr);
     if (!s) return nullptr;

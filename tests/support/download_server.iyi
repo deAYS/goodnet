@@ -1,33 +1,5 @@
-# A small http server for the download tests, on 127.0.0.1 and a port the system picks: no
-# network beyond this PC. Every connection is a task beside the test on the test's own thread, so
-# the test's message loop must sleep while it waits (the pump helpers do). One request per
-# connection, GET only, the answer ends with the connection.
-#
-#   /size/N?h=H        N bytes of "x" (at most MAX_SIZE) with a Content-Length; H,
-#                      percent-encoded, is the whole Content-Disposition value ("attachment"
-#                      when absent)
-#   /lie?say=S&n=N&h=H  N bytes with a Content-Length of S
-#   /drip?say=S&n=N    N chunks of 1000 bytes, 50 ms apart, with a Content-Length of S
-#   /ranged?n=N        N bytes as ranged.bin that can be asked for from any byte on (Range), or with
-#                      whole=1 only as a whole; while cut is not 0 each answer breaks off after cut
-#                      bytes
-#   /slow?ms=M&n=N     N chunks of 1000 bytes, M ms apart, as an attachment named by name=F (slow.bin when
-#                      absent); its length is said with size=1 only
-#   /page.html         a page that is one link, to /size/3000 with the download attribute
-#   /late?ms=M         a page titled "late" whose answer starts after M ms
-#   /plain.txt         a text file with no Content-Disposition (the browser shows it)
-#   /redirect-goodnet  a 302 to goodnet://settings
-#   /to?u=U            a 302 to U, percent-encoded
-#   /loop              a 302 to itself
-#   /status?n=N        an answer with the status N and no page
-#   /auth              a page titled "in" for the user ann with the password secret, else a 401
-#   /once?ms=M         the page of /late the first time, a file of 3000 bytes at once after that
-#   /nothing           a 204, which leaves the page where it is
-#   /html?b=B          a page with the HTML B, percent-encoded
-#   a path in images   that PNG, SVG or WAV
-#   a path in pages    that page
-#
-# Every path asked for is kept in hits, with what a request for one of the pages carried in told.
+# A small http server on 127.0.0.1 for tests. It runs on the test's own thread, so the test must sleep while it waits
+# (the pump helpers do). GET only; every path asked for is in hits.
 @[Unsafe("builds a string from decoded bytes")]
 module tests/support/download_server
 
@@ -89,9 +61,8 @@ pub class DownloadServer
     end
   end
 
-  # One connection, answered by one task. The connection is the method's own argument: a block
-  # that named the loop's variable would see its last value when it ran, and two connections that
-  # came close together were both read by the second one's task (two fibers reading one fd).
+  # c is the method's own argument: a block that named the loop's variable would see its last value, and one task then
+  # answered two connections.
   def serve(c : IyiSocket, g) : Nil
     c.read_timeout_ms = 3000
     g.spawn(unit: :same) do
@@ -140,39 +111,48 @@ pub class DownloadServer
     elsif @pages.has_key?(path)
       @told << "#{path} #{query}#{body_of(c, head)}"
       send(c, 200, "OK", {"Content-Type" => "text/html; charset=utf-8"}, @pages[path])
+    # /size/N?h=H: N bytes; H, percent-encoded, is the Content-Disposition.
     elsif path.starts_with?("/size/")
       n = path[6, path.bytesize - 6].to_i? || 0
       n = 0 if n < 0
       n = MAX_SIZE if n > MAX_SIZE
       send(c, 200, "OK", {"Content-Type" => OCTETS, "Content-Disposition" => decode(param(query, "h", "attachment"))}, "x" * n)
+    # /lie?say=S&n=N&h=H: N bytes with a Content-Length of S.
     elsif path == "/lie"
       n = param(query, "n", "5000").to_i? || 5000
       c.write(lines(200, "OK", {"Content-Type" => OCTETS, "Content-Disposition" => decode(param(query, "h", "attachment"))}) + "Content-Length: #{param(query, "say", "100")}\r\n\r\n" + "x" * (n > MAX_SIZE ? MAX_SIZE : n))
+    # /drip?say=S&n=N: N chunks of 1000 bytes, 50 ms apart, with a Content-Length of S.
     elsif path == "/drip"
       drip(c, param(query, "say", "100"), param(query, "n", "20").to_i? || 20)
+    # /ranged?n=N: N bytes that can be asked for from any byte on, with whole=1 only as a whole.
     elsif path == "/ranged"
       ranged(c, head, param(query, "n", "100").to_i? || 100, param(query, "whole", "0") == "1")
+    # /slow?ms=M&n=N: N chunks of 1000 bytes, M ms apart; the length is said with size=1 only.
     elsif path == "/slow"
       slow(c, param(query, "ms", "50").to_i? || 50, param(query, "n", "100").to_i? || 100, decode(param(query, "name", "slow.bin")), param(query, "size", "0") == "1")
     elsif path == "/page.html"
       send(c, 200, "OK", {"Content-Type" => "text/html"}, PAGE)
+    # /late?ms=M: a page that comes after M ms.
     elsif path == "/late"
       sleep(param(query, "ms", "1000").to_i? || 1000)
       send(c, 200, "OK", {"Content-Type" => "text/html"}, "<!doctype html><title>late</title>")
     elsif path == "/plain.txt"
       send(c, 200, "OK", {"Content-Type" => "text/plain"}, "plain text")
+    # /to?u=U: a redirect to U, percent-encoded.
     elsif path == "/to"
       send(c, 302, "Found", {"Location" => decode(param(query, "u", "/"))}, "")
     elsif path == "/loop"
       send(c, 302, "Found", {"Location" => "/loop"}, "")
     elsif path == "/status"
       send(c, param(query, "n", "404").to_i? || 404, "No", {"Content-Type" => "text/html"}, "")
+    # /auth: a page for the user ann with the password secret, else a 401.
     elsif path == "/auth"
       if head.includes?("Basic YW5uOnNlY3JldA==")
         send(c, 200, "OK", {"Content-Type" => "text/html"}, "<!doctype html><title>in</title>")
       else
         send(c, 401, "Unauthorized", {"Content-Type" => "text/html", "WWW-Authenticate" => "Basic realm=\"r\""}, "<!doctype html><title>out</title>")
       end
+    # /once?ms=M: the page of /late the first time, then a file at once.
     elsif path == "/once"
       if @hits.count { |h| h == path } == 1
         sleep(param(query, "ms", "1000").to_i? || 1000)
@@ -180,8 +160,10 @@ pub class DownloadServer
       else
         send(c, 200, "OK", {"Content-Type" => OCTETS, "Content-Disposition" => "attachment; filename=\"once.bin\""}, "x" * 3000)
       end
+    # /nothing: a 204, which leaves the page where it is.
     elsif path == "/nothing"
       c.write(lines(204, "No Content", {} of String => String) + "\r\n")
+    # /html?b=B: a page with the markup B, percent-encoded.
     elsif path == "/html"
       send(c, 200, "OK", {"Content-Type" => "text/html"}, decode(param(query, "b", "")))
     elsif path == "/redirect-goodnet"

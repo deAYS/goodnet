@@ -1,14 +1,12 @@
 #Requires -Version 7.0
-# Stages a goodnet release in build\release\<version>\: the installer, manifest.json and its signature, and SHA256SUMS.
-# It signs with the key at %LOCALAPPDATA%\goodnet-release\signing.key, refuses to sign while src\update\keys.iyi trusts
-# the placeholder key or not the signing key, and never publishes: it prints the gh command that does.
-# Manual check (build.ps1 -Test runs only the iyi tests): pwsh -NoProfile -File tests/release/release_check.ps1
+# Stages a release in build\release\<version>\ and signs it with %LOCALAPPDATA%\goodnet-release\signing.key.
+# It never publishes, only prints the gh command that does. Check it by hand with tests/release/release_check.ps1.
 param(
     [string]$KeyPath = (Join-Path $env:LOCALAPPDATA 'goodnet-release\signing.key'),
     [string]$KeysPath = (Join-Path $PSScriptRoot '..\src\update\keys.iyi'),
-    # The lowest running version the manifest lets update; 0.0.0 lets every version update.
+    # The lowest version the manifest lets update; 0.0.0 is every version.
     [string]$MinFrom = '0.0.0',
-    # Skips build.ps1; the installer to release is -InstallerPath (default build\goodnet-setup-<version>.exe).
+    # Skips build.ps1. The installer is then -InstallerPath, or build\goodnet-setup-<version>.exe.
     [switch]$SkipBuild,
     [string]$InstallerPath = '',
     [string]$OutRoot = (Join-Path $PSScriptRoot '..\build\release')
@@ -71,7 +69,7 @@ $outDir = Join-Path ([IO.Path]::GetFullPath($OutRoot)) $version
 if (Test-Path $outDir) { Stop-Release "$outDir already exists; remove it to stage this version again" }
 New-Item -ItemType Directory -Path $outDir | Out-Null
 
-# The manifest's exact bytes are what the signature covers; the updater reads the same bytes.
+# The signature covers exactly these bytes.
 $manifestPath = Join-Path $outDir 'manifest.json'
 $manifest = '{{"version":"{0}","file":"{1}","size":{2},"sha256":"{3}","min_from":"{4}","key_id":{5}}}' -f `
     $version, $installer.Name, $installer.Length, $sha256, $MinFrom, $keyId

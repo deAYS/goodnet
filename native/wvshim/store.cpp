@@ -1,32 +1,5 @@
-// The history log: one append-only file, history.log, owned by one worker thread, with the
-// indexes in memory (see wvshim.h for the calls and the events).
-//
-// File: a header of 16 bytes (GNLOG001, version u32, crc32c of the first 12 bytes), then
-// records: u32 payload length, u8 type, payload, u32 crc32c(type + payload), little endian.
-//   1 URL      id, visits, typed, last visit (s), host, address, title (each u16 length + UTF-8).
-//              The first record of an id makes the address; a later one only changes its title.
-//   2 VISIT    address id, time (s), transition, source, from address id (0 for none).
-//   3 VISIT0   the same bytes, written by compaction; the counters of the URL record stand.
-//   4 DOWNLOAD id, then the row; the last record of an id wins. A row starts with the time the
-//              download began, as i64 ms (the rest is the caller's).
-//   5 REMOVE   address id: replay drops the address and its visits.
-//   6 IMPORT   a VISIT (its 14 bytes, source 2), then the 16-byte import key and the source label
-//              (u16 length + UTF-8). Format 2 only. Counted as a visit, and its key is kept.
-//   7 IMPORT0  the same bytes, written by compaction; the counters of the URL record stand.
-//
-// Memory: each address is one 40-byte row. Its text is in one UTF-8 arena: the address, the
-// title, then both lowercased when that changes them. The two prefix indexes are flat: sorted
-// keys that are spans of the arena, and for each key a run of row ids. The rows and the arena
-// are address space reserved once and committed as they fill, so they never move, and another
-// thread may read what is already in them while the worker adds more.
-//
-// Groups (one rule list; the suggestion ranker follows it): the typed text and the address and
-// title are lowercased first. 2: the text, without a leading http:// or https:// (which must
-// be the address's scheme) and without a leading www., is a prefix of the address's host (with
-// its port, without its www.), or the text itself is a prefix of the host with its www.
-// 3: the text starts at a word start in the title (words are runs of letters and digits) or in
-// the address after its scheme (words end at / . ? & = - _). 4: the text is anywhere in the
-// address, from 3 characters. Rows sort by group, frecency, then the lower id.
+// The history log: one append-only file, history.log, owned by one worker thread, with the indexes in memory.
+// A 16-byte header (GNLOG001, version, crc32c of both), then records: u32 length, u8 type, payload, u32 crc32c.
 
 #define WVSHIM_BUILD
 #define NOMINMAX
@@ -79,7 +52,7 @@ const size_t MAX_URL_BYTES = 8192;
 const size_t MAX_TITLE_UNITS = 512;
 const double HALF_LIFE_SEC = 30.0 * 86400.0;
 const uint32_t SCORE_DAYS = 90;
-// The host has not said how long history is kept: nothing goes for its age.
+// The host has not said yet how long history is kept, so nothing goes for its age.
 const int32_t KEEP_UNTOLD = -1;
 const int64_t FLUSH_MS = 5000;
 const int64_t SCHEDULE_AFTER_OPEN_MS = 60000;
@@ -94,11 +67,9 @@ const size_t TOP_ROWS = 64;
 const size_t HISTORY_ROWS = 100;
 const size_t MAX_EXTRA = 64;
 const size_t DELTA_REBUILD = 20000;
-// Rows are kept by id, so an id further than this past the highest so far is a bad record
-// rather than a request for gigabytes.
+// Rows are kept by id, so an id further than this past the last is a bad record, not a request for gigabytes.
 const uint32_t ID_GAP = 1u << 20;
-// Compaction keeps ids. Where the ids it keeps jump by more than this, it writes the removal of
-// an id between them, so a file it writes never has a gap a reopen refuses.
+// Where the ids that compaction keeps jump by more than this, it writes a removal between them, so a reopen finds no gap.
 const uint32_t ID_STEP = ID_GAP / 2;
 const size_t IO_BLOCK = 4u << 20;
 const uint32_t NONE = 0xFFFFFFFFu;
@@ -107,14 +78,16 @@ const size_t MAX_ROWS = size_t(1) << 26;
 const size_t MAX_TEXT = size_t(2) << 30;
 const size_t MAX_DOWNLOAD_BYTES = size_t(1) << 30;
 
+// VISIT0 and IMPORT0 are written by compaction: the counters in their URL record already include them.
+// The last DOWNLOAD record of an id wins. REMOVE drops the address and its visits.
 enum RecType : uint8_t { REC_URL = 1, REC_VISIT = 2, REC_VISIT0 = 3, REC_DOWNLOAD = 4, REC_REMOVE = 5, REC_IMPORT = 6, REC_IMPORT0 = 7 };
 
-// A visit record of any kind: the ones that count (VISIT, IMPORT) and the ones compaction wrote.
+// A visit record of any kind.
 bool is_visit_type(uint8_t t) { return t == REC_VISIT || t == REC_VISIT0 || t == REC_IMPORT || t == REC_IMPORT0; }
-// The records that carry an import key: the bytes are the visit's 14, the 16-byte key and the label.
+// A record with an import key: the visit's 14 bytes, the 16-byte key and the label.
 bool is_import_type(uint8_t t) { return t == REC_IMPORT || t == REC_IMPORT0; }
 
-// The key of an imported visit: the first 16 bytes of the SHA-256 of its source text.
+// The key of an imported visit: half of the SHA-256 of its source text.
 struct ImportKey {
     uint8_t b[IMPORT_KEY_BYTES];
     bool operator==(const ImportKey& o) const { return memcmp(b, o.b, IMPORT_KEY_BYTES) == 0; }
@@ -140,12 +113,12 @@ void sha256_16(const std::string& text, uint8_t* out) {
     memcpy(out, full, IMPORT_KEY_BYTES);
 }
 
-// What one import batch added and skipped.
+// What an import batch added and skipped.
 struct ImportCounts {
     uint32_t added = 0, skipped = 0;
 };
 
-// ---- Test seams (test builds only) ----
+// Test seams.
 
 #ifdef WVSHIM_TEST
 std::atomic<int64_t> g_fake_now{0};
@@ -162,16 +135,15 @@ int64_t fake_now() { return g_fake_now.load(); }
 int64_t ahead_ms() { return g_ahead_ms.load(); }
 int32_t stall_ms() { return g_stall_ms.load(); }
 bool acl_fail() { return g_acl_fail.load(); }
-// While on, every write of records fails as a full disk does.
+// While on, every write of records fails as on a full disk.
 bool disk_full() { return g_disk_full.load(); }
-// True once, when the tests asked the store to stop at this stage.
+// True once, when a test asked the store to stop at this stage.
 bool abandon_at(int32_t stage) {
     int32_t want = stage;
     return g_abandon.compare_exchange_strong(want, 0);
 }
 int32_t replace_fail() { return g_replace_fail.exchange(0); }
-// Holds the log as a virus scanner does, once, when the tests asked for it: others may read,
-// write, rename and delete it, but an open that shares nothing fails until it is let go.
+// Test only: holds the log once as a virus scanner does, so an open that shares nothing fails until it is let go.
 void scan_log(const std::wstring& path) {
     if (!g_scan.exchange(false)) return;
     HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -188,7 +160,7 @@ constexpr int32_t replace_fail() { return 0; }
 inline void scan_log(const std::wstring&) {}
 #endif
 
-// ---- CRC-32C ----
+// CRC-32C.
 
 uint32_t rd32(const uint8_t* p) { uint32_t v; memcpy(&v, p, 4); return v; }
 uint16_t rd16(const uint8_t* p) { uint16_t v; memcpy(&v, p, 2); return v; }
@@ -294,7 +266,7 @@ uint64_t hash_bytes(const char* s, size_t n) {
     return h;
 }
 
-// ---- Writing records ----
+// Writing records.
 
 void put8(Bytes& b, uint8_t v) { b.push_back(v); }
 void put_bytes(Bytes& b, const void* p, size_t n) {
@@ -325,6 +297,7 @@ void put_header(Bytes& b, uint32_t version = FORMAT_VERSION) {
     put32(b, crc32c(&b[b.size() - 12], 12));
 }
 
+// The first record of an id makes the address; a later one only changes its title.
 void rec_url(Bytes& b, uint32_t id, uint32_t visits, uint32_t typed, uint32_t last,
              std::string_view host, std::string_view url, std::string_view title) {
     size_t at = rec_begin(b, REC_URL);
@@ -341,6 +314,7 @@ void rec_url(Bytes& b, uint32_t id, uint32_t visits, uint32_t typed, uint32_t la
     rec_end(b, at);
 }
 
+// time in seconds; from: the id of the address it came from, 0 for none.
 void rec_visit(Bytes& b, uint8_t type, uint32_t id, uint32_t time, uint8_t transition, uint8_t source, uint32_t from) {
     size_t at = rec_begin(b, type);
     put32(b, id);
@@ -351,7 +325,7 @@ void rec_visit(Bytes& b, uint8_t type, uint32_t id, uint32_t time, uint8_t trans
     rec_end(b, at);
 }
 
-// An imported visit: the visit's bytes with source 2, then the key and the label.
+// An imported visit: a visit with source 2, then the key and the label.
 void rec_import(Bytes& b, uint8_t type, uint32_t id, uint32_t time, uint8_t transition, const uint8_t* key, std::string_view label) {
     size_t at = rec_begin(b, type);
     put32(b, id);
@@ -371,6 +345,7 @@ void rec_remove(Bytes& b, uint32_t id) {
     rec_end(b, at);
 }
 
+// A row begins with the time the download began, i64 ms; the rest is the caller's.
 void rec_download(Bytes& b, uint32_t id, const uint8_t* row, size_t n) {
     size_t at = rec_begin(b, REC_DOWNLOAD);
     put32(b, id);
@@ -378,7 +353,7 @@ void rec_download(Bytes& b, uint32_t id, const uint8_t* row, size_t n) {
     rec_end(b, at);
 }
 
-// ---- Reading records ----
+// Reading records.
 
 enum WalkEnd { WALK_OK, WALK_TORN, WALK_BAD };
 
@@ -389,10 +364,8 @@ bool all_zero(const uint8_t* p, size_t n) {
     return true;
 }
 
-// Calls on_rec(type, payload, length) for each good record from the header's end. A record
-// that is cut short, or whose sum is wrong and that ends the file, is torn, and so is a rest of
-// the file that is all zeros (where a crash can leave the last write); any other wrong record
-// is bad, and so is one on_rec refuses. good_end is where the last good record ends.
+// Calls on_rec(type, payload, length) for each good record; good_end is where the last one ends.
+// TORN: the last record is cut short or wrong, or the rest is all zeros, as after a crash. Any other wrong record is BAD.
 template <class F>
 WalkEnd walk(const uint8_t* d, size_t n, size_t& good_end, F&& on_rec) {
     size_t at = HEADER_SIZE;
@@ -413,7 +386,7 @@ WalkEnd walk(const uint8_t* d, size_t n, size_t& good_end, F&& on_rec) {
     return WALK_OK;
 }
 
-// The records of bytes already checked, from `at`; on_rec returning false stops the walk.
+// Walks records that were checked already, from at, until on_rec returns false.
 template <class F>
 bool walk_known(const uint8_t* d, size_t n, size_t at, F&& on_rec) {
     while (at + 9 <= n) {
@@ -428,7 +401,7 @@ bool walk_known(const uint8_t* d, size_t n, size_t at, F&& on_rec) {
 
 enum HeaderState { HEADER_GOOD, HEADER_SHORT, HEADER_BAD };
 
-// A header of format 1 or of format 2 is good; the format 1 log is read as it is.
+// Format 1 and format 2 are both read.
 HeaderState check_header(const uint8_t* d, size_t n) {
     for (uint32_t version : {FORMAT_VERSION_1, FORMAT_VERSION}) {
         Bytes want;
@@ -442,7 +415,7 @@ HeaderState check_header(const uint8_t* d, size_t n) {
     return HEADER_BAD;
 }
 
-// ---- Text, in UTF-8 ----
+// Text, in UTF-8.
 
 std::string utf8_of(const wchar_t* w, size_t n) {
     std::string s;
@@ -494,14 +467,14 @@ void put_wide(Bytes& b, std::string_view s) {
     put_bytes(b, w.data(), units * 2);
 }
 
-// Scratch space for lowercasing, so a busy loop makes no allocation per string.
+// Buffers for lowercasing, so a busy loop does not allocate for each string.
 struct FoldBuffers {
     std::wstring in, out;
     std::string bytes;
 };
 
-// Lowercases text as LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_LOWERCASE) does. False when
-// that changes nothing; else the lowercased text is in fb.bytes (at most 65535 bytes).
+// Lowercases as LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_LOWERCASE) does, into fb.bytes (at most 65535 bytes).
+// False when that changes nothing.
 bool fold_utf8(std::string_view s, FoldBuffers& fb) {
     bool ascii = true, upper = false;
     for (char ch : s) {
@@ -545,8 +518,8 @@ std::string folded(std::string_view s) {
     return fold_utf8(s, fb) ? fb.bytes : std::string(s);
 }
 
-// The form in which the searches of the history and bookmarks pages compare: lower case without the marks over and under
-// the letters, and every Turkish i the same one. The text is lowercased already when low is true.
+// The form the history and bookmark searches compare: lower case, no accents, every Turkish i the same.
+// low: the text is lowercased already.
 std::string search_form(std::string_view s, bool low) {
     std::string t = low ? std::string(s) : folded(s);
     bool ascii = std::all_of(t.begin(), t.end(), [](char c) { return static_cast<unsigned char>(c) < 128; });
@@ -562,7 +535,7 @@ std::string search_form(std::string_view s, bool low) {
     std::wstring out;
     for (size_t i = 0; i < parts.size(); ++i) {
         if (parts[i] >= 0x0300 && parts[i] <= 0x036F) continue;
-        // The capital i with a dot has no lower case of its own: its letter is a capital still.
+        // The invariant locale leaves the capital dotted i alone, so its base letter is still a capital here.
         wchar_t c = parts[i] == 0x0131 ? L'i' : parts[i];
         out += c >= L'A' && c <= L'Z' ? static_cast<wchar_t>(c + 32) : c;
     }
@@ -577,7 +550,7 @@ bool is_ascii(std::string_view s) {
     return std::all_of(s.begin(), s.end(), [](char c) { return static_cast<unsigned char>(c) < 128; });
 }
 
-// The code point at i, which moves past it; a broken sequence is one byte of U+FFFD.
+// The code point at i, and moves i past it; a broken sequence is one byte of U+FFFD.
 uint32_t next_cp(std::string_view s, size_t& i) {
     unsigned char c = static_cast<unsigned char>(s[i]);
     if (c < 0x80) {
@@ -639,13 +612,12 @@ size_t find_at(std::string_view hay, std::string_view needle, size_t from) {
     return std::string_view::npos;
 }
 
-// Whether t is in h[0, len). It reads up to 16 bytes past the end, so limit must be at least
-// 32 bytes further; else it does it byte by byte.
+// Whether t is in h[0, len). It reads up to 16 bytes past the end, so near limit it goes byte by byte.
 bool contains(const char* h, size_t len, std::string_view t, const char* limit) {
     const size_t n = t.size();
     if (n == 0 || len < n) return false;
     if (n < 3 || h + len + 32 > limit) return find_at(std::string_view(h, len), t, 0) != std::string_view::npos;
-    // Positions whose first and last bytes match, 16 at a time, are checked in full.
+    // Compares the first and last byte at 16 positions at once, then checks the hits in full.
     const __m128i first = _mm_set1_epi8(t[0]);
     const __m128i last = _mm_set1_epi8(t[n - 1]);
     const size_t end = len - n + 1;
@@ -672,10 +644,10 @@ size_t chars_of(std::string_view s) {
     return n;
 }
 
-// ---- Memory ----
+// Memory.
 
-// A growing array whose items never move: address space is reserved once and committed as it
-// fills (committed pages come zeroed), so another thread may read what is already there.
+// A growing array whose items never move: address space is reserved once and committed as it fills.
+// So another thread may read what is there while the worker adds more.
 template <class T>
 class Pages {
 public:
@@ -700,8 +672,8 @@ public:
         return false;
     }
 
-    // n more items, zeroed; null when the reserve or the memory is used up. A little more is
-    // committed than used where the reserve allows, so a reader may look a few bytes ahead.
+    // n more zeroed items, or null when the reserve or the memory is used up.
+    // Commits a little more than used, so a reader may look a few bytes ahead.
     T* grow(size_t n) {
         if (!base_ || n > cap_ - size_) return nullptr;
         size_t want = (size_ + n) * sizeof(T) + 64;
@@ -733,8 +705,7 @@ struct Span {
 
 enum : uint8_t { ROW_ALIVE = 1, ROW_WWW = 2, ROW_LOWER = 4, ROW_DELTA = 8 };
 
-// One address. Its text at `text`: the address, the title, and with ROW_LOWER both of them
-// lowercased (else they are their own lowercase).
+// One address. text: the address and the title, and with ROW_LOWER both again in lower case.
 struct Url {
     uint32_t text;
     uint16_t url_len, title_len;
@@ -744,8 +715,7 @@ struct Url {
     uint8_t flags;
     uint32_t host;
     uint32_t visits, typed, last;
-    // The weight of each counted visit times 2^((time - epoch) / half-life), so all addresses
-    // share one decay factor at a query.
+    // The sum over visits of weight * 2^((time - epoch) / half-life), so one factor decays all scores at a query.
     double score;
 };
 static_assert(sizeof(Url) == 40, "an address row is 40 bytes");
@@ -767,7 +737,7 @@ RowText text_of(const Url& u, const char* text) {
     return r;
 }
 
-// The scheme, host end and www. of a lowercased address.
+// Finds the scheme, the host's end and the www. of a lowercased address.
 void set_parts(Url& u, std::string_view l) {
     u.scheme_end = 0;
     u.auth_end = 0;
@@ -810,6 +780,8 @@ bool word_start_in_url(std::string_view l, size_t from, std::string_view t) {
     return false;
 }
 
+// 2: the text is a prefix of the host, with or without www. 3: it starts a word in the title or the address.
+// 4: it is anywhere in the address, from 3 characters. 0: no match. Rows sort by group, frecency, then id.
 int group_of(std::string_view t, size_t chars, std::string_view l, std::string_view lt, const Url& u) {
     if (t.empty()) return 0;
     if (u.scheme_end != 0) {
@@ -828,7 +800,7 @@ int group_of(std::string_view t, size_t chars, std::string_view l, std::string_v
             std::string_view rest2 = rest;
             if (starts(rest2, "www.")) rest2.remove_prefix(4);
             if ((!rest2.empty() && starts(bare, rest2)) || starts(full, rest)) return 2;
-            // A whole address typed with its scheme is compared as a whole, path included.
+            // An address typed with its scheme is compared whole, path included.
             if (rest.size() != t.size() && starts(l, t)) return 2;
         }
     }
@@ -838,7 +810,7 @@ int group_of(std::string_view t, size_t chars, std::string_view l, std::string_v
     return 0;
 }
 
-// The first 16 bytes of a key, kept beside it so most keys compare without reading the arena.
+// The first 16 bytes of a key, so most keys compare without reading the arena.
 struct Head {
     uint64_t a, b;
     bool operator==(const Head& o) const { return a == o.a && b == o.b; }
@@ -861,12 +833,12 @@ Head head_of(const char* s, size_t len) {
     return {load_tail(p, len), 0};
 }
 
-// Whether key k (with head kh) is the text s.
+// Whether key k (its head is kh) is the text s.
 bool same_key(const char* text, const Span& k, const Head& kh, const char* s, uint32_t len, const Head& h) {
     return k.len == len && kh == h && (len <= 16 || memcmp(text + k.at + 16, s + 16, len - 16) == 0);
 }
 
-// Sorted keys (spans of the arena) with the ids that have them: post[start[k], start[k + 1]).
+// Sorted keys (spans of the arena). The ids that have key k are post[start[k], start[k + 1]).
 struct Index {
     std::vector<Span> keys;
     std::vector<uint32_t> start;
@@ -888,8 +860,7 @@ struct Index {
     }
 };
 
-// Builds an Index with one open-addressing table of the distinct keys: each row's keys are
-// counted once, then only the distinct keys are sorted, and the ids go in by a prefix sum.
+// Builds an Index: counts each row's keys once in a hash table, sorts the distinct keys, then places the ids.
 class IndexBuilder {
 public:
     explicit IndexBuilder(const char* text) : text_(text) {}
@@ -915,7 +886,7 @@ public:
         std::vector<uint64_t>().swap(slots_);
         std::vector<Head>().swap(heads_);
         std::vector<uint32_t>().swap(last_);
-        // The first 8 bytes, big-endian, sort most keys without reading the arena again.
+        // The first 8 bytes, big-endian, sort most keys without reading the arena.
         std::vector<std::pair<uint64_t, uint32_t>> order(n);
         for (uint32_t k = 0; k < n; ++k) {
             const Span& s = keys_[k];
@@ -956,7 +927,7 @@ public:
 private:
     static const uint32_t ROW_MARK = 0x80000000u;
 
-    // Each slot holds a key's hash above its number + 1.
+    // A slot holds a key's hash and, below it, its number + 1.
     uint32_t key_of(uint32_t at, uint32_t len) {
         if ((keys_.size() + 1) * 2 > slots_.size()) grow();
         uint32_t h = static_cast<uint32_t>(hash_bytes(text_ + at, len));
@@ -1003,9 +974,8 @@ private:
     std::vector<uint32_t> count_, last_, occ_;
 };
 
-// The keys of one row: its host with and without www., and the words of its title and of its
-// address after the scheme. Address words of digits only are left out (there are many, and
-// rarely typed); a text that starts with a digit is matched by a scan instead.
+// The keys of a row: its host with and without www., and the words of its title and address.
+// Address words of digits only are left out, as they are many; text that starts with a digit is matched by a scan.
 void index_row(const Url& u, uint32_t id, const char* text, IndexBuilder& hosts, IndexBuilder& words) {
     hosts.row(id);
     words.row(id);
@@ -1017,7 +987,7 @@ void index_row(const Url& u, uint32_t id, const char* text, IndexBuilder& hosts,
     }
     const uint32_t lt = l + u.lurl_len;
     std::string_view title(text + lt, u.ltitle_len);
-    // Moves i past one code point; whether it is a letter or digit.
+    // Moves i past one code point and says whether it is a letter or digit.
     auto alnum_at = [&title](size_t& i) {
         unsigned char c = static_cast<unsigned char>(title[i]);
         if (c < 0x80) {
@@ -1055,7 +1025,7 @@ void index_row(const Url& u, uint32_t id, const char* text, IndexBuilder& hosts,
     }
 }
 
-// The indexes of rows[0, n); false when stop was set meanwhile.
+// Builds the indexes of rows[0, n); false when stop was set meanwhile.
 bool build_indexes(const Url* rows, size_t n, const char* text, Index& hosts, Index& words, const std::atomic<bool>* stop) {
     IndexBuilder hb(text), wb(text);
     hb.expect(n, 2);
@@ -1070,7 +1040,7 @@ bool build_indexes(const Url* rows, size_t n, const char* text, Index& hosts, In
     return true;
 }
 
-// Hosts without www. and port, each once, with the visits of all their addresses.
+// Each host once, without www. and port, with the visits of all its addresses.
 struct Hosts {
     std::vector<Span> names;
     std::vector<Head> heads;
@@ -1135,8 +1105,7 @@ struct Mem {
     size_t alive = 0;
     double epoch = 0;  // seconds
     FoldBuffers fold_url, fold_title;
-    // The import keys of the imported visits in the log (format 2): a visit with a key here is
-    // not imported again.
+    // The keys of the imported visits in the log. A visit with one of them is not imported again.
     std::unordered_set<ImportKey, ImportKeyHash> import_keys;
 
     bool init() {
@@ -1161,7 +1130,7 @@ struct Mem {
     bool alive_id(uint32_t id) const { return id != 0 && id <= rows.size() && (rows[id - 1].flags & ROW_ALIVE); }
     RowText text_of_row(const Url& u) const { return text_of(u, text.data()); }
 
-    // Puts the address and title (and their lowercase when it differs) in the arena.
+    // Puts the address and title, and their lowercase when it differs, in the arena.
     bool set_text(Url& u, std::string_view url, std::string_view title) {
         bool lu = fold_utf8(url, fold_url);
         bool lt = fold_utf8(title, fold_title);
@@ -1187,7 +1156,7 @@ struct Mem {
         return true;
     }
 
-    // A new address: its text, parts and host. False when memory is used up.
+    // Makes a new address. False when memory is used up.
     bool make(Url& u, std::string_view url, std::string_view title) {
         u = Url{};
         if (!set_text(u, url, title)) return false;
@@ -1203,7 +1172,7 @@ struct Mem {
         return set_text(u, url, title);
     }
 
-    // Takes an address out (its row stays, as ids are never reused).
+    // Takes an address out. Its row stays, as ids are never used again.
     void drop(uint32_t id) {
         Url& u = row(id);
         if (!(u.flags & ROW_ALIVE)) return;
@@ -1220,7 +1189,7 @@ struct Mem {
         delta.push_back(id);
     }
 
-    // ---- The address hash ----
+    // The address hash.
 
     uint32_t find(std::string_view url) const {
         if (table.empty()) return 0;
@@ -1278,7 +1247,7 @@ struct Mem {
         }
     }
 
-    // ---- Replay ----
+    // Replay.
 
     // Grows the rows to id; false for an id too far past the last.
     bool reach(uint32_t id) {
@@ -1324,8 +1293,7 @@ struct Mem {
         return true;
     }
 
-    // Applies the records of a file to this (empty) memory; good_end is where the good
-    // records end.
+    // Applies a file's records to this empty memory; good_end is where the good ones end.
     WalkEnd replay(const uint8_t* d, size_t n, double now_sec, size_t& good_end) {
         const double cutoff = now_sec - SCORE_DAYS * 86400.0;
         epoch = now_sec;
@@ -1373,7 +1341,7 @@ struct Mem {
     }
 };
 
-// ---- Files and the folder ----
+// Files and the folder.
 
 bool is_folder(const std::wstring& path) {
     DWORD a = GetFileAttributesW(path.c_str());
@@ -1445,8 +1413,7 @@ bool user_sid(Bytes& buf) {
     return ok;
 }
 
-// Whether the access list of path is one entry, the user's, with full access. The folder's is
-// protected and inherited by what is in it; a file's is the folder's, inherited.
+// Whether path has one access entry: the user's, with full access. The folder's is protected, a file's is inherited.
 bool acl_private(const std::wstring& path, PSID sid, bool folder) {
     PSECURITY_DESCRIPTOR sd = nullptr;
     PACL dacl = nullptr;
@@ -1473,7 +1440,7 @@ bool acl_private(const std::wstring& path, PSID sid, bool folder) {
     return ok;
 }
 
-// Makes the folder private, then each of files that is there inherit only from it.
+// Makes the folder private, then makes each existing file inherit only from it.
 bool make_private(const std::wstring& folder, const std::vector<std::wstring>& files) {
     if (acl_fail()) return false;
     Bytes buf;
@@ -1505,7 +1472,7 @@ bool make_private(const std::wstring& folder, const std::vector<std::wstring>& f
     return true;
 }
 
-// A file time as ms since 1970; below 0 for the time 0, which a file system without times gives.
+// A file time as ms since 1970; below 0 when the file system stores no times.
 int64_t unix_ms(const FILETIME& ft) {
     uint64_t t = (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
     return (static_cast<int64_t>(t) - 116444736000000000ll) / 10000ll;
@@ -1530,7 +1497,7 @@ int32_t micros_since(const Clock::time_point& t0) {
     return static_cast<int32_t>(std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - t0).count());
 }
 
-// ---- The store ----
+// The store.
 
 struct CompactParams {
     int32_t request = 0;
@@ -1538,10 +1505,10 @@ struct CompactParams {
     int32_t what = 0;
     int32_t max_visits = 0;
     int64_t now_ms = 0;
-    // One visit to drop: its place in the file, its address and its second (drop_at -1: none).
+    // One visit to drop: its place in the file (-1: none), its address and its second.
     int64_t drop_at = -1;
     uint32_t drop_id = 0, drop_time = 0;
-    // The file epoch drop_at is from (0: not checked); a queued drop from an older epoch is stale.
+    // The file epoch of drop_at (0: not checked). A queued drop from an older epoch is stale.
     uint32_t drop_epoch = 0;
 };
 
@@ -1566,7 +1533,7 @@ struct CompactJob {
     uint64_t kept_visits = 0;
     std::vector<uint32_t> dropped;  // ascending
     std::vector<uint32_t> dropped_downloads;
-    // What a clear took out: visits in its range, and addresses left with none.
+    // What a clear took out: visits in its range, and addresses left without any.
     uint32_t clear_visits = 0;
     uint32_t clear_addresses = 0;
     std::vector<Cleared> cleared;   // addresses that keep some visits after a clear
@@ -1662,11 +1629,11 @@ struct Store : std::enable_shared_from_this<Store> {
     // What each finished import added and skipped, until the host reads it.
     std::map<int32_t, ImportCounts> imports;
 
-    // Worker only.
+    // Only the worker uses these.
     Mem m;
     HANDLE file = INVALID_HANDLE_VALUE;
     uint64_t file_size = 0;
-    // Goes up on every rewrite of the file: the places of visits are only good within one epoch.
+    // Goes up with every rewrite of the file. The place of a visit is only valid within one epoch.
     uint32_t file_epoch = 1;
     bool memory_only = false;
     bool write_ok = true;
@@ -1679,18 +1646,18 @@ struct Store : std::enable_shared_from_this<Store> {
     int64_t last_flush = 0;
     int64_t opened_tick = 0;
     int64_t last_scheduled_ms = 0;
-    // When the next scheduled check is due (wall clock): a day after the last check that ran.
+    // When the next check is due (wall clock): a day after the last one that ran.
     int64_t next_check_ms = 0;
     int32_t keep_days = KEEP_UNTOLD;  // 0: no limit; with none, or untold, nothing goes for its age
     uint32_t work = 0;
     Bytes wbuf;
-    // The records of the import batch being built (kept apart from wbuf, which live visits clear).
+    // The records of the import batch in progress. Apart from wbuf, which live visits clear.
     Bytes ibuf;
-    // The batch being built by imports: what it has added and skipped so far.
+    // What that batch has added and skipped so far.
     uint32_t import_added = 0, import_skipped = 0;
 
     bool compacting = false;
-    // Whether the compaction that ended last did its work.
+    // Whether the last compaction did its work.
     bool last_ok = false;
     Bytes side;
     std::vector<uint32_t> touched;
@@ -1737,7 +1704,7 @@ struct Store : std::enable_shared_from_this<Store> {
         s_store_bytes = static_cast<int64_t>(m.bytes() + wbuf.capacity() + side.capacity() + touched.capacity() * 4 + touched_flag.capacity());
     }
 
-    // ---- The worker's life ----
+    // The worker's life.
 
     void run() {
         do_open();
@@ -1797,8 +1764,8 @@ struct Store : std::enable_shared_from_this<Store> {
         maybe_schedule();
     }
 
-    // The tick of the next flush or scheduled check that no item will announce, or -1 when none
-    // is due. Mirrors the conditions tick() checks, so a wait ends exactly when tick() acts.
+    // When the next flush or check is due that no item announces, -1 for none.
+    // Must match the conditions in tick(), or a wait ends too early or too late.
     int64_t next_due_tick() const {
         int64_t due = -1;
         auto at = [&](int64_t when) {
@@ -1824,21 +1791,20 @@ struct Store : std::enable_shared_from_this<Store> {
         building = false;
     }
 
-    // What a quit spends at most on clears that were still waiting.
+    // The most a quit spends on clears that were still waiting.
     static constexpr int SHUTDOWN_CLEAR_MS = 1500;
-    // How often a marker that will not go is tried, and the pause between two tries.
+    // How often a marker that cannot be deleted is tried, and the pause between two tries.
     static constexpr int MARKER_TRIES = 5;
     static constexpr int MARKER_PAUSE_MS = 20;
-    // The pauses between the tries of a log another program holds, 500 ms in all.
+    // The pauses between tries of a log another program holds, 500 ms in all.
     static constexpr int OPEN_PAUSES_MS[] = {10, 20, 40, 80, 150, 200};
 
     static bool is_clear(int32_t what) {
         return (what & (WV_COMPACT_CLEAN | WV_COMPACT_CLEAR | WV_COMPACT_CLEAR_DOWNLOADS)) != 0;
     }
 
-    // Waits for the running compaction until `until`, stops it if it is not done by then, and
-    // ends it here; last_ok says whether it did its work. Its CompactDone item is dropped, as
-    // nothing else may end it a second time.
+    // Waits for the running compaction, stops it at until, and ends it here. last_ok says whether it did its work.
+    // Its CompactDone item is dropped, as it must not be ended twice.
     void end_running(Clock::time_point until) {
         {
             std::unique_lock<std::mutex> lk(mu);
@@ -1856,8 +1822,7 @@ struct Store : std::enable_shared_from_this<Store> {
         closing = true;
         stop_indexer();
         const auto until = Clock::now() + std::chrono::milliseconds(SHUTDOWN_CLEAR_MS);
-        // A removal or a clear is finished, so what was removed does not stay on disk; the
-        // clears that waited behind a running compaction are short and run to their end too.
+        // Removals and clears are finished before the quit, as what was removed must not stay on disk.
         std::vector<CompactParams> todo;
         const bool finish_running = compacting && !dead && is_clear(running.what);
         if (finish_running) todo.push_back(running);
@@ -1865,8 +1830,7 @@ struct Store : std::enable_shared_from_this<Store> {
             if (is_clear(p.what)) todo.push_back(p);
         }
         waiting.clear();
-        // Written first, so a clear that a quit cuts short is still made at the next start,
-        // before anything is read.
+        // Written first, so a clear that the quit cuts short is made at the next start before anything is read.
         const bool marked = !todo.empty() && !dead && writing();
         if (marked) save_clear_marker(todo);
         if (compacting) {
@@ -1881,7 +1845,7 @@ struct Store : std::enable_shared_from_this<Store> {
                 if (compactor.joinable()) compactor.join();
                 DeleteFileW(new_path.c_str());
                 compacting = false;
-                // Its CompactDone is dropped too, or the first clear below would take it for its own.
+                // Its CompactDone goes too, or the first clear below would take it for its own.
                 std::lock_guard<std::mutex> lk(mu);
                 q.erase(std::remove_if(q.begin(), q.end(), [](const Item& i) { return i.kind == Item::CompactDone; }), q.end());
             }
@@ -1904,7 +1868,7 @@ struct Store : std::enable_shared_from_this<Store> {
                     left.push_back(p);
                     continue;
                 }
-                // A clear that is done is not made again: the marker lists only what is left.
+                // The marker lists only what is left, so no clear is made twice.
                 if (marked) {
                     std::vector<CompactParams> rest = left;
                     rest.insert(rest.end(), todo.begin() + static_cast<std::ptrdiff_t>(i) + 1, todo.end());
@@ -1921,11 +1885,8 @@ struct Store : std::enable_shared_from_this<Store> {
         }
     }
 
-    // The clears still to make, kept in a file of their own: the range and what to clear, no
-    // address. A range ends no later than now, however far the clear reached: what is visited
-    // after this is not what the user asked to clear, and a marker that outlives its clear is
-    // read again. A visit made by now is inside, as its time is rounded down to its second and
-    // the end is part of the range.
+    // The file of the clears still to make: ranges and what to clear, no address.
+    // A range ends now at the latest, as this file may be read much later and must not clear newer visits.
     void save_clear_marker(const std::vector<CompactParams>& list) {
         const int64_t now = wall_ms();
         Bytes b;
@@ -1942,17 +1903,15 @@ struct Store : std::enable_shared_from_this<Store> {
         CloseHandle(h);
     }
 
-    // The marker holds the clears still to make: it is rewritten as each one is done, and goes
-    // when none is left; no wait for that passes `until`.
+    // Rewrites the marker to the clears still to make, or deletes it when none is left. No wait passes until.
     void sync_clear_marker(const std::vector<CompactParams>& list, Clock::time_point until) {
         if (dead) return;
         if (list.empty()) drop_clear_marker(until);
         else save_clear_marker(list);
     }
 
-    // Deletes the marker. Another program that reads it (a virus scanner, a backup) can refuse
-    // that for a moment, so it is tried a few times. A program that keeps it open often lets it
-    // be written all the same: it is then left empty, which lists no clear.
+    // Deletes the marker. A virus scanner or backup may block that for a moment, so it is tried a few times.
+    // If it stays blocked the file is emptied, which lists no clear.
     void drop_clear_marker(Clock::time_point until) {
         const auto pause = std::chrono::milliseconds(MARKER_PAUSE_MS);
         for (int tried = 0; tried < MARKER_TRIES; ++tried) {
@@ -1970,11 +1929,8 @@ struct Store : std::enable_shared_from_this<Store> {
         CloseHandle(h);
     }
 
-    // Runs the clears an earlier quit left, to their end; the marker goes when all worked. A
-    // range ends no later than the marker's last write, as a marker of an older version can hold
-    // an end in the year 2100. The marker is written at a quit, after the last visit, or here,
-    // before the first, so that moment parts what the user asked to clear from what was visited
-    // later, however often the marker is read.
+    // Runs the clears an earlier quit left; the marker goes when all worked. A range ends at the marker's last write at
+    // the latest, so newer visits stay: a marker of an older version can hold an end in the year 2100.
     void run_clear_marker() {
         if (!exists(clear_path)) return;
         HANDLE h = CreateFileW(clear_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -2013,7 +1969,7 @@ struct Store : std::enable_shared_from_this<Store> {
         sync_clear_marker(list, soon());
     }
 
-    // A kill, as the tests make it: the file is let go as it is.
+    // A kill, as the tests make it: the file is left as it is.
     void die() {
         dead = true;
         cancel = true;
@@ -2026,16 +1982,15 @@ struct Store : std::enable_shared_from_this<Store> {
         compacting = false;
     }
 
-    // ---- Open ----
+    // Open.
 
     bool try_open_main(DWORD disposition) {
         file = CreateFileW(main_path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, disposition, FILE_ATTRIBUTE_NORMAL, nullptr);
         return file != INVALID_HANDLE_VALUE;
     }
 
-    // Opens the log for this store alone. Another program that reads it (a virus scanner, a
-    // backup) can refuse that for a moment, so it is tried again within OPEN_PAUSES_MS; any
-    // other error ends it at once.
+    // Opens the log for this store alone. A virus scanner or backup may block that for a moment, so those errors are tried
+    // again for OPEN_PAUSES_MS.
     bool open_main(DWORD disposition) {
         for (int pause : OPEN_PAUSES_MS) {
             if (try_open_main(disposition)) return true;
@@ -2051,14 +2006,14 @@ struct Store : std::enable_shared_from_this<Store> {
         file = INVALID_HANDLE_VALUE;
     }
 
-    // Makes the open file hold exactly content.
+    // Makes the open file hold exactly this content.
     bool fill_file(const uint8_t* data, size_t n) {
         if (!write_at(file, 0, data, n) || !cut_at(file, n)) return false;
         file_size = n;
         return true;
     }
 
-    // Sets the file aside as .bad and starts a new one from prefix (a header when empty).
+    // Renames the file to .bad and starts a new one with prefix (only a header when empty).
     bool set_aside(const Bytes& prefix) {
         close_main();
         if (!MoveFileExW(main_path.c_str(), bad_path.c_str(), MOVEFILE_REPLACE_EXISTING)) return false;
@@ -2145,7 +2100,7 @@ struct Store : std::enable_shared_from_this<Store> {
             if (!set_aside(prefix)) return fail_to_memory();
             code = 3;
         } else {
-            // The view goes before the file can be cut.
+            // A mapped file cannot be cut, so the view is closed first.
             view.close();
             file_size = size;
             if (end == WALK_TORN) {
@@ -2175,7 +2130,7 @@ struct Store : std::enable_shared_from_this<Store> {
         return 6;
     }
 
-    // ---- Writes ----
+    // Writes.
 
     bool writing() const { return !memory_only && write_ok && file != INVALID_HANDLE_VALUE && !dead; }
 
@@ -2233,8 +2188,7 @@ struct Store : std::enable_shared_from_this<Store> {
         publish_stats();
     }
 
-    // An imported visit: written into the batch unless its key is already in the log. The batch
-    // is written by do_import_end.
+    // An imported visit goes into the batch unless its key is in the log. do_import_end writes the batch.
     void do_import(Item& it) {
         ImportKey key;
         sha256_16(it.extra, key.b);
@@ -2246,8 +2200,7 @@ struct Store : std::enable_shared_from_this<Store> {
         else ++import_skipped;
     }
 
-    // Writes the batch of the imports since the last one, flushes it, and tells the host what it
-    // did with the request's id.
+    // Writes and flushes the import batch, then tells the host its counts with the request's id.
     void do_import_end(Item& it) {
         write_records(ibuf);
         ibuf.clear();
@@ -2261,8 +2214,8 @@ struct Store : std::enable_shared_from_this<Store> {
         post(WV_STORE_DONE, it.request, 1);
     }
 
-    // Adds the visit of it to buf: its address (made when new) and its visit record. key, when
-    // given, makes it an import record and the key is kept. False when the address cannot be made.
+    // Adds a visit to buf, and its address when that is new. With key it is an import record, and the key is kept.
+    // False when the address cannot be made.
     bool visit_into(Item& it, Bytes& buf, const ImportKey* key) {
         uint32_t id = m.find(it.url);
         if (id == 0) {
@@ -2326,14 +2279,14 @@ struct Store : std::enable_shared_from_this<Store> {
         Bytes& buf = wbuf;
         buf.clear();
         rec_download(buf, id, it.row.data(), it.row.size());
-        // What replay applies: the payload, after the 5-byte head and before the 4-byte sum.
+        // Replay takes the payload only: without the 5-byte head and the 4-byte sum.
         if (!m.apply_download(buf.data() + 5, static_cast<uint32_t>(buf.size() - 9))) return;
         write_records(buf);
         if (it.urgent) flush();
         publish_stats();
     }
 
-    // Every download row there is: u32 count, then per row u32 id, u32 length, the row.
+    // All download rows: u32 count, then for each u32 id, u32 length and the row.
     void do_downloads(Item& it) {
         Bytes out;
         uint32_t n = 0;
@@ -2378,9 +2331,8 @@ struct Store : std::enable_shared_from_this<Store> {
         request_compaction(p);
     }
 
-    // The visits a page asks for, newest first: by second, then by place in the file, and below the
-    // cursor when there is one. They are read from the file through a view (this thread is its only
-    // writer), so no visit is kept in memory.
+    // A page of visits, newest first (by second, then by place in the file), below the cursor when there is one.
+    // Read from the file through a view, so no visit is kept in memory.
     void do_visits(Item& it) {
         struct Hit {
             int64_t sec;
@@ -2430,9 +2382,8 @@ struct Store : std::enable_shared_from_this<Store> {
         post(WV_STORE_VISITS, it.request, static_cast<int32_t>(take));
     }
 
-    // Removes one visit, named by its place in the file: the record there must be a visit of this
-    // address at this second, or nothing is removed. The compaction that follows leaves that visit
-    // out, takes the address's counters from what is left, and deletes the backups.
+    // Removes the visit at a place in the file; the record there must be of this address and second, or nothing goes.
+    // The compaction that follows leaves it out, counts the address anew and deletes the backups.
     void do_remove_visit(Item& it) {
         // A place from an older epoch is stale: the file was rewritten since the page was read.
         if (it.epoch != 0 && it.epoch != file_epoch) {
@@ -2467,7 +2418,7 @@ struct Store : std::enable_shared_from_this<Store> {
         request_compaction(p);
     }
 
-    // ---- The index, rebuilt off the worker ----
+    // The index, rebuilt off the worker.
 
     void start_index_build() {
         building = true;
@@ -2508,7 +2459,7 @@ struct Store : std::enable_shared_from_this<Store> {
         publish_stats();
     }
 
-    // ---- Queries ----
+    // Queries.
 
     bool cancelled(int32_t request) {
         if ((++work & 2047u) != 0 || latest_query.load() == request) return false;
@@ -2535,7 +2486,7 @@ struct Store : std::enable_shared_from_this<Store> {
         if (!search && it.request != latest_query.load()) return;
         std::string t = folded(it.text);
         double now_sec = static_cast<double>(it.time_ms) / 1000.0;
-        // Every score decays by the same factor, from the store's epoch to now.
+        // One factor decays every score, from the store's epoch to now.
         double factor = std::exp2(-(now_sec - m.epoch) / HALF_LIFE_SEC);
         bool recent = it.mode == 1 || search;
         bool top_sites = it.mode == 2;
@@ -2603,7 +2554,7 @@ struct Store : std::enable_shared_from_this<Store> {
         post(WV_STORE_ROWS, it.request, static_cast<int32_t>(top.n));
     }
 
-    // Every address, by frecency, whatever the text: the candidates of the new tab's shortcuts.
+    // Every address by frecency, whatever the text: the candidates of the new tab's shortcuts.
     bool collect_top(int32_t request, double factor, Top& top) {
         for (uint32_t id = 1; id <= m.rows.size(); ++id) {
             const Url& u = m.row(id);
@@ -2614,8 +2565,8 @@ struct Store : std::enable_shared_from_this<Store> {
         return true;
     }
 
-    // The addresses that hold every word of the text, in any order, in their address or title. A word of one or two
-    // letters counts at the start of a word only.
+    // The addresses that hold every word of the text, in any order, in their address or title.
+    // A word of one or two letters counts only at the start of a word.
     void collect_search(const std::string& t, Top& top) {
         const std::string form = search_form(t, true);
         std::vector<std::string_view> words;
@@ -2742,11 +2693,11 @@ struct Store : std::enable_shared_from_this<Store> {
         return true;
     }
 
-    // ---- Compaction ----
+    // Compaction.
 
     void request_compaction(const CompactParams& p) {
         if (!writing()) {
-            // A clear or a removal that nothing wrote did not happen.
+            // A clear or removal that was never written did not happen.
             if (p.request != 0) post(WV_STORE_DONE, p.request, is_clear(p.what) ? 0 : 1);
             return;
         }
@@ -2795,8 +2746,7 @@ struct Store : std::enable_shared_from_this<Store> {
         });
     }
 
-    // Writes the new file from the rows as they were, the download rows and the visits of the
-    // old file that stay, reading the old file through a view and writing in blocks.
+    // Writes the new file: the rows as they were, the download rows, and the visits of the old file that stay.
     static void compact_job(CompactJob& j, const uint8_t* d, const std::atomic<bool>& cancel) {
         const CompactParams& p = j.params;
         const size_t n = static_cast<size_t>(j.source_size);
@@ -2808,7 +2758,7 @@ struct Store : std::enable_shared_from_this<Store> {
         const bool clear_downloads = (p.what & WV_COMPACT_CLEAR_DOWNLOADS) != 0;
         const double score_cutoff = static_cast<double>(p.now_ms) / 1000.0 - SCORE_DAYS * 86400.0;
         auto alive = [&](uint32_t id) { return id != 0 && id <= N && (j.rows[id - 1].flags & ROW_ALIVE); };
-        // The place of a record's payload in the old file, where its record starts.
+        // Where the record of a payload starts in the old file.
         auto at_of = [d](const uint8_t* b) -> int64_t { return static_cast<int64_t>(b - d) - 5; };
         // 0 drop, 1 keep, 2 cleared.
         auto first_rule = [&](uint32_t id, uint32_t time, int64_t off) -> int {
@@ -2853,7 +2803,7 @@ struct Store : std::enable_shared_from_this<Store> {
             for (uint32_t id = 1; id <= N; ++id) j.clear_visits += cleared_visits[id];
         }
 
-        // Above the cap the oldest go: all before `cut`, and the first `at_cut` at it.
+        // Above the cap the oldest go: all before cut, and the first at_cut at it.
         bool capping = false;
         uint32_t cut = 0;
         uint64_t at_cut = 0;
@@ -2972,7 +2922,7 @@ struct Store : std::enable_shared_from_this<Store> {
                 if (!is_visit_type(type)) return true;
                 uint32_t id = rd32(b), time = rd32(b + 4);
                 if (!kept_rule(id, time, at_of(b)) || !live[id]) return true;
-                // An imported visit keeps its key and label; the counters of its address stand.
+                // An imported visit keeps its key and label. The 0 types leave the address's counters alone.
                 const bool import = is_import_type(type);
                 size_t at = rec_begin(out, import ? REC_IMPORT0 : REC_VISIT0);
                 put_bytes(out, b, import ? len : 14);
@@ -2996,9 +2946,8 @@ struct Store : std::enable_shared_from_this<Store> {
         if (!j.ok) DeleteFileW(j.new_path.c_str());
     }
 
-    // Puts the new file in place of the old one, keeping the old as .bak. When ReplaceFileW
-    // fails after moving the old file to .bak (ERROR_UNABLE_TO_MOVE_REPLACEMENT_2), the new
-    // file takes the main name; after any other failure the main file is there again.
+    // Puts the new file in place of the old one, which stays as .bak.
+    // ReplaceFileW can fail after it moved the old file (ERROR_UNABLE_TO_MOVE_REPLACEMENT_2): then this renames the new one.
     bool swap_in() {
         bool swapped;
         int32_t fake = replace_fail();
@@ -3028,7 +2977,7 @@ struct Store : std::enable_shared_from_this<Store> {
             side.clear();
             side.shrink_to_fit();
             if (request != 0) post(WV_STORE_DONE, request, ok ? 1 : 0);
-            // A queued removal whose place went stale while it waited is answered stale, not run.
+            // A queued removal whose place went stale while it waited is answered as stale, not run.
             while (!waiting.empty() && !dead && !closing) {
                 CompactParams next = waiting.front();
                 waiting.pop_front();
@@ -3049,8 +2998,7 @@ struct Store : std::enable_shared_from_this<Store> {
             die();
             return;
         }
-        // What was written meanwhile goes on the new file; an address the compaction dropped
-        // and that was used meanwhile is made again first, as new.
+        // What was written meanwhile goes into the new file too. A dropped address that was used meanwhile is made again.
         Bytes extra;
         for (uint32_t id : touched) {
             if (!std::binary_search(j->dropped.begin(), j->dropped.end(), id) || !m.alive_id(id)) continue;
@@ -3083,7 +3031,7 @@ struct Store : std::enable_shared_from_this<Store> {
         const bool clean = (running.what & (WV_COMPACT_CLEAN | WV_COMPACT_CLEAR | WV_COMPACT_CLEAR_DOWNLOADS)) != 0;
         if (swapped && clean) {
             DeleteFileW(bak_path.c_str());
-            // The damaged copy goes only with what the user asked for, never with a scheduled clean.
+            // The damaged copy goes only when the user asked for a removal, never with a scheduled clean.
             const bool user_asked = request != 0 || (running.what & (WV_COMPACT_CLEAR | WV_COMPACT_CLEAR_DOWNLOADS)) != 0;
             if (user_asked) DeleteFileW(bad_path.c_str());
         }
@@ -3191,7 +3139,7 @@ struct Store : std::enable_shared_from_this<Store> {
     void maybe_schedule() {
         if (!idle || compacting || !waiting.empty() || !writing()) return;
         if (cleanup_pending) {
-            // A removal from an earlier run whose compaction did not finish.
+            // A removal of an earlier run whose compaction did not finish.
             cleanup_pending = false;
             CompactParams p;
             p.what = WV_COMPACT_CLEAN;
@@ -3202,10 +3150,10 @@ struct Store : std::enable_shared_from_this<Store> {
         int64_t now = wall_ms();
         if (last_scheduled_ms != 0 && now - last_scheduled_ms < DAY_MS) return;
         next_check_ms = now + DAY_MS;
-        // Only a limit the host gave drops anything for its age; without one the cap alone acts.
+        // Only a limit the host gave drops visits for their age; without one only the cap does.
         const bool limited = keep_days > 0;
         const int64_t keep_after = limited ? now - keep_days * DAY_MS : 0;
-        // old_visits counts the visits past the score window; it says nothing for another limit.
+        // old_visits counts visits older than SCORE_DAYS, so it says nothing for another limit.
         bool many_old = m.visit_records > 0 && m.old_visits * 5 >= m.visit_records && keep_days == static_cast<int32_t>(SCORE_DAYS);
         bool big = file_size > BIG_FILE;
         bool over = static_cast<int64_t>(m.visit_records) > MIN_SCHEDULE_VISITS;
@@ -3317,7 +3265,7 @@ int32_t wv_store_import(const uint16_t* url, const uint16_t* title, int64_t time
     return S_OK;
 }
 
-// Ends a batch of imports: they are written and flushed, and DONE comes with request.
+// Ends an import batch: it is written and flushed, and DONE comes with request.
 int32_t wv_store_import_end(int32_t request) {
     auto s = g_store;
     if (!s) return E_NOT_VALID_STATE;
@@ -3362,7 +3310,7 @@ int32_t wv_store_query(int32_t request, const uint16_t* text, int32_t mode, int6
     it.extra = utf8_arg(extra_urls);
     it.time_ms = now_ms;
     it.mode = mode;
-    // A search of the history page stands beside the queries of the address box: neither ends the other.
+    // The history page's search and the address box's queries run side by side: neither cancels the other.
     const bool search = mode == 3;
     if (!search) s->latest_query = request;
     {
@@ -3668,7 +3616,7 @@ int32_t wv_search_form(const uint16_t* text, uint16_t* out, int32_t capacity) {
     return n;
 }
 
-// A folder of goodnet's own data, made and given the user-only access list.
+// Makes a folder for goodnet's own data that only the user can open.
 int32_t wv_store_secure_folder(const uint16_t* folder) {
     if (!folder) return 0;
     std::wstring f(reinterpret_cast<const wchar_t*>(folder));

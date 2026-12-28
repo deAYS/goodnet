@@ -1,6 +1,5 @@
-# Manual check of tools/release.ps1 and tools/release_sign (build.ps1 -Test runs only the iyi tests, so run this by hand:
-# pwsh -NoProfile -File tests/release/release_check.ps1). It stages a release from a temp key and a fake installer
-# with -SkipBuild, and checks each refusal. It never touches %LOCALAPPDATA%\goodnet-release or a real release.
+# Checks tools/release.ps1 and tools/release_sign with a temp key and a fake installer; run it by hand.
+# It must never touch %LOCALAPPDATA%\goodnet-release or a real release.
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $tool = Join-Path $root 'build\release_sign.exe'

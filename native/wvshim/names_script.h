@@ -1,21 +1,7 @@
 #pragma once
 
-// The part of the page script (busy_script) that tells goodnet which field the user went into and which name a sign-in was sent with
-// (src/tabs/sign_in). Not in the pages of a private window or of an agent. It adds no listener when a page begins: `names` is called by
-// those that are there, for a press and for typing. Once the user is in a field for a name or a password, that document gets the
-// others (begin). Every function and getter is taken before a script of the page runs, so the page does not notice. No password is
-// ever told: what is in such a field is only compared with the name, here.
-//
-// A word is `tag` + 'n' + a letter + its parts, a line each:
-//   i the user is in a field for a name: turn, x, y, width, height (CSS px of the document), devicePixelRatio, where the mouse was
-//     pressed (x, y; -1 for a key), 1 where the engine has filled in a password, what is in the field
-//   t it has other text: turn, the text        l it was left, or it moved: turn        o the user is in another field for text
-//   f a sign-in was sent: document, password field, name field (hashes of their names; 0 none, 1 no name), the name
-//   s the first of two steps was sent: the name        a the user goes on in the same form, so what was sent came to nothing
-//   e Enter on the lit row of the list: turn
-//   k the answer to a look: its number, document, 1 the same password field is there, 2 the same field for the name, 0 neither
-// The host says 'k' + number, password field, name field; 'u' + 1 as a row of its list is lit, 0 as none is; and 'f' + turn, name: that
-// one is filled in as if it was typed (told). The page hears none of it (ear in wvshim.cpp).
+// Tells goodnet which field the user is in and which name a sign-in was sent with (src/tabs/sign_in), never a password.
+// Every function is taken before a script of the page runs. Not in private windows and not in an agent's pages.
 const wchar_t NAMES_SCRIPT[] = LR"js(
  try {
   const Input = HTMLInputElement, El = Element, abs = Math.abs, isA = Function.prototype[Symbol.hasInstance], typeOf = getter('Event', 'type');
@@ -70,15 +56,17 @@ const wchar_t NAMES_SCRIPT[] = LR"js(
    return best;
   };
   const isName = e => { const r = rank(e); if (r !== 1) return r > 1; const p = passAfter(e); return !!p && nameBefore(p) === e; };
+  // A message is tag + 'n' + a letter + its parts, a line each.
   const say = s => post(tag + 'n' + s);
   let id = 0, used = false, turn = 0, field = null, x0 = 0, y0 = 0, name = null, pass = null, sent = null, sentAt = 0, lit = false, eaten = false;
   const mine = () => { if (!id) id = 1 + ((random() * 1e9) | 0); return id; };
   const place = e => { const r = apply(boxOf, e, []); return [apply(bx, r, []), apply(by, r, []), apply(bw, r, []), apply(bh, r, [])]; };
   const moved = () => { const r = place(field); return abs(r[0] - x0) > 1 || abs(r[1] - y0) > 1; };
+  // l: the field was left, or it moved.
   const leave = () => { if (!field) return; field = null; lit = false; say('l' + turn); };
   const beat = t => { if (!field || t !== turn) return; if (!shows(field) || moved()) leave(); else later(() => beat(t), 250); };
   const guard = f => e => { try { if (e.isTrusted) f(e); } catch (x) {} };
-  // The form of the button that was pressed, null for one without, undefined where nothing of the kind was.
+  // The form of the pressed button, null for one without a form, undefined where no button was pressed.
   const pressed1 = e => {
    const p = apply(pathOf, e, []);
    for (let i = 0; i < p.length && i < 12; i++) {
@@ -102,15 +90,18 @@ const wchar_t NAMES_SCRIPT[] = LR"js(
    on('resize', () => leave());
    on('keyup', e => { if (eaten && apply(key, e, []) === 'Enter') { eaten = false; hide(e); } });
   };
-  // A form was sent, or something was pressed that may do that; from: its form, if it has one.
+  // A form was sent, or something was pressed that may send it. from: its form, if it has one.
+  // s: only the first of two steps was sent, a name without a password field.
   const gone = from => {
    let p = pass && shows(pass) ? pass : name && apply(within, name, []) ? passAfter(name) : null;
    if (p) {
     const word = '' + apply(val.get, p, []), f = apply(formOf, p, []);
     if (!word || (from && f && f !== from)) return;
     const n = nameBefore(p) || (name && shows(name) ? name : null), s = n ? value(n) : '';
+    // a: the user goes on in the same form, so what was sent came to nothing.
     if (s && s === word) { sent = null; say('a'); return; }
     sent = p; sentAt = clock();
+    // f: a sign-in was sent: document, password field, name field (hashes; 0 none, 1 no name), the name.
     say('f' + mine() + '\n' + hash(p) + '\n' + (n ? hash(n) : 0) + '\n' + s);
    } else if (name && shows(name) && value(name)) say('s' + value(name));
   };
@@ -118,6 +109,7 @@ const wchar_t NAMES_SCRIPT[] = LR"js(
    if (!input(e) || !apply(within, e, []) || apply(dead, e, [])) return;
    if (kind(e) === 'password') { begin(); pass = e; leave(); return; }
    if (!words(e)) return;
+   // o: the user is in another field for text.
    if (apply(fixed, e, []) || !isName(e)) { leave(); say('o'); return; }
    begin();
    name = field = e;
@@ -125,6 +117,7 @@ const wchar_t NAMES_SCRIPT[] = LR"js(
    turn++;
    const r = place(e), p = passAfter(e);
    x0 = r[0]; y0 = r[1];
+   // i: turn, box in CSS px, devicePixelRatio, the press (x, y; -1 for a key), 1 where a password is filled in, the text.
    say('i' + turn + '\n' + r[0] + '\n' + r[1] + '\n' + r[2] + '\n' + r[3] + '\n' + apply(scaleOf, window, []) + '\n' + mx + '\n' + my + '\n' + (p && apply(fits, p, [':autofill']) ? 1 : 0) + '\n' + value(e));
    const t = turn;
    later(() => beat(t), 250);
@@ -135,6 +128,7 @@ const wchar_t NAMES_SCRIPT[] = LR"js(
    if (t === 'input') {
     if (!input(at)) return;
     if (kind(at) === 'password') { begin(); pass = at; }
+    // t: the field has other text.
     else if (at === field) say('t' + turn + '\n' + value(at));
     else if (at !== name && isName(at)) { begin(); name = at; }
     return;
@@ -150,7 +144,7 @@ const wchar_t NAMES_SCRIPT[] = LR"js(
     else if (k === 'Enter' && (at === name || kind(at) === 'password')) { begin(); if (at !== name) pass = at; gone(null); }
    }
   };
-  // Enter on a row of goodnet's list, down and held, is not the page's.
+  // Enter on a row of goodnet's list belongs to goodnet, not to the page. e: that row was taken.
   taken = e => {
    if (!eaten && (!lit || !field) || apply(key, e, []) !== 'Enter') return false;
    hide(e);
@@ -173,6 +167,7 @@ const wchar_t NAMES_SCRIPT[] = LR"js(
     for (let i = 0; i < m && i < 20000 && there !== 1; i++) { const r = apply(shadowOf, all[i], []); if (r) see(r, deep + 1); }
    };
    see(doc, 0);
+   // k: the answer to a look: 1 the same password field is there, 2 the same name field, 0 neither.
    say('k' + n + '\n' + mine() + '\n' + there);
   };
   const focused = () => {
@@ -194,8 +189,9 @@ const wchar_t NAMES_SCRIPT[] = LR"js(
    }
    say('l' + t);
   };
-  // Parts of what the host says, a line each.
+  // The parts of what the host says, a line each.
   const parts = s => { const l = []; let i = 0; while (l.length < 3) { const n = apply(indexOf, s, ['\n', i]); if (n < 0) break; add(l, apply(slice, s, [i, n])); i = n + 1; } add(l, apply(slice, s, [i])); return l; };
+  // From the host: k look for these fields, f fill the name in as if typed, u whether a row of its list is lit.
   told = s => {
    try {
     const p = parts(apply(slice, s, [1])), op = s[0];

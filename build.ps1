@@ -2,28 +2,26 @@
 param(
     [switch]$Release,
     [switch]$Test,
-    # A release build, then the installer build\goodnet-setup-<version>.exe (installer\goodnet.iss) and
-    # its SHA-256 file next to it. Needs Inno Setup 6.
+    # A release build, then build\goodnet-setup-<version>.exe and its SHA-256 file. Needs Inno Setup 6.
     [switch]$Package,
-    # The release signing tool (tools\release_sign) into build\release_sign.exe. Alone, it stops there.
+    # Builds only the release signing tool, build\release_sign.exe.
     [switch]$ReleaseTools,
-    # Test files or folders to run in place of all: -Only tests/nav,tests/app/keys_test.iyi
+    # Test files or folders to run instead of all: -Only tests/nav,tests/app/keys_test.iyi
     [string[]]$Only = @(),
-    # Only the tests that make no window and start no page engine: a few minutes.
+    # Only the tests without a window or a page engine: a few minutes.
     [switch]$NoWindow,
     # One part of the tests, such as 3/16, for several machines side by side.
     [string]$Part = '',
-    # Tests start page engines; a few at a time keeps the machine usable: half the cores, at
-    # most four.
+    # Half the cores, at most four, so the PC stays usable while page engines run.
     [int]$Jobs = [Math]::Max(1, [Math]::Min(4, [int][Math]::Floor([Environment]::ProcessorCount / 2)))
 )
 
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
-# Started with pwsh -File, a list arrives as one text.
+# With pwsh -File a list arrives as one text.
 $Only = @($Only -split ',' | Where-Object { $_ })
 
-# The tests that make no window: those whose imports lead neither to the page engine nor to kilim's windows.
+# Tests whose imports lead neither to the page engine nor to kilim's windows.
 function Get-WindowlessTests {
     $kilim = 'github.com/tuntii/kilim/'
     $imports = @{}
@@ -57,7 +55,7 @@ if ($Part) {
 if ($Package -and $Test) { throw '-Package and -Test do not go together' }
 if ($Package) {
     $Release = $true
-    # The version is the VERSION file's; the app's own copy in src\app\version.iyi must agree with it.
+    # VERSION and src\app\version.iyi must agree.
     $version = (Get-Content VERSION -Raw).Trim()
     if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "VERSION must be x.y.z, found '$version'" }
     $appVersion = ([regex]'VERSION = "([^"]*)"').Match((Get-Content src\app\version.iyi -Raw)).Groups[1].Value
@@ -75,11 +73,8 @@ if ($ReleaseTools) {
     if (-not ($Release -or $Test)) { exit 0 }
 }
 
-# A test that fails can exit before its page engine does; the engine then runs on. After a
-# test run, the engines of its tests' data folders (goodnet-test-* under the run's own temp
-# folder) whose test has ended are closed, and that temp folder is removed. Other checkouts
-# may run their tests at the same time, each in a temp folder of its own. Nothing else is
-# touched.
+# Ends the page engines that this run's failed tests left behind, found by goodnet-test-* in its own temp folder,
+# and removes that folder. Runs of other checkouts are not touched.
 function Stop-TestEngines {
     $root = [IO.Path]::GetTempPath()
     $mark = [regex]::Escape((Join-Path $root 'goodnet-test-'))
@@ -89,7 +84,7 @@ function Stop-TestEngines {
     $all |
         Where-Object { $_.Name -eq 'msedgewebview2.exe' -and $_.CommandLine -match "--user-data-dir=`"?$mark" } |
         Where-Object {
-            # A parent id that a newer process has taken again is not the parent.
+            # A newer process with the same id is not the parent.
             $parent = $byId[[int]$_.ParentProcessId]
             -not $parent -or $parent.CreationDate -gt $_.CreationDate
         } |
@@ -97,8 +92,7 @@ function Stop-TestEngines {
     Remove-RunTemp $root
 }
 
-# A run's temp folder is goodnet-run-<process id>. Only a folder with that name is removed; a
-# closing engine may hold its files a moment longer.
+# Only a folder named goodnet-run-<process id> is removed. A closing engine may hold its files a moment longer.
 function Remove-RunTemp([string]$dir) {
     if ((Split-Path $dir.TrimEnd('\') -Leaf) -notmatch '^goodnet-run-\d+$') { return }
     foreach ($try in 1..5) {
@@ -108,7 +102,7 @@ function Remove-RunTemp([string]$dir) {
     }
 }
 
-# Gives this run its temp folder, and removes those of runs that were stopped before their end.
+# Makes this run's temp folder and removes those of runs that were stopped.
 function New-RunTemp {
     $base = [IO.Path]::GetTempPath()
     Get-ChildItem $base -Directory -Filter 'goodnet-run-*' -ErrorAction SilentlyContinue |
@@ -120,9 +114,7 @@ function New-RunTemp {
     $env:TMP = $dir
 }
 
-# PATH, IYI_PATH, LIB and the test variables are changed for this run only and put
-# back afterwards, so repeated runs in one session do not pile them up and an
-# interactive session does not keep them (a goodnet started there would be invisible).
+# Changed for this run only and put back afterwards: a goodnet started later from this session would be invisible.
 $names = 'PATH', 'IYI_PATH', 'LIB', 'KILIM_QUIET', 'GOODNET_TEST_ALONE', 'WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS', 'TEMP', 'TMP'
 $saved = @{}
 foreach ($n in $names) { $saved[$n] = [Environment]::GetEnvironmentVariable($n, 'Process') }
@@ -153,9 +145,7 @@ try {
     }
     $env:IYI_PATH = $srcCopy
 
-    # The tests' goodnet.exe and shim have the test seams in them (below), so they are built
-    # apart in build\test, and build\goodnet.exe and its shim, which may be running by hand,
-    # are left alone by a -Test run.
+    # The tests' goodnet.exe and shim have test seams, so they are built apart in build\test.
     $outDir = if ($Test) { 'build/test' } else { 'build' }
     New-Item -ItemType Directory -Force $outDir | Out-Null
 
@@ -168,8 +158,7 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'cmake build failed' }
         Copy-Item "$shimDir\$config\wvshim.dll" $outDir -Force
         Copy-Item "$shimDir\$config\wvshim.lib" $outDir -Force
-        # The normal shim has no CRX or agent proxy test seam: its export names (kept as ASCII in the DLL) must not
-        # include one.
+        # The normal shim must not export a test seam.
         if (-not $Test) {
             $shimText = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes((Resolve-Path "$shimDir\$config\wvshim.dll")))
             if ($shimText.Contains('wv_test_crx_')) { throw 'the normal wvshim exports a CRX test seam' }
@@ -177,8 +166,7 @@ try {
         }
     }
 
-    # rc.exe from PATH, else from the newest Windows SDK that has it: the kits root the
-    # registry names (64-bit or 32-bit view), then the default install folder.
+    # rc.exe from PATH, else from the newest Windows SDK.
     function Find-Rc {
         $onPath = Get-Command rc.exe -ErrorAction SilentlyContinue
         if ($onPath) { return $onPath.Source }
@@ -199,14 +187,12 @@ try {
         throw 'rc.exe not found: install the Windows SDK (Visual Studio Installer, "Windows 11 SDK") or put rc.exe on PATH'
     }
 
-    # The app icon. src/app/app_icon links build/goodnet.res into every program that uses
-    # it, goodnet.exe and the tests, through LIB.
+    # The app icon. src/app/app_icon links goodnet.res into every program that uses it.
     $rcExe = Find-Rc
     & $rcExe /nologo /i assets /fo build\goodnet.res assets\goodnet.rc
     if ($LASTEXITCODE -ne 0) { throw "rc.exe failed with exit code $LASTEXITCODE" }
 
-    # iyi finds a @[Link] library's .lib through LIB, before the linker runs: the shim's in
-    # the output folder, goodnet.res in build.
+    # iyi finds the .lib of an @[Link] through LIB, before the linker runs.
     $buildDir = Join-Path $PSScriptRoot 'build'
     $shimLibDir = Join-Path $PSScriptRoot $outDir
     $env:LIB = "$shimLibDir;$buildDir;$env:LIB"
@@ -217,12 +203,10 @@ try {
         '--link-flags', "/SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup /LIBPATH:$outDir"
     )
     if ($Release) { $buildArgs += '--release'; $buildArgs += @('-D', 'goodnet_release') }
-    # A build for the tests has the seams of agent access in it (the pipe's name from the
-    # environment, the relaxed check of the pipe's server); a normal build does not.
+    # Only a test build has the seams of agent access: another pipe name and a relaxed check of the pipe's server.
     if ($Test) { $buildArgs += @('-D', 'goodnet_test') }
-    # iyi writes the full paths of its sources into the program and has no switch against it. A release would tell the
-    # folders, and with them the user name, of whoever built it: so it is compiled from a drive letter that stands for
-    # this folder while the compiler runs.
+    # iyi writes the full paths of its sources into the program, and with them the builder's user name.
+    # So a release is compiled from a drive letter that stands for this folder.
     $drive = ''
     if ($Release -and -not $Test) {
         $taken = [IO.DriveInfo]::GetDrives().Name | ForEach-Object { $_[0] }
@@ -256,20 +240,18 @@ try {
     if ($Test) {
         $env:PATH = "$shimLibDir;$buildDir;$env:PATH"
         $env:IYI_PATH = "$srcCopy;$PSScriptRoot"
-        # Test windows are made off-screen and never take the focus or the foreground
-        # (kilim's own tests want KILIM_QUIET=1 too). Chromium must keep painting them.
+        # Test windows stay off the screen and never take the focus, and Chromium must keep painting them.
         $env:KILIM_QUIET = '1'
         # Test pages are never heard.
         $testArgs = '--disable-features=CalculateNativeWinOcclusion --mute-audio'
         $browserArgs = $saved['WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS']
         if (-not $browserArgs) { $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = $testArgs }
         else { $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "$browserArgs $testArgs" }
-        # Below normal priority, which the tests and their page engines inherit, so the
-        # user's own programs come first.
+        # Below normal, which the tests and their engines inherit, so the user's programs come first.
         (Get-Process -Id $PID).PriorityClass = 'BelowNormal'
         New-RunTemp
-        # A test still running after this many seconds hangs. The longest take about 40 s on a PC with cores to spare, and
-        # twice as long and more on one with a few, with another test beside them.
+        # A test that runs longer hangs. The longest take about 40 s on a fast PC, and more than twice that with few
+        # cores.
         $limit = if ([Environment]::ProcessorCount -ge 8) { 60 } else { 240 }
         if ($Only) {
             & iyi test --timeout $limit -p $Jobs -D goodnet_test @Only
@@ -280,9 +262,8 @@ try {
         & iyi test --timeout $limit -p $Jobs -D goodnet_test tests
         $code = $LASTEXITCODE
         if ($code -eq 0) {
-            # Keyboard focus is only certain with no other test's window coming and going: it
-            # runs again, alone. Its real key input also needs GOODNET_REAL_INPUT, as it brings
-            # the window in front of whatever is in use.
+            # Runs again alone, as other windows take the focus. Its real key input also needs GOODNET_REAL_INPUT, as it
+            # takes the foreground.
             $env:GOODNET_TEST_ALONE = '1'
             & iyi test --timeout $limit -D goodnet_test -v tests/app/keys_test.iyi
             $code = $LASTEXITCODE

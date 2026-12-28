@@ -31,8 +31,7 @@ bool plain_name(const std::wstring& s, size_t from, size_t to) {
     return !dots;
 }
 
-// Whether a path under the settings host is a plain one: "/", or names separated by slashes, with one
-// slash at the end. Escapes, backslashes, dot names and empty parts are not, so they stay a 404.
+// Whether a path of the settings page is plain: "/" or names with slashes between. Escapes and dot names stay a 404.
 bool settings_path(const std::wstring& path) {
     if (path == L"/") return true;
     std::wstring body = path;

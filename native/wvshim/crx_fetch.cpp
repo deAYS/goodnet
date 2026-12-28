@@ -1,8 +1,5 @@
-// The download of a Chrome Web Store package. One request to the Store's update service, which
-// answers with one 302 to the package's own host; that is followed once, and only to an https
-// address on the allowed hosts. The body streams to a new file under the caller's path, capped at
-// 100 MB and cut off at 60 s. Nothing is sent with a cookie. The download touches no WebView2
-// object, so it may run on any thread.
+// Downloads a Chrome Web Store package: one request, one redirect, and only to an https address on the allowed hosts.
+// No cookies. At most 100 MB and 60 s.
 #define WVSHIM_BUILD
 #define NOMINMAX
 #include "wvshim.h"
@@ -72,8 +69,7 @@ Net NetOf(DWORD error) {
 }
 
 #ifdef WVSHIM_TEST
-// One scripted answer: its status and Location, its body (the bytes, or length copies of fill),
-// the time the answer takes on the test clock, and whether the certificate is refused.
+// One scripted answer. The body is the bytes, or length copies of fill; the time runs on the test clock.
 struct Answer {
     uint32_t status = 0;
     std::wstring location;
@@ -294,8 +290,7 @@ std::unique_ptr<Session> NewSession(const std::wstring& agent) {
 #endif
 }
 
-// The redirect rule: an https address with no user name, the default port, and exactly the Store's
-// package host (clients2.googleusercontent.com). Anything else is refused.
+// The redirect must be https, the default port, no user name, and exactly the Store's package host.
 bool AllowedRedirect(const std::wstring& url) {
     URL_COMPONENTS uc = {};
     uc.dwStructSize = sizeof(uc);
@@ -330,8 +325,7 @@ bool ValidRuntime(const std::wstring& version) {
     return true;
 }
 
-// Streams the body into out, under the size cap, the deadline and the cancel flag. total gets the
-// bytes written so far, and percent, when not null, how much of the body that is.
+// Streams the body into out under the caps and the cancel flag. total counts bytes, percent is how much came.
 Outcome Stream(Session* body, HANDLE out, uint64_t start, volatile int32_t* cancel, uint64_t* total,
                const Limits& lim = kPackage, volatile int32_t* percent = nullptr) {
     const uint64_t whole = percent ? body->Length() : 0;
@@ -430,8 +424,7 @@ Outcome Download(const std::wstring& id, const std::wstring& runtime, const std:
     return Save(body.get(), file, start, cancel, bytes, kPackage, percent);
 }
 
-// The download of a package from the codebase address of an update answer: the same host rule as the
-// redirect, one request, and no redirect followed.
+// Downloads a package from the address in an update answer: the same host rule, and no redirect followed.
 Outcome Blob(const std::wstring& url, const std::wstring& runtime, const std::wstring& file, volatile int32_t* cancel,
              uint32_t* status, uint64_t* bytes) {
     if (!AllowedRedirect(url)) return Outcome::Refused;
@@ -503,8 +496,7 @@ Outcome Check(const std::wstring& id, const std::wstring& installed, const std::
 namespace fetch {
 namespace {
 
-// The updater's requests: the release list of the repository and the release's assets. They carry the
-// updater's own agent name and no cookie, and they touch no WebView2 object.
+// The updater's requests to GitHub. They have their own agent name and no cookie.
 constexpr wchar_t kUpdateAgent[] = L"goodnet-updater";
 constexpr wchar_t kApiHost[] = L"api.github.com";
 constexpr wchar_t kReleaseHost[] = L"github.com";
@@ -552,8 +544,7 @@ Outcome Latest(const std::wstring& url, uint32_t* status, std::string* text) {
     return ReadText(session.get(), start, text);
 }
 
-// A release asset: one request to the release page, which must answer with one redirect to GitHub's
-// storage, then the body of that address into a new file. Any other redirect is refused.
+// A release asset: one redirect, which must lead to GitHub's storage, then the body into a new file.
 Outcome Asset(const std::wstring& url, const std::wstring& file, volatile int32_t* cancel, uint32_t* status,
               uint64_t* bytes) {
     if (PlainHttpsHost(url) != kReleaseHost) return Outcome::Refused;

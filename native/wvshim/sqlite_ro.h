@@ -1,5 +1,4 @@
-// Internal to wvshim: the fixed read-only statements of sqlite_ro.cpp. iyi names a statement by
-// its number (WV_SQLRO_* in wvshim.h); no SQL text comes from outside the shim.
+// Internal: the fixed read-only statements. iyi names one by its number (WV_SQLRO_*), so no SQL comes from outside.
 #ifndef WVSHIM_SQLITE_RO_H
 #define WVSHIM_SQLITE_RO_H
 
@@ -8,9 +7,8 @@
 
 namespace sqlite_ro {
 
-// The statement with this number: its SQL text, its column count, whether it takes the after-id and
-// the limit as parameters 1 and 2, and the most UTF-16 units each of its fields may give (1024 for the
-// text statements, a larger cap for the blob statement). False for a number with no statement.
+// The statement of a number: its SQL, its columns, whether it is paged (parameters 1 after-id, 2 limit), and the most
+// UTF-16 units of a field. False for an unknown number.
 bool statement(int32_t id, const char** sql, int* columns, bool* paged, size_t* cap);
 
 }  // namespace sqlite_ro

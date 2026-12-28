@@ -1,9 +1,5 @@
-// Default browser registration of goodnet in HKCU, and the read of the user's choice for http and https.
-// The writes reach three places only, all under HKCU\Software: Classes\goodnetHTML,
-// Clients\StartMenuInternet\goodnet and the goodnet value of RegisteredApplications. Every other key
-// is refused, the user's choice keys included. The read touches only the choice keys for http and https:
-// UserChoiceLatest\ProgId (Windows 11) and then UserChoice.
-// The calls are synchronous and touch no WebView2 object, so they run on the UI thread.
+// Registers goodnet as a browser in HKCU and reads the user's choice for http and https. Runs on the UI thread.
+// Writes reach only goodnet's own keys under HKCU\Software; any other key is refused, the user's choice included.
 #define WVSHIM_BUILD
 #define NOMINMAX
 #include "wvshim.h"
@@ -39,8 +35,7 @@ bool writable_value(const std::wstring& key, const std::wstring& name) {
     return key == L"RegisteredApplications" && name == L"goodnet";
 }
 
-// The keys a scheme's choice is read from, newest first; both keep the ProgId in a value named ProgId. False
-// for any scheme but http and https.
+// The keys that hold the choice for a scheme, newest first (UserChoiceLatest is Windows 11). False but for http and https.
 bool user_choice_keys(const std::wstring& scheme, std::vector<std::wstring>& keys) {
     if (scheme != L"http" && scheme != L"https") return false;
     const std::wstring base = L"Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\" + scheme + L"\\";
@@ -69,7 +64,7 @@ int32_t set_sz(const std::wstring& key, const std::wstring& name, const std::wst
     return r == ERROR_SUCCESS ? WV_REG_OK : WV_REG_FAILED;
 }
 
-// Appends one line per REG_SZ value of key and of the keys under it, each "key TAB name TAB data LF".
+// Appends one line per REG_SZ value of key and the keys under it: "key TAB name TAB data LF".
 void dump_key(HKEY hk, const std::wstring& rel, std::wstring& out) {
     for (DWORD i = 0;; ++i) {
         wchar_t name[512];
@@ -153,7 +148,7 @@ WV_API int32_t wv_reg_user_choice(const uint16_t* scheme, uint16_t* out, size_t 
 }
 
 #ifdef WVSHIM_TEST
-// Test roots are Software\goodnet-test-<name>; any other name is refused, and so is a drop with no test root.
+// A test root is Software\goodnet-test-<name>. Any other name is refused, and so is a drop without a test root.
 WV_API int32_t wv_test_registry_root(const uint16_t* name) {
     std::wstring n = text(name);
     const std::wstring prefix = L"goodnet-test-";

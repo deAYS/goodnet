@@ -1,7 +1,5 @@
-// The Block ads and trackers row of the Privacy section. It suggests uBlock Origin Lite. Until the extension is
-// installed, a button starts the same verified install as Add extension…; once it is, the row has its switch, which
-// shows its new state at once and goes back with a line when the browser could not do it. The browser holds the extension's ID; the page names none. Every line is
-// written with textContent. A private window draws the row with its controls off.
+// The Block ads and trackers row: installs uBlock Origin Lite by the same checked install as any extension, then
+// switches it. The browser holds the extension's ID. Text is set with textContent only.
 import { send, onPush } from './bridge.js';
 import { node, button, toggle } from './controls.js';
 
@@ -14,12 +12,11 @@ const NOT_ON = 'It could not be turned on.';
 const NOT_OFF = 'It could not be turned off.';
 const PRIVATE_NOTE = 'Read-only in a private window.';
 const FAILED = 'That did not work.';
-// How long the row points at the bar at the top of the window, which tells the rest.
+// How long the row points at the bar at the top of the window, which shows the install.
 const POINT_MS = 10000;
 const WORDS = ['ads', 'trackers', 'blocker', 'ublock', 'origin', 'adblock'];
 
-// Draws the row into box, after the section's note. readOnly is true in a settings window that cannot change
-// anything. Returns what the settings search asks of the row.
+// Draws the row into box, or with its controls off when readOnly. Returns what the settings search asks.
 export function mountBlocker(box, { readOnly }) {
   const haystack = [TITLE, SUGGEST, ...WORDS].join(' ').toLowerCase();
   const row = node('div', 'srow');
@@ -89,12 +86,12 @@ export function mountBlocker(box, { readOnly }) {
     line.textContent = on ? NOT_ON : NOT_OFF;
   }
 
-  // The browser pushes this when the extensions may have changed (an install, a switch, a removal).
+  // The browser pushes this when the extensions may have changed.
   onPush('extensions', () => refresh());
   refresh();
 
   return {
-    // Shows the row for the search's words (every word must be in its text), and says whether it does.
+    // Shows the row if its text has every search word, and says whether it does.
     filter(ws) {
       const ok = ws.every((w) => haystack.includes(w));
       row.hidden = !ok;

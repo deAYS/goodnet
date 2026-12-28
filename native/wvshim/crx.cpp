@@ -1,8 +1,5 @@
-// CRX3 verification of a Chrome Web Store package: Chromium's rules (components/crx_file's
-// crx_verifier.cc and id_util.cc) with the goodnet rules on top: the Web Store publisher proof
-// is always required, and the declared ID must be the one asked for.
-//
-// The verifier touches no WebView2 object, no file and no network, so it runs on any thread.
+// CRX3 check after Chromium's crx_verifier.cc and id_util.cc, but the Web Store publisher proof is always required
+// and the declared ID must be the one asked for.
 #define WVSHIM_BUILD
 #define NOMINMAX
 #include "wvshim.h"
@@ -166,8 +163,7 @@ std::string Base64(const uint8_t* data, size_t size) {
     return out;
 }
 
-// The protobuf fields of a message: the number, the wire type and, for a length-delimited field,
-// its bytes. Groups and the reserved wire types are refused, and so is any length past the end.
+// One protobuf field; bytes only for a length-delimited one. Groups, reserved wire types and lengths past the end fail.
 struct Field {
     uint32_t number = 0;
     uint32_t wire = 0;
@@ -454,8 +450,7 @@ Verdict Verify(const uint8_t* bytes, size_t length, const char* expected_id) {
     }
     if (!have_id || crx_id.size != 16) return v;
 
-    // Every proof signs the same message: the context, the signed header's length, the signed
-    // header and the archive.
+    // Every proof signs the same: the context, the signed header's length, that header and the archive.
     uint8_t length_le[4] = {
         static_cast<uint8_t>(signed_header.size), static_cast<uint8_t>(signed_header.size >> 8),
         static_cast<uint8_t>(signed_header.size >> 16), static_cast<uint8_t>(signed_header.size >> 24)};
@@ -675,8 +670,7 @@ bool Sign(TestKey& k, const uint8_t (&digest)[32], Bytes& sig) {
     return true;
 }
 
-// A CRX3 whose archive is the given bytes, signed by developer key dev and, when pub is set, by
-// that publisher key.
+// A CRX3 of the given archive, signed by developer key dev and, when set, by publisher key pub.
 bool BuildPackage(const uint8_t* archive, size_t archive_size, TestKey& dev, TestKey* pub, Bytes& out) {
     uint8_t hash[32];
     if (!Sha256({Span{dev.spki.data(), dev.spki.size()}}, hash)) return false;

@@ -1,14 +1,11 @@
-// The custom accent's picker: a saturation and brightness square, a hue slider and a hex field, drawn under the
-// accent swatches while Custom is chosen. A drag only moves the picker's own preview and the Custom swatch; the
-// colour is saved on pointer release, after an arrow key step (fast repeats are coalesced), and on Enter or blur in
-// the hex field. An entry that is not a colour shows a line and is not saved. Every line is written with textContent,
-// and the colours are set as style properties, not as attributes.
+// The custom accent's picker: a saturation and brightness square, a hue slider and a hex field.
+// A drag only previews; the colour is saved on release, after an arrow key, and on Enter or blur in the field.
 
 const HEX = /^#?([0-9a-f]{6}|[0-9a-f]{3})$/i;
 const STEP = 1;
 const BIG_STEP = 10;
 const COALESCE_MS = 150;
-// The right end of the hue slider: just short of 360, which would be 0 and put the knob at the left end.
+// Just short of 360, which would be 0 and put the knob at the left end.
 const HUE_END = 359.9;
 const BAD = 'Enter a colour such as #5b8def.';
 const FAILED = 'That colour was not saved.';
@@ -30,7 +27,7 @@ function clamp01(v) {
   return Math.min(1, Math.max(0, v));
 }
 
-// A colour as #rrggbb in lower case, from a field's text (with or without the #, three digits or six), or null.
+// A field's text as #rrggbb, with or without #, three digits or six; else null.
 function parseHex(text) {
   const m = HEX.exec(text.trim());
   if (!m) return null;
@@ -39,7 +36,7 @@ function parseHex(text) {
   return `#${digits}`;
 }
 
-// Hue in degrees, saturation and brightness (0 to 1) of a #rrggbb colour.
+// A #rrggbb colour as hue in degrees, saturation and brightness (0 to 1).
 function hexToHsv(hex) {
   const n = parseInt(hex.slice(1), 16);
   const r = ((n >> 16) & 255) / 255;
@@ -67,9 +64,8 @@ function hsvToHex({ h, s, v }) {
   return `#${part(r)}${part(g)}${part(b)}`;
 }
 
-// Mounts the picker at the end of parent. save(hex) stores the colour and resolves to whether it was saved;
-// preview(hex) is told the colour while the user moves it; motion() gives the open and close time in ms (0 for none).
-// Returns setOpen(on) for the panel, and update({ colour, adjusted }) for the colour the app holds.
+// save(hex) resolves to whether it was saved, preview(hex) gets each move, motion() is the fade in ms (0: none).
+// Returns setOpen(on) and update({ colour, adjusted }).
 export function mountCustomColour(parent, { save, preview, motion }) {
   const panel = node('div', 'cpick');
   panel.hidden = true;
@@ -129,8 +125,7 @@ export function mountCustomColour(parent, { save, preview, motion }) {
     hue.setAttribute('aria-valuetext', `${Math.round(st.h)} degrees`);
   }
 
-  // A grey has no hue and black no saturation either, so a colour equal to the one shown leaves the sliders where
-  // they are.
+  // A grey has no hue and black no saturation, so a colour equal to the shown one leaves the sliders alone.
   function take(hex) {
     if (hex !== colour()) st = hexToHsv(hex);
     draw();
@@ -147,7 +142,7 @@ export function mountCustomColour(parent, { save, preview, motion }) {
     preview(colour());
   }
 
-  // Saves the colour now, unless it is the one saved already. A save that fails puts the last one back.
+  // Saves the colour now unless it is saved already. A failed save puts the last one back.
   async function commitNow() {
     clearTimeout(timer);
     timer = 0;
@@ -182,7 +177,7 @@ export function mountCustomColour(parent, { save, preview, motion }) {
     changed();
   }
 
-  // A pointer drag: the moves only preview, the release saves.
+  // Moves only preview; the release saves.
   function drag(el, pick) {
     el.addEventListener('pointerdown', (e) => {
       if (e.button !== 0) return;
@@ -225,7 +220,7 @@ export function mountCustomColour(parent, { save, preview, motion }) {
     commitSoon();
   });
 
-  // The field takes a colour when Enter is pressed or it loses focus; an entry that is not one says so and is kept.
+  // Takes the field on Enter or blur. What is no colour is kept, with a line that says so.
   function applyField() {
     const hex = parseHex(field.value);
     if (!hex) {
@@ -265,8 +260,7 @@ export function mountCustomColour(parent, { save, preview, motion }) {
     }
   }
 
-  // The app's colour and whether it is shown lifted. A drag or a pending key step keeps the colour being moved, and
-  // while a save runs only its own colour is taken: a late answer to an earlier save would undo it.
+  // Takes the app's colour, but not during a drag, a pending key step or an own save: a late answer would undo it.
   function update({ colour: hex, adjusted }) {
     if (saving && hex !== saved) return;
     note.hidden = !adjusted;

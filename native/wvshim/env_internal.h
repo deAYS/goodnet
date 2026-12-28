@@ -1,5 +1,4 @@
-// Internal to wvshim: what extensions.cpp needs from wvshim.cpp, which owns the environment and
-// its profile. Every function runs on the thread that made the environment.
+// Internal: what extensions.cpp needs of the environment in wvshim.cpp. Only on the thread that made the environment.
 #ifndef WVSHIM_ENV_INTERNAL_H
 #define WVSHIM_ENV_INTERNAL_H
 

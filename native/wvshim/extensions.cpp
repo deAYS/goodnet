@@ -1,7 +1,5 @@
-// Browser extensions of the normal profile: add, list and remove (wvshim.h). Each call runs on the
-// thread that made the environment, and every answer is posted to its message loop. A remove of an
-// ID is sent once: a second one while the first has not answered is refused, and one after the
-// first answered finds nothing in the list and is not sent.
+// Browser extensions of the normal profile. Calls run on the thread that made the environment, answers come by its loop.
+// A second remove of an ID is refused while the first has not answered.
 
 #define WVSHIM_BUILD
 #include "wvshim.h"
@@ -52,21 +50,19 @@ std::wstring name_of(ICoreWebView2BrowserExtension* ext) {
     return take(text);
 }
 
-// The profile as the extension calls need it, or E_NOINTERFACE when the engine is too old. No profile
-// (a private or an agent environment) is E_INVALIDARG.
+// The profile for the extension calls; E_NOINTERFACE when the engine is too old, E_INVALIDARG without a profile.
 HRESULT as_profile7(ICoreWebView2Profile* raw, ComPtr<ICoreWebView2Profile7>& out) {
     if (!raw) return E_INVALIDARG;
     return raw->QueryInterface(IID_PPV_ARGS(&out));
 }
 
-// The environment's profile for an extension call, asked again here: when the environment does not take
-// extensions, fn gets no profile and the call is refused before anything reaches the engine.
+// The profile for an extension call. A private or agent environment gives fn none, so nothing reaches the engine.
 void extension_profile(wv_env* env, std::function<void(ICoreWebView2Profile*)> fn) {
     bool normal = env_takes_extensions(env);
     env_profile(env, [normal, fn](ICoreWebView2Profile* raw) { fn(normal ? raw : nullptr); });
 }
 
-// The extension of the list with this ID, or nullptr; the result is the first failure met.
+// The extension with this ID, or null. The result is the first failure met.
 HRESULT find_in(ICoreWebView2BrowserExtensionList* list, const std::wstring& id, ComPtr<ICoreWebView2BrowserExtension>& out) {
     UINT32 count = 0;
     HRESULT hr = list->get_Count(&count);
@@ -90,9 +86,7 @@ struct PopupReady {
     void* user;
 };
 
-// The popup view is allowed its own address and sent to it before the caller hears it is made. Its
-// navigations stay under its extension's root (wv_view_set_popup_filter), which is set first; a view
-// that cannot take the filter is not sent anywhere.
+// The filter that keeps the popup under its extension's root is set first; a view that cannot take it goes nowhere.
 void popup_ready(void* user, wv_view* view, int32_t hr) {
     std::unique_ptr<PopupReady> ready(static_cast<PopupReady*>(user));
     const uint16_t* url = reinterpret_cast<const uint16_t*>(ready->url.c_str());

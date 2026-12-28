@@ -1,30 +1,14 @@
 #pragma once
 #include <string>
 
-// The script that tells the host which colour a person sees at the top edge of a page (wv_watch_top). It runs in
-// the page and in the frames right under it, and looks only when something may have changed it: the page appears or has
-// loaded, is scrolled, is clicked, goes to another address, gets another theme or size, or an element seen up there ends
-// a transition. A look comes right after a frame was painted, so it finds the page laid out and makes it do no layout of
-// its own; a page nobody sees gets no frames and no looks. A colour is told once two looks in a row agree on it: what
-// shows for less than a moment is never told.
-//
-// Every function and getter it calls is taken before a script of the page can put its own there (as paper_script does), and what
-// it counts by index has nothing above it where the page could have a setter.
-//
-// A message is the prefix, the token, a colon and one of these, colours as rrggbbaa (what is not aa shows the colour under
-// the page):
-//   C<colour>             the page's top edge
-//   c<colour>             the same where a picture is up there, whose colours no script may read: what stands in for them
-//   F<w>x<h>:<colour>     a frame of w x h CSS px covers it; the colour is what stands in for the frame's own
-//   D<w>x<h>:<colour>     the top edge of a frame's document that is w x h
-//   S                     it looks the same to the script: the host may look at the screen again
-//   V1, V0                a video plays in the page (its light may fall on the top edge), or none does any more
+// Tells the host which colour a person sees at the top edge of a page (wv_watch_top), once two looks agree on it.
+// Every function is taken before a script of the page could replace it.
 inline const wchar_t TOP_PREFIX[] = L"goodnet-top:";
 
 inline const wchar_t TOP_SCRIPT[] = LR"js((() => {
 'use strict';
 const win = window, w = win.chrome && win.chrome.webview, tag = TAG, once = ONCE;
-// A document that is there already has no way to the host any more (key_script), and answers all the same.
+// A document that is there already has no way to the host any more (key_script), but still answers.
 if (!(w || once) || (win !== win.top && win.parent !== win.top)) return;
 const framed = win !== win.top;
 const post = w && w.postMessage.bind(w), apply = Reflect.apply, own = Object.getOwnPropertyDescriptor, define = Object.defineProperty;
@@ -48,7 +32,7 @@ const bytes = get(ImageData, 'data'), Watch = MutationObserver, watch = Watch.pr
 
 const RGB = /^rgba?\((\d+), (\d+), (\d+)(?:, ([\d.]+))?\)$/;
 let pen = null;
-// A colour of the page's style as red, green, blue (0 to 255) and opacity; any the engine knows, through a pixel.
+// A CSS colour as red, green, blue (0 to 255) and opacity. A pixel is painted for a form the pattern does not know.
 const colour = s => {
   const m = apply(exec, RGB, [s]);
   if (m) return [+m[1], +m[2], +m[3], m[4] === undefined ? 1 : +m[4]];
@@ -60,7 +44,7 @@ const colour = s => {
   const d = apply(bytes, apply(read, pen, [0, 0, 1, 1]), []);
   return [d[0], d[1], d[2], d[3] / 255];
 };
-// What stands between the brackets of a gradient, cut at its commas.
+// The parts of a gradient, cut at its commas.
 const parts = s => {
   const out = [];
   let deep = 0, from = 0, n = 0;
@@ -73,8 +57,8 @@ const parts = s => {
   return out;
 };
 const LINEAR = /^linear-gradient\((.*)\)$/, STOP = /^(.*?)(?: (-?[\d.]+)%)?(?: -?[\d.]+%)?$/, ANGLE = /^(-?[\d.]+)deg$/;
-// The colour of a gradient's first layer at the top edge, across (0 to 1) of the way along it; null for one that is
-// not read (a radial one, stops in px): it counts as a picture.
+// The colour of a gradient at the top edge, across (0 to 1) of its width.
+// null for one that is not read (radial, stops in px): it counts as a picture.
 const gradient = (s, across) => {
   const m = apply(exec, LINEAR, [s]);
   if (!m) return null;
@@ -108,8 +92,7 @@ const gradient = (s, across) => {
 const PICTURES = { img: 1, video: 1, canvas: 1, embed: 1, object: 1, iframe: 2, frame: 2 };
 // The elements the last look found at the top edge.
 let seen = { __proto__: null }, count = 0;
-// One place of the top edge, from the front to the back: the colour so far, how much still shows through it, and whether a
-// picture or a frame is what one sees there.
+// One place of the top edge, from front to back: the colour, how much still shows through, and any picture or frame.
 const look1 = (x, y, across) => {
   const o = { r: 0, g: 0, b: 0, left: 1, picture: 0, frame: null };
   const put = (c, k) => {
@@ -134,7 +117,7 @@ const look1 = (x, y, across) => {
     if (shown && !apply(shown, e, [{ checkOpacity: true, checkVisibilityCSS: true }])) return;
     const k = +apply(value, s, ['opacity']);
     if (kind) { if (k > 0.5) { o.picture = kind; o.frame = e; } return; }
-    // A header often has its ground in a part of its own that lies under what is in it.
+    // A header often has its background in a pseudo element.
     if (loose) for (let i = 0; i < 2; i++) {
       if (o.left < 0.02 || o.picture) return;
       const q = apply(style, win, [e, i ? '::after' : '::before']);
@@ -159,7 +142,7 @@ const look1 = (x, y, across) => {
   walk(apply(at, doc, [x, y]), null, 0);
   return o;
 };
-// The page's own ground: its root's, or its body's, which stands for the root's.
+// The page's own background: that of its root, else of its body.
 const ground = o => {
   const all = [apply(root, doc, []), apply(body, doc, [])];
   for (let i = 0; i < 2 && o.left > 0.02; i++) {
@@ -183,8 +166,7 @@ const named = () => {
   }
   return null;
 };
-// Whether the page keeps to the colour it names: one that begins with another colour at its top does not, and its name for it says
-// nothing about what is up there later. null: not known yet.
+// Whether the page keeps to its theme-color: one that starts with another colour at its top does not. null: not known.
 let true_name = null;
 const near = (a, b) => {
   for (let i = 0; i < 6; i += 2) {
@@ -193,14 +175,14 @@ const near = (a, b) => {
   }
   return true;
 };
-// A picture stands in one of the places, or shows through what does.
+// A picture is in one of the places, or shows through.
 let pictured = false;
-// Below the thin lines pages have at their very top: an accent, the bar of a page that loads.
+// Below the thin lines at the very top of pages: an accent, a loading bar.
 const Y = 6, PLACES = [0.5, 0.27, 0.73, 0.04, 0.96];
 const measure = () => {
   const width = apply(room, win, []), height = apply(tall, win, []);
   if (width < 1 || height < Y || (framed && (width < 400 || height < 200))) return '';
-  // The engine's own bar over a PDF, whose viewer nobody can look into.
+  // The engine's own bar over a PDF, whose viewer no script can read.
   if (apply(type, doc, []) === 'application/pdf') return framed ? '' : apply(matches, media('(prefers-color-scheme: dark)'), []) ? 'C3b3b3bff' : 'Cf7f7f7ff';
   const words = { __proto__: null }, times = { __proto__: null };
   let pictures = 0, frames = 0, one = null;
@@ -208,7 +190,7 @@ const measure = () => {
   for (let i = 0; i < 5; i++) {
     const o = look1(round(width * PLACES[i]), Y, PLACES[i]);
     if (o.picture) { pictures++; if (o.picture === 2) { frames++; one = o.frame; } }
-    // What shows through a header over a picture is not the picture's colour but the page's.
+    // A header over a picture shows the page's colour through it, not the picture's.
     if (!o.picture || o.left < 0.7) { ground(o); words[i] = word(o); } else words[i] = '';
   }
   pictured = pictures > 0;
@@ -226,19 +208,20 @@ const measure = () => {
     const c = named();
     if (c) true_name = near(best, c);
   }
-  // Nothing painted yet: the page is still on its way.
+  // Nothing painted yet: the page is still loading.
   if (best === '00000000' && apply(state, doc, []) !== 'complete') return '';
+  // D<w>x<h>:<colour> the top edge of a frame's own document.
   if (framed) return 'D' + width + 'x' + height + ':' + best;
+  // C the page's colour, c what stands in for a picture there, F<w>x<h> a frame covers it. Colours are rrggbbaa.
   return frames >= 3 ? 'F' + apply(wide, one, []) + 'x' + apply(high, one, []) + ':' + best : (pictured ? 'c' : 'C') + best;
 };
 
-// Asked once, the script answers with what it sees now and stays for nothing.
+// Asked once, it answers with what it sees now and watches nothing.
 if (once) { try { return measure(); } catch (e) { return ''; } }
 
 let told = '', before = '', since = 0, tries = 0, asked = false, held = null, told_at = -1000;
 const clock = performance.now.bind(performance);
-// Until when it rests: on a page of very many elements a look takes some milliseconds, and so it looks less often there: one part
-// in 40 of the time goes to looks at most, but for a page where they would be more than a second apart.
+// Looks take at most one part in 40 of the time, as one costs some milliseconds on a page of very many elements.
 let rested = 0;
 const look = () => {
   if (apply(hidden, doc, []) || apply(full, doc, [])) return;
@@ -249,13 +232,14 @@ const look = () => {
   rested = end + (cost > 25 ? 1000 : cost * 40);
   if (now === '' || now === told) {
     before = ''; tries = 0;
+    // S: it looks the same to the script, so the host may look at the screen again.
     if (now !== '' && !framed && !scrolling) post(tag + 'S');
     return;
   }
-  // It has to last for a while, longer on a page that is not whole yet.
+  // A colour has to last a while, longer on a page that is still loading.
   const wait = apply(state, doc, []) === 'complete' ? 80 : 160, t = clock();
   if (now !== before) { before = now; since = t; tries++; }
-  // Over a page of many colours scrolled fast it changes a few times a second at most.
+  // A colourful page scrolled fast changes a few times a second at most.
   const calm = !scrolling || t - told_at > 350;
   if (calm && (t - since >= wait || tries > 6)) { told = now; told_at = t; before = ''; tries = 0; post(tag + now); return; }
   if (!scrolling || (calm && tries === 1)) later(ask, since + wait - t + 5);
@@ -297,6 +281,7 @@ const videos = slowly(300, () => {
   const list = apply(all, doc, ['video']);
   let on = false;
   for (let i = 0; i < list.length && !on; i++) on = !apply(still, list[i], []) && apply(wide, list[i], []) >= 300;
+  // V1: a video plays, whose light may fall on the top edge. V0: none does any more.
   if (on !== plays) { plays = on; post(tag + (on ? 'V1' : 'V0')); }
 });
 if (!framed && still) for (const e of ['playing', 'pause', 'ended', 'emptied']) addEventListener(e, videos, true);
@@ -313,7 +298,7 @@ try { media('(prefers-color-scheme: dark)').addEventListener('change', () => { t
 try { win.navigation.addEventListener('currententrychange', () => { true_name = null; mind(); soon([150, 700, 2000]); }); } catch (e) {}
 })();)js";
 
-// The script with its token; once: its answer is what it sees now, and it watches nothing.
+// The script with its token. once: it answers with what it sees now and watches nothing.
 inline std::wstring top_script(const std::wstring& nonce, bool once = false) {
     std::wstring s = TOP_SCRIPT;
     s.replace(s.find(L"TAG,"), 3, L"'" + std::wstring(TOP_PREFIX) + nonce + L":'");

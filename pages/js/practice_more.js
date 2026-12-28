@@ -1,14 +1,14 @@
-// Eight more things, to look at in any order and with nothing to finish: their words, and a picture for each that is
-// drawn with the small browser of the lessons. play says whether the picture shows what happens (its key was pressed).
+// Eight more things to look at, each with its words and a picture drawn by the small browser.
+// play: whether the picture shows what its key does.
 import { node } from './controls.js';
 import { icon } from './practice_draw.js';
 import { makeBrowser, fav, PAGES } from './practice_browser.js';
 
 const SVG = document.querySelector('svg').namespaceURI;
-// The code of the address in the picture, as goodnet draws it (src/nav/qr_code.iyi); its side is 25 squares.
+// The code of the address in the picture (src/nav/qr_code.iyi), 25 squares a side.
 const CODE = 'M0 0h7v1h-7zM8 0h1v1h-1zM10 0h1v1h-1zM13 0h4v1h-4zM18 0h7v1h-7zM0 1h1v1h-1zM6 1h1v1h-1zM9 1h1v1h-1zM11 1h3v1h-3zM18 1h1v1h-1zM24 1h1v1h-1zM0 2h1v1h-1zM2 2h3v1h-3zM6 2h1v1h-1zM9 2h1v1h-1zM12 2h1v1h-1zM14 2h2v1h-2zM18 2h1v1h-1zM20 2h3v1h-3zM24 2h1v1h-1zM0 3h1v1h-1zM2 3h3v1h-3zM6 3h1v1h-1zM8 3h1v1h-1zM10 3h6v1h-6zM18 3h1v1h-1zM20 3h3v1h-3zM24 3h1v1h-1zM0 4h1v1h-1zM2 4h3v1h-3zM6 4h1v1h-1zM8 4h1v1h-1zM10 4h1v1h-1zM13 4h1v1h-1zM15 4h2v1h-2zM18 4h1v1h-1zM20 4h3v1h-3zM24 4h1v1h-1zM0 5h1v1h-1zM6 5h1v1h-1zM8 5h1v1h-1zM14 5h1v1h-1zM18 5h1v1h-1zM24 5h1v1h-1zM0 6h7v1h-7zM8 6h1v1h-1zM10 6h1v1h-1zM12 6h1v1h-1zM14 6h1v1h-1zM16 6h1v1h-1zM18 6h7v1h-7zM8 7h1v1h-1zM10 7h1v1h-1zM12 7h1v1h-1zM14 7h1v1h-1zM0 8h1v1h-1zM4 8h1v1h-1zM6 8h3v1h-3zM10 8h3v1h-3zM15 8h1v1h-1zM17 8h5v1h-5zM24 8h1v1h-1zM1 9h4v1h-4zM7 9h1v1h-1zM10 9h4v1h-4zM15 9h1v1h-1zM20 9h2v1h-2zM23 9h1v1h-1zM1 10h2v1h-2zM4 10h7v1h-7zM14 10h9v1h-9zM0 11h2v1h-2zM4 11h1v1h-1zM7 11h1v1h-1zM11 11h1v1h-1zM20 11h1v1h-1zM22 11h2v1h-2zM0 12h3v1h-3zM5 12h2v1h-2zM8 12h5v1h-5zM14 12h2v1h-2zM17 12h3v1h-3zM21 12h4v1h-4zM0 13h1v1h-1zM3 13h1v1h-1zM5 13h1v1h-1zM8 13h2v1h-2zM12 13h1v1h-1zM14 13h4v1h-4zM20 13h1v1h-1zM23 13h1v1h-1zM2 14h3v1h-3zM6 14h1v1h-1zM8 14h1v1h-1zM10 14h2v1h-2zM13 14h3v1h-3zM19 14h4v1h-4zM2 15h4v1h-4zM8 15h1v1h-1zM10 15h3v1h-3zM14 15h2v1h-2zM17 15h1v1h-1zM19 15h2v1h-2zM22 15h2v1h-2zM0 16h2v1h-2zM5 16h5v1h-5zM12 16h1v1h-1zM16 16h7v1h-7zM8 17h4v1h-4zM13 17h2v1h-2zM16 17h1v1h-1zM20 17h1v1h-1zM0 18h7v1h-7zM8 18h2v1h-2zM11 18h3v1h-3zM16 18h1v1h-1zM18 18h1v1h-1zM20 18h1v1h-1zM0 19h1v1h-1zM6 19h1v1h-1zM9 19h3v1h-3zM16 19h1v1h-1zM20 19h5v1h-5zM0 20h1v1h-1zM2 20h3v1h-3zM6 20h1v1h-1zM8 20h1v1h-1zM12 20h1v1h-1zM16 20h7v1h-7zM0 21h1v1h-1zM2 21h3v1h-3zM6 21h1v1h-1zM9 21h1v1h-1zM11 21h1v1h-1zM13 21h1v1h-1zM17 21h3v1h-3zM22 21h3v1h-3zM0 22h1v1h-1zM2 22h3v1h-3zM6 22h1v1h-1zM10 22h4v1h-4zM15 22h1v1h-1zM17 22h2v1h-2zM21 22h1v1h-1zM23 22h1v1h-1zM0 23h1v1h-1zM6 23h1v1h-1zM10 23h3v1h-3zM15 23h1v1h-1zM17 23h1v1h-1zM19 23h5v1h-5zM0 24h7v1h-7zM8 24h1v1h-1zM12 24h1v1h-1zM15 24h1v1h-1zM17 24h1v1h-1zM22 24h3v1h-3z';
 const TRACKED = '?utm_source=mail&fbclid=8f2k';
-// Frame, surface and text of the colour themes, dark and light (src/frame/themes.iyi).
+// Frame, surface and text of the themes, dark and light (src/frame/themes.iyi).
 const LOOKS = {
   Graphite: [['#18181b', '#2a2a2f', '#ebe9e6'], ['#dcd8d1', '#eeebe6', '#2b2a28']],
   Midnight: [['#12141c', '#1f2330', '#e6e8ef'], ['#d5d9e2', '#e7eaf0', '#23262e']],
@@ -28,7 +28,7 @@ function svg(box, d) {
   return el;
 }
 
-// A small browser with the state given; extra goes over it.
+// A small browser with this state; extra goes over it.
 function small(layout, state, extra = []) {
   const b = makeBrowser(layout);
   Object.assign(b.m, { tabs: ['mail', 'bread', 'rome'], on: 'bread', pins: ['mail'] }, state);

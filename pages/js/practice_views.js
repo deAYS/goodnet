@@ -1,5 +1,4 @@
-// The practice page's views as elements: all lessons round the globe, one lesson, and the eight more. They are only drawn
-// here; practice.js says what a press does. Every view leaves an empty box (spot) where the globe stands.
+// Draws the practice page's views; practice.js says what a press does. Each leaves an empty box (spot) for the globe.
 import { node, button } from './controls.js';
 import { icon, caps, rich } from './practice_draw.js';
 
@@ -18,7 +17,7 @@ function ring(number, ok) {
   return r;
 }
 
-// All of them, half on each side of the globe. on: open(i), hover(i or -1), go, more.
+// All lessons, half on each side of the globe. on: open(i), hover(i or -1), go, more.
 export function mapView(lessons, done, on) {
   const count = done.filter(Boolean).length;
   const all = count === COUNT;
@@ -73,8 +72,7 @@ export function lessonView(lesson, browser, hands, on) {
   bench.append(browser, hands);
   el.append(words, bench);
 
-  // now is the step to do (as many as there are: the lesson is done), line what to say, and kind says how: '' for
-  // nothing, 'ok' for what came of the lesson, 'no' for a key that was not the right one.
+  // now: the current step, or their number when the lesson is done. kind: '' nothing, 'ok' the result, 'no' a wrong key.
   function draw(now, line, kind, nextName) {
     const ended = now === lesson.steps.length;
     steps.replaceChildren(...lesson.steps.map((s, i) => {
@@ -88,7 +86,7 @@ export function lessonView(lesson, browser, hands, on) {
     said.className = kind === 'no' ? 'said no' : 'said';
     show.textContent = ended ? 'Again' : 'Show me';
     next.replaceChildren(nextName === '' ? 'See the globe' : ended ? 'Next' : 'Another one');
-    // Beside the narrow words there is no room for its name, which is read out all the same.
+    // Hidden beside narrow words, but still read out.
     if (ended && nextName) next.append(node('span', 'nn', `: ${nextName}`));
     next.className = ended ? 'btn primary' : 'btn plain';
     if (!place) return;
@@ -98,7 +96,7 @@ export function lessonView(lesson, browser, hands, on) {
   return { el, head, words, said, bench, next, draw };
 }
 
-// The eight more: a list, and beside it the picture and the words of the one that is chosen.
+// The eight more: a list, and the picture and words of the chosen one.
 export function moreView(groups, on) {
   const el = node('section', 'view eight');
   const list = node('div', 'list');
@@ -144,7 +142,7 @@ export function moreView(groups, on) {
     if (acts.children.length) words.append(acts);
   }
 
-  // In a small window the picture and the words stand under their own line of the list.
+  // In a small window the picture and words go under their line of the list.
   function stack(i, small) {
     const parent = small ? list : el;
     if (small ? buttons[i].nextElementSibling === detail : detail.parentElement === el) return;

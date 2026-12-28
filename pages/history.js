@@ -1,15 +1,5 @@
-// The history page: the visits in the store, newest first, 100 at a time as the list is scrolled,
-// and a search. A removal hides its rows at once and is sent after 10 seconds, unless Undo is
-// chosen first; the browser is told of each at once, and makes the waiting ones itself when the page goes away. Text from the store is set
-// with textContent or dataset only, and an address is never a link: a press on a row asks the browser to
-// open it in a new tab (Ctrl, Shift or the middle button: behind this one). A right click, the menu key or Shift+F10 opens
-// the row's menu, as its button does; Ctrl+C copies its address. The name of a day stays at the top while its visits go by; a
-// press on it leads to another day, from which the list then goes back in time.
-//
-// A visit is named by its place in the store, which is good for one epoch of the store's file. When
-// the file has been rewritten since the list was read, the store answers "stale": the list is read
-// again (as many rows as it had, so the scroll stays where it was), and a removal asks once more by
-// the visit's address and time.
+// The history page. Text from the store is set with textContent or dataset only, and an address is never a link.
+// A visit's id is valid for one epoch of the store's file; on "stale" the list is read again.
 import { send, onPush, cut, SEARCH_MAX } from './js/bridge.js';
 import { glyph } from './js/controls.js';
 import { clockText } from './js/time.js';
@@ -21,8 +11,7 @@ const NOTE_MS = 10000;
 const NEAR_END_PX = 240;
 
 const $ = (id) => document.getElementById(id);
-// The hosts one icon request asks for: the reply keeps its icons within a budget, and ten of the largest
-// kind still fit.
+// Hosts in one icon request: ten of the largest icons fit the reply's budget.
 const ICON_ASK = 10;
 const list = $('list');
 const scroller = $('scroll');
@@ -40,8 +29,7 @@ const newer = $('newer');
 const DOWN = 'M1.5 3.2 5 6.8 8.5 3.2';
 const DAY_S = 86400;
 
-// The list shows the visits from the newest, or the matches of a search. generation changes on each
-// reset, so an answer that comes for an older list is dropped.
+// generation changes on each reset, so late answers for an older list are dropped.
 let searching = false;
 let generation = 0;
 let cursor = null;
@@ -51,16 +39,16 @@ let shown = 0;
 // Whether a search found more than the browser gives.
 let more = false;
 let total = 0;
-// The epoch the list's places are from.
+// The epoch of the ids in the list.
 let epoch = 0;
 let lastDay = '';
 let searchText = '';
-// The second before which the list begins, when the user went to a day; 0: with the newest visit.
+// The second the list begins before when the user went to a day; 0 for the newest visit.
 let startAt = 0;
 
-// Removals the user may still undo, oldest first.
+// Removals the user can still undo, oldest first.
 const waiting = [];
-// Removals not answered yet (waiting or sent). Their rows stay hidden, also across a reload.
+// Removals not answered yet. Their rows stay hidden, also after a reload.
 const pending = [];
 
 function node(tag, cls, text) {
@@ -100,7 +88,7 @@ function dayLabel(sec) {
   return new Date(sec * 1000).toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
 }
 
-// A day's heading: its name, which opens the list of days.
+// A day's heading, which opens the list of days.
 function dayHead(sec) {
   const head = node('h2', 'dayh');
   head.dataset.time = String(sec);
@@ -114,7 +102,7 @@ function dayHead(sec) {
   return head;
 }
 
-// The start of the day so many days before today, in seconds.
+// The start of the day n days ago, in seconds.
 function daysAgo(n) {
   const d = new Date(Date.now());
   return new Date(d.getFullYear(), d.getMonth(), d.getDate() - n).getTime() / 1000;
@@ -179,9 +167,8 @@ function makeRow(r, ep, icons) {
   return row;
 }
 
-// Adds rows at the end of the list, under a heading for each day that has rows. A row a removal
-// still holds is hidden from the start. icons holds the reply's site icons by host; the hosts of the
-// rows it gave no icon for are asked for after the rows are in.
+// Adds rows with a heading for each new day. A row under a pending removal starts hidden.
+// icons: the reply's site icons by host; missing ones are asked for afterwards.
 function appendRows(rows, ep, icons) {
   const missing = new Set();
   for (const r of rows) {
@@ -198,8 +185,7 @@ function appendRows(rows, ep, icons) {
   if (missing.size > 0) fetchIcons([...missing], generation);
 }
 
-// Asks for the icons a reply did not carry, ICON_ASK hosts a message, and puts each one in place of the
-// letter tile of its rows as it comes. A reply for a page that was cleared or searched since is dropped.
+// Asks for missing icons, ICON_ASK hosts a message, and drops an answer for a list that is gone.
 async function fetchIcons(hosts, gen) {
   for (let i = 0; i < hosts.length; i += ICON_ASK) {
     const chunk = hosts.slice(i, i + ICON_ASK);
@@ -212,7 +198,7 @@ async function fetchIcons(hosts, gen) {
   }
 }
 
-// Puts the icon in place of the letter tile of each row of host that still shows one.
+// Puts the icon in place of the host's letter tiles.
 function drawIcon(host, src) {
   for (const row of list.querySelectorAll('.hrow')) {
     if (row.dataset.host !== host) continue;
@@ -233,22 +219,22 @@ function removeAddress(row) {
   removeRows(row, 'All visits to this address were removed.', [{ url, time: null }], null, () => send('history.remove_address', { url }), false);
 }
 
-// Every visit from one second on until before another, also those not listed yet; not one that is still to come.
+// Every visit in a span of time, also those not listed yet, but none still to come.
 function removeSpan(from, label, start, until) {
   const end = Math.min(until, Math.floor(Date.now() / 1000) + 1);
   removeRows(from, label, [{ start, end }], null, () => send('history.remove_span', { from: start, until: end }), false);
 }
 
-// The hour a visit was in, as the clock has it.
+// The hour of a visit, as the clock has it.
 function hourOf(sec) {
   const d = new Date(sec * 1000);
   const start = new Date(d.getFullYear(), d.getMonth(), d.getDate(), d.getHours()).getTime() / 1000;
   return { start, end: start + 3600, name: `${clockText(start * 1000)} to ${clockText((start + 3600) * 1000)}` };
 }
 
-// The menu of a row, opened on the row or by its button. removing: only what the Delete key asks about.
+// A row's menu. removing: only the removals, for the Delete key.
 function showMenu(e, row, opener, removing = false) {
-  // A match of a search is an address, and stands for no single visit.
+  // A search result is an address and stands for no single visit.
   const single = row.dataset.visit !== '0';
   const host = hostOf(row.dataset.url);
   const removals = [{ label: 'Remove all visits to this address', act: 'address', run: () => removeAddress(row) }];
@@ -280,38 +266,38 @@ function searchFor(text) {
   field.dispatchEvent(new Event('input'));
 }
 
-// A key names an address with a time (one visit) or without one (all of its visits), or a span of time.
+// A key is an address with a time (one visit), an address (all its visits), or a span of time.
 function keyMatches(key, row) {
   if (key.start !== undefined) return row.dataset.visit !== '0' && Number(row.dataset.time) >= key.start && Number(row.dataset.time) < key.end;
   return key.url === row.dataset.url && (key.time === null || key.time === row.dataset.time);
 }
 
-// The rows that are not gone and that a set of keys names.
+// The rows a set of keys names that are not gone yet.
 function rowsMatching(keys) {
   return [...list.querySelectorAll('.hrow')].filter((r) => r.dataset.gone !== '1' && keys.some((k) => keyMatches(k, r)));
 }
 
-// Whether a row is hidden: it is gone, or a removal still holds it.
+// Hidden: gone, or under a pending removal.
 function hiddenRow(row) {
   if (row.dataset.gone === '1') return true;
   return pending.some((e) => e.keys.some((k) => keyMatches(k, row)));
 }
 
-// Brings each row's hiding in line with the removals, and tidies the day headings.
+// Hides rows by the pending removals and tidies the day headings.
 function refreshRows() {
   for (const row of list.querySelectorAll('.hrow')) row.hidden = hiddenRow(row);
   tidyDays();
 }
 
-// The row that takes the focus when a row goes: the next one that shows, else the one before.
+// The row that gets the focus when one goes: the next shown one, else the one before.
 function rowNear(row) {
   const all = [...list.querySelectorAll('.hrow')];
   const at = all.indexOf(row);
   return all.slice(at).find((r) => !r.hidden) ?? all.slice(0, at).findLast((r) => !r.hidden);
 }
 
-// Hides the rows at once (from is the one whose menu was used), and sends the removal after UNDO_MS unless Undo is chosen. attempt(spot)
-// sends it; a visit's removal (visit true) is asked again once after a stale answer.
+// Hides the rows at once and sends the removal after UNDO_MS unless it is undone. attempt(spot) sends it.
+// visit: one visit, asked again once after a stale answer.
 function removeRows(from, label, keys, spot, attempt, visit) {
   const live = rowsMatching(keys).filter((r) => !r.hidden);
   if (live.length === 0) return;
@@ -325,11 +311,11 @@ function removeRows(from, label, keys, spot, attempt, visit) {
   const first = () => list.querySelector('.hrow:not([hidden])');
   const near = from.isConnected && from.classList.contains('hrow') ? rowNear(from) : first();
   (near ?? field).focus();
-  // A whole day gone leaves room for the visits before it.
+  // A whole day that goes makes room for the visits before it.
   if (nearEnd()) loadMore().then(() => near ?? first()?.focus({ preventScroll: true }));
 }
 
-// What a removal takes away, as the messages name it: an address, and the time of one visit, or a span of time.
+// What a removal takes, as the messages name it.
 function named(entry) {
   const [{ url, time, start, end }] = entry.keys;
   if (start !== undefined) return { url: '', time: start, until: end };
@@ -341,8 +327,7 @@ function drop(from, entry) {
   if (at !== -1) from.splice(at, 1);
 }
 
-// The place of the visit an entry removes, read from the list as it is now (after a reload it may
-// have moved); null when the list no longer has it.
+// The id of the entry's visit in the list as it is now; null when it is not there any more.
 function freshSpot(entry) {
   const [key] = entry.keys;
   const row = [...list.querySelectorAll('.hrow')].find((r) => r.dataset.gone !== '1' && r.dataset.url === key.url && r.dataset.time === key.time);
@@ -350,8 +335,7 @@ function freshSpot(entry) {
   return { visit: Number(row.dataset.visit), url: key.url, time: Number(key.time), epoch: Number(row.dataset.epoch) };
 }
 
-// The removals are sent one at a time: a removal reads its place only once the one before it is
-// answered, since each rewrite of the store moves the places of the others.
+// One removal at a time: each rewrites the store and moves the others' ids.
 let queue = Promise.resolve();
 function inOrder(task) {
   const done = queue.then(task);
@@ -359,15 +343,14 @@ function inOrder(task) {
   return done;
 }
 
-// Sends one removal. A place that is stale reads the list again, and asks once more with the visit's
-// new place; when the list did not read through, the removal is not claimed as done.
+// Sends one removal. When stale it reads the list again and asks once more; a list not read through counts as failed.
 async function sendRemoval(entry) {
   let reply = await entry.attempt(entry.spot);
   if (!reply.ok && reply.code === 'stale' && entry.visit) {
     const complete = await reloadList();
     const again = complete ? freshSpot(entry) : undefined;
     if (again === undefined) return { ok: false, code: 'stale' };
-    // The visit is no longer in the list: it is not there to remove.
+    // Not in the list any more, so there is nothing to remove.
     if (again === null) return { ok: true };
     entry.spot = again;
     reply = await entry.attempt(again);
@@ -405,7 +388,7 @@ function undo(entry) {
   rowsMatching(entry.keys)[0]?.focus();
 }
 
-// The note shows the newest waiting removal, with Undo; nothing waits, the note goes.
+// Shows the newest waiting removal with Undo, or nothing.
 function refreshNote() {
   const last = waiting[waiting.length - 1];
   if (!last) {
@@ -416,7 +399,7 @@ function refreshNote() {
   setStatus(last.label, true);
 }
 
-// The note of a removal goes with the removal. Any other line goes after a while, and a removal that waits shows again.
+// A removal's note stays as long as the removal. Any other goes after a while, and a waiting removal shows again.
 let noteTimer = 0;
 function setStatus(text, withUndo = false) {
   noteText.textContent = text;
@@ -426,7 +409,7 @@ function setStatus(text, withUndo = false) {
   if (!withUndo) noteTimer = setTimeout(refreshNote, NOTE_MS);
 }
 
-// A day's heading shows only while one of its rows does.
+// A day's heading shows only with a visible row.
 function tidyDays() {
   let heading = null;
   let any = false;
@@ -458,12 +441,11 @@ function nearEnd() {
   return scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - NEAR_END_PX;
 }
 
-// Asks for the next page of visits, below the last row loaded, and adds it. Gives 'stale' when the
-// store was rewritten since the cursor's page, and false when no rows came.
+// Adds the next page of visits. 'stale' when the store was rewritten since, false when no rows came.
 async function fetchPage() {
   loading = true;
   const gen = generation;
-  // A list that begins at a day has no page before it to take the epoch from.
+  // A list that begins at a day has no earlier page to give the epoch.
   if (startAt && !epoch) {
     const now = await send('history.page', {});
     if (gen !== generation) return false;
@@ -519,12 +501,10 @@ async function loadMore() {
   if (got && nearEnd()) await loadMore();
 }
 
-// The reading of the list under way, if any: a second stale answer waits for it, rather than
-// reading the list again over it.
+// The reload in progress, if any: a second stale answer waits for it.
 let reading = null;
 
-// Reads the list again, as many rows as it had, and puts the scroll back where it was. Resolves to
-// whether the list was read through (as far as it had been).
+// Reads as many rows again as there were and restores the scroll. Resolves to whether all of them came.
 function reloadList() {
   if (!reading) {
     reading = readAgain().finally(() => {
@@ -559,7 +539,7 @@ async function readAgain() {
     }
   }
   scroller.scrollTop = top;
-  // The rows are new ones: the focus goes to the one of the same visit.
+  // New elements: the focus goes to the row of the same visit.
   if (had) rowsMatching([{ url: had.dataset.url, time: had.dataset.time }])[0]?.focus({ preventScroll: true });
   return complete;
 }
@@ -578,7 +558,7 @@ function reset() {
   empty.hidden = true;
 }
 
-// The days are named again when the page is shown and at midnight: "Today" was another day.
+// "Today" changes at midnight, so the days are named again.
 function nameDays() {
   for (const head of list.querySelectorAll('.dayh')) {
     const label = dayLabel(Number(head.dataset.time));
@@ -598,8 +578,7 @@ function atMidnight() {
   }, next - now.getTime() + 1000);
 }
 
-// The page is shown again: the list is read again when the newest visit, the number of visits or the epoch is not what it
-// was, as pages were visited or removed meanwhile, here or in another window.
+// Shown again: reads the list again when the newest visit, the count or the epoch has changed.
 async function catchUp() {
   nameDays();
   atMidnight();
@@ -667,7 +646,7 @@ clearButton.addEventListener('click', () => {
   send('history.clear_request', {});
 });
 
-// Opens the address of the row an event is on; nothing for one on no row, or on its button.
+// Opens the address of the event's row, unless it is on a button.
 async function openRow(target, behind) {
   const row = target.closest('.hrow');
   if (!row || target.closest('.hacts')) return;
@@ -676,14 +655,14 @@ async function openRow(target, behind) {
 }
 
 list.addEventListener('click', (e) => {
-  // The end of a selection of text is no press on the row.
+  // The end of a text selection is no press on the row.
   if (String(getSelection()) !== '') return;
   openRow(e.target, e.ctrlKey || e.shiftKey);
 });
 list.addEventListener('auxclick', (e) => {
   if (e.button === 1) openRow(e.target, true);
 });
-// The middle button would start the scroll mode of the engine.
+// The middle button would start the engine's scroll mode.
 list.addEventListener('mousedown', (e) => {
   if (e.button === 1 && e.target.closest('.hrow')) e.preventDefault();
 });
@@ -700,7 +679,7 @@ list.addEventListener('contextmenu', (e) => {
   if (row) showMenu(e, row, row);
 });
 
-// Clear browsing data ends some time after its card was answered, and the card may have been opened anywhere.
+// Clear browsing data ends some time after it was asked for, from any window.
 onPush('history', () => reloadList());
 send('history.watch', {});
 loadMore();

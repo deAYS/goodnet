@@ -1,27 +1,7 @@
 #pragma once
 
-// goodnet's own button in place of the Chrome Web Store's (wv_store_watch). The script runs in a world of its own, which
-// the page's scripts cannot reach, from the start of every document of the store: the store's button is never shown, and
-// ours stands where it is, on every page of an item and through the store's own changes of page. What the button says
-// comes from goodnet (goodnetStore.set, see src/extensions/store_face.iyi); what the script tells goodnet
-// (goodnetStore.next) is one of "found:<ID>", "missing:<ID>", "press:<ID>" and "unclear:<ID>".
-//
-// The page is taken for hostile (tests/app/store_hostile_test.iyi):
-// - It cannot learn what is installed. Our button is in a closed shadow tree of a plain span: a page can define an element
-//   of its own name, and is then given even a closed tree. The button and its note have one place and size whatever they
-//   say, their words are no text a page could search for, their font is the system's (a page can give any other name a
-//   font of its own that loads for single letters), and the engine's measure of the largest text painted, which a page may
-//   read, is always the whole button: the shadows below stretch the words to its edges, and the note is smaller.
-// - It cannot press it, nor have the user press it unseen. A press counts when the engine says it is the user's
-//   (isTrusted) and the button is whole, under nothing, changed by no effect of the page and at its size, and did not come
-//   under the mouse only a moment before. Any other press of the user's is told as an unclear one: goodnet then does only
-//   what asks in a card of its own first.
-// - It cannot choose the extension: goodnet compares the ID told with the address it knows itself.
-//
-// The store's button is found beside the item's title by the name its place has in the store's templates, else by the
-// word "Chrome" on it: that word is not there in every language (the German button has none). The server sends the button
-// disabled and without its own name, and the store's scripts change that later, so neither says anything early on. An item
-// whose page has no such place is told as missing, and goodnet shows its bar.
+// goodnet's own button in place of the Chrome Web Store's, in a world of its own. The page is taken for hostile:
+// it must not learn what is installed, nor press the button, nor get the user to press it unseen.
 const wchar_t STORE_SCRIPT[] = LR"JS((() => {
   'use strict';
   if (window !== top || location.hostname !== 'chromewebstore.google.com' || globalThis.goodnetStore) return;
@@ -53,6 +33,8 @@ const wchar_t STORE_SCRIPT[] = LR"JS((() => {
     document.adoptedStyleSheets = document.adoptedStyleSheets.filter((s) => s !== hide);
   };
 
+  // One size for every state, the system font, text only in an attribute: a page could measure, search or load a font.
+  // The faint shadows make the largest painted text always the whole button, as a page may read that measure.
   const look = new CSSStyleSheet();
   look.replaceSync(`
     :host { all: initial !important; display: inline-flex !important; flex: none !important; justify-content: flex-end !important;
@@ -98,7 +80,7 @@ const wchar_t STORE_SCRIPT[] = LR"JS((() => {
     return state;
   };
 
-  // What the engine's look at the button leaves out: a mask and a zoom of the page's.
+  // The engine's visibility check leaves out a mask and a zoom of the page's.
   const plain = (node) => {
     if (node.currentCSSZoom < .8) return false;
     for (let e = node; e; e = e.assignedSlot || e.parentElement || e.getRootNode().host) if (getComputedStyle(e).maskImage !== 'none') return false;
@@ -120,6 +102,7 @@ const wchar_t STORE_SCRIPT[] = LR"JS((() => {
   };
 
   const make = (theirs) => {
+    // A plain span: an element name the page defines would give it even a closed shadow tree.
     const host = document.createElement('span');
     host.setAttribute('data-goodnet-button', '');
     const root = host.attachShadow({ mode: 'closed' });
@@ -134,7 +117,7 @@ const wchar_t STORE_SCRIPT[] = LR"JS((() => {
     button.setAttribute('aria-describedby', 'note');
     button.append(fill);
     box.append(button, note);
-    // The store's colour, when white words can be read on it.
+    // The store's colour, when white text can be read on it.
     const paint = getComputedStyle(theirs.querySelector('button') || theirs).backgroundColor;
     const [, r, g, b] = /^rgb\((\d+), (\d+), (\d+)\)$/.exec(paint) || [];
     box.style.setProperty('--fill', r * .3 + g * .59 + b * .11 < 130 ? paint : '#0b57d0');
@@ -144,6 +127,8 @@ const wchar_t STORE_SCRIPT[] = LR"JS((() => {
     button.addEventListener('pointerenter', (e) => { came = e.timeStamp; });
     button.addEventListener('pointerdown', (e) => { rested = e.pointerType !== 'mouse' || e.timeStamp - came >= REST; });
     button.addEventListener('click', (e) => {
+      // Only a real press on a button that is whole, uncovered and did not just come under the mouse is press:<ID>.
+      // Any other is unclear:<ID>, and goodnet asks first. goodnet also checks the ID itself.
       if (!e.isTrusted || !id) return;
       const fair = ours.seen && rested && plain(host);
       rested = true;
@@ -154,6 +139,8 @@ const wchar_t STORE_SCRIPT[] = LR"JS((() => {
     return ours;
   };
 
+  // Found by its place in the store's templates, else by the word Chrome on it, which some languages do not have.
+  // Its disabled state says nothing early on: the server sends it disabled.
   const theirPlaces = () => {
     const found = [];
     for (const title of document.querySelectorAll('section h1')) {
@@ -188,7 +175,7 @@ const wchar_t STORE_SCRIPT[] = LR"JS((() => {
       clearTimeout(late);
       clearTimeout(settle);
       settle = setTimeout(() => { settled = true; redraw(); }, 2 * LATE);
-      // goodnet has not said yet what is known of it: ours shows a moment later in any case.
+      // goodnet has not answered yet: the button shows after WAIT in any case.
       if (id) late = setTimeout(() => { if (!state) set({ id, look: 'main', words: 'Add to goodnet' }); }, WAIT);
     }
     const found = id ? theirPlaces() : [];
@@ -217,6 +204,7 @@ const wchar_t STORE_SCRIPT[] = LR"JS((() => {
     if (found.length) {
       since = now;
       if (told !== 'found') { told = 'found'; tell('found:' + id); }
+    // missing:<ID> makes goodnet show its bar, as this page has no place for the button.
     } else if (told !== 'missing') {
       if (document.readyState === 'complete' && now - since >= LATE) {
         told = 'missing';

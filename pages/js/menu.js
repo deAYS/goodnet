@@ -1,16 +1,14 @@
-// The menus of goodnet's own pages: the keys of a small menu that stands beside the button that opened it, and the menu of
-// a row, where the pointer is.
+// The menus of goodnet's pages: the keys of a small menu, and the menu of a row at the pointer.
 import { moveFocus, node } from './controls.js';
 
-// The arrow keys go through the items of a menu and round, Home and End to the ends, Escape and Tab close it and go back
-// to what opened it. close() takes the menu away.
+// Arrow keys go round the items, Home and End to the ends; Escape and Tab close it and go back to the opener.
 export function menuKeys(menu, opener, close) {
   menu.addEventListener('keydown', (e) => {
     const items = [...menu.querySelectorAll('button:not(:disabled)')];
     if (e.key === 'Escape' || e.key === 'Tab') {
       e.preventDefault();
       e.stopPropagation();
-      // The button first: a row shows it only while the menu or the focus is there.
+      // The button first, as a row shows it only while the menu or the focus is there.
       opener().focus();
       close();
     } else if (e.key === 'Home' || e.key === 'End') {
@@ -23,11 +21,11 @@ export function menuKeys(menu, opener, close) {
   });
 }
 
-// Kept between the menu and the edge of the window.
+// The least distance between the menu and the window's edge.
 const EDGE = 6;
 let point = null;
 
-// Whether the menu of a row is there.
+// Whether a row's menu is open.
 export function menuOpen() {
   return point !== null;
 }
@@ -39,8 +37,8 @@ export function closePoint() {
   point = null;
 }
 
-// Opens the menu of owner for a contextmenu event, or for the click of a button: groups of { label, hint, act, run }, where
-// the pointer is, or on owner itself for a key. A second click on the button closes it. The engine's own menu does not show.
+// Opens owner's menu at the pointer, or on owner for a key. groups: lists of { label, hint, act, run }.
+// A second click on the button closes it.
 export function pointMenu(e, owner, groups) {
   e.preventDefault();
   e.stopPropagation();
@@ -59,7 +57,7 @@ export function pointMenu(e, owner, groups) {
       b.append(node('span', null, label));
       if (hint) b.append(node('span', 'mhint', hint));
       b.addEventListener('click', () => {
-        // What the menu was for has the focus again before the action, which may take it away.
+        // Focused before the action, which may take it away.
         owner.focus({ preventScroll: true });
         closePoint();
         run();
@@ -82,8 +80,8 @@ export function pointMenu(e, owner, groups) {
   menu.querySelector('button').focus({ preventScroll: true });
 }
 
-// A press beside the menu closes it and does nothing else: its click is not one on what lies there, nor on the button
-// that opened the menu. A click by script or key has no detail, and is not of that press.
+// A press beside the menu only closes it, so its click is eaten. A click by script or key has no detail and is let
+// through.
 let eat = null;
 document.addEventListener('pointerdown', (e) => {
   if (eat) document.removeEventListener('click', eat, true);

@@ -1,6 +1,5 @@
-// The controls of goodnet's own pages. The engine's stock drop-down list and tick box look like another program's, so
-// no page uses them: a choice is a row of segments when its few options fit side by side, else a button that opens a
-// list, and a tick is a button that stays pressed. Every label is written with textContent.
+// The controls of goodnet's pages, as the engine's stock ones look like another program's.
+// Labels are set with textContent only.
 
 export function node(tag, cls, text) {
   const n = document.createElement(tag);
@@ -16,7 +15,7 @@ export function button(label, cls, onClick) {
   return b;
 }
 
-// The namespace of drawings, read from the one in the page: goodnet's scripts hold no web address (tests/content/page_lint_test).
+// Read from the page, as goodnet's scripts hold no web address (tests/content/page_lint_test).
 const SVG = document.querySelector('svg').namespaceURI;
 
 // A line drawing in a square of side units, in the text's colour.
@@ -35,11 +34,11 @@ export function glyph(path, side, size) {
 export const TICK = 'M1.8 5.3 4 7.5 8.2 2.8';
 const CHEVRON = 'm3 4.6 3 3 3-3';
 
-// The most options, and the most letters of all their labels, that are drawn side by side.
+// At most so many options, and letters in all, are drawn side by side.
 const SEGMENTS_MAX = 4;
 const LETTERS_MAX = 36;
 
-// Arrow keys move the focus along a row of buttons (wrapping); Enter and Space choose the focused one.
+// Arrow keys move the focus round a row of buttons; Enter and Space choose.
 export function moveFocus(e, buttons) {
   const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key];
   const open = buttons.filter((b) => !b.disabled);
@@ -49,8 +48,7 @@ export function moveFocus(e, buttons) {
   open[(at + step + open.length) % open.length].focus();
 }
 
-// A choice of one of options ([{ value, label, off }]), named name. onPick gets the value pressed; the control shows
-// it only once show is called with it. Its element has the value shown in data-value.
+// One of options ([{ value, label, off }]). onPick gets the pressed value, but the control shows it only after show().
 export function choice(name, options, onPick) {
   const letters = options.reduce((n, o) => n + o.label.length, 0);
   return options.length <= SEGMENTS_MAX && letters <= LETTERS_MAX ? segments(name, options, onPick) : picker(name, options, onPick);
@@ -89,12 +87,12 @@ function segments(name, options, onPick) {
   };
 }
 
-// How far the list stays from the button and from the window's edges, and the tallest it gets.
+// The list's distance to the button and the window's edges, and its greatest height.
 const GAP = 4;
 const EDGE = 8;
 const TALLEST = 340;
 
-// left puts the list's left edge on the button's, for a button that has the room to its right.
+// left: the list's left edge on the button's, for a button with room to its right.
 export function picker(name, options, onPick, left = false) {
   const el = node('div', 'choice pick-one');
   const face = node('button', 'menu');
@@ -133,7 +131,7 @@ export function picker(name, options, onPick, left = false) {
     list.replaceChildren(...rows);
   }
 
-  // Under the button, or over it when there is more room there; its right edge on the button's.
+  // Under the button, or over it when there is more room there.
   function place() {
     const at = face.getBoundingClientRect();
     const under = innerHeight - at.bottom - GAP - EDGE;
@@ -181,7 +179,7 @@ export function picker(name, options, onPick, left = false) {
       moveFocus(e, open);
     }
   });
-  // The list does not move with the page, so it closes when the page scrolls or changes size.
+  // The list does not move with the page, so it closes on a scroll or a resize.
   addEventListener('resize', () => list.matches(':popover-open') && list.hidePopover());
   document.addEventListener('scroll', (e) => {
     if (e.target !== list && list.matches(':popover-open')) list.hidePopover();
@@ -201,7 +199,7 @@ export function picker(name, options, onPick, left = false) {
   };
 }
 
-// A tick: a button that is pressed while its thing is in. The content is the nodes given.
+// A tick: a button that is pressed while its thing is in.
 export function tick(content, on, onChange) {
   const b = node('button', 'pick');
   b.type = 'button';

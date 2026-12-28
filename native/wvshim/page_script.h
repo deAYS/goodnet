@@ -1,15 +1,13 @@
 #pragma once
 
-// Pieces of script that "Hide this part" (hide_script.h) and "What is new here?" (news_script.h) are both put together from. Each is
-// part of one function: what it defines is for what comes after it there, and the page sees nothing of it.
+// Pieces of script shared by hide_script.h and news_script.h. Each is part of one function the page cannot see.
 
-// Names: what a person wrote of a class or an id (plain), words made alike (soft), what a site calls a part somebody paid for.
+// Names: the human part of a class or id (plain), words made alike (soft), and labels of paid parts.
 inline const wchar_t PAGE_NAMES[] =
 LR"js(
-  // ---- Names ----
+  // Names.
 
-  // What a tool made for one build (css-1x2y3z, Box_wide__3xYz1, x1i10hfl) comes out of a name; numbers become '#'. "" when
-  // nothing is left that a person could have written.
+  // Drops what a build tool made (css-1x2y3z, Box_wide__3xYz1) from a name; numbers become '#'. "" when nothing is left.
   const EMPTY = new Set(['css', 'sc', 'jsx', 'jss', 'svelte', 'emotion', 'styled', 'tss', 'module', 'mui', 'ng', 'c', 'v', '#', '']);
   const known = new Map();
   const word = (p) => {
@@ -34,7 +32,7 @@ LR"js(
   };
   const soft = (s, n = 90) => s.slice(0, 400).normalize('NFKC').toLowerCase().replace(/\d+/g, '#').replace(/[^\p{L}\p{M}#]+/gu, ' ').trim().slice(0, n);
 
-  // What a site calls a part somebody paid for: such an entry of a list is known by that, not by its title.
+  // Labels of paid parts. A paid entry of a list is known by its label, not by its title.
   const PAID = new RegExp('^(ads?|adverts?|advertisements?|advertorial|sponsored( by .*)?|sponsor|promoted( by .*)?|promo|paid( partnership| post)?|anzeige|gesponsert|werbung|reklam|sponsorlu|' +
     'sponsoris(\u00e9|\u00e9e|\u00e9s)|publicit\u00e9|annonce|patrocinado|publicidad|anuncio|promocionado|sponsorizzato|annuncio|pubblicit\u00e0|gesponsord|advertentie|promowane|reklama|sponsorowane|' +
     'annons|sponsrad|sponset|annonse|sponsoreret|mainos|\u0440\u0435\u043a\u043b\u0430\u043c\u0430|\u0440\u0435\u043a\u043b\u0430\u043c[\u0430\u044b]|\u043f\u0440\u043e\u043c\u043e|\u5e83\u544a|\u30d7\u30ed\u30e2\u30fc\u30b7\u30e7\u30f3|\u30b9\u30dd\u30f3\u30b5\u30fc|\u5e7f\u544a|\u8d5e\u52a9|\u63a8\u5e7f|\u5ee3\u544a|\u8d0a\u52a9|\uad11\uace0|\uc2a4\ud3f0\uc11c|\u0625\u0639\u0644\u0627\u0646|\u0645\u0645\u0648\u0644|\u0645\u064f\u0645\u0648\u064e\u0651\u0644)$', 'u');
@@ -42,7 +40,7 @@ LR"js(
 
 )js";
 
-// Elements: what a heading is, the tag, the parent through a shadow tree, the text.
+// Elements: headings, the tag, the parent through a shadow tree, the text.
 inline const wchar_t PAGE_TAGS[] =
 LR"js(
   const HEADS = 'h1,h2,h3,h4,h5,h6,[role="heading"],legend,caption,summary';
@@ -84,7 +82,7 @@ LR"js(
   };
 )js";
 
-// What is at a point, and the box a person sees of an element.
+// What is at a point, and the visible box of an element.
 inline const wchar_t PAGE_BOXES[] =
 LR"js(
   const deepest = (x, y) => {
@@ -99,8 +97,7 @@ LR"js(
   const CLEAR = /^(transparent|rgba\(.*, 0\))$/;
   const paints = (e, s) => e.matches('img,video,iframe,canvas,svg,input,button,select,textarea,object,embed,hr,progress,meter') || !CLEAR.test(s.backgroundColor) || s.backgroundImage !== 'none' || s.boxShadow !== 'none' ||
     ['Top', 'Right', 'Bottom', 'Left'].some((d) => parseFloat(s['border' + d + 'Width']) > 0 && s['border' + d + 'Style'] !== 'none' && !CLEAR.test(s['border' + d + 'Color']));
-  // The box a person sees of an element: its own if it paints one, else what is seen of the things in it. [left, top, right,
-  // bottom], nil for nothing.
+  // The visible box of an element: its own if it paints one, else that of its content. [left, top, right, bottom] or null.
   const boxOf = (e, left) => {
     if (--left.n < 0) { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 ? [r.left, r.top, r.right, r.bottom] : null; }
     const s = getComputedStyle(e);
@@ -132,11 +129,11 @@ LR"js(
   };
 )js";
 
-// What the script tells goodnet: next() is a promise of the next of it.
+// next() is a promise of the next message to goodnet.
 inline const wchar_t PAGE_SPEAKS[] =
 LR"js(
   let queue = [], wake = null;
-  // moves: only the last of these counts.
+  // moves: only the last message of this kind counts.
   const tell = (what, moves) => {
     if (wake) { const w = wake; wake = null; w(what); return; }
     if (moves) queue = queue.filter((q) => !q.startsWith('{"at"'));

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-# The release signing tool (tools/release_sign). build.ps1 -ReleaseTools builds it into build\release_sign.exe.
+# The release signing tool; build.ps1 -ReleaseTools builds it into build\release_sign.exe.
 project(release_sign LANGUAGES C)
 
 set(MONOCYPHER_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/monocypher)

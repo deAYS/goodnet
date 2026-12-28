@@ -1,10 +1,5 @@
-// The bookmarks page: the folders on the left with their counts, and the chosen folder's rows on the
-// right. A row is dragged, with the others when several are picked: onto a row of the same folder it is placed there, onto a
-// folder it is moved into that folder. Alt+Up and Alt+Down move the focused row by one. Edit replaces a row
-// with its fields, and the alias line is checked as the user types; Done waits until it is clear. A
-// delete or a move to another folder leaves an Undo note for 10 seconds. Text from the bookmarks is set with textContent or value
-// only; an address is a link only when it starts with http or https, and a click on it asks the browser
-// to open it.
+// The bookmarks page. Text from a bookmark is set with textContent or value only, and only http and https addresses are
+// links. A click on one asks the browser to open it.
 import { send, onPush, bytes, cut, SEARCH_MAX } from './js/bridge.js';
 import { glyph, picker, TICK } from './js/controls.js';
 import { menuKeys, pointMenu } from './js/menu.js';
@@ -14,19 +9,19 @@ const UNDO_MS = 10000;
 const SEARCH_WAIT_MS = 120;
 const DRAG_START_PX = 4;
 const WEB_ADDRESS = /^https?:\/\//i;
-// The most bytes the browser takes of an editor's fields (src/content/messages), and the line for a longer one.
+// The most bytes the browser takes of a field (src/content/messages).
 const NAME_MAX = 1024;
 const ADDRESS_MAX = 8192;
 const TAGS_MAX = 1024;
 const ALIAS_MAX = 64;
 const NAME_LONG = 'That name is too long.';
-// Why no export began, by the code of the refusal.
+// Why no export began, by the refusal's code.
 const NOT_EXPORTED = {
   private: 'Export them from a normal window.',
   export: 'Another export is open. Finish it first.',
 };
 const ONE_EDITOR = 'Finish this one first.';
-// Why a bookmark did not open, by the code of the refusal.
+// Why a bookmark did not open, by the refusal's code.
 const NOT_OPENED = {
   address: 'Only web addresses open from this page.',
   id: 'That bookmark is not there any more.',
@@ -53,9 +48,8 @@ const PATHS = {
   trash: 'M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13',
 };
 
-// The page's state: the folder shown ("all", "deleted" or a folder's id), the search text, the tree
-// from the last read, the rows shown and the cursor for the next page. generation changes on each
-// reset, so an answer for an older list is dropped.
+// folder is "all", "deleted" or a folder's id. generation changes on each reset, so late answers for an older list are
+// dropped.
 let folder = 'all';
 let searchText = '';
 let tree = { folders: [], all: 0, deleted: 0 };
@@ -64,11 +58,11 @@ let offset = 0;
 let loading = false;
 let shownRows = 0;
 let total = 0;
-// The editor that is open: the id of its bookmark and its element.
+// The open editor: its bookmark's id and its element.
 let editing = null;
 let aliasSeq = 0;
 let focusId = '';
-// The rows picked, by id, and the row a pick with Shift goes on from.
+// The picked rows by id, and the row a pick with Shift starts from.
 const picked = new Set();
 let pickFrom = '';
 let undoAction = null;
@@ -128,7 +122,7 @@ function setStatus(text, withUndo) {
   }, UNDO_MS);
 }
 
-// run takes back what was done to the bookmark or folder id.
+// run undoes what was done to the bookmark or folder id.
 function showUndo(text, id, run) {
   undoAction = { id, run };
   setStatus(text, true);
@@ -146,7 +140,7 @@ undoButton.addEventListener('click', async () => {
   reload();
 });
 
-// The folder list: All bookmarks, the folders (the first is Bookmarks itself), Recently deleted.
+// The folder list: All bookmarks, the folders (first Bookmarks itself), Recently deleted.
 function renderFolders() {
   const had = folders.contains(document.activeElement) ? document.activeElement.dataset.folder : '';
   folders.replaceChildren();
@@ -171,13 +165,13 @@ function folderButton(id, name, count, depth, dropTarget) {
   return b;
 }
 
-// The folder a folder of the tree lies in: the last one before it that is one level up.
+// The folder that holds this one: the last one before it that is a level up.
 function parentOf(id) {
   const at = tree.folders.findIndex((f) => f.id === id);
   return tree.folders.slice(0, at).findLast((f) => f.depth === tree.folders[at].depth - 1)?.id ?? '1';
 }
 
-// The menu of a folder in the list on the left. The one that holds all the others keeps its name and its place.
+// The menu of a folder on the left. The top one cannot be renamed or moved.
 function folderMenu(e, el, r) {
   pointMenu(e, el, [
     [{ label: 'Open', hint: 'Enter', act: 'open', run: () => select(r.id) }, ...openAllItem(r)],
@@ -218,7 +212,7 @@ function setTitle() {
   }
 }
 
-// Whether the rows can be put in an order: a folder's own rows, not a search and not Recently deleted.
+// Whether the rows can be ordered: a folder's own rows, not a search and not Recently deleted.
 function reorderable() {
   return searchText === '' && folder !== 'all' && folder !== 'deleted';
 }
@@ -230,7 +224,7 @@ async function loadTree() {
     return;
   }
   tree = reply.data;
-  // The folder shown may have been deleted in another window.
+  // The shown folder may have been deleted in another window.
   if (reorderable() && !tree.folders.some((f) => f.id === folder)) folder = 'all';
   renderFolders();
 }
@@ -258,7 +252,7 @@ function resetList() {
   more.hidden = true;
 }
 
-// A page of the list from a row on: the folder's rows, the search's, or Recently deleted's.
+// The rows of the folder, the search or Recently deleted, from one row on.
 function fetchRows(from) {
   return send('bookmarks.list', { folder: searchText !== '' ? 'all' : folder, text: searchText, offset: from });
 }
@@ -284,7 +278,7 @@ async function loadList() {
   listed();
 }
 
-// Brings the lines round the list in line with it, and gives the focus to the row it was promised to.
+// Updates the lines round the list and focuses the row that was promised the focus.
 function listed() {
   empty.textContent = emptyText();
   empty.hidden = shownRows > 0;
@@ -303,8 +297,8 @@ function emptyText() {
   return 'This folder is empty.';
 }
 
-// Reads the folders and the list again, as many rows as there were, and puts the scroll, the focus and an open editor back
-// where they were. The old rows stay until the new ones are all here.
+// Reads the folders and as many rows as before again. The old rows stay until the new ones are here;
+// then the scroll, the focus and an open editor are put back.
 async function reload() {
   const gen = ++generation;
   const top = scroller.scrollTop;
@@ -347,7 +341,7 @@ async function reload() {
   listed();
 }
 
-// Takes a row that is gone out of the list; the focus goes to the row that follows it, else to the one before.
+// Takes a row out of the list; the focus goes to the next one, else to the one before.
 function dropRow(id) {
   const el = list.querySelector(`[data-id="${id}"]`) ?? (editing?.id === id ? editing.el : null);
   if (!el) return;
@@ -365,9 +359,7 @@ function dropRow(id) {
   if (had) (near ?? field).focus();
 }
 
-// One row: a bookmark or a folder. Its text is set with textContent; its address is a link only for
-// http and https, and a click on the link asks the browser to open it. icons holds the reply's site
-// icons by host.
+// One row, a bookmark or a folder. icons holds the reply's site icons by host.
 function rowEl(r, icons) {
   const deleted = r.deleted === true;
   const isFolder = r.kind === 'folder';
@@ -407,7 +399,7 @@ function rowEl(r, icons) {
     const a = node('a', null, hostOf(r.shown));
     a.href = r.url;
     a.rel = 'noreferrer';
-    // The row opens it.
+    // The row opens it, not the link.
     a.addEventListener('click', (e) => e.preventDefault());
     a.tabIndex = -1;
     sub.append(a, document.createTextNode(pathOf(r.shown)));
@@ -464,7 +456,7 @@ function rowEl(r, icons) {
       ]);
     }
   });
-  // The middle button opens it behind this tab, and does not start the engine's scroll mode.
+  // The middle button opens it behind this tab and must not start the engine's scroll mode.
   el.addEventListener('mousedown', (e) => {
     if (e.button === 1) e.preventDefault();
   });
@@ -477,7 +469,7 @@ function rowEl(r, icons) {
     if (e.target.closest('button')) return;
     if (!deleted && e.shiftKey) pickTo(r.id);
     else if (!deleted && (e.ctrlKey || picked.size > 0)) togglePick(r.id);
-    // The end of a selection of text is no press on the row.
+    // The end of a text selection is no press on the row.
     else if (String(getSelection()) === '') act();
   });
   el.addEventListener('keydown', (e) => {
@@ -547,7 +539,7 @@ async function restoreRow(r) {
   loadTree();
 }
 
-// One editor at a time: what is typed in it is not thrown away. A press that would open another one goes to it and says so.
+// One editor at a time, so no typing is lost: opening another goes to the open one and says so.
 function editorOpen() {
   if (!editing) return false;
   const line = editing.el.querySelector('.err');
@@ -561,14 +553,13 @@ function editorOpen() {
   return true;
 }
 
-// The editor replaces the row: name, address, folder, tags and alias. Done is off while the alias
-// line says it cannot be used; Escape or Done closes it.
+// The editor in place of the row. Done waits until the alias can be used.
 function openEditor(el, r) {
   if (editorOpen()) return;
   const ed = node('div', 'edit');
   editing = { id: r.id, el: ed };
   const name = input(r.title, 'Name');
-  // The shown address lacks a user name and password the bookmark may have: they are kept until the field is changed.
+  // The shown address leaves out a user name and password; they are kept unless the field is changed.
   const address = input(r.shown, 'Address');
   const edited = () => (address.value.trim() === r.shown.trim() ? r.url : address.value.trim());
   const folderSelect = folderPicker(r.parent);
@@ -604,7 +595,7 @@ function openEditor(el, r) {
 
   const check = async () => {
     const seq = ++aliasSeq;
-    // A longer one breaks the same rule as its start does, and the address only decides how the alias is used.
+    // A longer text breaks the same rules as its start, so it may be cut for the check.
     const reply = await send('bookmarks.check_alias', { item: r.id, alias: cut(aliasField.value.trim(), ALIAS_MAX), url: cut(edited(), ADDRESS_MAX) });
     if (seq !== aliasSeq || !ed.isConnected) return;
     if (!reply.ok) return;
@@ -651,17 +642,17 @@ function openEditor(el, r) {
   if (r.alias) check();
 }
 
-// Which of a bookmark's fields the browser would not take for its length, as a line, or ''.
+// Which field is too long for the browser, as a line, or ''.
 function tooLong(title, url, tags) {
   if (bytes(title) > NAME_MAX) return NAME_LONG;
   if (bytes(url) > ADDRESS_MAX) return 'That address is too long.';
   return bytes(tags) > TAGS_MAX ? 'Those tags are too long.' : '';
 }
 
-// Enter in a field of an editor is its Done, Escape closes it.
+// Enter in an editor is its Done, Escape closes it.
 function editorKeys(ed, done, close) {
   ed.addEventListener('keydown', (e) => {
-    // The list of folders has keys of its own.
+    // The list of folders has its own keys.
     if (e.target.closest('.pop')) return;
     if (e.key === 'Escape') {
       e.preventDefault();
@@ -673,8 +664,7 @@ function editorKeys(ed, done, close) {
   });
 }
 
-// The editor of a folder: its name and the folder it is in. With no row it makes a new one, in the folder shown, once
-// Done is pressed.
+// The editor of a folder. Without a row it makes a new one in the shown folder.
 function openFolderEditor(el, r) {
   if (editorOpen()) return;
   const ed = node('div', 'edit');
@@ -725,7 +715,7 @@ function openFolderEditor(el, r) {
     else if (r && reply.data.saved !== true) say(reply.data.message);
     else if (r) close();
     else {
-      // The new folder is shown where it went, and its row, when it is among those read, has the focus.
+      // Shows the new folder where it went, with the focus on its row if it was read.
       editing = null;
       focusId = reply.data.item;
       select(at);
@@ -746,7 +736,7 @@ function input(value, label) {
   return i;
 }
 
-// The folder choice of the editor: the real folders, indented by depth, with the bookmark's own.
+// The editor's folder choice, indented by depth.
 function folderPicker(current) {
   const root = { id: '1', title: 'Bookmarks', depth: 0 };
   const all = [root, ...tree.folders.filter((f) => f.id !== '1')];
@@ -755,8 +745,8 @@ function folderPicker(current) {
   return s;
 }
 
-// Picking rows: Ctrl and a press, Space, or a press on the icon picks one row; Shift picks every row from the last one
-// picked. While rows are picked a press on a row picks it too. The rows picked are moved or deleted together.
+// Ctrl and a press, Space, or a press on the icon picks a row; Shift picks all from the last one.
+// While rows are picked, a plain press picks too.
 const picksBar = $('picks');
 
 function togglePick(id) {
@@ -804,7 +794,7 @@ function endPicks() {
   showPicks();
 }
 
-// The rows picked in the order they are listed, some at a time: a message may only be so long.
+// The picked rows in list order, in parts, as a message has a size limit.
 function pickedParts() {
   const ids = [...list.querySelectorAll('.brow')].map((el) => el.dataset.id).filter((id) => picked.has(id));
   const parts = [];
@@ -836,7 +826,7 @@ async function removePicked() {
   if (!near) field.focus();
 }
 
-// Moves the rows picked into a folder, before the row `before` there or to its end.
+// Moves the picked rows into a folder, before the row before there or to its end.
 async function movePicked(to, before = '') {
   const parts = pickedParts();
   const asked = parts.reduce((n, items) => n + items.split(',').length, 0);
@@ -852,7 +842,7 @@ function undoMoves(parts) {
   return eachPart('bookmarks.undo_place_many', [...parts].reverse(), {});
 }
 
-// The bookmarks among the rows picked, by id: a folder is not opened with them.
+// The ids of the picked bookmarks, without folders.
 function pickedLinks() {
   return [...list.querySelectorAll('.brow')].filter((el) => el.dataset.kind !== 'folder' && picked.has(el.dataset.id)).map((el) => el.dataset.id);
 }
@@ -872,7 +862,7 @@ async function openMany(what) {
   return opened;
 }
 
-// What a move did: stayed counts the folders that cannot go there (into themselves, or too deep).
+// What a move did. stayed: folders that cannot go there (into themselves, or too deep).
 function movedLine(moved, stayed, name) {
   const left = stayed > 0 ? `${things(stayed)} cannot go there and stayed.` : '';
   return moved > 0 ? `Moved ${things(moved)} to ${name}. ${left}`.trim() : left;
@@ -889,15 +879,14 @@ picksBar.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && !e.target.closest('.pop')) endPicks();
 });
 
-// Moving: a drag starts on a row once the pointer has gone DRAG_START_PX, and takes the other rows picked along when the row
-// is one of them. A row of the same folder is placed before the row it lands on (in its top half) or after it; a folder, in the
-// sidebar or in the list, takes the row at its end.
+// A drag starts after DRAG_START_PX and takes the other picked rows along. On a row it drops before or after it,
+// on a folder at its end.
 list.addEventListener('pointerdown', (e) => {
   const row = e.target.closest('.brow');
   if (e.button !== 0 || !row || folder === 'deleted' || e.ctrlKey || e.shiftKey || e.target.closest('.bacts')) return;
   drag = { row, id: row.dataset.id, x: e.clientX, y: e.clientY, active: false };
 });
-// The engine would drag the link of the row instead.
+// Or the engine would drag the row's link.
 list.addEventListener('dragstart', (e) => {
   if (e.target.closest?.('.brow')) e.preventDefault();
 });
@@ -922,7 +911,7 @@ function endDrag() {
   for (const el of list.querySelectorAll('.dragging')) el.classList.remove('dragging');
 }
 
-// A long list goes on under a drag that is held at its edge.
+// Scrolls the list while a drag is held at its edge.
 function scrollDrag(y) {
   const r = scroller.getBoundingClientRect();
   if (y < r.top + 32) scroller.scrollTop -= 14;
@@ -947,7 +936,7 @@ document.addEventListener('pointerup', (e) => {
   const target = was.active ? targetAt(e.clientX, e.clientY) : null;
   endDrag();
   if (!was.active) return;
-  // The click that ends a drag opens nothing.
+  // Eats the click that ends a drag.
   const eat = (x) => {
     x.preventDefault();
     x.stopImmediatePropagation();
@@ -971,7 +960,7 @@ function inside(el, x, y) {
   return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
 }
 
-// What is under the pointer: a folder (in the sidebar or a folder row) or a row of the list.
+// What is under the pointer: a folder (on the left or in the list) or a row.
 function targetAt(x, y) {
   for (const el of folders.querySelectorAll('[data-drop]')) {
     if (inside(el, x, y)) return { kind: 'folder', folder: el.dataset.folder, el };
@@ -1034,7 +1023,7 @@ async function moveRow(id, target, many) {
   reload();
 }
 
-// Alt+Up and Alt+Down move the focused row by one place among its folder's rows.
+// Alt+Up and Alt+Down move the focused row by one place in its folder.
 list.addEventListener('keydown', async (e) => {
   if (!e.altKey || (e.key !== 'ArrowUp' && e.key !== 'ArrowDown')) return;
   const row = e.target.closest('.brow');
@@ -1046,7 +1035,7 @@ list.addEventListener('keydown', async (e) => {
   reload();
 });
 
-// The search: each change is read after a short wait; an empty text shows the folder again.
+// Searches a moment after the last key; an empty text shows the folder again.
 field.addEventListener('input', () => {
   clearTimeout(searchTimer);
   searchTimer = setTimeout(() => {
@@ -1066,7 +1055,7 @@ scroller.addEventListener('scroll', () => {
 });
 more.addEventListener('click', () => loadList());
 
-// The import: the HTML file, or one of the browsers' profiles the browser found.
+// The import: an HTML file, or a browser profile that was found.
 importButton.addEventListener('click', async (e) => {
   e.stopPropagation();
   if (!sources.hidden) {
@@ -1105,12 +1094,12 @@ function closeSources() {
 document.addEventListener('click', closeSources);
 menuKeys(sources, () => importButton, closeSources);
 
-// The list may have changed in another window: it is read again when the page is shown again.
+// The list may have changed in another window meanwhile.
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) reload();
 });
 
-// An import ends some time after it was asked for, and one from Settings brings bookmarks too.
+// An import ends later than it was asked for, and one from Settings brings bookmarks too.
 onPush('bookmarks', () => reload());
 send('bookmarks.watch', {});
 reload();

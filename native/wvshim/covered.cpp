@@ -1,5 +1,5 @@
-// Whether anyone can see a window (wvshim.h, wv_window_covered). The engine knows of a minimized window by itself, not of one
-// that other windows cover or that is on another virtual desktop.
+// Whether anyone can see a window (wv_window_covered). The engine only knows of minimized windows by itself, not of
+// covered ones or those on another virtual desktop.
 #define WVSHIM_BUILD
 #include "wvshim.h"
 

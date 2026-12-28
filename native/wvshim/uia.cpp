@@ -1,7 +1,5 @@
-// What a screen reader hears of goodnet's own frame: a UI Automation provider over a list of nodes that the window
-// gives when it is asked (WV_UI_ASK, answered with wv_ui_tree before it returns). The page inside is a window of the
-// engine's and speaks for itself. Everything here runs on the thread of the window: Windows brings the calls of the
-// screen reader there through its message loop (ProviderOptions_UseComThreading).
+// What a screen reader hears of goodnet's frame, by UI Automation; the page inside speaks for itself.
+// All calls arrive on the window's thread through its message loop (ProviderOptions_UseComThreading).
 #define WVSHIM_BUILD
 #include "wvshim.h"
 
@@ -44,7 +42,7 @@ struct Tree {
 };
 std::map<HWND, Tree> trees;
 
-// A list this old is asked for again before it is read.
+// A list older than this is asked for again before it is read.
 const ULONGLONG FRESH_MS = 50;
 
 Tree* tree_of(HWND hwnd) {
@@ -83,7 +81,7 @@ public:
         return S_OK;
     }
 
-    // --- IRawElementProviderSimple ---
+    // IRawElementProviderSimple.
     IFACEMETHODIMP get_ProviderOptions(ProviderOptions* v) override {
         *v = static_cast<ProviderOptions>(ProviderOptions_ServerSideProvider | ProviderOptions_UseComThreading);
         return S_OK;
@@ -137,7 +135,7 @@ public:
         return id_ == 0 ? UiaHostProviderFromHwnd(hwnd_, v) : S_OK;
     }
 
-    // --- IRawElementProviderFragment ---
+    // IRawElementProviderFragment.
     IFACEMETHODIMP Navigate(NavigateDirection d, IRawElementProviderFragment** v) override {
         *v = nullptr;
         Tree* t = tree_of(hwnd_);
@@ -191,12 +189,12 @@ public:
         return S_OK;
     }
 
-    // --- IRawElementProviderFragmentRoot ---
+    // IRawElementProviderFragmentRoot.
     IFACEMETHODIMP ElementProviderFromPoint(double x, double y, IRawElementProviderFragment** v) override {
         *v = nullptr;
         Tree* t = tree_of(hwnd_);
         if (!t) return S_OK;
-        // The last one drawn there is the one on top.
+        // The last one drawn there is on top.
         for (size_t i = t->nodes.size(); i-- > 0;) {
             UiaRect r{};
             if (screen_rect(t->nodes[i], &r) && x >= r.left && x < r.left + r.width && y >= r.top && y < r.top + r.height) return make(t->nodes[i].id, v);
@@ -213,7 +211,7 @@ public:
         return S_OK;
     }
 
-    // --- the patterns ---
+    // The patterns.
     IFACEMETHODIMP Invoke() override { return act(1); }
     IFACEMETHODIMP Select() override { return act(1); }
     IFACEMETHODIMP AddToSelection() override { return act(1); }
@@ -263,7 +261,7 @@ private:
         *v = p.Detach();
         return S_OK;
     }
-    // The window does it once this call has returned: what it opens may wait for the user.
+    // Posted, so the window acts after this call has returned: what it opens may wait for the user.
     HRESULT act(LPARAM what) {
         const Node* n = node();
         if (!n) return id_ == 0 ? S_OK : UIA_E_ELEMENTNOTAVAILABLE;
@@ -329,7 +327,7 @@ void wv_ui_focus(void* hwnd, int32_t id) {
 }
 
 void wv_ui_say(void* hwnd, const uint16_t* text) {
-    // Since Windows 10 1709.
+    // Only there since Windows 10 1709.
     static RaiseNotification raise = reinterpret_cast<RaiseNotification>(
         reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"uiautomationcore.dll"), "UiaRaiseNotificationEvent")));
     if (!raise || !text) return;
@@ -349,7 +347,7 @@ void wv_ui_gone(void* hwnd) {
 
 #ifdef WVSHIM_TEST
 
-// A screen reader of the tests' own, on a thread of its own as a real one is in its own process.
+// Test only: a screen reader on a thread of its own, as a real one is in another process.
 namespace {
 std::atomic<int> walk_done{0};
 std::wstring walked;
@@ -413,7 +411,7 @@ void walk(IUIAutomationTreeWalker* w, IUIAutomationElement* e, int depth, const 
 }
 }  // namespace
 
-// Begins a walk of the window's tree; a node called press is pressed on the way ("": none).
+// Walks the window's tree and presses the node named press on the way ("" for none).
 void wv_ui_test_walk(void* hwnd, const uint16_t* press) {
     walk_done = 0;
     std::wstring name = press ? reinterpret_cast<const wchar_t*>(press) : L"";
@@ -435,7 +433,7 @@ void wv_ui_test_walk(void* hwnd, const uint16_t* press) {
     }).detach();
 }
 
-// What the listener was told, a line for each: "said " and the words read out, "focus " and the name.
+// What the listener heard, a line each: "said " and the words, or "focus " and the name.
 namespace {
 std::mutex told_mu;
 std::wstring told;
@@ -491,7 +489,7 @@ int32_t wv_ui_test_told(uint16_t* out, int32_t capacity) {
     return n;
 }
 
-// The lines of the walk, once it is over: their length, -1 while it runs.
+// The length of the walk's lines, -1 while it runs.
 int32_t wv_ui_test_walked(uint16_t* out, int32_t capacity) {
     if (!walk_done) return -1;
     int32_t n = static_cast<int32_t>(walked.size());

@@ -1,28 +1,8 @@
 #pragma once
 #include "page_script.h"
 
-// "What is new here?" (wv_view_news_call): marks the texts of a page the user comes back to, and finds on a later visit what was added
-// or changed since. It runs in a world of its own that the page's scripts cannot reach, after the page has loaded, and in no page
-// but those the user has marked. It changes nothing in the page and leaves nothing there.
-//
-// A mark is what is left of one text (a paragraph, a cell, an entry's title): 17 letters made of it with a number of this page's own
-// (salt), out of which the text cannot be had again: one hash of the text, one of it with every number alike, one of the place it has
-// (the names around it), five that alike texts share, and flags. Times, counters, ads, what stands around the page's main part
-// and what lies over it are left out before (words, aside, runs).
-//
-// What is not among the marks is new, wherever it stands, so what only moved is not. Of those, one that stands where a mark is gone
-// is the changed one when it is much like it, or alone in its place; when only numbers differ it counts if they are prices, versions
-// or part of a sentence. A place that has something else on each visit, or changes by itself while the page is open, is noise.
-// In doubt nothing is told: a wrong line costs more than a missed one. So a text that is in the place of another, and not alike, counts
-// only where a visit has shown that the place keeps its text (still): a saying, a tip and who is here are others on the first day too.
-//
-// All that is kept is one JSON object, made here and the host's to keep, which reads only "at" in it (since when). States of a mark:
-// known, fresh (told or to be told, and not yet seen), seen (in this visit). A visit goes on while the user is back within GAP; the
-// next one begins with what was seen being known, if the user was there for HERE seconds of the last one. So a glance eats
-// nothing, and what was never in view stays new, for TRIES visits at most.
-//
-// goodnetNews.next() gives the host what there is to tell, as JSON: {"news":{n, fresh, changed, most, pages, since, cur, name, back}},
-// {"at":[[x, y, width, height, dark, current], …]} the places in view, in pixels of it, {"keep":{…}} what is to be kept.
+// "What is new here?": finds what was added or changed on a page since the last visit. In doubt it tells nothing.
+// Runs in a world of its own, only in pages the user marked, and changes nothing in the page.
 inline const wchar_t* const NEWS_SCRIPT[] = {
 LR"js((() => {
   'use strict';
@@ -34,11 +14,15 @@ PAGE_PAID,
 PAGE_BOXES,
 PAGE_PIXELS,
 LR"js(
-  // ---- Marks ----
+  // Marks.
 
+  // Back within GAP ms it is the same visit. Under HERE seconds a visit counts as a glance.
+  // Unseen news stays new for TRIES visits.
   const GAP = 30 * 60000, HERE = 15, TRIES = 3;
-  // Marks kept whole, marks of which only the hash is, and leaves of a place that can be noise.
+  // Marks kept whole, marks kept as a hash only, and how many leaves of a place can still be noise.
   const WHOLE = 700, BARE = 4000, FEW = 6;
+  // A mark: 5 letters for the text, 3 with numbers alike, 3 for its place, 5 that alike texts share, 1 for flags.
+  // All are salted hashes, so the text cannot be read back.
   const LEN = 17, FULL = 5;
   const ABC = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
   const letters = (n, len) => { let s = ''; for (; len > 0; len--) { s += ABC[n & 63]; n >>>= 6; } return s; };
@@ -49,7 +33,7 @@ LR"js(
     a = Math.imul(a ^ (a >>> 16), 2246822507) ^ Math.imul(b ^ (b >>> 13), 3266489909);
     return a >>> 0;
   };
-  // Five letters of which alike texts share most: for each of five orders the first of all the pieces of five characters.
+  // Five letters that alike texts mostly share: for each of five orders, the first of all pieces of five characters.
   const sketch = (s) => {
     const least = [4294967295, 4294967295, 4294967295, 4294967295, 4294967295];
     for (let i = 0; i + 5 <= s.length || i === 0; i++) {
@@ -67,10 +51,10 @@ LR"js(
   const withState = (m, s, changed) => m.slice(0, 16) + ABC[(flagsOf(m) & 7) | (changed ? CHANGED : 0) | (s << 4)];
   const list = (s, n) => { const out = []; for (let i = 0; i + n <= s.length; i += n) out.push(s.slice(i, i + n)); return out; };
 
-  // ---- Words ----
+  // Words.
 
   const quoted = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  // "3 hours ago", "yesterday", "12 December 2025" in the page's language, the user's and English, as this engine writes them.
+  // Ages and dates ("3 hours ago", "yesterday") in the page's language, the user's and English.
   const [AGO, DATE] = (() => {
     const ago = new Set(), names = new Set();
     for (const lang of new Set([document.documentElement.lang || 'en', ...navigator.languages.slice(0, 2), 'en'])) {
@@ -115,19 +99,19 @@ LR"js(
   const COUNTS = new RegExp(`^\\W*(?:(?:${NOUN})|last .*|rank|pos|position|place|platz|rang|week|#|no\\.?)\\W*$`, 'iu');
   const COIN = '\\p{Sc}|\\b(?:usd|eur|gbp|chf|jpy|inr|rub|pln|czk|sek|nok|dkk|huf|tl|brl|cad|aud|cny|krw|kr|z\u0142|k\u010d|euros?|dollars?|pounds?|cents?|francs?|lira|yen)\\b';
   const PRICE = new RegExp(`(?:${COIN})\\.?\\s?-?\\d|\\d[\\d.,' \\u00a0\\u202f]*\\s?(?:,-\\s?)?(?:${COIN})`, 'iu');
-  // A number like 3.90 that is all a text says, or nearly.
+  // A price like 3.90 that is all, or nearly all, a text says.
   const BARELY = /^[^\d%]{0,12}\d{1,3}(?:[.,' ]\d{3})*[.,]\d\d[^\d%]{0,6}$/u;
   const VERSION = /\bv\.?\s?\d+(\.\d+)*\b|\b(version|release|build|update|patch)\s+v?\d+(\.\d+)*\b|\b\d+\.\d+\.\d+\b/iu;
-  // From one time to another: when something is open.
+  // Opening hours.
   const HOURS = /\d{1,2}(?:[:.]\d\d)?\s?(?:[ap]\.?m\.?)?\s?(?:[-\u2013\u2014]|to|bis|\u00e0)\s?\d{1,2}(?:[:.]\d\d|\s?[ap]\.?m\b)/i;
   const wordsIn = (s) => { const m = s.match(/[\p{L}\p{M}\d]+/gu); const wide = (s.match(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}]/gu) || []).length; return (m ? m.length : 0) + (wide >> 1); };
   const LONG = 10, ALONE = /(?<![\p{L}\d])\d[\d.,]*(?!\p{L}{2})/gu;
 
-  // A sentence about today: the number in it is that of the day ("today it is 6 degrees outside").
+  // A sentence about today: its number changes each day ("today it is 6 degrees outside").
   const TODAY = new RegExp(`(?<!\\p{L})(?:today|now|currently|at the moment|this (?:morning|week|month)|heute|jetzt|aktuell|derzeit|aujourd.hui|hoy|oggi|hoje|vandaag|dziś|dzisiaj|bugün|сегодня)(?!\\p{L})`, 'iu');
   const daily = (s) => s.replace(/.+?(?:[.!?…](?=\s|$)|$)/gu, (t) => TODAY.test(t) && !PRICE.test(t) && !VERSION.test(t) && !HOURS.test(t) ? t.replace(ALONE, '#') : t);
 
-  // What is said by the text nodes of one leaf: the words that count, and what its numbers are.
+  // The words of a leaf that count, and what its numbers are.
   const said = (e, nodes) => {
     let out = '', flags = 0, dated = false;
     const bare = BARELY.test(nodes.map((n) => n.data).join('').replace(/\s+/g, ' ').trim());
@@ -145,7 +129,7 @@ LR"js(
         s = (open ? s : s.replace(AGO, ' ').replace(DATE, ' ')).replace(COUNT, ' ');
         if (digits) {
           if (open || bare || PRICE.test(s) || VERSION.test(s)) flags |= PRICED;
-          // A number that stands for itself is a counter; one in the middle of a sentence is part of it.
+          // A number that stands alone is a counter; one inside a sentence is part of it.
           else if (own && (n.parentNode.closest('sup') || !beside(n, e))) s = s.replace(/(?<![\p{L}\d])\d[\d.,]*\s?[km]?\b/gu, '#');
         }
       }
@@ -162,14 +146,14 @@ LR"js(
   };
 )js",
 LR"js(
-  // ---- The texts of the page ----
+  // The texts of the page.
 
   const INLINE = new Set('a abbr acronym b bdi bdo big br cite code data del dfn em font i img ins kbd label mark nobr output picture q rb rp rt ruby s samp small span strike strong sub sup time tt u var wbr'.split(' '));
   const SKIP = new Set('script style noscript template head title meta link iframe frame object embed video audio canvas svg button input select textarea option datalist dialog nav map area progress meter marquee'.split(' '));
   const BLOCKS = 'div,p,ul,ol,li,dl,table,h1,h2,h3,h4,h5,h6,article,section,pre,blockquote,figure,details,address,main';
   const FLOW = new Set('p h1 h2 h3 h4 h5 h6 ul ol dl dt dd pre blockquote table tbody thead figure figcaption hr br details summary address'.split(' '));
   const ROLES = /^(navigation|banner|contentinfo|complementary|search|dialog|alertdialog|menu|menubar|toolbar|tablist|status|timer|marquee|progressbar|tooltip|alert)$/;
-  // Names of parts that are something else on each visit, or not what one comes back for.
+  // Names of parts that change on each visit, or that nobody comes back for.
   const NOISE = new RegExp('(^|-)(ads?|adverts?|advertisements?|sponsor(ed|s)?|promo(ted|tion)?|cookies?|consent|gdpr|newsletter|subscribe|related|recommend(ed|ations?)?|suggest(ed|ions?)|trending|popular|most-(read|viewed|popular)|(also|you-(may|might))-(also-)?like|' +
     'read-(more|next)|up-next|shar(e|ing)|social|breadcrumbs?|crumbs|paginat(ion|or)|pager|page-nav|pagenav|side-?bar|widgets?|online|whos-online|visitors?|counters?|countdown|clock|weather|ticker|greeting|quote-of(-the-day)?|qotd|random|tip-of(-the-day)?|totd|captcha|toast|snackbar|skeleton|spinner|' +
     'site-(header|footer|nav)|page-(header|footer)|footer|navbar|nav-?menu|masthead|top-?bar)(-|$)');
@@ -230,9 +214,9 @@ LR"js(
       let priced = flags & PRICED || (cell && counted(e));
       const digits = /(?<![\p{L}\d])[\d#]/u.test(words);
       const few = wordsIn(words.replace(ALONE, ' '));
-      // A number that stands alone is that of the words before it in its entry: 3.90 for the tea is another than 3.90 for the cake.
+      // A number that stands alone belongs to the words before it in its entry, such as a price to its item.
       if (few === 0 && digits && priced && said0) {
-        // The box it stands in with something else; a number over a text of its own is no price of what came before.
+        // Search the box it stands in; a number above a text of its own is no price of what came before.
         let c = cell ? e.closest('tr') : up(e);
         while (c && c !== root && !cell && c.children.length === 1) c = up(c);
         if (c && c !== root && !LISTS.test(tagOf(c)) && holds(c, said0.e) && text(c).length < 400) words = said0.words + ' ' + words;
@@ -243,7 +227,7 @@ LR"js(
       // One that says nothing by itself (a date, a counter) goes with what is around it.
       leaves.push({ e, run, mark, key: mark.slice(0, FULL), slot: mark.slice(8, 11), count, mute: count < 2 && !(digits && priced), few, dated, cell: cell && !PRICE.test(text(e)), lines: linesOf(e, run) });
     };
-    // What the lines of a text are known by, where it has some: they may have stood each in a box of its own before.
+    // The marks of the single lines of a text: each may have had a box of its own before.
     const linesOf = (e, run) => {
       const cuts = run.length > 1 && run.length < 40 ? [...e.querySelectorAll('br')].slice(0, 40) : [], out = [[]];
       if (!cuts.length) return null;
@@ -291,7 +275,7 @@ LR"js(
     if (!aside(root, 'div')) visit(root, [], false);
     return leaves;
   };
-  // Whether the number in a cell of a table is one that counts: its column has a heading, and that is none of a counter.
+  // Whether the number in a table cell counts: its column has a heading, and it is not one of a counter.
   const counted = (e) => {
     const td = e.closest('td'), table = td?.closest('table');
     const th = table?.rows[0]?.cells[td.cellIndex];
@@ -300,15 +284,15 @@ LR"js(
 
 )js",
 LR"js(
-  // ---- Old and new ----
+  // Old and new.
 
   let kept = null;
-  // Not told, as they came while the user was reading.
+  // Came while the user was reading, so it is not told.
   const held = new Set();
-  // Elements whose text the page has put another one in by itself, and how often.
+  // Elements whose text the page changed by itself, and how often.
   const turns = new WeakMap();
 
-  // Gives each leaf its state against the marks there are: s KNOWN, FRESH or SEEN, or -1 for one that goes with the others around it.
+  // Gives each leaf its state against the marks: KNOWN, FRESH, SEEN, or -1 when it goes with the leaves around it.
   // early: the first look at a document.
   const compare = (leaves, early) => {
     const old = list(kept.marks, LEN).map((m, i) => ({ m, i, key: m.slice(0, FULL), soft: m.slice(5, 8), slot: m.slice(8, 11), alike: m.slice(11, 16), f: flagsOf(m), s: stateOf(m) }));
@@ -317,7 +301,7 @@ LR"js(
     const one = (k) => times.get(k) === 1 && byKey.get(k)?.length === 1;
     const times = new Map(), sayers = leaves.filter((x) => !x.mute);
     for (const x of leaves) times.set(x.key, (times.get(x.key) || 0) + 1);
-    // Elements that hold something that is not known.
+    // Elements that hold something unknown.
     const mixed = new Set();
     for (const x of sayers) if (!byKey.get(x.key)?.some((o) => o.s === KNOWN)) for (let p = x.e; p && !mixed.has(p); p = up(p)) mixed.add(p);
     const many = new Map(), row = (x) => many.get(x.slot) > FEW;
@@ -327,7 +311,7 @@ LR"js(
       if (!g) return;
       const at = (o) => [-3, -2, -1, 1, 2, 3].reduce((n, d) => { const y = sayers[i + d]; return n + (y && old[o.i + d]?.key === y.key ? (one(y.key) ? 4 : 1 / Math.abs(d)) : 0); }, 0);
       x.o = g.length === 1 ? g[0] : g.reduce((a, o) => at(o) > at(a) ? o : a);
-      // By itself such a text tells nothing: it stands in one entry with something that is there once, or goes with what is around it.
+      // A text that is there more than once tells nothing alone: it goes with a neighbour that is there once.
       const near = [-3, -2, -1, 1, 2, 3].filter((d) => { const y = sayers[i + d]; const o = old[x.o.i + d]; return y && one(y.key) && o?.key === y.key && o.s === KNOWN; });
       if (one(x.key)) x.loose = x.few <= 3 && !near.length;
       else x.loose = !near.some((d) => { let c = x.e; while (c && !holds(c, sayers[i + d].e)) c = up(c); return c && !mixed.has(c); });
@@ -345,18 +329,18 @@ LR"js(
       } else if (l) { x.s = stateOf(l); x.changed = !!(flagsOf(l) & CHANGED); }
       else if (bare.has(x.key.slice(0, 4))) { x.bare = true; if (row(x)) x.s = KNOWN; }
       if (x.s === undefined && x.lines?.length > 1 && x.lines.every((k) => byKey.has(k) || bare.has(k.slice(0, 4)))) x.s = KNOWN;
-      // Of a very long page the short ones are not kept.
+      // On a very long page the short texts are not kept.
       if (x.s === undefined && !x.bare && kept.big && x.few <= 3) x.s = -1;
       if (x.s === KNOWN || x.bare || (x.s === -1 && g)) known += x.count;
     }
-    // Places that keep their text: one that did so before, or that has others like it that are as they were.
+    // Places that keep their text: they did before, or others like them are unchanged.
     const stood = new Map(), still = new Set(list(kept.still || '', 3));
     for (const x of sayers) if (x.o) stood.set(x.slot, (stood.get(x.slot) || 0) + 1);
     const stands = (x) => still.has(x.slot) || stood.get(x.slot) > 1;
     const here = new Set(leaves.map((x) => x.key)), used = new Set();
     const taken = new Set(leaves.map((x) => x.o));
     const gone = (o) => o && (!here.has(o.key) || (!taken.has(o) && byKey.get(o.key).length > times.get(o.key))), anchors = new Set(leaves.filter((x) => x.s >= 0 && x.o).map((x) => x.o));
-    // What is not among the marks, run by run between things that are.
+    // What is not among the marks, run by run between known texts.
     for (let i = 0; i < leaves.length; i++) {
       if (leaves[i].s !== undefined) continue;
       let from = i - 1, to = i;
@@ -379,20 +363,18 @@ LR"js(
         const mine = run.filter((y) => y.s === undefined && !y.was && y.slot === x.slot).length, theirs = were.filter((o) => !used.has(o) && o.slot === x.slot).length;
         if (mine === theirs && mine <= 2) take(x, (o) => o.slot === x.slot, (o) => { if (x.few < 7 || shares(x, o) > 1) changed(x)(o); else x.was = o; });
       }
-      // In the place of another that it is not like, or with a number of its own, where nobody knows yet whether that place keeps its
-      // text; and beside such a one, who said it.
+      // New text in the place of another, where nobody knows yet whether that place keeps its text. With it, who said it.
       const left = run.filter((x) => x.s === undefined && !x.was), rest = were.filter((o) => !used.has(o)).sort((a, b) => a.i - b.i);
       if (left.length === rest.length && left.length < 3) left.forEach((x, k) => { x.after = rest[k]; });
       const unproven = (x) => early && (x.was || x.after) && x.s !== KNOWN && !(flags(x) & PRICED) && x.run[0].nodeType === 3 && !stands(x);
       for (const x of run) if (unproven(x)) x.doubt = x.few > 6 && shares(x, x.was || x.after) < 3 || (!x.dated && (x.was || x.after).soft === x.mark.slice(5, 8)) || !(flags(x) & PROSE) && (x.few > 4 && !shares(x, x.was || x.after) || x.run.some((n) => /\d/.test(n.data)));
       run.forEach((x, k) => { if (unproven(x) && !x.doubt && x.few <= 3) x.unsure = [run[k - 1], run[k + 1]].some((y) => { const c = y?.doubt && up(y.e); return c && c !== root && holds(c, x.e); }); });
-      // One that was there before and went in between is no news, unless it took the place of another.
+      // What was there before and went in between is no news, unless it replaced another.
       for (const x of run) if (x.s === undefined) { x.s = x.bare ? KNOWN : FRESH; x.changed = false; }
       run.forEach((x, k) => { x.now = x.s === FRESH; if (!row(x) && (x.was || were.length >= run.length)) x.places = places(x, k); });
       i = to;
     }
-    // A counter that stands alone, on a page where all else has moved; and the same words with another number, where there are no more of
-    // them than there were.
+    // A counter that stands alone on a page where all else moved, and known words with another number.
     for (const x of leaves) {
       const soft = x.mark.slice(5, 11), f = ABC.indexOf(x.mark[16]);
       if (x.now && x.few > 3 && /\d/.test(x.run.map((n) => n.data).join('')) && !(f & (PRICED | PROSE))) {
@@ -405,13 +387,13 @@ LR"js(
     return { known, much, old, gone: old.filter((o) => !here.has(o.key) && !used.has(o)) };
   };
 
-  // Places that are something else each time: few of them alike, and all of them other than the last time.
+  // Places that change each time: few of them alike, and all other than the last time.
   const quiet = (leaves, old, here, early, same) => {
     const mine = new Map(), theirs = new Map(), met = new Map();
     const meet = (k, all) => { met.set(k, met.has(k) && k.length > 3 ? null : all); };
     for (const x of leaves) if (!x.mute) { const g = mine.get(x.slot); if (g) g.push(x); else mine.set(x.slot, [x]); }
     for (const o of old) theirs.set(o.slot, (theirs.get(o.slot) || 0) + 1);
-    // A column of a table in which every number is another now is one of readings, and none of prices that somebody set.
+    // A table column in which every number changed holds readings, not prices.
     for (const g of mine.values()) if (g.length > 2 && g[0].cell && g.filter((x) => x.was || x.noise).length > 0.8 * g.length) for (const x of g) if (x.s > 0) { x.s = KNOWN; x.noise = true; }
     // By the names of the place, and by what is around it.
     for (const [slot, g] of mine) if (g.length <= FEW && theirs.has(slot) && theirs.get(slot) <= FEW && g.every((x) => x.was || x.now)) meet(slot, g);
@@ -432,7 +414,7 @@ LR"js(
   };
 )js",
 LR"js(
-  // ---- Parts, as a person sees them ----
+  // Parts, as a person sees them.
 
   // An entry of its own, not one more paragraph.
   const entry = (e) => {
@@ -445,7 +427,7 @@ LR"js(
     return e.classList.length > 0 || !!e.id || t.includes('-');
   };
   const kin = (a, b) => tagOf(a) === tagOf(b) && (a.classList.length === 0 ? b.classList.length === 0 : [...a.classList].some((c) => b.classList.contains(c)) || nameOf(a).replace(/#.*/, '') === nameOf(b).replace(/#.*/, ''));
-  // How the row of a table is built: an entry can have two that are not alike.
+  // How a table row is built: one entry can have two rows that are not alike.
   const built = (e) => tagOf(e) === 'tr' ? [...e.cells].map((c) => c.colSpan).join() : '';
   const partsOf = (leaves) => {
     const has = new Map();
@@ -468,7 +450,7 @@ LR"js(
       mine.forEach((y) => seen.add(y));
       units.push({ e, at: i, to: leaves.lastIndexOf(mine[mine.length - 1]) });
     });
-    // One that is a list of entries is each of them.
+    // A list of entries becomes its entries.
     const split = (u) => {
       if (u.loose) return [u];
       let e = u.e;
@@ -484,7 +466,7 @@ LR"js(
     const parts = [];
     let last = null;
     for (const u of units.flatMap(split)) {
-      // Paragraphs one after another are one part; a heading begins the next.
+      // Paragraphs in a row are one part; a heading begins the next.
       const level = /^h[1-6]$/.test(tagOf(u.e)) ? +tagOf(u.e)[1] : tagOf(u.e) === 'dt' ? 7 : 0, rows = built(u.e);
       const flows = u.loose || !entry(u.e);
       let near = last && up(last.last) === up(u.e);
@@ -509,7 +491,7 @@ LR"js(
     }
     return out;
   };
-  // The row a cell or a word in it is part of: what stands beside it and is no higher.
+  // The row a cell belongs to: what stands beside it and is no higher.
   const row = (e) => {
     const tr = e.closest('tr');
     if (tr && root.contains(tr) && !tr.querySelector('table') && tr.cells.length > 1) return tr;
@@ -531,13 +513,13 @@ LR"js(
     return p.leaves.reduce((n, x) => n + x.count, 0) < 3 && !p.leaves.some((x) => ABC.indexOf(x.mark[16]) & PRICED);
   };
 
-  // ---- A visit ----
+  // A visit.
 
   let parts = [], most = false, begun = false, silent = false, other = false, cur = -1, there = false, gliding = true;
   let ended = false, ahead = 0, looks = 0, began = 0, acted = -1e9, scrolled = -1e9, whenHere = 0, pages = 0;
   const time = () => Date.now() + ahead;
 
-  // The address without the number of its page in a thread or a list, and that number: as page_of in src/store/page_news.iyi.
+  // The address without its page number, and that number. Same rule as page_of in src/store/page_news.iyi.
   const PAGE = /[/-](?:page|pages|seite|pagina|sayfa|strona|pag)[-_/]?(\d{1,6})(?=[/.]|$)/i, ASKS = /^(page|pg|paged|pagenum|pageno|page_no|seite|pagina|sayfa|strona|cpage|start|st|offset)$/i;
   const pageOf = (href) => {
     const u = new URL(href, location.href);
@@ -545,7 +527,7 @@ LR"js(
     for (const [k, v] of u.searchParams) if (ASKS.test(k) && /^\d{1,7}$/.test(v)) n = +v; else asks.push(k + '=' + v);
     return [u.host + path, asks, n];
   };
-  // The last page that this one has links to.
+  // The last page this one links to.
   const topPage = () => {
     const [mine, asks, n] = pageOf(location.href);
     let most = n;
@@ -556,21 +538,21 @@ LR"js(
     return [n, most];
   };
 
-  // Notes which page of a thread this is, and how many more there are than at the last visit.
+  // Notes which page of a thread this is, and how many were added since the last visit.
   const paged = (ends) => {
     const [n, top] = topPage();
     if (!kept.pages.includes(n)) kept.pages = [...kept.pages, n].slice(-60);
     if (kept.first) kept.top = Math.max(kept.top, top);
-    // Only of one that was the last page, and where what is new stands at the end.
+    // Only when it was the last page and the new texts are at its end.
     pages = ends && n === kept.top && top < 1000 ? top - n : 0;
   };
-  // What was seen in the last visit is known now, if it was one.
+  // What was seen in the last visit is known now, if it was more than a glance.
   const fold = () => {
     begun = true;
     const read = kept.here >= HERE || kept.first, came = kept.here > 0;
     kept.here = 0;
     held.clear();
-    // A glance eats nothing; where there was nothing to eat, it is the day to count from.
+    // After a glance everything new stays new. With nothing new, the count starts from that day.
     if (!read) {
       if (came && !kept.lost && list(kept.marks, LEN).every((m) => stateOf(m) === KNOWN)) kept.at = kept.load;
       return;
@@ -587,7 +569,7 @@ LR"js(
     if (left) kept.tries++; else { kept.tries = 0; kept.at = kept.load; }
   };
 
-  // The marks become those of the page as it is now, with their states; what is no longer there stays known for a while.
+  // Stores the page as it is now. What is gone stays known for a while.
   const store = (leaves, old) => {
     const here = new Set(leaves.map((x) => x.key)), said = leaves.filter((x) => !x.mute);
     const missing = old.filter((o) => !here.has(o.key));
@@ -610,37 +592,37 @@ LR"js(
   let made = '';
   const keep = () => { if (!kept || other) return; const s = JSON.stringify(kept); if (s !== made) { made = s; tell('{"keep":' + s + '}'); } };
 
-  // Looks at the page as it is, and tells what is new in it.
+  // Looks at the page and tells what is new in it.
   const look = () => {
     if (!kept || !document.body) return;
     const t0 = performance.now(), early = looks === 0, leaves = scan();
     if (!leaves.some((x) => !x.mute)) { if (early) wait(600); return; }
     if (kept.first && !kept.marks) { store(leaves.map((x) => (x.s = x.mute ? -1 : KNOWN, x)), []); kept.size = leaves.reduce((n, x) => n + x.count, 0); looks++; paged(false); keep(); tellNews(); return; }
-    // Not all there yet: an app that fetches what it shows.
+    // Not all there yet: an app that still fetches its content.
     if (early && !kept.first && leaves.reduce((n, x) => n + x.count, 0) < 0.25 * kept.size && performance.now() - began < 6000) { wait(600); return; }
     const was = compare(leaves, early);
-    // A sign-in, an error or a check in the page's place: nothing is learned from it.
+    // A sign-in, an error or a check in place of the page: nothing is learned from it.
     if (early && was.much < 0.25 * kept.size && was.known < 0.1 * was.much) { other = true; parts = []; tellNews(); return; }
     other = false;
     const now = performance.now(), late = !early && now - began > 10000;
     const quietly = silent || (late && now - acted < 5000), arrived = late && there && now - scrolled > 4000;
     if (kept.first) { for (const x of leaves) if (x.s > 0 && (there || quietly)) x.s = KNOWN; }
     if (quietly) for (const x of leaves) if (x.now || (silent && x.s > 0)) x.s = KNOWN;
-    // What fills the end of a list: older things that came up as others went, or as the user scrolled on.
+    // What fills the end of a list: older entries that came up as others went, or as the user scrolled.
     const lastly = new Map(), tail = [];
     leaves.forEach((x, i) => { if (x.s === KNOWN && !x.mute) lastly.set(x.slot, i); });
     leaves.forEach((x, i) => { if (x.now && x.s === FRESH && (tail.length || lastly.get(x.slot) < i)) tail.push(x); });
     if (tail.length) {
       let fills = !early && !kept.closed && now - scrolled < 4000;
       if (early && was.gone.length) {
-        // As many of the kind went as came, and not only from the beginning, as in a list that moves on.
+        // As many of a kind went as came, and not only at the beginning: the list only moved on.
         const came = new Map(), went = new Map(), begins = new Set(), left = new Set(was.gone);
         for (const x of tail) if (lastly.has(x.slot)) came.set(x.slot, (came.get(x.slot) || 0) + 1);
         for (const o of was.old) if (!left.has(o)) begins.add(o.slot); else if (begins.has(o.slot)) went.set(o.slot, (went.get(o.slot) || 0) + 1);
         fills = [...came].every(([slot, n]) => (went.get(slot) || 0) >= 0.6 * n);
       }
       if (fills) for (const x of tail) x.s = KNOWN;
-      // It went on after its end was thought to be seen.
+      // The page grew after its end was thought to be seen.
       if (!early && ended && now - scrolled < 8000) kept.closed = ended = false;
     }
     if (kept.big) for (let i = 0, n = 0; i <= leaves.length; i++) if (leaves[i]?.now) n++; else { if (n > 60) for (let k = i - 1; k >= i - n && k >= 0; k--) if (leaves[k].now) leaves[k].s = KNOWN; if (leaves[i]?.s === KNOWN) n = 0; }
@@ -671,10 +653,9 @@ LR"js(
   const tellNews = () => { const s = state(); if (s !== spoken) { spoken = s; tell('{"news":' + s + '}'); } };
 )js",
 LR"js(
-  // ---- When ----
+  // When to look.
 
-  // The page is looked at once it has loaded and has been still for a moment, at the latest after a few seconds, and again when it has
-  // changed.
+  // Looks once the page has loaded and been still for STILL ms, at the latest after LATEST ms, and again when it changes.
   const STILL = 700, LATEST = 4500, LOOK = { childList: true, subtree: true, characterData: true, characterDataOldValue: true };
   let timer = 0, due = 0;
   const wait = (ms) => { clearTimeout(timer); timer = setTimeout(() => { timer = 0; due = 0; look(); }, ms); };
@@ -702,7 +683,7 @@ LR"js(
   });
 
   let seenTimer = 0, last = 0;
-  // Notes what stood in view for two seconds while the user was there, and how long that was.
+  // Notes what was in view for two seconds while the user was there.
   const sees = () => {
     const now = performance.now(), dt = Math.min(1000, now - last);
     last = now;
@@ -729,9 +710,9 @@ LR"js(
   const onAct = (e) => { if (e.isTrusted && (e.type !== 'keydown' || e.key === 'Enter')) acted = performance.now(); };
   const HEAR = { capture: true, passive: true };
 
-  // ---- Where ----
+  // Where the parts are.
 
-  // The place of a part in the view, cut by what it scrolls in: [left, top, right, bottom], null for one that is not to be seen.
+  // A part's place in the view, cut by what it scrolls in: [left, top, right, bottom], or null when not visible.
   const placeOf = (p) => {
     let b = null;
     const add = (r) => { if (r && r[2] - r[0] > 1 && r[3] - r[1] > 1) b = b ? [Math.min(b[0], r[0]), Math.min(b[1], r[1]), Math.max(b[2], r[2]), Math.max(b[3], r[3])] : [...r]; };
@@ -740,7 +721,7 @@ LR"js(
     } else for (const e of p.els) {
       if (!e.isConnected) continue;
       const r = e.getBoundingClientRect();
-      // The words, where the element is wider than what it shows.
+      // Where the element is wider than what it shows, the box of its words.
       if (!r.width || !r.height) add(boxOf(e, { n: 300 })); else add(r.top < 2 * innerHeight && r.bottom > -innerHeight ? inner(p, e, r) : [r.left, r.top, r.right, r.bottom]);
     }
     if (!b) return null;
@@ -757,7 +738,7 @@ LR"js(
     }
     return b[2] - b[0] > 1 && b[3] - b[1] > 1 ? b : null;
   };
-  // How far in from its element a part's own box begins, looked up now and then as it does not change by scrolling.
+  // How far a part's own box is inside its element. Kept, as scrolling does not change it.
   const inner = (p, e, r) => {
     p.in ||= new Map();
     let d = p.in.get(e);
@@ -768,7 +749,7 @@ LR"js(
     }
     return [r.left + d.d[0], r.top + d.d[1], r.right + d.d[2], r.bottom + d.d[3]];
   };
-  // Without what lies over it at its top and its foot, as a bar that stays there does.
+  // Without the bars that lie over its top and its foot.
   const bare = (p, b) => {
     const x = Math.min(innerWidth - 2, Math.max(1, b[0] + Math.min(12, (b[2] - b[0]) / 2)));
     const mine = (y) => { const e = deepest(x, y); return !e || p.els.some((q) => holds(q, e) || holds(e, q)) || !lies(e); };
@@ -804,7 +785,7 @@ LR"js(
     if (!parts.length && places !== '[]') { places = '[]'; tell('{"at":[]}', true); }
   };
 
-  // ---- From one to the next ----
+  // From one to the next.
 
   let glide = 0;
   const to = (p) => {
@@ -818,7 +799,7 @@ LR"js(
     const now = placeOf(p), main = boxes[0];
     if (now) main[0].scrollTo({ top: main[0].scrollTop + now[1] - at, behavior: 'instant' });
     if (!gliding) return;
-    // From far away it comes the last bit of the way.
+    // From far away only the last bit of the way is animated.
     const ends = boxes.map(([x, from]) => { const end = x.scrollTop, far = Math.max(-220, Math.min(220, from - end)); x.scrollTo({ top: end + far, behavior: 'instant' }); return [x, end, far]; });
     const t0 = performance.now();
     cancelAnimationFrame(glide);
@@ -833,7 +814,7 @@ LR"js(
     gliding = !!glides;
     if (!parts.length || most) return state();
     if (cur < 0) {
-      // The first press: down goes to the first part that is not above the view, up to the last one above it.
+      // The first press goes to the first part below the view's top, or up to the last one above it.
       const tops = parts.map((p) => placeOf(p)?.[1] ?? -1e9);
       const down = tops.findIndex((y) => y > -20), above = tops.findLastIndex((y) => y < -20);
       cur = d > 0 ? Math.max(0, down) : above < 0 ? parts.length - 1 : above;
@@ -843,11 +824,11 @@ LR"js(
     return spoken;
   };
 
-  // ---- Speaking with goodnet ----
+  // Speaking with goodnet.
 )js",
 PAGE_SPEAKS,
 LR"js(
-  // The user is at the page, or away from it. Back after a long while, it is another visit.
+  // The user came to the page or left it. Back after GAP it is another visit.
   const here = (on, now) => {
     if (now) ahead = now - Date.now();
     if (!!on === there) return;
@@ -859,8 +840,8 @@ LR"js(
     } else { if (timer) { clearTimeout(timer); timer = due = 0; look(); } keep(); }
     run();
   };
-  // Begins: with what is kept of this page, or null to mark it now. on: the user is there. glide: moves softly.
-  // moved: the page came by itself in the place of the one before, which may stand there for a while yet.
+  // had: what is kept of this page, null to mark it now. on: the user is there. glides: moves softly.
+  // moved: the page replaced the one before, whose content may stand there for a while yet.
   const begin = (had, now, on, glides, moved) => {
     stop();
     ahead = now ? now - Date.now() : 0;
@@ -872,7 +853,7 @@ LR"js(
     held.clear();
     if (had && time() - kept.last > GAP) fold();
     const [n] = pageOf(location.href).slice(2);
-    // A page of the thread that was there and was never read: what is in it is not known, and not new either.
+    // A page of the thread that existed but was never read: its texts are not known, and not new either.
     if (had && kept.pages.length && !kept.pages.includes(n) && n <= kept.top) silent = true;
     there = !!on;
     if (there) kept.last = time();
@@ -897,5 +878,6 @@ LR"js(
     removeEventListener('load', soon);
     kept = null; parts = []; unseen = [];
   };
+  // next() gives {"news": state}, {"at": [[x, y, w, h, dark, current]]} in px of the view, or {"keep": what to store}.
   globalThis.goodnetNews = Object.freeze({ begin, here, go, stop, state, next });
 })();)js"};

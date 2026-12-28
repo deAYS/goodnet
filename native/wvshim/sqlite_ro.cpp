@@ -1,7 +1,5 @@
-// Read-only SQLite for the import: winsqlite3.dll, which Windows keeps in the system folder, loaded
-// from there only. Every database is opened read-only, and the statements are the fixed ones below,
-// chosen by number. The calls touch no WebView2 object and no file but the one they are given, so
-// they run on any thread, as the CRX calls do.
+// Read-only SQLite for the import, by winsqlite3.dll from the system folder only. Any thread may call it.
+// Databases are opened read-only and the statements are fixed.
 #define WVSHIM_BUILD
 #define NOMINMAX
 #include "wvshim.h"
@@ -20,8 +18,7 @@ struct sqlite3_stmt;
 
 namespace sqlite_ro {
 
-// The most UTF-16 units of a text field (cut, as the text statements always were), and of a blob field: the
-// hex of at most 32 KB, which the favicon blob statement checks in SQL before it is read.
+// The most UTF-16 units of a text field, and of a blob as hex (32 KB, checked in SQL before it is read).
 constexpr size_t kTextFieldMax = 1024;
 constexpr size_t kBlobFieldMax = 65536;
 
@@ -139,8 +136,7 @@ std::string Utf8(const std::wstring& text) {
     return out;
 }
 
-// A file: URI of a path. Only the characters SQLite reads as URI syntax, and control characters, are
-// escaped.
+// A file: URI of a path. Only SQLite's URI syntax and control characters are escaped.
 std::string FileUri(const std::wstring& path) {
     std::string out = "file:///";
     for (char c : Utf8(path)) {
@@ -166,8 +162,7 @@ bool Resolve(HMODULE module, const char* name, Fn& out) {
     return true;
 }
 
-// Loads the DLL and its functions once. Caller holds g_mutex. False when the DLL or one of the
-// functions is missing; the next call tries again only after a test seam resets the loader.
+// Loads the DLL once; false when it or a function is missing. The caller holds g_mutex.
 bool LoadLocked() {
     if (g_module) return true;
     if (g_tried) return false;
@@ -206,8 +201,7 @@ bool Acquire(Api* api) {
     return true;
 }
 
-// Opens path read-only. A database with no -wal or -journal beside it is opened immutable, which
-// reads it without locks; otherwise, or when that open fails, it is opened as it is.
+// Opens path read-only. Without a -wal or -journal beside it as immutable, which needs no locks.
 bool OpenRead(const Api& a, const std::wstring& path, sqlite3** db) {
     bool sidecar = GetFileAttributesW((path + L"-wal").c_str()) != INVALID_FILE_ATTRIBUTES ||
                    GetFileAttributesW((path + L"-journal").c_str()) != INVALID_FILE_ATTRIBUTES;
@@ -224,8 +218,7 @@ int Interrupt(void* deadline) {
     return GetTickCount64() > *static_cast<ULONGLONG*>(deadline) ? 1 : 0;
 }
 
-// Appends one field, cut at cap units without splitting a surrogate pair, with control characters
-// turned into spaces so they cannot end a field or a row.
+// Appends a field cut at cap units, never inside a surrogate pair. Control characters become spaces, as they end fields.
 void AppendText(std::wstring& text, const wchar_t* s, size_t units, size_t cap) {
     size_t take = units < cap ? units : cap;
     if (take < units && take > 0 && s[take - 1] >= 0xD800 && s[take - 1] <= 0xDBFF) --take;

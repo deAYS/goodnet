@@ -2,20 +2,8 @@
 #include <string>
 #include "page_script.h"
 
-// "Hide this part" (wv_hide_rules, wv_view_hide_call): finds the parts of a page the user does not want to see, hides them before
-// they are drawn, and lets the user choose one. It runs in a world of its own that the page's scripts cannot reach, from the start of
-// each document of a site that has rules, and in no other but while a part is being chosen. A rule is made here and is the host's to
-// keep: the host reads nothing in it.
-//
-// A part is known by signs, each with a weight (WEIGH), not by a selector: names are made anew with each build of a site, places
-// change with each page, texts with each day. What a tool made is cut out of names (plain), numbers become '#'. A thing is the
-// part when it has enough of the signs (score, r.t); in doubt nothing is hidden. What the page may not lose stays (tooMuch).
-//
-// The page sees that a part has the style "display: none !important", as if a script of its own had set it, and nothing else.
-//
-// goodnetHide.next() gives the host what there is to tell, as JSON: {"hidden":[ids]} the rules that hide something now, {"at":[boxes]}
-// where the chosen part, or the one shown for a moment, is now, {"lost":true} the chosen one is gone. Boxes are [x, y, width, height]
-// in pixels of the view. The other calls answer with JSON as the bar needs it (state).
+// "Hide this part": finds the parts of a page the user does not want to see and hides them before they are drawn.
+// Runs in a world of its own, only on sites with rules or while a part is chosen. The page sees only display: none.
 inline const wchar_t* const HIDE_SCRIPT[] = {
 LR"js((() => {
   'use strict';
@@ -24,7 +12,7 @@ LR"js((() => {
 )js",
 PAGE_NAMES,
 LR"js(
-  // ---- What there is in a part ----
+  // What there is in a part.
 
 )js",
 PAGE_TAGS,
@@ -41,7 +29,7 @@ LR"js(
     return out;
   };
 
-  // The title a part shows: its heading, its label, or all it says when that is little.
+  // The title a part shows: its heading, its label, or all its text when that is short.
   const titleOf = (e) => {
     const h = e.matches(HEADS) ? e : e.querySelector(HEADS);
     let t = h ? soft(text(h)) : '';
@@ -53,7 +41,7 @@ LR"js(
     return t;
   };
 
-  // The words a part begins with, when they are few and stand alone, and whether they are a link.
+  // The words a part begins with, when few and alone, and whether they are a link.
   const leadOf = (e) => {
     const walk = document.createTreeWalker(e, NodeFilter.SHOW_TEXT);
     for (let n = 0; n < 12 && walk.nextNode(); n++) {
@@ -130,7 +118,7 @@ LR"js(
     return h ? n : -1;
   };
   const kindOfPage = () => location.pathname.split('/').filter(Boolean).map((p, i) => (i ? '*' : plain(p) || '*')).join('/');
-  // Where a part stands, for one that has nothing else: the kind of page and the way down from the last thing with a name.
+  // Where a part with no other sign stands: the kind of page and the way down from the last thing with a name.
   const spotOf = (e) => {
     const way = [];
     let p = e;
@@ -144,10 +132,10 @@ LR"js(
     return kindOfPage() + ' ' + way.reverse().join('>');
   };
 
-  // ---- Signs: what a part is known by, as [kind, value, weight] ----
+  // A part is known by several signs [kind, value, weight], not by a selector: class names change with each build.
 
   const WEIGH = { I: 4, i: 6, k: 3, c: 3, a: 3, n: 3, h: 5, w: 3, W: 5, b: 4.5, m: 5, f: 4, l: 1.2, p: 1.5, u: 0.8, s: 3, d: 0.6 };
-  // An element in another of its kind that says the same (tables in tables): 1 the inner one, 2 the outer, 3 between.
+  // Whether an element and one of its kind around or in it say the same (tables in tables): 1 inner, 2 outer, 3 between.
   const twins = (e) => {
     const n = text(e).trim().length, near = (x) => x && text(x).trim().length < 1.05 * n + 2 && text(x).trim().length > 0.95 * n - 2;
     return String((near(e.parentElement?.closest(tagOf(e))) ? 1 : 0) + (near(e.querySelector(tagOf(e))) ? 2 : 0));
@@ -175,7 +163,7 @@ LR"js(
     return false;
   };
   const quote = (s) => '"' + s.replace(/["\\]/g, '\\$&') + '"';
-  // A selector for the elements that may have the sign themselves; "" for one that is found from inside.
+  // A selector for the elements that may have the sign themselves; "" when it is found from inside.
   const seek = (tag, [kind, v]) => {
     switch (kind) {
       case 'I': return `${tag}[id=${quote(v)}]`;
@@ -188,7 +176,7 @@ LR"js(
     return '';
   };
 
-  // The parts of a list that are like this one: at least three with it, side by side.
+  // The parts of a list that are like this one, at least three side by side.
   const kinOf = (e) => {
     let x = e;
     for (let n = 0; n < 4 && x && up(x); n++) {
@@ -201,7 +189,7 @@ LR"js(
     }
     return null;
   };
-  // Whether it is one of many things side by side, of which some have another name.
+  // Whether it is one of many things side by side, some of which have another name.
   const listed = (e) => {
     for (let x = e, n = 0; n < 4 && x.parentNode; n++) {
       const all = [...x.parentNode.children], most = {};
@@ -233,7 +221,7 @@ LR"js(
 LR"js(
   const signsOf = (root, e) => {
     const like = kinOf(e), marked = paid(e) || (!!like && paid(like.of)), kin = like || (marked && listed(e)), lead = leadOf(e);
-    // One entry of a list, known by what it says; a part with a label of its own among them ("People you may know") is none.
+    // A list entry is known by its text. A part with a label of its own among them ("People you may know") is not one.
     const head = e.matches(HEADS) ? e : e.querySelector(HEADS), linked = head && (head.closest('a[href]') || head.querySelector('a[href]'));
     const entry = !!kin && !marked && (head ? !!linked : lead[1] || !lead[0]);
     const list = [];
@@ -254,7 +242,7 @@ LR"js(
     let title = titleOf(e);
     const all = text(e);
     if (kin && marked) {
-      // One of the paid entries of a list: all of them are meant, whatever they sell today.
+      // A paid entry of a list: all paid ones are meant, whatever they sell today.
       title = '';
       list.push(['m', '', WEIGH.m]);
     } else {
@@ -285,7 +273,7 @@ LR"js(
 
   const ownAddress = (e, v) => [...e.querySelectorAll('a[href]')].some((a) => { try { return new URL(a.href).pathname.slice(0, 200) === v; } catch { return false; } });
 
-  // How much of what a part is known by the element has, 0 for one it cannot be.
+  // The weight of the signs of a rule the element has; 0 for one it cannot be. From r.t on it is the part.
   const score = (r, e) => {
     if (tagOf(e) !== r.tag) return 0;
     const all = text(e).length;
@@ -307,7 +295,7 @@ LR"js(
     return sum;
   };
 
-  // ---- What must stay ----
+  // What must stay.
 
   const DIALOG = 'dialog,[role="dialog"],[role="alertdialog"],[aria-modal="true"]';
   const lies = (e) => over(e) || e.matches(DIALOG) || !!e.querySelector(':scope > dialog');
@@ -323,8 +311,8 @@ LR"js(
     wholeAt = performance.now();
     return whole;
   };
-  // Whether the page would be gone with it. A sheet over the page is large and may go, if there is a page behind it. As long as
-  // the page comes in only what is sure already.
+  // Whether the page would be gone with it. A large sheet over the page may go if there is a page behind it.
+  // While the page loads only sure cases are judged.
   const tooMuch = (e) => {
     const b = document.body, MAIN = 'main,[role="main"]', SIDE = 'aside,[role="complementary"],footer,nav';
     if (!b || e === document.documentElement || e.contains(b) || (!b.contains(e) && !(e.getRootNode() instanceof ShadowRoot))) return true;
@@ -341,24 +329,24 @@ LR"js(
     return w > 0 && v > 0 && w * v > 0.75 * innerWidth * innerHeight && r.height * r.width > 0.6 * document.documentElement.scrollHeight * innerWidth;
   };
 
-  // ---- Rules at work ----
+  // Rules at work.
 
   let rules = [], peeked = 0;
-  // element -> what it was, and why it is gone. held: what was playing in it.
+  // For each hidden element what it was and why it is gone. held: what was playing in it.
   const gone = new Map();
-  // Found, and left as the page would be gone with it: looked at again as the page grows.
+  // Found, but left as the page would be gone with it: looked at again as the page grows.
   const spared = new Map();
   const HEARD = { attributes: true, attributeFilter: ['style', 'open'] };
   const again = new MutationObserver((list) => { for (const m of list) cover(m.target); });
   const cover = (e) => {
     const g = gone.get(e);
     if (!g || g.off || g.rule.id === peeked) return;
-    // The page behind a dialog the engine holds in front stays dead as long as that is up.
+    // The page behind a modal dialog stays dead as long as that dialog is open.
     if (tagOf(e) === 'dialog' && e.matches(':modal')) e.close();
     if (e.style.getPropertyValue('display') === 'none' && e.style.getPropertyPriority('display') === 'important') return;
     const now = performance.now();
     if (now - g.at > 1000) { g.at = now; g.times = 0; }
-    // A page that brings it back each time at once would hang with this: it wins.
+    // A page that brings it back at once each time would hang here, so after 25 times it wins.
     if (++g.times > 25) { g.off = true; return; }
     e.style.setProperty('display', 'none', 'important');
   };
@@ -391,8 +379,7 @@ LR"js(
     for (const m of g.held) m.play().catch(() => {});
   };
 
-  // A dialog that is hidden leaves its sheet over the page, and the page held still. The sheet goes with it, and the page can be
-  // scrolled and used again.
+  // A hidden dialog leaves its sheet over the page and the page locked: the sheet goes too, and scrolling comes back.
   const freed = new Map();
   const put = (e, name, value) => {
     const was = freed.get(e) || {};
@@ -407,7 +394,7 @@ LR"js(
       if (!top || gone.has(top) || top === document.body || top === document.documentElement) continue;
       const r = top.getBoundingClientRect(), s = getComputedStyle(top);
       if (/^(fixed|absolute)$/.test(s.position) && r.width * r.height > 0.85 * full && !top.matches(MEDIA) && bare(top)) out.push(top);
-      // Another dialog is up, and has its sheet.
+      // Another dialog is open and needs its sheet.
       else if (top.closest(DIALOG) && !gone.has(top.closest(DIALOG))) return [];
     }
     return out;
@@ -439,7 +426,7 @@ LR"js(
   };
   let freeing = 0;
   const locks = new MutationObserver(() => { if (!freeing) freeing = requestAnimationFrame(() => { freeing = 0; free(); }); });
-  // As the page had it.
+  // Back to what the page had.
   const bind = () => {
     if (!freed.size) return;
     locks.disconnect();
@@ -485,7 +472,7 @@ LR"js(
     if (node.nodeType === 1 && node.matches(sel)) yield node;
     if (node.querySelectorAll) yield* node.querySelectorAll(sel);
   };
-  // The elements in these nodes, and around them, that each of the rules may mean.
+  // For each rule the elements it may mean, in these nodes and around them.
   const maybe = (rs, nodes) => {
     const out = new Map(rs.map((r) => [r, new Set()]));
     const own = [...new Set(rs.flatMap((r) => r.own))].join(','), inner = [...new Set(rs.flatMap((r) => r.inner))].join(',');
@@ -524,7 +511,7 @@ LR"js(
     for (const r of rs) if (r.spot) { const e = atSpot(r.spot); if (e) out.get(r).add(e); }
     return out;
   };
-  // Whether the page still comes in and this is where: what is in it is not all there.
+  // Whether the page is still loading right here, so the element is not complete.
   const comes = (e) => {
     if (document.readyState !== 'loading') return false;
     for (let p = e; p && p !== document.body; p = p.parentElement) if (p.nextSibling) return false;
@@ -535,18 +522,18 @@ LR"js(
     for (const e of all) {
       const n = score(r, e), g = gone.get(e);
       if (n >= r.t) { got.push([e, n]); if (g?.rule === r) g.early = false; }
-      // Half of it is there and looks like it: nothing is drawn of it until the rest is.
+      // Half of it is there and looks like it: it stays hidden until the rest has come.
       else if (!g && n >= 0.3 * r.all && comes(e)) hide(e, r, false, true);
       else if (g?.early && comes(e)) continue;
-      // A page that uses its element for something else now.
+      // The page uses its element for something else now.
       else if (g?.rule === r && !g.sheet && (g.early || n < 0.8 * r.t)) show(e);
     }
-    // Of boxes in each other the one most like it.
+    // Of nested boxes only the one most like it.
     return got.filter(([e, n]) => !got.some(([x, m]) => x !== e && (x.contains(e) ? m > n : e.contains(x) && m >= n))).map(([e]) => e);
   };
   const find = (r, nodes) => judge(r, maybe([r], nodes).get(r));
 
-  // The tags of the hosts around a tree, from outside in; "" for the page's own.
+  // The tags of the hosts around a shadow tree, from outside in; "" for the page's own.
   const pathOf = (root) => {
     const way = [];
     for (let r = root; r instanceof ShadowRoot; r = r.host.getRootNode()) way.unshift(tagOf(r.host));
@@ -563,7 +550,7 @@ LR"js(
   };
   const enter = (host) => {
     const r = host.shadowRoot;
-    // A host has its tree when its script has run.
+    // A host gets its shadow tree when its script has run.
     if (!r) { if (!waits.has(host)) waits.set(host, performance.now() + 10000); polls ||= requestAnimationFrame(poll); return; }
     if (roots.has(r)) return;
     roots.add(r);
@@ -572,7 +559,7 @@ LR"js(
   };
 
   const take = (e, r) => { if (gone.has(e)) return; if (tooMuch(e)) spared.set(e, r); else { spared.delete(e); hide(e, r); } };
-  // So many of a thing that was one: the site means something else by its names now.
+  // Too many of what was one thing: the site means something else by its names now.
   const found = (r, got) => { if (r.paid || got.length <= Math.max(6, 4 * r.like)) for (const e of got) take(e, r); };
   const apply = (nodes) => {
     const trees = new Map();
@@ -619,7 +606,7 @@ LR"js(
     const here = [...nodes].filter((n) => n.isConnected);
     if (here.length) apply(here); else if (left && gone.size) settle();
   });
-  // The page is whole: what was hidden as it came in may be more than was seen then.
+  // The page is complete: what was hidden early may be more than was seen then.
   document.addEventListener('DOMContentLoaded', () => { for (const [e, g] of [...gone]) if (g.early && score(g.rule, e) < g.rule.t) show(e); else { g.early = false; if (!g.sheet && tooMuch(e)) { show(e); spared.set(e, g.rule); } } if (rules.length) apply([]); });
 
   const setRules = (list) => {
@@ -629,7 +616,7 @@ LR"js(
     if (rules.length) { watch.observe(document, LOOK); apply([document]); } else { watch.disconnect(); spared.clear(); settle(); }
   };
 
-  // ---- Making a rule ----
+  // Making a rule.
 
   const make = (e) => {
     const root = e.getRootNode();
@@ -641,7 +628,7 @@ LR"js(
     const own = sum(() => true);
     let rival = 0;
     for (const x of maybe([r], [root]).get(r)) if (x !== e && !x.contains(e) && !e.contains(x)) { const n = score(r, x); if (n < 0.95 * own && n > rival) rival = n; }
-    // Names of one build are gone with the next: what is left must do, and they alone must not.
+    // Names of one build are gone with the next: the other signs must be enough, and these names alone must not.
     const passing = sum((x) => x[0] === 'k' || x[0] === 'I'), lasting = own - passing;
     const least = entry ? 0.72 * own : lasting >= 4 ? Math.max(0.55 * lasting, 1.1 * passing) : 0.5 * own;
     r.t = Math.min(0.95 * own, Math.max(least, rival + 0.35 * (own - rival)));
@@ -653,14 +640,14 @@ LR"js(
   };
   const clean = (r) => ({ id: r.id, tag: r.tag, in: r.in, s: r.s, t: r.t, title: r.title, paid: r.paid, lies: r.lies, heads: r.heads, len: r.len, like: r.like });
 
-  // ---- Choosing a part ----
+  // Choosing a part.
 )js",
 PAGE_BOXES,
 LR"js(
   const LOOKS = 8;
   const alike = (a, b) => a.every((v, i) => Math.abs(v - b[i]) < LOOKS);
   const wide = (b) => (b[2] - b[0]) * (b[3] - b[1]);
-  // The boxes around an element, from the smallest: of those that look the same the outermost. The first that is too much is the last.
+  // The boxes around an element, smallest first; of those that look the same the outermost. Ends at the first too large.
   const stepsOf = (start) => {
     const out = [], left = { n: 6000 };
     for (let e = start; e && e !== document.body && e !== document.documentElement; e = up(e)) {
@@ -681,7 +668,7 @@ LR"js(
     while (p && up(p) && getComputedStyle(p).display.startsWith('inline') && !p.matches('img,video,iframe,button,input,canvas,svg')) p = up(p);
     return p;
   };
-  // Which of the steps a person most likely means by a press in it.
+  // Which of the steps a press in it most likely means.
   const likely = (steps) => {
     let best = 0, most = -1e9, boxed = false;
     const view = innerWidth * innerHeight;
@@ -698,7 +685,7 @@ LR"js(
       if (e.matches('h1,h2,h3,h4,h5,h6,p,span,ul,ol,button,input,a,tr,td') || e.closest('h1,h2,h3,h4,h5,h6')) n -= 3;
       const ground = paints(e, s) && !e.matches('img,button,input');
       if (ground) n += 2;
-      // What only holds a box a person sees, and others beside it, is none itself.
+      // What only holds a visible box, and others beside it, is not the part.
       if (boxed) n -= ground ? 1.5 : 3;
       if (ground && w > 120 && h > 60 && lead) boxed = true;
       if (kin && kin.of === e && w > 100 && h > 60) n += 3;
@@ -729,7 +716,7 @@ LR"js(
     last = JSON.stringify(boxes);
     return JSON.stringify({ at: boxes, less: now.i > 0 || !!under(s.e), more: now.i < now.steps.length - 1, no: s.much ? 'most' : s.rule ? '' : 'not', like, name: nameOf(s.e, s.rule) });
   };
-  // The largest smaller box in an element.
+  // The largest box inside an element.
   const under = (e) => {
     let got = null;
     const mine = boxOf(e, { n: 3000 });
@@ -760,7 +747,7 @@ LR"js(
     if (!follows) follows = requestAnimationFrame(follow);
     return state();
   };
-  // Pixels of the view, or below 0 for the thing that has the keys, else the middle.
+  // x and y in pixels of the view; below 0 it takes the focused element, else the middle.
   const pick = (x, y) => {
     const v = visualViewport, k = devicePixelRatio * v.scale;
     let e = null;
@@ -781,7 +768,7 @@ LR"js(
         const b = boxOf(s, { n: 1000 });
         if (!b || b[2] - b[0] < 40 || b[3] - b[1] < 16) continue;
         let x = s;
-        // Into a wrapper that is too much by itself.
+        // Goes into a wrapper that is too much by itself.
         for (let n = 0; n < 12 && tooMuch(x); n++) { const i = under(x); if (!i) break; x = i; }
         const steps = stepsOf(x);
         if (!steps.length || steps[0].much) continue;
@@ -801,7 +788,7 @@ LR"js(
     if (r?.paid) return 'Sponsored';
     const label = cut(e.getAttribute('aria-label') || '');
     if (label) return label;
-    // The first words in it, whole when they are a heading's.
+    // Its first words, or the whole heading they belong to.
     const walk = document.createTreeWalker(e, NodeFilter.SHOW_TEXT);
     for (let n = 0; n < 40 && walk.nextNode(); n++) {
       const p = walk.currentNode.parentElement;
@@ -811,7 +798,7 @@ LR"js(
     const only = e.matches(Object.keys(KINDS).join()) ? e : e.querySelector('iframe,video,img,form');
     return only ? KINDS[tagOf(only)] || '' : '';
   };
-  // The rule for the part that is chosen, for goodnet to keep; the part goes when goodnet gives it back with the others.
+  // The rule for the chosen part, for goodnet to store. The part is hidden when goodnet sends it back with the others.
   const keep = () => {
     if (!now) return '';
     const { rule, e } = now.steps[now.i];
@@ -821,7 +808,7 @@ LR"js(
     return JSON.stringify({ name, rule: clean(rule) });
   };
 
-  // Shows what a rule hides for as long as the user points at its line, where it is; 0 ends it.
+  // Shows what a rule hides while the user points at its line; id 0 ends it.
   let from = null;
   const peek = (id) => {
     if (id === peeked) return;
@@ -847,10 +834,11 @@ LR"js(
     run();
   };
 
-  // ---- Speaking with goodnet ----
+  // Speaking with goodnet.
 
 )js",
 PAGE_SPEAKS,
 LR"js(
+  // next() gives {"hidden": [ids]}, {"at": [[x, y, w, h]]} in px of the view, or {"lost": true} when the chosen one is gone.
   globalThis.goodnetHide = Object.freeze({ rules: setRules, pick, step, turn, end, keep, peek, next, state });
 })();)js"};

@@ -1,9 +1,5 @@
-// What the rows of the History and Bookmarks pages share: the tile before a site, and its address in readable letters.
-//
-// The letter tile of a row with no icon: the first letter of its text (a host without its www. part,
-// or a bookmark's title or address), on a colour that is the same for the same text. Leading spaces and
-// invisible characters are skipped, so the letter is one a reader can see; the text of a row is never
-// set as HTML.
+// The letter tile of a row without an icon, in a colour that depends on the text only.
+// Leading spaces and invisible characters are skipped. The text of a row is never set as markup.
 export function letterTile(text) {
   const el = document.createElement('span');
   el.className = `fav c${colourOf(text)}`;
@@ -12,8 +8,7 @@ export function letterTile(text) {
   return el;
 }
 
-// The icon of a row whose site has a kept one: the 16 px image of its data address, which is taken
-// only when it is a PNG data address; any other value gives the letter tile.
+// A site's kept icon, only from a PNG data address; else the letter tile.
 export function siteTile(text, src) {
   if (typeof src !== 'string' || !src.startsWith('data:image/png;base64,')) return letterTile(text);
   const img = document.createElement('img');
@@ -26,8 +21,7 @@ export function siteTile(text, src) {
   return img;
 }
 
-// A logo that hardly stands off the page (a black one on a dark page) gets a plate of the other tone, as the new
-// tab's tiles do (src/frame/site_icon.iyi).
+// An icon that hardly shows on the page gets a plate of the other tone, as in src/frame/site_icon.iyi.
 function plateWhenLost(img) {
   const ground = groundOf();
   const side = 16;
@@ -47,7 +41,7 @@ function plateWhenLost(img) {
   if (solid > 0 && off < solid * 0.15) img.classList.add(luminance(ground) < 0.18 ? 'on-light' : 'on-dark');
 }
 
-// The colour the page is painted with, as [r, g, b].
+// The page's background as [r, g, b].
 function groundOf() {
   for (const el of [document.body, document.documentElement]) {
     const c = getComputedStyle(el).backgroundColor.match(/[\d.]+/g)?.map(Number);
@@ -67,8 +61,7 @@ function contrast(a, b) {
   return x > y ? x / y : y / x;
 }
 
-// Letters outside ASCII are escaped in an address (%C5%9F for ş); a row shows them as the address box does: whole, and
-// only those that do not turn the text around.
+// Shows escaped letters (%C5%9F) as the address box does, except ones that turn the text around.
 export function readable(text) {
   return text.replace(/(?:%[89a-f][0-9a-f])+/gi, (run) => {
     try {

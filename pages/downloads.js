@@ -1,21 +1,11 @@
-// The downloads page: the rows of this window grouped by day, the agents' group last, a search, and
-// the actions on each row. The browser sends the rows with the first answer and again as they change
-// (at most four times a second). The browser decides which buttons and menu items a row has; this page
-// sends the row's id and the action's name only. Text from the browser is set with textContent only.
-//
-// A push updates the rows in place: a row keeps its element for its id, its text and progress are
-// set only where they changed, and the element that has keyboard focus keeps it. A row whose buttons
-// or menu change is rebuilt, and its focus goes back to the same action.
-//
-// A row has the focus with Tab and the arrows; a click picks it, with Ctrl or Shift several. Enter or a double click
-// opens its file, Delete takes the picked rows off the list, Ctrl+C copies the file (its address when there is none), and
-// a right click, the menu key or Shift+F10 opens its menu. A finished file can be dragged out of its row.
+// The downloads page. The browser sends the rows and decides what each can do; the page sends back only an id and an
+// action. Text from the browser is set with textContent only.
 import { send, onPush, cut, SEARCH_MAX } from './js/bridge.js';
 import { pointMenu } from './js/menu.js';
 
 const AGENT_HEADING = 'Agent files, this session';
 const NOTE_MS = 10000;
-// Why an action was not done: by the code of the refusal, else by the action.
+// Why an action was not done, by the refusal's code, else by the action.
 const REFUSED = {
   gone: 'That file is not there any more.',
   row: 'That download is not in the list any more.',
@@ -36,7 +26,7 @@ const NOT_DONE = {
   undo_bin: 'The file could not be brought back. Look in the Recycle Bin.',
   copy_file: 'The file could not be copied.',
 };
-// A retry is a new download, with a row of its own, or nothing: the browser gives its address up after 10 seconds.
+// A retry is a new download with its own row, or nothing: the browser gives up after 10 s.
 const RETRY_MS = 11000;
 const TRYING = 'Trying again…';
 const NOTHING_CAME = 'Nothing came. The file may be gone from there, or there is no connection.';
@@ -51,7 +41,7 @@ const LABELS = {
   retry: 'Retry',
   undo_bin: 'Undo',
 };
-// What the keys of a row do, by the action, as its menu shows them.
+// The keys of a row's actions, as its menu shows them.
 const HINTS = { open: 'Enter', copy_file: 'Ctrl+C', remove: 'Del' };
 
 const $ = (id) => document.getElementById(id);
@@ -66,17 +56,16 @@ const undoButton = $('undo');
 
 // The rows as the browser last sent them, by id.
 const current = new Map();
-// The row elements by id, and the heading elements by key ('agent' or 'day:<n>'): each is kept for as
-// long as its row or heading is shown.
+// The row elements by id and the heading elements by key ('agent' or 'day:<n>'), reused while they are shown.
 const rowEls = new Map();
 const headEls = new Map();
-// The picked rows, by id, and the row a pick with Shift goes on from.
+// The picked rows by id, and the row a pick with Shift starts from.
 const picked = new Set();
 let pickFrom = 0;
 let generation = 0;
 let searchText = '';
 let noteTimer = 0;
-// The retry that waits for its download: the newest row there was when it was asked for, and its timer.
+// A retry that waits for its download: the newest row when it was asked for, and its timer.
 let retry = null;
 
 function node(tag, cls, text) {
@@ -86,7 +75,7 @@ function node(tag, cls, text) {
   return n;
 }
 
-// Sets a text only where it changed, so an unchanged node is not touched.
+// Leaves an unchanged text alone, so the node is not touched.
 function setText(el, text) {
   if (el && el.textContent !== text) el.textContent = text;
 }
@@ -102,7 +91,7 @@ function button(name, primary, onClick) {
   return b;
 }
 
-// What a row's element is made of, for its id: the tile, the text block and the actions.
+// The parts of a row's element.
 function rowParts(r) {
   const dm = node('div', 'dm');
   dm.append(node('div', r.state === 'moved' ? 'dn strike' : 'dn', r.name));
@@ -149,12 +138,12 @@ function rowParts(r) {
   return [tile, dm, acts];
 }
 
-// What decides a row's structure: a change of it rebuilds the row, any other change is text only.
+// A change of these rebuilds the row; anything else only updates its text.
 function signature(r) {
   return JSON.stringify([r.name, r.state === 'moved', r.buttons, r.menu, r.warn, r.secure, r.note, r.progress >= 0]);
 }
 
-// Rebuilds a row's contents. The focus goes back to the same action, or to the row when that is gone.
+// Rebuilds a row. The focus goes back to the same action, or to the row when that is gone.
 function rebuildRow(row, r) {
   const active = document.activeElement;
   const had = active && active !== row && row.contains(active) ? active : null;
@@ -164,8 +153,7 @@ function rebuildRow(row, r) {
   if (key) (row.querySelector(`[data-act="${key}"]`) ?? row).focus({ preventScroll: true });
 }
 
-// Brings a row's element up to date with the row the browser sent: in place when only text or
-// progress changed.
+// Updates a row in place, so its element and focus stay, or rebuilds it.
 function updateRow(row, r) {
   const sig = signature(r);
   row.setAttribute('aria-label', r.name);
@@ -226,7 +214,7 @@ function pickTo(id) {
   showPicks();
 }
 
-// What an act on the row id means: the picked rows when it is one of them, else that row alone.
+// What an action on this row means: all picked rows when it is one of them, else only itself.
 function meant(id) {
   return picked.has(id) ? rowsShown().map(idOf).filter((x) => picked.has(x)) : [id];
 }
@@ -235,7 +223,7 @@ function can(id, name) {
   return current.get(id)?.menu.some((g) => g.some((i) => i.act === name)) ?? false;
 }
 
-// The element of a heading, reused for its key while it is shown.
+// A heading's element, reused for its key while shown.
 function headingFor(key, text) {
   let h = headEls.get(key);
   if (!h) {
@@ -247,8 +235,7 @@ function headingFor(key, text) {
   return h;
 }
 
-// The menu of a row, opened by its button or on the row: its items come from the browser's list for the row. With several
-// rows picked it has what can be done with all of them.
+// A row's menu, with the items the browser lists for it. With several rows picked only what fits them all.
 function showMenu(e, id, opener) {
   const r = current.get(id);
   if (!r) return;
@@ -272,7 +259,7 @@ async function recycleAll(ids) {
   }
 }
 
-// The rows leave the list, and the focus goes to the next one there is.
+// Takes rows off the list and focuses the next one.
 async function removeRows(ids) {
   const going = ids.filter((id) => can(id, 'remove'));
   if (going.length === 0) return;
@@ -289,8 +276,7 @@ async function removeRows(ids) {
   (near ?? field).focus({ preventScroll: true });
 }
 
-// Draws the rows the browser sent, in place. The day headings come from the rows; the agents' group
-// is last.
+// Draws the rows in place, by day, the agents' group last.
 function render(data) {
   ro.hidden = !data.private;
   current.clear();
@@ -333,8 +319,7 @@ function render(data) {
   for (const child of [...list.children]) {
     if (!keep.has(child)) child.remove();
   }
-  // The elements are put in their order. An element that moves loses focus, so the focused one is
-  // given it back.
+  // Puts the elements in order. A moved element loses the focus, so it is given back.
   const focused = document.activeElement;
   let cur = list.firstElementChild;
   for (const el of want) {
@@ -367,7 +352,7 @@ function startRetry(after) {
     after,
     timer: setTimeout(() => {
       endRetry();
-      // A search made meanwhile may leave the new row out.
+      // A search made meanwhile may hide the new row.
       if (search === searchText) setStatus(NOTHING_CAME);
     }, RETRY_MS),
   };
@@ -446,7 +431,7 @@ const rowOf = (e) => e.target.closest('.drow');
 
 list.addEventListener('click', (e) => {
   const row = rowOf(e);
-  // The end of a selection of text is no press on the row.
+  // The end of a text selection is no press on the row.
   if (!row || e.target.closest('button') || String(getSelection()) !== '') return;
   const id = idOf(row);
   if (e.shiftKey) {
@@ -469,7 +454,7 @@ list.addEventListener('contextmenu', (e) => {
   const row = rowOf(e);
   if (row) showMenu(e, idOf(row), row);
 });
-// The window drags the file itself, so that a folder or another program gets the file and not an address.
+// goodnet drags the file itself, so a folder or another program gets the file and not an address.
 list.addEventListener('dragstart', (e) => {
   const row = rowOf(e);
   if (!row) return;
@@ -506,7 +491,7 @@ list.addEventListener('keydown', (e) => {
   }
 });
 
-// Leaving the page lets its watch go, so the browser does no work for it.
+// Without a page to watch the browser does no work for it.
 window.addEventListener('pagehide', () => {
   send('downloads.unwatch', {});
 });

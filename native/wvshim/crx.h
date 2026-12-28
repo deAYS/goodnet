@@ -1,6 +1,4 @@
-// Internal to wvshim: the CRX3 verifier of a Chrome Web Store package (crx.cpp), behind
-// wv_crx_verify. It touches no WebView2 object, no file and no network, so it may run on any
-// thread.
+// Internal: the CRX3 check of a Chrome Web Store package. It touches no file, network or WebView2, so any thread may run it.
 #ifndef WVSHIM_CRX_H
 #define WVSHIM_CRX_H
 

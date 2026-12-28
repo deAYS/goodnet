@@ -1,8 +1,5 @@
-// The Import section of the settings page. It scans once per page load, the first time the section is shown, and Look
-// again scans on demand. Each profile is a row with its browser's icon and a tick for its bookmarks and one for its
-// history; what it has none of has no tick. The foot of the card says what is ticked and starts the import, then shows
-// its progress and what came over: import.status gives those, and the browser pushes when they change. Every name,
-// count and line is written with textContent. A private window draws the section with its controls off.
+// The Import section. It scans the first time it is shown; the browser pushes when a run's status changes.
+// Text is set with textContent only.
 import { send, onPush } from './bridge.js';
 import { node, button, glyph, tick, TICK } from './controls.js';
 
@@ -25,8 +22,7 @@ const BUSY = 'Bringing it over';
 const DONE = 'All here';
 const MISSED = 'Not all of it came over';
 const EXTENSIONS = 'Extensions you use there';
-// The least time between two reads of the status: a run changes it many times a second, and a page may only send
-// so many messages (the bridge refuses the rest).
+// A run changes its status many times a second, and the bridge refuses a page that sends too much.
 const REFRESH_MS = 100;
 
 function count(n) {
@@ -37,13 +33,12 @@ function things(n, one, many) {
   return `${count(n)} ${n === 1 ? one : many}`;
 }
 
-// The browser's lines name a profile "Dia, Default" and count what was skipped; the common profile's name and a
-// count of none say nothing here.
+// Leaves out the common profile's name and a count of none.
 function plain(line) {
   return line.replaceAll(', Default', '').replace(' Skipped 0.', '');
 }
 
-// The icon of the row's browser, only from a PNG data address; else the first letter of its name.
+// The browser's icon, only from a PNG data address; else its first letter.
 function tile(name, src) {
   if (typeof src === 'string' && src.startsWith('data:image/png;base64,')) {
     const img = node('img', 'bico');
@@ -58,8 +53,7 @@ function tile(name, src) {
   return t;
 }
 
-// Draws the section into box, with Look again in its heading. readOnly is true in a private window. Returns what the
-// settings search asks of the section.
+// Draws the section into box; readOnly in a private window. Returns what the settings search asks.
 export function mountImport(box, { readOnly, head }) {
   const haystack = ['Import', LEAD, ...IMPORT_WORDS].join(' ').toLowerCase();
   const again = button('Look again', 'plain', () => scan());
@@ -94,12 +88,12 @@ export function mountImport(box, { readOnly, head }) {
   let rows = new Map();
   let running = false;
   let found = false;
-  // The icons the answers to a scan had, by browser: a status has none.
+  // The icons of the last scan by browser, as a status has none.
   const icons = new Map();
-  // A tick or another look after a run: the foot says what is ticked again, no more what came over.
+  // After a run, a tick or another scan makes the foot count what is ticked again.
   let ticked = false;
 
-  // Draws the foot: a line, and over it a title when there is one; ok draws the round tick, part (0 to 100) the bar.
+  // Draws the foot: a line, a title (over), a round tick (ok) and a bar (part, 0 to 100).
   function say(line, { over = '', ok = false, part = null } = {}) {
     title.textContent = over;
     title.hidden = over === '';
@@ -112,7 +106,7 @@ export function mountImport(box, { readOnly, head }) {
     }
   }
 
-  // Ticks one kind of one profile; the page's ticks follow what the browser answers.
+  // Ticks one kind of a profile; the ticks follow the browser's answer.
   async function change(token, kind, on) {
     const reply = await send('import.tick', { profile: token, kind, on });
     if (!reply.ok) {
@@ -154,7 +148,7 @@ export function mountImport(box, { readOnly, head }) {
     for (const p of data.profiles) rows.set(p.token, profileRow(p));
   }
 
-  // What is ticked: "18 bookmarks and 33,671 visits".
+  // What is ticked, such as "18 bookmarks and 33,671 visits".
   function total(profiles) {
     let marks = 0;
     let visits = 0;
@@ -168,8 +162,7 @@ export function mountImport(box, { readOnly, head }) {
     return parts.join(' and ');
   }
 
-  // Applies a status: the ticks, the buttons, and the foot's line, progress or summary. Another window may have scanned
-  // since: the rows are then drawn again, for that scan's profiles.
+  // Applies a status. Another window may have scanned since: then the rows are drawn again.
   function apply(data) {
     if (found && (rows.size !== data.profiles.length || data.profiles.some((p) => !rows.has(p.token)))) draw(data);
     running = data.running === true;
@@ -215,8 +208,7 @@ export function mountImport(box, { readOnly, head }) {
     loadReinstall();
   }
 
-  // Draws the extensions the browser lists after a scan: each row its name, where it is, and an Install that starts
-  // its install. Nothing is drawn when the browser lists none or refuses the list.
+  // The extensions found in other browsers, each with an Install. Nothing when there are none.
   async function loadReinstall() {
     const reply = await send('import.reinstall', {});
     reinstall.replaceChildren();
@@ -234,7 +226,7 @@ export function mountImport(box, { readOnly, head }) {
     reinstall.append(node('h3', 'ctitle', EXTENSIONS), rest);
   }
 
-  // Asks the browser to install one ID, as the Extensions section's Add does; the install's own steps show in its bar.
+  // Asks the browser to install one ID. The install shows its own steps in the bar.
   async function installRow(id, b) {
     b.disabled = true;
     const reply = await send('import.install', { item: id });
@@ -262,8 +254,7 @@ export function mountImport(box, { readOnly, head }) {
     else say(FAILED);
   }
 
-  // One read at a time; a change during it, or a refusal for sending too much, is followed by one more, so the last
-  // state of a run is always shown.
+  // One read at a time, and one more after a change meanwhile, so a run's last state always shows.
   let reading = false;
   let more = false;
   async function refresh() {
@@ -284,7 +275,7 @@ export function mountImport(box, { readOnly, head }) {
   runBtn.disabled = true;
   cancelBtn.hidden = true;
   onPush('import', () => refresh());
-  // An extension that was installed is offered no more.
+  // An installed extension is offered no more.
   onPush('extensions', () => {
     if (found) loadReinstall();
   });
@@ -294,13 +285,13 @@ export function mountImport(box, { readOnly, head }) {
   let scanned = false;
 
   return {
-    // Called when the section is shown: the first time, it scans (a private window does not).
+    // Called when the section is shown; it scans the first time, but not in a private window.
     shown() {
       if (readOnly || scanned) return;
       scanned = true;
       scan();
     },
-    // Whether the section matches the search words (every word must be in its text), and says so.
+    // Whether the section's text has every search word.
     matches(ws) {
       return ws.every((w) => haystack.includes(w));
     },

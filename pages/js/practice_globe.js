@@ -1,16 +1,14 @@
-// The globe of the practice page: the wire globe of the new tab (src/frame/globe.iyi has the same lines), with a place
-// for each lesson and a smile that opens with every lesson done. It is drawn on one canvas under the whole page and
-// glides from view to view: the page says where it stands (go), and every value follows on a spring. It moves only at
-// the Full level, and rests when nothing has happened for a while.
+// The practice page's globe, with the same lines as the new tab's (src/frame/globe.iyi), on one canvas under the page.
+// Its values follow on springs. It moves only at the Full level and rests after a while.
 import { motion } from './practice_draw.js';
 
 const RAD = Math.PI / 180;
 const TILT = 0.18;
 const PARALLEL = 180 / 7;
-// Where each lesson is on the globe: latitude and longitude. The first half is on the left.
+// Each lesson's latitude and longitude. The first half is on the left.
 const PLACES = [[52, -66], [24, -54], [-7, -58], [-38, -70], [42, 64], [15, 52], [-14, 60], [-43, 72]];
 const TURN = 2 * Math.PI;
-// The new tab's globe: its share of the smaller side, and how far down its centre is (src/frame/new_tab.iyi).
+// The new tab's globe: its share of the smaller side, and its centre's height (src/frame/new_tab.iyi).
 const HOME_SHARE = 0.42;
 const HOME_CENTRE = 0.47;
 const LEAVE_MS = 240;
@@ -23,7 +21,7 @@ const spring = (v) => ({ v, to: v, s: 0 });
 const mix = (a, b, t) => a + (b - a) * t;
 
 export function makeGlobe(canvas) {
-  // home is 0 in the lessons, and 1 as the new tab draws its globe.
+  // home: 0 in the lessons, 1 as the new tab draws its globe.
   const g = { x: spring(0), y: spring(0), r: spring(1), yaw: spring(0), lean: spring(0), bob: spring(0), smile: spring(0), leads: spring(0), rate: spring(0), home: spring(0) };
   const all = Object.values(g);
   const cx = canvas.getContext('2d');
@@ -31,7 +29,7 @@ export function makeGlobe(canvas) {
   let dots = false;
   let hot = -1;
   let done = [];
-  // The ends of the lines from the places to the words beside the globe, in the window; none when there is no room.
+  // Where the lines from the places to the words end; none without room.
   let anchors = () => [];
   let drift = 0;
   let last = 0;
@@ -57,7 +55,7 @@ export function makeGlobe(canvas) {
 
   const resting = () => all.every((o) => Math.abs(o.v - o.to) < 0.002 && Math.abs(o.s) < 0.01);
 
-  // A point of the sphere after the turn: right, down, and towards the reader.
+  // A point of the sphere after the turn: right, down, towards the reader.
   function spot(lat, lon, yaw) {
     const a = lat * RAD;
     const b = lon * RAD + yaw;
@@ -106,7 +104,7 @@ export function makeGlobe(canvas) {
       const y = p[1] * R;
       return [ox + x * Math.cos(lean) - y * Math.sin(lean), oy + x * Math.sin(lean) + y * Math.cos(lean)];
     };
-    // Each run of a line at the front is clear, and at the back faint.
+    // Lines are clear at the front and faint at the back.
     const run = (pts) => {
       let from = 0;
       const front = (i) => pts[i][2] + pts[i + 1][2] > 0;
@@ -143,11 +141,11 @@ export function makeGlobe(canvas) {
     if (dots) drawPlaces(R, yaw, at);
   }
 
-  // The smile opens from its middle: from a short, nearly straight mouth to the whole smile.
+  // The smile opens from its middle.
   function drawSmile(R, lean, at) {
     const p = g.smile.v;
     const home = Math.max(0, Math.min(1, g.home.v));
-    // At home it is the new tab's smile before its box has the keyboard, when it widens by itself.
+    // At home it is the new tab's smile before its box has the keyboard.
     const half = mix(0.17 + 0.35 * p, 0.401, home) * R;
     const sag = mix(0.018 + 0.145 * p, 0.096, home) * R;
     const base = mix(0.775, 0.764, home) * R;
@@ -219,7 +217,7 @@ export function makeGlobe(canvas) {
     if (!still) running = requestAnimationFrame(frame);
   }
 
-  // Draws again now, and goes on while something moves.
+  // Draws now, and goes on while something moves.
   function wake() {
     if (running) return;
     last = performance.now() - 16;
@@ -244,7 +242,7 @@ export function makeGlobe(canvas) {
       if (motion() !== 'full') settle();
       wake();
     },
-    // Stands at x, y in the page with the radius r, as the lessons draw it. snap: at once, as the page's own layout jumps.
+    // Goes to x, y with radius r. snap: at once, when the page's layout jumps.
     go(x, y, r, snap) {
       g.x.to = x;
       g.y.to = y;
@@ -263,19 +261,19 @@ export function makeGlobe(canvas) {
       g.lean.to = deg;
       wake();
     },
-    // Turns the lesson's place to the reader, as far as much says (0 to 1); -1 for the middle.
+    // Turns lesson i to the reader, as far as much says (0 to 1); -1 for the middle.
     face(i, much = 1) {
       g.yaw.to = Math.round(g.yaw.to / TURN) * TURN + (i < 0 ? 0 : -PLACES[i][1] * RAD * much);
       wake();
     },
-    // A key at the left of the keyboard rolls the globe a little to the left, one at the right to the right.
+    // A key rolls the globe a little to its own side of the keyboard.
     nudge(x) {
       if (motion() !== 'full') return;
       g.yaw.s += (x - 0.5) * 5.5;
       g.bob.s += 34 * Math.min(1, g.r.v / 98);
       touch();
     },
-    // One whole turn and a small hop: a lesson is done.
+    // A turn and a small hop: a lesson is done.
     joy() {
       if (motion() === 'full') {
         g.yaw.to += TURN;
@@ -283,13 +281,13 @@ export function makeGlobe(canvas) {
       }
       touch();
     },
-    // How much of the smile there is, 0 to 1.
+    // How wide the smile is, 0 to 1.
     smile(part, snap) {
       g.smile.to = part;
       if (snap) g.smile.v = part;
       wake();
     },
-    // The places with their lines, for the view of all lessons: which are done, and where the lines end.
+    // The places and their lines in the view of all lessons.
     places(on, isDone, ends) {
       dots = on;
       done = isDone;
@@ -303,14 +301,14 @@ export function makeGlobe(canvas) {
       hot = i;
       wake();
     },
-    // Starts as the globe of the new tab page, for the first go to bring to its place.
+    // Starts as the new tab's globe; the first go brings it to its place.
     fromHome() {
       const at = homePlace();
       for (const [o, v] of [[g.x, at.x], [g.y, at.y], [g.r, at.r], [g.home, 1], [g.smile, 1]]) o.v = o.to = v;
       placed = true;
       draw();
     },
-    // Grows into the globe of the new tab page; resolves when it stands there.
+    // Grows into the new tab's globe; resolves when it is there.
     home() {
       const at = homePlace();
       const from = all.map((o) => o.v);
@@ -330,7 +328,7 @@ export function makeGlobe(canvas) {
         running = requestAnimationFrame(step);
       });
     },
-    // What the tests and the pictures read.
+    // Read by the tests and the pictures.
     look: () => ({ x: g.x.v, y: g.y.v, r: g.r.v, smile: g.smile.to, drawn, moving: running !== 0 }),
   };
 }

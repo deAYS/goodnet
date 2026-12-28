@@ -1,6 +1,5 @@
-// The small browser the lessons happen in: a drawing of goodnet in the user's own layout, with four made-up tabs. It has
-// one state (m) and draws all of it again after each change (draw); the tabs, the field and the open card keep their
-// elements, so the focus and what moves stay. Nothing in it is a real page, and it reaches no real tab.
+// The small drawn browser of the lessons. Its state is m, and draw() draws all of it again after a change.
+// Tabs, field and card keep their elements, so the focus and movement stay. Nothing in it is a real page or tab.
 import { node, glyph, button } from './controls.js';
 import { icon, motion } from './practice_draw.js';
 import { sumOf } from './practice_sums.js';
@@ -25,13 +24,13 @@ const SHEET = [
 ];
 const MENU = [['plus', 'New tab to the right'], ['reload', 'Reload'], null, ['pin', 'Pin tab'], ['mute', 'Mute tab'], ['out', 'Move tab to new window'], null, ['x', 'Close tab']];
 const GLIDE = { duration: 220, easing: 'cubic-bezier(.2,.7,.2,1)' };
-// The tab whose page the link of linked() leads to, and how long its card takes to grow into that tab (.mglass.kept).
+// The tab the link of linked() leads to, and how long its card takes to grow into it (.mglass.kept).
 export const PEEKED = 'tea';
 const KEEP_MS = 230;
 
 export const isAddress = (text) => /^[^\s]+\.[a-z]{2,}(\/\S*)?$/i.test(text.trim());
 
-// text with the part that matches q bold (or marked), as nodes.
+// The text with the part that matches q in tag, as nodes.
 function matched(text, q, tag = 'b') {
   const at = q ? text.toLowerCase().indexOf(q.toLowerCase()) : -1;
   if (at < 0) return [text];
@@ -42,7 +41,7 @@ export function fav(id, letter) {
   return node('span', `fv ${PAGES[id] ? `f-${id}` : 'f-plain'}`, letter ?? PAGES[id].letter);
 }
 
-// The page of a tab: its words and its picture.
+// A tab's page: its words and its picture.
 export function paper(id, mark = '') {
   const p = PAGES[id];
   const words = node('div', 'tx');
@@ -69,7 +68,7 @@ export function linked() {
   return [words, art];
 }
 
-// What the command bar finds, best first; one row that searches the web when it finds nothing.
+// What the command bar finds, best first; a row that searches the web when it finds nothing.
 export function found(tabs, text) {
   const q = text.trim();
   if (!q) return [];
@@ -95,7 +94,7 @@ export function found(tabs, text) {
   return [{ icon: icon('find', 15), words, end: 'Search' }];
 }
 
-// Every open tab that has the text, with the sentence it stands in.
+// Every open tab that has the text, with the sentence it is in.
 export function inTabs(tabs, text) {
   const q = text.trim();
   if (q.length < 2) return [];
@@ -134,7 +133,7 @@ export function makeBrowser(layout) {
   const page = node('div', 'mpage');
   const list = node('div');
   const over = node('div');
-  // The mark that guests are watching: while they are, it ends that.
+  // The mark that guests are watching; it ends that.
   const mark = node('button', 'mmark');
   mark.type = 'button';
   mark.append(icon('guests', 14), node('span', null, 'Done'));
@@ -151,7 +150,7 @@ export function makeBrowser(layout) {
   const m = {};
   let shown = '';
   let mode = '';
-  // What lies over the page while a link is peeked at: the page dimmed, and the card.
+  // What lies over the page while a link is peeked at: the dimmed page and the card.
   let glass = null;
 
   function reset() {
@@ -172,7 +171,7 @@ export function makeBrowser(layout) {
     t.className = ['mt', id === m.on && 'on', pinned && 'pin', m.aim === id && 'aim', m.added === id && 'new'].filter(Boolean).join(' ');
     t.tabIndex = m.aim === id ? 0 : -1;
     t.setAttribute('aria-label', m.guests && id !== m.on ? 'Tab, its name is hidden' : `Tab ${title}${pinned ? ', pinned' : ''}`);
-    // What it shows stays the same elements while that is the same, so that it can fade.
+    // The elements stay while they show the same, so they can fade.
     if (t.lastChild?.textContent !== title) t.replaceChildren(alias ? fav('', alias.letter) : fav(id), node('span', 'ti', title));
     return t;
   }
@@ -185,11 +184,11 @@ export function makeBrowser(layout) {
       home.replaceChildren(...want);
       if (home.contains(had) && had !== document.activeElement) had.focus({ preventScroll: true });
     }
-    // How many tabs wide the row is, for the layout that shares it with the address.
+    // The row's width in tabs, for the layout that shares it with the address.
     strip.style.setProperty('--tabs', m.tabs.length - 0.65 * m.pins.length);
     m.added = '';
     if (motion() !== 'full') return;
-    // A tab that moved slides to its new place.
+    // A moved tab slides to its new place.
     for (const id of m.tabs) {
       const a = was.get(id);
       const b = tabs.get(id).getBoundingClientRect();
@@ -242,7 +241,7 @@ export function makeBrowser(layout) {
 
   function drawCard(keep) {
     if (keep && (m.over === 'bar' || m.over === 'all')) {
-      // The line with the field stays where it is: taken out and put back, it would lose the focus.
+      // The field's line stays in place, or it would lose the focus.
       while (over.children.length > 1) over.lastChild.remove();
       over.append(...barRows());
       return;
@@ -311,7 +310,7 @@ export function makeBrowser(layout) {
     area.append(glass);
   }
 
-  // The card comes up; it goes down again, or grows into the page of the tab it has become.
+  // The card comes up, and goes down or grows into the page of the tab it became.
   function drawPeek() {
     const up = m.over === 'peek';
     page.inert = up;
@@ -333,7 +332,7 @@ export function makeBrowser(layout) {
     glass.classList.remove('up');
   }
 
-  // The list under the field and the menu of a tab stand where their field and tab are.
+  // Puts the list under its field and the menu at its tab.
   function place() {
     const box = (e) => {
       const a = el.getBoundingClientRect();
@@ -359,7 +358,7 @@ export function makeBrowser(layout) {
     }
   }
 
-  // One of the drawing's units in pixels: its text is 13 of them tall.
+  // One unit of the drawing in pixels: its text is 13 units tall.
   const unit = () => parseFloat(getComputedStyle(el).fontSize) / 13;
 
   function draw() {

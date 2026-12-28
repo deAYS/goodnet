@@ -1,12 +1,11 @@
-// The sizes of the practice page. Everything on it is measured in units (--e) that grow with the interface text size, and
-// a little more in a large window, so the page keeps its proportions. In a smaller window the parts shrink by what they
-// are: words never, the small browser a little, and the keyboard until only the keys of the step are left.
+// The sizes of the practice page, in units (--e) that grow with the text size. In a small window the words never shrink,
+// the small browser a little, and the keyboard until only the step's keys are left.
 const WIDE = 1000;
 const TWO_COLUMNS = 740;
 const FULL_W = 1280;
 const FULL_H = 714;
 const LARGEST = 1.4;
-// The small browser and the keyboard at their own size, the room over and under them, and between them.
+// The small browser and the keyboard at full size, the room round them and between them.
 const BROWSER_W = 772;
 const BROWSER_H = 344;
 const BROWSER_LEAST = 292;
@@ -15,26 +14,26 @@ const BENCH_GAP = 22;
 const TOP = 32;
 const FOOT = 72;
 const FEW_H = 46;
-// Under these shares of its size the browser's text, and the letters on the keys, are too small to read.
+// Below these shares the browser's text and the keys' letters are too small to read.
 const BROWSER_SMALLEST = 0.86;
 const BOARD_SMALLEST = 0.72;
-// What the words under a picture of the eight more need, and the globe beside them at most.
+// The words under a picture of the eight more, and the largest globe beside them.
 const TELL_H = 168;
 const TELL_GAP = 32;
 const GLOBE_MOST = 184;
-// The globe over the words of a lesson, at most and at least, and the room under it.
+// The globe over a lesson's words, largest and smallest, and the room under it.
 const HEAD_MOST = 196;
 const HEAD_LEAST = 44;
 const HEAD_GAP = 28;
 // A line of the list of eight.
 const LINE_MOST = 42;
 const LINE_LEAST = 32;
-// Under this width, in its own units, the small browser leaves out what has no room.
+// Under this width, in its own units, the small browser leaves things out.
 const NARROW = 620;
 
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 
-// Sets --k on the page and tells the size: wide, mid or small, and the window in units.
+// Sets --k on the page and returns the size (wide, mid, small) and the window in units.
 export function pageSize() {
   const root = document.documentElement;
   const one = (parseFloat(getComputedStyle(root).getPropertyValue('--ui-size')) || 15) / 15;
@@ -46,7 +45,7 @@ export function pageSize() {
   return { size, unit: one * k, w: w / k, h: h / k };
 }
 
-// The globe over the words of a lesson takes the room the words leave.
+// The globe over a lesson takes the room the words leave.
 export function fitWords(at, words) {
   const spot = words.querySelector('.spot');
   if (at.size === 'small') {
@@ -62,7 +61,7 @@ export function fitWords(at, words) {
   spot.style.width = spot.style.height = `${clamp(at.h - TOP - FOOT - rest / at.unit, HEAD_LEAST, HEAD_MOST) * at.unit}px`;
 }
 
-// The list of eight and the globe beside its words stay over the foot of the page.
+// Keeps the list of eight and the globe above the page's foot.
 export function fitList(at, list, show, spot) {
   const lines = list.querySelectorAll('.mi').length;
   const heads = [...list.children].filter((e) => !e.matches('.mi, .detail')).reduce((n, e) => n + e.offsetHeight + parseFloat(getComputedStyle(e).marginTop) + parseFloat(getComputedStyle(e).marginBottom), 0);
@@ -72,7 +71,7 @@ export function fitList(at, list, show, spot) {
   spot.style.setProperty('--side', at.size === 'wide' ? side : HEAD_LEAST);
 }
 
-// Fits the small browser el, and the keyboard hands when there is one, into the bench at the page size at.
+// Fits the small browser, and the keyboard if there is one, into the bench.
 export function fitBench(at, bench, el, hands) {
   const width = bench.clientWidth / at.unit;
   const room = at.h - TOP - FOOT;

@@ -1,7 +1,5 @@
-// Keeps the windows the page engine makes by itself off the user's displays while the tests run: a video's picture, the
-// window about a file that may be harmful, the box that asks to save a password, a list a page's field opens. goodnet's own
-// windows stand off the screen in quiet mode, but the engine puts such a window on the nearest display. Only in the tests'
-// build and with KILIM_QUIET=1.
+// Test builds with KILIM_QUIET=1 only: keeps the engine's own windows (a video's picture, its boxes) off the displays.
+// goodnet's windows stay off the screen by themselves, but the engine puts its own on the nearest display.
 #include "keep_off.h"
 
 #ifdef WVSHIM_TEST
@@ -35,8 +33,7 @@ bool seen_through(HWND w) {
            (flags & LWA_ALPHA) && alpha == 0;
 }
 
-// Without asking the window first (SWP_NOSENDCHANGING) it is away at once. Its thread is only told afterwards, and may take
-// a while to listen: it is still making the window.
+// SWP_NOSENDCHANGING moves it at once, without waiting for its thread, which may still be making the window.
 DWORD WINAPI move_away(void* w) {
     if (on_display(static_cast<HWND>(w))) {
         SetWindowPos(static_cast<HWND>(w), nullptr, AWAY, AWAY, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
@@ -46,8 +43,7 @@ DWORD WINAPI move_away(void* w) {
 
 bool alone(HWND w) { return GetAncestor(w, GA_ROOT) == w; }
 
-// A page's own window stands alone too as the engine makes it, and goes into goodnet's a moment later: it is seen again then,
-// or no test could look at a page.
+// A page's own window also stands alone at first and joins goodnet's a moment later: it is made visible again then.
 DWORD WINAPI see_again(void* p) {
     HWND w = static_cast<HWND>(p);
     std::lock_guard<std::mutex> lock(clear_lock);
@@ -72,8 +68,7 @@ DWORD WINAPI see_through(void* p) {
     return 0;
 }
 
-// On a thread of its own, as each of these waits for the window's thread, and before anything else: the tests run below the
-// user's programs, and a window is made and shown within a few milliseconds.
+// On a thread of its own, as each step waits for the window's thread, and at a high priority, as windows show within ms.
 void at_once(LPTHREAD_START_ROUTINE step, HWND w) {
     HANDLE t = CreateThread(nullptr, 0, step, w, CREATE_SUSPENDED, nullptr);
     if (!t) return;
@@ -82,8 +77,8 @@ void at_once(LPTHREAD_START_ROUTINE step, HWND w) {
     CloseHandle(t);
 }
 
-// A window that was only just made: the engine gives it its place and shows it within a millisecond, sooner than an event tells
-// of that. So it is looked at without a pause until it is shown, or for long enough that it will not be soon.
+// The engine places and shows a new window within a millisecond, before any event tells of it.
+// So a new one is polled without a pause for NEW_MS, or SHOWN_MS once it is shown.
 const ULONGLONG NEW_MS = 400, SHOWN_MS = 50;
 
 DWORD WINAPI follow_new(void* p) {
@@ -103,8 +98,7 @@ DWORD WINAPI follow_new(void* p) {
     return 0;
 }
 
-// The window stays what it was, as large, shown and on top. It goes from any display as soon as it is put on one, and is
-// see-through as well, for the moment in between.
+// The window keeps its size and stays shown and on top. It is moved off any display and made see-through meanwhile.
 void put_away(HWND w) {
     if (!alone(w)) {
         std::unique_lock<std::mutex> lock(clear_lock);
@@ -132,7 +126,7 @@ void CALLBACK seen(HWINEVENTHOOK, DWORD event, HWND w, LONG object, LONG child, 
 void keep(DWORD pid, HANDLE engine) {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
     HWINEVENTHOOK hook = SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_PARENTCHANGE, nullptr, seen, pid, 0, WINEVENT_OUTOFCONTEXT);
-    // Those that were there before the hook.
+    // The windows that were there before the hook.
     EnumWindows([](HWND w, LPARAM p) -> BOOL {
         DWORD owner = 0;
         GetWindowThreadProcessId(w, &owner);

@@ -1,8 +1,5 @@
-// The way out of an agent's browser: a proxy inside goodnet, on 127.0.0.1 and a port Windows picks,
-// that every request of the agent's environment goes through (its pages, their frames, scripts,
-// workers and WebSockets, and downloads). It looks a name up itself, once, judges the addresses and
-// connects to one it judged, so a public name that stands for this PC or its network reaches
-// nothing, also when what the name stands for changes between two requests.
+// The proxy on 127.0.0.1 that all of an agent's browser traffic goes through.
+// It looks each name up once and connects only to an address it judged, so a name that changes cannot reach this PC.
 #ifndef WVSHIM_AGENT_NET_H
 #define WVSHIM_AGENT_NET_H
 
@@ -10,8 +7,7 @@
 #include <memory>
 #include <string>
 
-// Whether an address is this PC's or a private network's. words are the eight 16-bit groups of an
-// IPv6 address; an IPv4 address carried in one is judged as itself.
+// Whether an address is this PC's or a private network's. words: the eight 16-bit groups of an IPv6 address.
 bool ipv4_local(uint32_t address);
 bool ipv6_local(const uint16_t words[8]);
 
@@ -21,8 +17,7 @@ HostKind host_kind(const std::wstring& host);
 
 struct AgentNet;
 
-// The proxy for the browser of a profile folder; null when it could not start. The browser of a
-// folder can come back after it went, so the same proxy is given again until agent_net_end.
+// The proxy of a profile folder, null when it could not start. The same one is given again until agent_net_end.
 std::shared_ptr<AgentNet> agent_net_join(const std::wstring& folder);
 // Lets go of it. True when nobody else holds it: the caller then calls agent_net_end after a while.
 bool agent_net_leave(const std::shared_ptr<AgentNet>& net);

@@ -1,5 +1,5 @@
-// What the parts of the practice page share: line icons, keys as caps, and a text made of plain words, bold words and
-// caps. Sizes are in the page's own units (--e, and --q in the small browser), so all of it grows with the text size.
+// Shared by the practice page: line icons, key caps, and texts with bold words and caps. Sizes are in the page's own
+// units.
 import { node, glyph } from './controls.js';
 
 const circle = (x, y, r) => `M${x + r} ${y}a${r} ${r} 0 1 1-${2 * r} 0 ${r} ${r} 0 0 1 ${2 * r} 0`;
@@ -37,14 +37,14 @@ export function icon(name, size = 16) {
   return svg;
 }
 
-// Keys side by side as they are printed on the keyboard.
+// The keys side by side, as on the keyboard.
 export function caps(names) {
   const box = node('span', 'keys');
   for (const k of names) box.append(node('kbd', null, k));
   return box;
 }
 
-// parts: a string is plain text, { b } bold, { k } keys. Fills el and returns it.
+// Fills el with parts: a string, { b } bold, { k } keys.
 export function rich(el, parts) {
   for (const p of parts) {
     if (typeof p === 'string') el.append(p);
@@ -57,7 +57,7 @@ export function rich(el, parts) {
 // The same parts as they are read out.
 export const spoken = (parts) => parts.map((p) => (typeof p === 'string' ? p : p.b ?? p.k.join(' '))).join('').replace(/\s+/g, ' ').trim();
 
-// The motion level goodnet gave the page (page_motion_script); before that, what Windows asks for.
+// The motion level goodnet gave the page; before that, what Windows asks for.
 export function motion() {
   return document.documentElement.dataset.motion ?? (matchMedia('(prefers-reduced-motion: reduce)').matches ? 'reduced' : 'full');
 }

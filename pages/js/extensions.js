@@ -1,10 +1,5 @@
-// The Extensions section of the settings page. One row per installed extension, as in the extensions menu: its icon, its
-// name, a pin and a switch. A press on the row opens what one needs less often: its version and memory, what of it does
-// not work in goodnet, Options, Check for updates and Remove…, which asks first. The heading has Check for updates and
-// Add extension…. The list comes from extensions.list and again when the browser pushes a change; a row that is there
-// stays and takes what changed. The switch and the pin show their new state at once, and go back with a line in the row
-// when the browser could not do it. Every name, version, message and address is written with textContent or value. A
-// private window draws the same list with every control off.
+// The Extensions section: a row per extension, whose press opens the rest. The switch and the pin show their new state
+// at once and go back when the browser could not do it. Text is set with textContent or value only.
 import { send, onPush } from './bridge.js';
 import { node, button, toggle, glyph } from './controls.js';
 
@@ -25,8 +20,8 @@ const OPENED = 'The options page opened in a tab.';
 const PIN = 'M6 2.5h4l-.5 4L12 9H4l2.5-2.5zM8 9v4.5';
 const CHEVRON = 'm3 4.6 3 3 3-3';
 
-// Draws the section into box; its two buttons go into the heading, head. words are the words the settings search finds it by; readOnly is
-// true in a private window. Returns what the settings search asks of the section.
+// Draws the section into box and its two buttons into head; readOnly in a private window. words: more words for the
+// search. Returns what the settings search asks.
 export function mountExtensions(box, { readOnly, head, words }) {
   const haystack = ['Extensions', SECTION_NOTE, ...words].join(' ').toLowerCase();
   const status = node('p', 'estatus');
@@ -59,7 +54,7 @@ export function mountExtensions(box, { readOnly, head, words }) {
     status.textContent = text;
   }
 
-  // The rows that are drawn, by the extension's ID.
+  // The drawn rows by the extension's ID.
   const rows = new Map();
   let checkingAll = false;
 
@@ -140,7 +135,7 @@ export function mountExtensions(box, { readOnly, head, words }) {
     sw.disabled = off;
     top.append(open, pin, sw);
 
-    // What went wrong stands in the row itself, open or not.
+    // What went wrong shows in the row, open or not.
     const trouble = node('div', 'elim warn etrouble');
     trouble.setAttribute('role', 'status');
 
@@ -192,7 +187,7 @@ export function mountExtensions(box, { readOnly, head, words }) {
     el.append(top, trouble, more);
 
     let item = null;
-    // What the user asked for and the browser has not answered yet; it shows meanwhile.
+    // What the user asked for and the browser has not answered yet; shown meanwhile.
     let wantOn = null;
     let wantPin = null;
 
@@ -278,7 +273,7 @@ export function mountExtensions(box, { readOnly, head, words }) {
     show(reply.data.items, reply.data.private_window === true);
   }
 
-  // The browser pushes this when the list may have changed; the page asks for the list again.
+  // The browser pushes this when the list may have changed.
   onPush('extensions', () => refresh());
   send('extensions.watch', {});
   refresh();

@@ -1,13 +1,9 @@
-# Embeds the bundled pages into the goodnet:// table (content_pages.h). Run with cmake -P and
-# these variables: PAGES_DIR (the pages/ folder) and OUTPUT (the generated .cpp).
-#
-# Each page is pages/<host>.html, served at <host> with an empty path or /. A file that is not
-# one of these rows fails the build, so nothing in pages/ is left out of the table by accident.
+# Embeds the pages into the goodnet:// table: cmake -P with PAGES_DIR and OUTPUT (the .cpp to write).
+# Each pages/<host>.html is served at its host. A file that is not listed fails the build.
 
 set(HOSTS settings history downloads bookmarks practice)
 
-# The style sheets and the module of the pages, served at /<name> on every host. A file in pages/
-# that is not listed here fails the build too.
+# Style sheets and scripts served at /<name> on every host. A file that is not listed fails the build.
 set(ROOT_ASSETS common.css settings.css settings.js history.css history.js downloads.css downloads.js bookmarks.css bookmarks.js practice.css practice.js)
 
 file(GLOB found RELATIVE "${PAGES_DIR}" "${PAGES_DIR}/*")
@@ -42,8 +38,7 @@ foreach(host IN LISTS HOSTS)
     string(APPEND rows "    {L\"${host}\", L\"/\", L\"text/html; charset=utf-8\", ${host}_html, sizeof(${host}_html)},\n")
 endforeach()
 
-# The scripts of the pages, served at /js/<name> on every host. A file in pages/js that is not
-# listed here fails the build too.
+# Scripts served at /js/<name> on every host. A file that is not listed fails the build.
 set(SCRIPTS js/blocker.js js/bridge.js js/controls.js js/custom_colour.js js/default_browser.js js/download_folder.js js/extensions.js js/import.js js/menu.js js/practice_browser.js js/practice_draw.js js/practice_fit.js js/practice_globe.js js/practice_keys.js js/practice_lessons.js js/practice_more.js js/practice_sums.js js/practice_views.js js/search_form.js js/shortcuts.js js/site_list.js js/tile.js js/time.js js/update.js)
 file(GLOB js_found RELATIVE "${PAGES_DIR}/js" "${PAGES_DIR}/js/*")
 foreach(name IN LISTS js_found)

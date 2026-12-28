@@ -57,9 +57,8 @@ target_link_libraries(wvshim PRIVATE
     ${WEBVIEW2_DIR}/build/native/x64/WebView2LoaderStatic.lib
     ole32 user32 gdi32 dwmapi dcomp advapi32 shell32 version windowscodecs shlwapi bcrypt winhttp uiautomationcore oleacc oleaut32 ws2_32 iphlpapi)
 
-# MSBuild's file tracking passes over everything under the user's AppData folders, so in a checkout there a changed
-# header built nothing. A changed command line does, so each source has the hash of the headers it includes in its own. The
-# script runs again when one of them changes.
+# MSBuild does not track files under AppData, so a changed header built nothing in a checkout there.
+# Each source therefore has the hash of its headers in its command line.
 function(headers_of file out)
     set(found ${${out}})
     file(STRINGS ${file} lines REGEX "^#include \"")

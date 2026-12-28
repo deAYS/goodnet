@@ -1,4 +1,4 @@
-// The sums the drawn command bar answers: + - * / and brackets, with a point or a comma before the decimals.
+// Computes + - * / and brackets, with a point or a comma for decimals.
 export function sumOf(text) {
   const s = text.replace(/\s+/g, '').replace(/,/g, '.').replace(/[×x]/g, '*').replace(/÷/g, '/');
   if (!/^[\d.+\-*/()]+$/.test(s) || !/[\d)][+\-*/][\d(.+-]/.test(s)) return null;

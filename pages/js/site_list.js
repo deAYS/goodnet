@@ -1,5 +1,4 @@
-// The row of a list of sites: each site with a cross that takes it off, and a field that puts one on. The app keeps the
-// list; every line is written with textContent.
+// A row with a list of sites, which the app keeps. Text is set with textContent only.
 import { node, button, glyph } from './controls.js';
 
 const CROSS = 'M2.5 2.5l5 5m0-5-5 5';
@@ -7,12 +6,12 @@ const ADD = 'Add a site';
 const EXAMPLE = 'example.com';
 const NO_SITE = 'That is not the address of a site. Write it like example.com.';
 
-// What a person writes or pastes for a site, as the app keeps it: only the host, without "www."; '' when there is none.
+// The host of what a person types or pastes, without www., as the app keeps it; '' for none.
 function siteOf(text) {
   const plain = text.trim().replace(/^[a-z][a-z0-9+.-]*:\/\//i, '');
   if (plain === '' || /\s/.test(plain)) return '';
   try {
-    // A web address of any scheme is read alike; this one has letters of other scripts as the network writes them.
+    // Any scheme will do; the parser turns other scripts into the letters the network uses.
     const host = new URL(`ws://${plain}`).hostname.replace(/^www\./, '').replace(/\.$/, '');
     return host.includes('.') || host.startsWith('[') || host === 'localhost' ? host : '';
   } catch {
@@ -20,8 +19,8 @@ function siteOf(text) {
   }
 }
 
-// Mounts the row in ctl. name is what the list is called; keep(site, on) puts a site on it or takes it off, and resolves
-// to whether that was saved; changed() follows, for the line under the row. Returns show(list, off), and line().
+// keep(site, on) adds or removes a site and resolves to whether that was saved; changed() follows.
+// Returns show(list, off) and line() for the note.
 export function mountSiteList(ctl, name, { keep, changed }) {
   const list = node('ul', 'sites');
   list.setAttribute('aria-label', name);
@@ -56,7 +55,7 @@ export function mountSiteList(ctl, name, { keep, changed }) {
     said = '';
     await keep(site, false);
     changed();
-    // The focus goes to the site that took this one's place, or to the field after the last.
+    // The focus goes to the site that took its place, or to the field after the last.
     (list.children[Math.min(at, list.children.length - 1)]?.querySelector('button') ?? field).focus();
   }
 

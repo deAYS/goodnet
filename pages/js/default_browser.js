@@ -1,6 +1,5 @@
-// The Default browser row of the Start section. Its line is the state Windows reports, from the browser; its button
-// registers goodnet for the user and opens Windows' Default apps page, where the user confirms. The page names no
-// registry key and writes every line with textContent. A private window draws the button off.
+// The Default browser row. Its button registers goodnet and opens Windows' Default apps, where the user confirms.
+// Text is set with textContent only.
 import { send } from './bridge.js';
 import { node, button } from './controls.js';
 
@@ -10,7 +9,7 @@ const BUTTON = 'Make goodnet the default';
 const FAILED = 'That did not work.';
 const PRIVATE_NOTE = 'Private windows do not change this.';
 
-// Draws the row into box. readOnly is true in a private window. Returns what the settings search asks of the row.
+// Draws the row into box; readOnly in a private window. Returns what the settings search asks.
 export function mountDefaultBrowser(box, { readOnly }) {
   const haystack = [TITLE, BUTTON, ...DEFAULT_WORDS].join(' ').toLowerCase();
   const row = node('div', 'srow');
@@ -29,7 +28,7 @@ export function mountDefaultBrowser(box, { readOnly }) {
   box.append(row);
   if (readOnly) note.textContent = PRIVATE_NOTE;
 
-  // What the button said is over once Windows gives another answer.
+  // The button's message goes once Windows gives another answer.
   async function refresh() {
     const reply = await send('default.state', {});
     const now = reply.ok ? reply.data.line : FAILED;
@@ -55,7 +54,7 @@ export function mountDefaultBrowser(box, { readOnly }) {
   window.addEventListener('focus', refresh);
 
   return {
-    // Shows the row for the search's words (every word must be in its text), and says whether it does.
+    // Shows the row if its text has every search word, and says whether it does.
     filter(ws) {
       const ok = ws.every((w) => haystack.includes(w));
       row.hidden = !ok;

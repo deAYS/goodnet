@@ -1,12 +1,11 @@
-// The Download folder row: the folder files go to, a button that opens the Windows folder dialog (the app does, and
-// answers when it is closed), and one that goes back to the usual Downloads folder. Every line is written with textContent.
+// The Download folder row. The app opens the folder dialog and answers when it is closed.
 import { send } from './bridge.js';
 import { node, button } from './controls.js';
 
 const NAME = 'downloads_folder';
-// What stands for the path when Windows does not say where the Downloads folder is.
+// Shown when Windows does not say where the Downloads folder is.
 const USUAL = 'Your Downloads folder';
-// Why a folder was not taken, by the code of the refusal.
+// Why a folder was not taken, by the refusal's code.
 const REFUSED = {
   gone: 'That folder is not there. Nothing was changed.',
   locked: 'goodnet may not save files in that folder. Nothing was changed.',
@@ -14,15 +13,14 @@ const REFUSED = {
   busy: 'Another file dialog is open. Close it first.',
 };
 const NOT_SAVED = 'This change was not saved.';
-// What a download does while the folder is not there: gone is a folder whose drive is there, away one whose drive is not.
+// What downloads do while the folder is missing. gone: its drive is there, away: its drive is not.
 const MISSING = {
   gone: 'This folder is not there now. The next download makes it again.',
   away: 'This folder is not there now, so downloads do not finish. Connect its drive or choose another folder.',
 };
 
-// Mounts the row's buttons in ctl and the path after the description. changed() runs after an answer and resolves when
-// the page has read the settings again. Returns show(folder, chosen) for the folder the app gives ({ path, state }) and
-// whether it is another than the usual one, and line() for the line under the row.
+// Puts the buttons in ctl and the path after desc. changed() resolves when the page has read the settings again.
+// Returns show(folder, chosen), chosen for any but the usual folder, and line() for the note.
 export function mountDownloadFolder(ctl, desc, { readOnly, changed }) {
   const path = node('div', 'spath');
   const head = node('span', 'phead');
@@ -33,7 +31,7 @@ export function mountDownloadFolder(ctl, desc, { readOnly, changed }) {
   let problem = '';
   let state = '';
 
-  // One question at a time. The buttons are not disabled meanwhile, so the focus stays on the one pressed.
+  // One question at a time. The buttons stay enabled, so the focus stays on the pressed one.
   async function ask(type, fields) {
     if (waiting) return;
     waiting = true;
@@ -49,7 +47,7 @@ export function mountDownloadFolder(ctl, desc, { readOnly, changed }) {
   choose.disabled = readOnly;
   ctl.append(usual, choose);
 
-  // The path is one text in two parts: the last folder, and what is before it, which is cut first when there is no room.
+  // The path in two parts, so the part before the last folder is cut first.
   function show(folder, chosen) {
     const text = folder?.path || USUAL;
     const cut = text.replace(/\\+$/, '').lastIndexOf('\\');
@@ -57,7 +55,7 @@ export function mountDownloadFolder(ctl, desc, { readOnly, changed }) {
     tail.textContent = cut > 0 ? text.slice(cut) : text;
     path.title = text;
     state = folder?.state ?? '';
-    // The button that goes away hands its focus to the one that stays.
+    // The button that goes away hands its focus to the other one.
     if (!chosen && document.activeElement === usual) choose.focus();
     usual.hidden = !chosen;
   }

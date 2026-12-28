@@ -1,22 +1,5 @@
-// Rewind's record: which tabs were open when, in one file, rewind.log, owned by one worker thread (see wvshim.h for the
-// calls and the events). What may be in it is decided before it comes here (src/rewind/rewind_keeper.iyi).
-//
-// File: a header of 16 bytes (GNREWIND, version u32, crc32c of the first 12 bytes), then blocks: u32 payload length, u32
-// crc32c(payload), payload, little endian. A block is one moment and one write: u8 kind (1 changes, 2 a run of goodnet begins),
-// i64 moment (ms since 1970), a run's i64 id, then records:
-//   1 TAB     tab u32, window u32, flags u8, place f64, address, title (each u16 length + UTF-8): the tab as it is from now on
-//   2 SAME    tab, window, flags, place: the same page in another place
-//   3 TITLE   tab, title: the title of the page it shows
-//   4 GONE    tab
-//   5 SLEPT   from i64, until i64: the PC slept
-//   6 CLOCK   by i64: the clock was set by so much, so all of this run lies that much later
-//   7 MARKS   count u16, then as many u64: hashes of the addresses tabs show that are not kept
-//   8 END     goodnet ended here
-// A block with no record says that goodnet was still there. A record of a tab the reader does not know is no fault: its page
-// was cleared while the tab was open.
-//
-// Reading gives stays: one tab at one address in one place, from a moment until another. All that takes something out (a clear,
-// a removed address, the limits) works on the stays and writes the file anew.
+// Rewind's record of which tabs were open when: one file, rewind.log, owned by one worker thread.
+// A 16-byte header (GNREWIND, version, crc32c of both), then blocks: u32 length, u32 crc32c, payload, little endian.
 
 #define WVSHIM_BUILD
 #define NOMINMAX
@@ -51,17 +34,19 @@ const char MAGIC[8] = {'G', 'N', 'R', 'E', 'W', 'I', 'N', 'D'};
 const uint32_t FORMAT_VERSION = 1;
 const size_t HEADER_SIZE = 16;
 const size_t BLOCK_HEAD = 8;
-// The kind and the moment.
+// Kind u8 and moment i64 (ms since 1970).
 const uint32_t LEAST_BLOCK = 9;
 const uint32_t MOST_BLOCK = 64u << 20;
 const uint64_t MOST_FILE = 256ull << 20;
 const int64_t OPEN_END = std::numeric_limits<int64_t>::max();
-// A run that goes on in a new block of its own goes on without a gap.
+// A run that begins again within this time goes on without a gap.
 const int64_t SAME_RUN_MS = 10000;
-// How long the worker asks again for a file another program holds.
+// The pauses between tries of a file another program holds.
 const int OPEN_WAITS[] = {20, 50, 100, 200, 400, 800};
 
+// A block of kind CHANGES without a record says that goodnet was still running. RUN carries the run's i64 id.
 enum Kind : uint8_t { CHANGES = 1, RUN = 2 };
+// What each record holds stands where it is read (Decoder block()). Every text is u16 length + UTF-8.
 enum Rec : uint8_t { TAB = 1, SAME = 2, TITLE = 3, GONE = 4, SLEPT = 5, CLOCK = 6, MARKS = 7, END = 8 };
 
 #ifdef WVSHIM_TEST
@@ -119,7 +104,7 @@ uint32_t crc32c(const uint8_t* p, size_t n) {
     return ~crc;
 }
 
-// Reads a payload piece by piece; `ok` goes false at its end.
+// Reads a payload piece by piece; ok turns false at its end.
 struct Reader {
     const uint8_t* p;
     size_t n;
@@ -136,7 +121,7 @@ struct Reader {
         at += sizeof v;
         return v;
     }
-    // Where a text stands in the payload, and its length.
+    // Where a text is in the payload, and its length.
     std::pair<size_t, uint32_t> text() {
         const uint16_t len = get<uint16_t>();
         if (!ok || n - at < len) {
@@ -171,7 +156,7 @@ struct Nap {
     int32_t run = 0;
 };
 
-// What a file says, its texts being places in `text`.
+// What a file says. Its texts are places in text.
 struct Week {
     Bytes text;
     std::vector<Run> runs;
@@ -202,7 +187,7 @@ class Decoder {
                 w_.good = at;
                 continue;
             }
-            // A block that is cut off or damaged: the next one that begins a run can be read by itself.
+            // After a cut or damaged block, the next one that begins a run can be read by itself.
             const size_t again = next_run(d, n, at + 1);
             if (again == 0) break;
             w_.damaged = true;
@@ -248,12 +233,13 @@ class Decoder {
         } else if (w_.runs.empty()) {
             return false;
         }
-        // A clock that went back without a word: nothing lies before what was said already.
+        // The clock may have gone back unnoticed: nothing is earlier than what was read already.
         const int64_t t = std::max(now, last_);
         last_ = t;
         while (r.more()) {
             const uint8_t type = r.get<uint8_t>();
             switch (type) {
+            // tab u32, window u32, flags u8, place f64, address, title.
             case TAB: {
                 Stay s;
                 head(r, s);
@@ -266,10 +252,12 @@ class Decoder {
                 open(s, t);
                 break;
             }
+            // The same without address and title: the same page in another place.
             case SAME: {
                 Stay s;
                 head(r, s);
                 if (!r.ok) return false;
+                // A tab the reader does not know is no error: its page was cleared while the tab was open.
                 const auto it = open_.find(s.tab);
                 if (it == open_.end()) break;
                 s.url = w_.stays[it->second].url;
@@ -278,6 +266,7 @@ class Decoder {
                 open(s, t);
                 break;
             }
+            // tab, title.
             case TITLE: {
                 const int32_t tab = r.get<int32_t>();
                 const auto title = r.text();
@@ -286,12 +275,14 @@ class Decoder {
                 if (it != open_.end()) w_.stays[it->second].title = {static_cast<uint32_t>(at + title.first), title.second};
                 break;
             }
+            // tab.
             case GONE: {
                 const int32_t tab = r.get<int32_t>();
                 if (!r.ok) return false;
                 close(tab, t);
                 break;
             }
+            // From i64 until i64: the PC slept.
             case SLEPT: {
                 Nap nap;
                 nap.from = r.get<int64_t>();
@@ -301,12 +292,14 @@ class Decoder {
                 if (nap.to > nap.from) w_.naps.push_back(nap);
                 break;
             }
+            // By i64: the clock was set, so all of this run lies that much later.
             case CLOCK: {
                 const int64_t by = r.get<int64_t>();
                 if (!r.ok) return false;
                 shift(by);
                 break;
             }
+            // u16 count, then u64 hashes of the addresses that tabs show but that are not kept.
             case MARKS: {
                 const uint16_t n = r.get<uint16_t>();
                 std::vector<uint64_t> marks;
@@ -361,7 +354,7 @@ class Decoder {
             const int64_t end = goes_on ? t : std::min(last_, t);
             close_all(end);
             if (!was.ended || was.to > end) was.to = end;
-            // The clock was set back between two runs: what the later one says of a time counts.
+            // The clock was set back between two runs: the later run is right.
             if (last_ > t) {
                 for (Stay& s : w_.stays) {
                     s.from = std::min(s.from, t);
@@ -396,7 +389,7 @@ class Decoder {
         w_.runs.back().from += by;
         w_.runs.back().to += by;
         last_ += by;
-        // Moved back, it may lie over the end of the run before it.
+        // Moved back, it may overlap the end of the run before it.
         const int64_t t = w_.runs.back().from;
         for (Stay& s : w_.stays) {
             if (s.run == run) continue;
@@ -427,7 +420,7 @@ bool header_ok(const Bytes& b) {
     return memcmp(b.data(), want.data(), HEADER_SIZE) == 0;
 }
 
-// The week a file's bytes hold; `fits` is false for a file of another version or of something else.
+// The week in a file's bytes. fits is false for another version or another kind of file.
 Week decode(Bytes bytes, bool live) {
     Week w;
     w.text = std::move(bytes);
@@ -462,8 +455,7 @@ void put_marks(Bytes& b, const std::vector<uint64_t>& marks) {
     for (size_t i = 0; i < n; ++i) put<uint64_t>(b, marks[i]);
 }
 
-// The file that says what the week says and nothing else: no change that is over by the next moment, no text no stay has.
-// live: the last run goes on, so its open tabs stay open.
+// Encodes the week into the smallest file that says the same. live: the last run goes on and its tabs stay open.
 Bytes encode(const Week& w, bool live) {
     Bytes out;
     put_header(out);
@@ -480,7 +472,7 @@ Bytes encode(const Week& w, bool live) {
             if (p.run == static_cast<int32_t>(i) && p.to > p.from) naps.push_back(&p);
         }
         if (stays.empty() && naps.empty() && run.to <= run.from && !goes_on) continue;
-        // Moment, then: what goes (0), what is there from then on (1), the PC slept (2).
+        // what: 0 goes, 1 is there from then on, 2 the PC slept.
         struct Change {
             int64_t at;
             int what;
@@ -537,8 +529,8 @@ Bytes encode(const Week& w, bool live) {
     return out;
 }
 
-// Takes [a, b) out of the week, b being at most now: what was open in it is cut, and a page a tab came to in it goes for all of
-// its stay. A run that lies on both sides becomes two of one id.
+// Takes [a, b) out of the week; b is at most now. A page opened inside it goes for its whole stay.
+// A run on both sides becomes two with the same id.
 void take_out(Week& w, int64_t a, int64_t b, bool live) {
     std::vector<Stay> stays;
     std::vector<Nap> naps;
@@ -590,7 +582,7 @@ void take_out(Week& w, int64_t a, int64_t b, bool live) {
     w.naps = std::move(naps);
 }
 
-// What lies before keep_from goes; what is open then begins with it.
+// Drops what is before keep_from; what was open then begins with it.
 void drop_before(Week& w, int64_t keep_from) {
     for (Stay& s : w.stays) s.from = std::max(s.from, std::min(keep_from, s.to));
     for (Nap& p : w.naps) p.from = std::max(p.from, std::min(keep_from, p.to));
@@ -626,13 +618,13 @@ struct Log : std::enable_shared_from_this<Log> {
     std::vector<uint64_t> marks;
     uint64_t most = 0, enough = 0;
 
-    // The worker's own.
+    // Only the worker uses these.
     HANDLE file = INVALID_HANDLE_VALUE;
     uint64_t good = 0;
     bool live = false;
-    // Another program holds the file: this run keeps nothing.
+    // Another program holds the file: this run records nothing.
     bool shut_out = false;
-    // A block could not be written: the ones after it mean nothing until a run begins anew.
+    // A block could not be written, so later blocks mean nothing until a run begins anew.
     bool lost = false;
     std::atomic<int64_t> s_bytes{0};
     std::atomic<int32_t> s_writes{0}, s_rewrites{0}, s_read_us{0};
@@ -674,8 +666,7 @@ struct Log : std::enable_shared_from_this<Log> {
         file = INVALID_HANDLE_VALUE;
     }
 
-    // Looks at the file an earlier run left: one of another version, or none of goodnet's, goes, and one with a damaged
-    // part is written anew without it.
+    // Reads the file of an earlier run: another version or a foreign file is deleted, a damaged one written anew.
     void begin() {
         DeleteFileW(fresh.c_str());
         const DWORD err = open_file(false);
@@ -692,7 +683,7 @@ struct Log : std::enable_shared_from_this<Log> {
                 empty();
             } else {
                 good = w.good;
-                // What stands after the last whole block is of a write that was cut off; it may hold a part of an address.
+                // A write that was cut off may hold part of an address, so it goes.
                 if (w.damaged) write_anew(w);
                 else if (good < w.text.size()) cut_at(file, good);
             }
@@ -760,8 +751,8 @@ struct Log : std::enable_shared_from_this<Log> {
         return cut_at(file, 0) && FlushFileBuffers(file);
     }
 
-    // Puts the week in the place of the file. The new file is whole and on the disk before it takes the old one's name;
-    // where another program does not let it, the old one is emptied and written again, for what was cleared may not stay.
+    // Replaces the file by the week. The new file is flushed before it takes the old name.
+    // If another program blocks that, the old file is emptied and rewritten, as cleared data must not stay.
     bool write_anew(const Week& w) {
         const Bytes bytes = encode(w, live);
         s_rewrites += 1;
@@ -786,7 +777,7 @@ struct Log : std::enable_shared_from_this<Log> {
         if (!swapped) {
             if (!empty()) return false;
             if (!write_at(file, 0, bytes) || !FlushFileBuffers(file)) {
-                // Nothing is left that should have gone, and nothing else either.
+                // All data goes: keeping some that should be gone would be worse.
                 empty();
                 tell_lost();
                 return true;
@@ -838,7 +829,7 @@ struct Log : std::enable_shared_from_this<Log> {
         return w.fits;
     }
 
-    // Over the limit: the oldest go until the file is well under it, so that this is seldom.
+    // Over the limit the oldest go until the file is well under it, so this is rare.
     void shrink() {
         Week w;
         if (!load(w, live)) return;
@@ -860,7 +851,7 @@ struct Log : std::enable_shared_from_this<Log> {
     void handle(Item& it) {
         switch (it.what) {
         case Item::Block: {
-            // Those that wait behind it go with it, in one write.
+            // Blocks that wait behind it go into the same write.
             {
                 std::lock_guard<std::mutex> lk(mu);
                 while (!q.empty() && q.front().what == Item::Block && q.front().request == 0) {
@@ -889,7 +880,7 @@ struct Log : std::enable_shared_from_this<Log> {
             break;
         }
         case Item::Forget: {
-            // Those that wait behind it go with it, in one write.
+            // Removals that wait behind it go into the same write.
             std::unordered_set<std::string> urls{it.url};
             std::vector<int32_t> requests{it.request};
             {
@@ -1017,7 +1008,7 @@ struct Log : std::enable_shared_from_this<Log> {
 };
 
 std::shared_ptr<Log> g_log;
-// The block being made, by the one thread that makes them.
+// The block in progress; only the calling thread uses it.
 Bytes g_block;
 bool g_begins = false;
 
