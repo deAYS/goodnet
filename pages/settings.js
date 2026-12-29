@@ -48,7 +48,7 @@ const CARDS = {
   ],
   Start: [
     ['', ['continue_where_left_off']],
-    ['New tab', ['new_tab.background', 'new_tab.picture', 'new_tab.fade', 'new_tab.dim', 'new_tab.blur', 'new_tab.daily', 'new_tab.shortcuts', 'new_tab.shortcut_rows']],
+    ['New tab', ['new_tab.background', 'new_tab.picture', 'new_tab.fade', 'new_tab.dim', 'new_tab.blur', 'new_tab.daily', 'new_tab.shortcuts', 'new_tab.shortcut_rows', 'new_tab.address_focus']],
   ],
 };
 // The name of a setting under its card's title, where its full name would say the title again.
@@ -77,6 +77,7 @@ const NAMES = {
   'new_tab.daily': 'A new one every day',
   'new_tab.shortcuts': 'Shortcuts',
   'new_tab.shortcut_rows': 'Shortcut rows',
+  'new_tab.address_focus': 'Start in the address box',
 };
 // The settings whose control says it all: their description shows only in a search, which may have found them by it.
 const SELF_TOLD = ['theme', 'appearance.theme', 'appearance.accent', 'layout', 'tab_style', 'tabs.roundness', 'tabs.density',

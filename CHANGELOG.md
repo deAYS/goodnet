@@ -2,6 +2,10 @@
 
 What changed in each version of goodnet, for people who use it.
 
+## Unreleased
+
+- A new tab can start with the keyboard in the address box: turn on "Start in the address box" under Settings, Start, New tab ([#2](https://github.com/deAYS/goodnet/issues/2), asked for by [@sdogruyol](https://github.com/sdogruyol)).
+
 ## 0.1.2
 
 - With Mica or Acrylic turned on, goodnet no longer closes at the start on some versions of Windows. Where Windows has no see-through window to give, the window stays solid.
