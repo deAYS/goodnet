@@ -101,7 +101,8 @@ const wchar_t NAMES_SCRIPT[] = LR"js(
     // a: the user goes on in the same form, so what was sent came to nothing.
     if (s && s === word) { sent = null; say('a'); return; }
     sent = p; sentAt = clock();
-    // f: a sign-in was sent: document, password field, name field (hashes; 0 none, 1 no name), the name.
+)js"
+LR"js(    // f: a sign-in was sent: document, password field, name field (hashes; 0 none, 1 no name), the name.
     say('f' + mine() + '\n' + hash(p) + '\n' + (n ? hash(n) : 0) + '\n' + s);
    } else if (name && shows(name) && value(name)) say('s' + value(name));
   };

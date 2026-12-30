@@ -347,7 +347,8 @@ LR"js(
     const now = performance.now();
     if (now - g.at > 1000) { g.at = now; g.times = 0; }
     // A page that brings it back at once each time would hang here, so after 25 times it wins.
-    if (++g.times > 25) { g.off = true; return; }
+)js"
+LR"js(    if (++g.times > 25) { g.off = true; return; }
     e.style.setProperty('display', 'none', 'important');
   };
   const hide = (e, rule, sheet, early) => {
@@ -597,7 +598,8 @@ LR"js(
   };
   const watch = new MutationObserver((list) => {
     const nodes = new Set();
-    let left = false;
+)js"
+LR"js(    let left = false;
     for (const m of list) {
       if (m.type === 'characterData') { const h = m.target.parentElement?.closest(HEADS); if (h) nodes.add(h); continue; }
       for (const n of m.addedNodes) if (n.nodeType === 1) nodes.add(n); else if (n.nodeType === 3 && m.target.nodeType === 1 && n.data.trim()) nodes.add(m.target);

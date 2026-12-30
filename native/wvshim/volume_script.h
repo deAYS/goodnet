@@ -141,7 +141,8 @@ const watch = () => {
     lifts++;
     const p = l.node && runs() ? loud(l.ear) : 0;
     if (!l.on) { if (p > 0 && l.track.readyState === 'live') { l.on = true; l.zeros = 0; place(r); } continue; }
-    if (!runs() || l.track.readyState !== 'live') { fall(r); continue; }
+)js"
+LR"js(    if (!runs() || l.track.readyState !== 'live') { fall(r); continue; }
     if (sink && apply(sink, el, [])) { r.why = 16; drop(r); continue; }
     if (p > 0 || !plays(el)) l.zeros = 0;
     else if (++l.zeros > 10) fall(r);
@@ -410,7 +411,8 @@ const ours = {
   createMediaElementSource(el) { const n = apply(natives.createMediaElementSource.value, this, arguments); taken(el); return n; },
 };
 const natives = { volume, play: own(Proto, 'play'), attachShadow: own(Element.prototype, 'attachShadow'), connect: own(Node.prototype, 'connect'), disconnect: own(Node.prototype, 'disconnect'), createMediaElementSource: own(Ctx.prototype, 'createMediaElementSource') };
-const homes = { volume: Proto, play: Proto, attachShadow: Element.prototype, connect: Node.prototype, disconnect: Node.prototype, createMediaElementSource: Ctx.prototype };
+)js"
+LR"js(const homes = { volume: Proto, play: Proto, attachShadow: Element.prototype, connect: Node.prototype, disconnect: Node.prototype, createMediaElementSource: Ctx.prototype };
 const maker = own(win, 'MediaElementAudioSourceNode');
 // The page gets a Proxy of its own function, so it never reads goodnet's source. The traps have no prototype to replace.
 const stand = (was, run) => was && new Proxy(was, { __proto__: null, apply(t, self, args) { return apply(run, self, args); } });

@@ -108,7 +108,8 @@ LR"js(
   const LONG = 10, ALONE = /(?<![\p{L}\d])\d[\d.,]*(?!\p{L}{2})/gu;
 
   // A sentence about today: its number changes each day ("today it is 6 degrees outside").
-  const TODAY = new RegExp(`(?<!\\p{L})(?:today|now|currently|at the moment|this (?:morning|week|month)|heute|jetzt|aktuell|derzeit|aujourd.hui|hoy|oggi|hoje|vandaag|dziś|dzisiaj|bugün|сегодня)(?!\\p{L})`, 'iu');
+)js"
+LR"js(  const TODAY = new RegExp(`(?<!\\p{L})(?:today|now|currently|at the moment|this (?:morning|week|month)|heute|jetzt|aktuell|derzeit|aujourd.hui|hoy|oggi|hoje|vandaag|dziś|dzisiaj|bugün|сегодня)(?!\\p{L})`, 'iu');
   const daily = (s) => s.replace(/.+?(?:[.!?…](?=\s|$)|$)/gu, (t) => TODAY.test(t) && !PRICE.test(t) && !VERSION.test(t) && !HOURS.test(t) ? t.replace(ALONE, '#') : t);
 
   // The words of a leaf that count, and what its numbers are.
@@ -258,7 +259,8 @@ LR"js(
         if (INLINE.has(t) && !n.shadowRoot && !(n.firstElementChild && n.querySelector(BLOCKS))) {
           if (t === 'img') picture(n, here); else gather(n, run);
           continue;
-        }
+)js"
+LR"js(        }
         flush();
         visit(n, here, t === 'td');
       }
@@ -377,7 +379,8 @@ LR"js(
     // A counter that stands alone on a page where all else moved, and known words with another number.
     for (const x of leaves) {
       const soft = x.mark.slice(5, 11), f = ABC.indexOf(x.mark[16]);
-      if (x.now && x.few > 3 && /\d/.test(x.run.map((n) => n.data).join('')) && !(f & (PRICED | PROSE))) {
+)js"
+LR"js(      if (x.now && x.few > 3 && /\d/.test(x.run.map((n) => n.data).join('')) && !(f & (PRICED | PROSE))) {
         const were = old.filter((o) => o.soft + o.slot === soft).length;
         if (were && sayers.filter((y) => y.mark.slice(5, 11) === soft).length <= were) { x.s = KNOWN; x.now = false; }
       }
@@ -549,7 +552,8 @@ LR"js(
   // What was seen in the last visit is known now, if it was more than a glance.
   const fold = () => {
     begun = true;
-    const read = kept.here >= HERE || kept.first, came = kept.here > 0;
+)js"
+LR"js(    const read = kept.here >= HERE || kept.first, came = kept.here > 0;
     kept.here = 0;
     held.clear();
     // After a glance everything new stays new. With nothing new, the count starts from that day.
@@ -791,7 +795,8 @@ LR"js(
   const to = (p) => {
     const e = p.loose ? p.loose[0].run[0].parentElement : p.els[0], b = placeOf(p) || [0, 0, 0, 0];
     const boxes = [];
-    for (let x = up(e); x; x = up(x)) if (x.scrollHeight > x.clientHeight + 1 && (x === document.scrollingElement || /auto|scroll/.test(getComputedStyle(x).overflowY))) boxes.push([x, x.scrollTop]);
+)js"
+LR"js(    for (let x = up(e); x; x = up(x)) if (x.scrollHeight > x.clientHeight + 1 && (x === document.scrollingElement || /auto|scroll/.test(getComputedStyle(x).overflowY))) boxes.push([x, x.scrollTop]);
     if (!boxes.some(([x]) => x === document.scrollingElement) && document.scrollingElement) boxes.push([document.scrollingElement, document.scrollingElement.scrollTop]);
     const high = b[3] - b[1], at = high > 0.7 * innerHeight ? Math.min(96, 0.15 * innerHeight) : 0.24 * innerHeight;
     if (b[1] >= 60 && b[3] <= innerHeight - 24 && b[3] > b[1]) return;

@@ -145,7 +145,8 @@ const look1 = (x, y, across) => {
 // The page's own background: that of its root, else of its body.
 const ground = o => {
   const all = [apply(root, doc, []), apply(body, doc, [])];
-  for (let i = 0; i < 2 && o.left > 0.02; i++) {
+)js"
+LR"js(  for (let i = 0; i < 2 && o.left > 0.02; i++) {
     const c = all[i] && colour(apply(value, apply(style, win, [all[i]]), ['background-color']));
     if (c && c[3] > 0) { const a = c[3] * o.left; o.r += c[0] * a; o.g += c[1] * a; o.b += c[2] * a; o.left -= a; return; }
   }
@@ -290,7 +291,8 @@ addEventListener('fullscreenchange', slowly(200), true);
 addEventListener('resize', slowly(200));
 addEventListener('click', slowly(250), true);
 addEventListener('click', slowly(1000), true);
-const ended = e => { const t = apply(target, e, []); for (let i = 0; i < count; i++) if (seen[i] === t) { changed(); return; } };
+)js"
+LR"js(const ended = e => { const t = apply(target, e, []); for (let i = 0; i < count; i++) if (seen[i] === t) { changed(); return; } };
 addEventListener('transitionend', ended, true);
 addEventListener('animationend', ended, true);
 const turned = slowly(100);

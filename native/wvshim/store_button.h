@@ -137,7 +137,8 @@ const wchar_t STORE_SCRIPT[] = LR"JS((() => {
     });
     eye.observe(button);
     return ours;
-  };
+)JS"
+LR"JS(  };
 
   // Found by its place in the store's templates, else by the word Chrome on it, which some languages do not have.
   // Its disabled state says nothing early on: the server sends it disabled.
